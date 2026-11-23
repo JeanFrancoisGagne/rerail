@@ -119,6 +119,22 @@ function readVarInt(buf: Buffer, start: number): { value: number; next: number }
   return { value, next: offset };
 }
 
+function readV4Path(buf: Buffer, pathStart: number, prevPath: string): { path: string; next: number } | undefined {
+  const strip = readVarInt(buf, pathStart);
+  if (strip === undefined || strip.value > prevPath.length) return undefined;
+  const nul = buf.indexOf(0, strip.next);
+  if (nul < 0) return undefined;
+  const suffix = buf.toString("utf8", strip.next, nul);
+  return { path: `${prevPath.slice(0, prevPath.length - strip.value)}${suffix}`, next: nul + 1 };
+}
+
+function readV23Path(buf: Buffer, entryStart: number, pathStart: number): { path: string; next: number } | undefined {
+  const nul = buf.indexOf(0, pathStart);
+  if (nul < 0) return undefined;
+  const next = entryStart + (((nul - entryStart) + 8) & ~7);
+  return next <= buf.length ? { path: buf.toString("utf8", pathStart, nul), next } : undefined;
+}
+
 function readEntryPath(
   buf: Buffer,
   entryStart: number,
@@ -126,43 +142,42 @@ function readEntryPath(
   version: 2 | 3 | 4,
   prevPath: string,
 ): { path: string; next: number } | undefined {
-  if (version === 4) {
-    const strip = readVarInt(buf, pathStart);
-    if (strip === undefined || strip.value > prevPath.length) return undefined;
-    const nul = buf.indexOf(0, strip.next);
-    if (nul < 0) return undefined;
-    const suffix = buf.toString("utf8", strip.next, nul);
-    return { path: `${prevPath.slice(0, prevPath.length - strip.value)}${suffix}`, next: nul + 1 };
-  }
-  const nul = buf.indexOf(0, pathStart);
-  if (nul < 0) return undefined;
-  const next = entryStart + (((nul - entryStart) + 8) & ~7);
-  return next <= buf.length ? { path: buf.toString("utf8", pathStart, nul), next } : undefined;
+  return version === 4 ? readV4Path(buf, pathStart, prevPath) : readV23Path(buf, entryStart, pathStart);
+}
+
+function readExtendedFlags(
+  buf: Buffer,
+  flagsOffset: number,
+  flags: number,
+  version: 2 | 3 | 4,
+): { extFlags: number; pathStart: number } | undefined {
+  if (version < 3 || (flags & FLAG_EXTENDED) === 0) return { extFlags: 0, pathStart: flagsOffset + 2 };
+  if (flagsOffset + 4 > buf.length) return undefined;
+  return { extFlags: buf.readUInt16BE(flagsOffset + 2), pathStart: flagsOffset + 4 };
+}
+
+function isUncomparedFlags(flags: number, extFlags: number): boolean {
+  return (flags & FLAG_ASSUME_VALID) !== 0 || (extFlags & EXT_UNCOMPARED) !== 0;
 }
 
 function parseEntryHeader(buf: Buffer, offset: number, version: 2 | 3 | 4, hashBytes: 20 | 32): EntryMeta | undefined {
   const flagsOffset = offset + 40 + hashBytes;
   if (flagsOffset + 2 > buf.length) return undefined;
-  const ctimeSec = buf.readUInt32BE(offset);
-  const ctimeNsec = buf.readUInt32BE(offset + 4);
-  const mtimeSec = buf.readUInt32BE(offset + 8);
-  const mtimeNsec = buf.readUInt32BE(offset + 12);
-  const modeKind = buf.readUInt32BE(offset + 24) >>> MODE_KIND_SHIFT;
-  const fileSize = buf.readUInt32BE(offset + 36);
   const flags = buf.readUInt16BE(flagsOffset);
-  const extended = version >= 3 && (flags & FLAG_EXTENDED) !== 0;
-  if (extended && flagsOffset + 4 > buf.length) return undefined;
-  const extFlags = extended ? buf.readUInt16BE(flagsOffset + 2) : 0;
+  const ext = readExtendedFlags(buf, flagsOffset, flags, version);
+  if (ext === undefined) return undefined;
+  const ctimeSec = buf.readUInt32BE(offset);
+  const mtimeSec = buf.readUInt32BE(offset + 8);
   return {
-    ctimeMs: ctimeSec * 1000 + ctimeNsec / 1e6,
-    mtimeMs: mtimeSec * 1000 + mtimeNsec / 1e6,
+    ctimeMs: ctimeSec * 1000 + buf.readUInt32BE(offset + 4) / 1e6,
+    mtimeMs: mtimeSec * 1000 + buf.readUInt32BE(offset + 12) / 1e6,
     hasStat: ctimeSec !== 0 || mtimeSec !== 0,
-    modeKind,
-    fileSize,
+    modeKind: buf.readUInt32BE(offset + 24) >>> MODE_KIND_SHIFT,
+    fileSize: buf.readUInt32BE(offset + 36),
     oidOffset: offset + 40,
     stage: (flags >>> 12) & 0x3,
-    uncompared: (flags & FLAG_ASSUME_VALID) !== 0 || (extFlags & EXT_UNCOMPARED) !== 0,
-    pathStart: flagsOffset + (extended ? 4 : 2),
+    uncompared: isUncomparedFlags(flags, ext.extFlags),
+    pathStart: ext.pathStart,
   };
 }
 
@@ -217,26 +232,28 @@ function sessionRelPath(gitPath: string, prefix: string): string | undefined {
   return gitPath.startsWith(prefix) ? gitPath.slice(prefix.length) : undefined;
 }
 
+interface ParseEntryOptions {
+  readonly prefix: string;
+  readonly startedAt: number;
+  readonly maxSourceBytes: number;
+  readonly worktrees: ReadonlySet<string>;
+}
+
+function isStaleOrUncompared(meta: EntryMeta, startedAt: number): boolean {
+  if (meta.stage !== 0 || meta.uncompared || !meta.hasStat) return true;
+  return meta.mtimeMs >= startedAt || meta.ctimeMs >= startedAt;
+}
+
 function isVouchableMeta(meta: EntryMeta, relPath: string, startedAt: number, maxSourceBytes: number): boolean {
-  if (meta.stage !== 0 || meta.uncompared || !meta.hasStat) return false;
-  if (meta.mtimeMs >= startedAt || meta.ctimeMs >= startedAt) return false;
+  if (isStaleOrUncompared(meta, startedAt)) return false;
   return meta.fileSize <= maxSourceBytes && basename(relPath) !== ".gitignore";
 }
 
-function classifyEntry(
-  gitPath: string,
-  meta: EntryMeta,
-  opts: { prefix: string; startedAt: number; maxSourceBytes: number; worktrees: ReadonlySet<string> },
-  state: ParseState,
-): void {
-  if (basename(gitPath) === ".gitattributes") state.attrPaths.push(gitPath);
-  const relPath = sessionRelPath(gitPath, opts.prefix);
-  if (relPath === undefined || relPath === "") return;
-  if (meta.modeKind === MODE_GITLINK) {
-    state.hasSubmodules = true;
-    return;
-  }
-  if (meta.modeKind !== MODE_REGULAR || inIgnoredDir(relPath) || underAnyRoot(opts.worktrees, relPath)) return;
+function isSkippedRegular(meta: EntryMeta, relPath: string, worktrees: ReadonlySet<string>): boolean {
+  return meta.modeKind !== MODE_REGULAR || inIgnoredDir(relPath) || underAnyRoot(worktrees, relPath);
+}
+
+function recordRegularEntry(relPath: string, meta: EntryMeta, opts: ParseEntryOptions, state: ParseState): void {
   if (isVouchableMeta(meta, relPath, opts.startedAt, opts.maxSourceBytes)) {
     state.entries.set(relPath, meta.oidOffset);
     recordParentFolders(state.folders, relPath);
@@ -245,31 +262,61 @@ function classifyEntry(
   }
 }
 
+function classifyEntry(gitPath: string, meta: EntryMeta, opts: ParseEntryOptions, state: ParseState): void {
+  if (basename(gitPath) === ".gitattributes") state.attrPaths.push(gitPath);
+  const relPath = sessionRelPath(gitPath, opts.prefix);
+  if (!relPath) return;
+  if (meta.modeKind === MODE_GITLINK) {
+    state.hasSubmodules = true;
+    return;
+  }
+  if (!isSkippedRegular(meta, relPath, opts.worktrees)) recordRegularEntry(relPath, meta, opts, state);
+}
+
+async function yieldAtChunk(index: number, signal?: AbortSignal): Promise<boolean> {
+  if (index === 0 || index % CHUNK_ENTRIES !== 0) return false;
+  await yieldLoop();
+  return signal?.aborted === true;
+}
+
+function parseOneEntry(
+  buf: Buffer,
+  offset: number,
+  version: 2 | 3 | 4,
+  hashBytes: 20 | 32,
+  prevPath: string,
+): { meta: EntryMeta; path: string; next: number } | undefined {
+  const meta = parseEntryHeader(buf, offset, version, hashBytes);
+  if (meta === undefined) return undefined;
+  const named = readEntryPath(buf, offset, meta.pathStart, version, prevPath);
+  return named === undefined ? undefined : { meta, path: named.path, next: named.next };
+}
+
 async function parseEntries(
   buf: Buffer,
   header: ParsedHeader,
   hashBytes: 20 | 32,
-  opts: { prefix: string; startedAt: number; maxSourceBytes: number; worktrees: ReadonlySet<string> },
+  opts: ParseEntryOptions,
   signal?: AbortSignal,
 ): Promise<{ state: ParseState; endOffset: number } | undefined> {
   const state: ParseState = { entries: new Map(), folders: new Set([""]), unvouched: [], attrPaths: [], hasSubmodules: false };
   let offset = 12;
   let prevPath = "";
   for (let i = 0; i < header.count; i += 1) {
-    if (i > 0 && i % CHUNK_ENTRIES === 0) {
-      await yieldLoop();
-      if (signal?.aborted === true) return undefined;
-    }
-    const meta = parseEntryHeader(buf, offset, header.version, hashBytes);
-    if (meta === undefined) return undefined;
-    const named = readEntryPath(buf, offset, meta.pathStart, header.version, prevPath);
-    if (named === undefined) return undefined;
-    prevPath = named.path;
-    offset = named.next;
-    classifyEntry(named.path, meta, opts, state);
+    if (await yieldAtChunk(i, signal)) return undefined;
+    const entry = parseOneEntry(buf, offset, header.version, hashBytes, prevPath);
+    if (entry === undefined) return undefined;
+    prevPath = entry.path;
+    offset = entry.next;
+    classifyEntry(entry.path, entry.meta, opts, state);
     if (state.hasSubmodules) return undefined;
   }
   return { state, endOffset: offset };
+}
+
+function isMissingPathError(error: unknown): boolean {
+  if (!(error instanceof Error) || !("code" in error)) return false;
+  return error.code === "ENOENT" || error.code === "ENOTDIR";
 }
 
 async function fileHasCustomFilter(path: string): Promise<boolean | undefined> {
@@ -278,8 +325,7 @@ async function fileHasCustomFilter(path: string): Promise<boolean | undefined> {
     if (raw.length > MAX_ATTR_BYTES) return true;
     return CUSTOM_FILTER_ATTR.test(raw.toString("utf8"));
   } catch (error) {
-    const code = error instanceof Error && "code" in error ? error.code : undefined;
-    return code === "ENOENT" || code === "ENOTDIR" ? false : undefined;
+    return isMissingPathError(error) ? false : undefined;
   }
 }
 
@@ -366,38 +412,71 @@ async function expandDirOnly(
   }
 }
 
-async function handleDirEntry(
-  dir: { abs: string; rel: string },
-  entry: { name: string; isDirectory(): boolean; isFile(): boolean; isSymbolicLink(): boolean },
-  ctx: {
-    checkout: string;
-    worktreeAbs: ReadonlySet<string>;
-    view: WalkView;
-    folders: Set<string>;
-    extraIgnoreFiles: string[];
-    checkouts: Set<string>;
-    stack: Array<{ abs: string; rel: string }>;
-  },
-): Promise<boolean> {
-  if (entry.name === ".git") {
-    if (dir.abs !== ctx.checkout) return false;
-    ctx.checkouts.add(ctx.checkout);
-    return true;
-  }
-  const rel = dir.rel === "" ? entry.name : `${dir.rel}/${entry.name}`;
-  if (entry.name === ".gitignore" && !entry.isSymbolicLink() && !entry.isDirectory()) {
-    ctx.extraIgnoreFiles.push(rel);
-    return true;
-  }
-  if (entry.isFile() || entry.isSymbolicLink()) return true;
+interface DirNode {
+  readonly abs: string;
+  readonly rel: string;
+}
+
+interface DirEntryLike {
+  readonly name: string;
+  isDirectory(): boolean;
+  isFile(): boolean;
+  isSymbolicLink(): boolean;
+}
+
+interface DirScanContext {
+  readonly checkout: string;
+  readonly worktreeAbs: ReadonlySet<string>;
+  readonly view: WalkView;
+  readonly folders: Set<string>;
+  readonly extraIgnoreFiles: string[];
+  readonly checkouts: Set<string>;
+  readonly stack: DirNode[];
+}
+
+function handleGitEntry(dir: DirNode, ctx: DirScanContext): boolean {
+  if (dir.abs !== ctx.checkout) return false;
+  ctx.checkouts.add(ctx.checkout);
+  return true;
+}
+
+function entryRelPath(dirRel: string, name: string): string {
+  return dirRel === "" ? name : `${dirRel}/${name}`;
+}
+
+function isGitignoreFile(entry: DirEntryLike): boolean {
+  return entry.name === ".gitignore" && !entry.isSymbolicLink() && !entry.isDirectory();
+}
+
+function isPlainFileOrLink(entry: DirEntryLike): boolean {
+  return entry.isFile() || entry.isSymbolicLink();
+}
+
+function shouldDescendDir(entryName: string, rel: string, childAbs: string, ctx: DirScanContext): boolean {
+  if (IGNORED_DIRECTORIES.has(entryName) || ctx.worktreeAbs.has(childAbs)) return false;
+  return ctx.view.ignoresPath?.(rel, true) !== true;
+}
+
+async function handlePotentialDir(dir: DirNode, entry: DirEntryLike, rel: string, ctx: DirScanContext): Promise<boolean> {
   const childAbs = join(dir.abs, entry.name);
   const isDir = entry.isDirectory() ? true : await isUnknownDir(childAbs);
   if (isDir === undefined) return false;
-  if (!isDir || IGNORED_DIRECTORIES.has(entry.name) || ctx.worktreeAbs.has(childAbs)) return true;
-  if (ctx.view.ignoresPath?.(rel, true) === true) return true;
-  ctx.folders.add(rel);
-  ctx.stack.push({ abs: childAbs, rel });
+  if (isDir && shouldDescendDir(entry.name, rel, childAbs, ctx)) {
+    ctx.folders.add(rel);
+    ctx.stack.push({ abs: childAbs, rel });
+  }
   return true;
+}
+
+async function handleDirEntry(dir: DirNode, entry: DirEntryLike, ctx: DirScanContext): Promise<boolean> {
+  if (entry.name === ".git") return handleGitEntry(dir, ctx);
+  const rel = entryRelPath(dir.rel, entry.name);
+  if (isGitignoreFile(entry)) {
+    ctx.extraIgnoreFiles.push(rel);
+    return true;
+  }
+  if (isPlainFileOrLink(entry)) return true;
+  return await handlePotentialDir(dir, entry, rel, ctx);
 }
 
 function statMatchesRawIndex(
@@ -415,39 +494,67 @@ function statMatchesRawIndex(
   return process.platform === "win32" && Math.floor(info.birthtimeMs / 1000) === ctimeSec;
 }
 
-/**
- * Reads `.git/index` and scans directories only (zero file `lstat`s or `open`s) to produce a compact baseline of clean
- * tracked regular files. Returns `undefined` when any precondition is not met (split index, custom filters, submodules,
- * nested `.git`, unreadable folder, or custom `GIT_INDEX_FILE`), so the caller falls back to a full walk.
- */
-export async function readGitIndexBaseline(options: ReadGitIndexBaselineOptions): Promise<GitIndexBaseline | undefined> {
-  if (process.env["GIT_INDEX_FILE"] !== undefined && process.env["GIT_INDEX_FILE"] !== "") return undefined;
+interface LoadedIndexLayout {
+  readonly hashBytes: 20 | 32;
+  readonly prefix: string;
+  readonly commonDir: string;
+  readonly raw: Buffer;
+}
+
+async function readRawIndexFile(gitDir: string): Promise<Buffer | undefined> {
+  try {
+    return await readFile(join(gitDir, "index"));
+  } catch {
+    return undefined;
+  }
+}
+
+async function loadIndexLayout(options: ReadGitIndexBaselineOptions): Promise<LoadedIndexLayout | undefined> {
   const hashBytes = hashLengthForHead(options.head);
   const prefix = sessionPrefix(options.checkout, options.sessionRoot);
   if (hashBytes === undefined || prefix === undefined) return undefined;
   const config = await checkoutConfiguration(options.checkout, options.signal);
   if (config === undefined) return undefined;
-  let raw: Buffer;
-  try {
-    raw = await readFile(join(config.layout.gitDir, "index"));
-  } catch {
-    return undefined;
-  }
-  const header = parseHeader(raw);
+  const raw = await readRawIndexFile(config.layout.gitDir);
+  return raw === undefined ? undefined : { hashBytes, prefix, commonDir: config.layout.commonDir, raw };
+}
+
+async function parseValidatedIndex(
+  layout: LoadedIndexLayout,
+  options: ReadGitIndexBaselineOptions,
+): Promise<ParseState | undefined> {
+  const header = parseHeader(layout.raw);
   if (header === undefined) return undefined;
-  const parsed = await parseEntries(raw, header, hashBytes, {
-    prefix,
+  const parsed = await parseEntries(layout.raw, header, layout.hashBytes, {
+    prefix: layout.prefix,
     startedAt: options.startedAt,
     maxSourceBytes: options.maxSourceBytes,
     worktrees: options.worktrees,
   }, options.signal);
-  if (parsed === undefined || hasSplitOrInvalidExtensions(raw, parsed.endOffset, hashBytes)) return undefined;
-  if (await hasCustomFilterAttributes(options.checkout, config.layout.commonDir, parsed.state.attrPaths)) return undefined;
+  if (parsed === undefined || hasSplitOrInvalidExtensions(layout.raw, parsed.endOffset, layout.hashBytes)) return undefined;
+  if (await hasCustomFilterAttributes(options.checkout, layout.commonDir, parsed.state.attrPaths)) return undefined;
+  return parsed.state;
+}
+
+async function scanBaselineDirs(
+  options: ReadGitIndexBaselineOptions,
+  indexFolders: ReadonlySet<string>,
+): Promise<DirScanResult | undefined> {
   const worktreeAbs = new Set([...options.worktrees].map(rel => join(options.sessionRoot, rel)));
   const dirs = await scanDirectoriesOnly(options.sessionRoot, options.checkout, worktreeAbs, options.view, options.signal);
   if (dirs === undefined) return undefined;
-  for (const folder of parsed.state.folders) dirs.folders.add(folder);
-  const { entries, unvouched } = parsed.state;
+  for (const folder of indexFolders) dirs.folders.add(folder);
+  return dirs;
+}
+
+function buildGitIndexBaseline(
+  options: ReadGitIndexBaselineOptions,
+  layout: LoadedIndexLayout,
+  state: ParseState,
+  dirs: DirScanResult,
+): GitIndexBaseline {
+  const { entries, unvouched } = state;
+  const { raw, hashBytes, prefix } = layout;
   return {
     checkout: options.checkout,
     prefix,
@@ -468,4 +575,19 @@ export async function readGitIndexBaseline(options: ReadGitIndexBaselineOptions)
     },
     inCheckout: path => (prefix === "" ? path : `${prefix}${path}`),
   };
+}
+
+/**
+ * Reads `.git/index` and scans directories only (zero file `lstat`s or `open`s) to produce a compact baseline of clean
+ * tracked regular files. Returns `undefined` when any precondition is not met (split index, custom filters, submodules,
+ * nested `.git`, unreadable folder, or custom `GIT_INDEX_FILE`), so the caller falls back to a full walk.
+ */
+export async function readGitIndexBaseline(options: ReadGitIndexBaselineOptions): Promise<GitIndexBaseline | undefined> {
+  if (Boolean(process.env["GIT_INDEX_FILE"])) return undefined;
+  const layout = await loadIndexLayout(options);
+  if (layout === undefined) return undefined;
+  const state = await parseValidatedIndex(layout, options);
+  if (state === undefined) return undefined;
+  const dirs = await scanBaselineDirs(options, state.folders);
+  return dirs === undefined ? undefined : buildGitIndexBaseline(options, layout, state, dirs);
 }

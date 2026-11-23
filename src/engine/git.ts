@@ -1581,6 +1581,11 @@ export async function gitBaselineStatusListing(
   return read.ended === "printed" ? { ended: "printed", paths: read.stdout.split("\0").filter(path => path !== "") } : read;
 }
 
+/** Adds each non-empty NUL-separated path from `stdout` into `target`. */
+function addSplitPaths(stdout: string, target: Set<string>): void {
+  for (const path of stdout.split("\0")) if (path !== "") target.add(path);
+}
+
 /**
  * Lists tracked paths missing from the working tree (`ls-files --deleted`) or removed from the index relative to `head`
  * (`diff-index --cached --diff-filter=D`), so a fallback walk over a Git-index baseline finds deletions without keeping
@@ -1595,11 +1600,12 @@ export async function gitDeletedPaths(
   const tail = subpath === "" ? [] : ["--", subpath];
   const wt = await readGit(cwd, ["ls-files", "-z", "--deleted", ...tail], options.signal, MAX_LISTED_PATH_BYTES);
   if (wt.ended !== "printed") return undefined;
-  const paths = new Set(wt.stdout.split("\0").filter(path => path !== ""));
+  const paths = new Set<string>();
+  addSplitPaths(wt.stdout, paths);
   if (head === undefined) return [...paths];
   const staged = await readGit(cwd, ["diff-index", "-z", "--cached", "--diff-filter=D", "--name-only", head, ...tail], options.signal, MAX_LISTED_PATH_BYTES);
   if (staged.ended !== "printed") return undefined;
-  for (const path of staged.stdout.split("\0")) if (path !== "") paths.add(path);
+  addSplitPaths(staged.stdout, paths);
   return [...paths];
 }
 

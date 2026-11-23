@@ -1049,22 +1049,29 @@ function recordScanSource(scan: SourceScan, path: string, source: Source): void 
   if (basename(path) === GITIGNORE) scan.ignoreFiles?.add(path);
 }
 
-/** The `.gitignore` paths that `walk` saw before or `scan` saw now (only touched/deleted ones on an incremental scan). */
-function walkedIgnorePaths(walk: WalkStart, scan: SourceScan): Set<string> {
-  if (scan.incremental === true) {
-    const paths = new Set<string>(scan.ignoreFiles);
-    if (scan.incrementalDeleted !== undefined) {
-      for (const path of scan.incrementalDeleted) if (basename(path) === GITIGNORE) paths.add(path);
-    }
-    return paths;
-  }
+function addGitignorePaths(paths: Iterable<string>, target: Set<string>): void {
+  for (const path of paths) if (basename(path) === GITIGNORE) target.add(path);
+}
+
+function incrementalIgnorePaths(scan: SourceScan): Set<string> {
+  const paths = new Set<string>(scan.ignoreFiles);
+  if (scan.incrementalDeleted !== undefined) addGitignorePaths(scan.incrementalDeleted, paths);
+  return paths;
+}
+
+function fullWalkIgnorePaths(walk: WalkStart, scan: SourceScan): Set<string> {
   const paths = new Set<string>(walk.previousIgnoreFiles);
   if (scan.ignoreFiles !== undefined) {
     for (const path of scan.ignoreFiles) paths.add(path);
-    return paths;
+  } else {
+    addGitignorePaths(scan.sources.keys(), paths);
   }
-  for (const path of scan.sources.keys()) if (basename(path) === GITIGNORE) paths.add(path);
   return paths;
+}
+
+/** The `.gitignore` paths that `walk` saw before or `scan` saw now (only touched/deleted ones on an incremental scan). */
+function walkedIgnorePaths(walk: WalkStart, scan: SourceScan): Set<string> {
+  return scan.incremental === true ? incrementalIgnorePaths(scan) : fullWalkIgnorePaths(walk, scan);
 }
 
 /** Converts a checkout-relative Git path to a session-relative path when it lies under `prefix`. */
@@ -1118,6 +1125,18 @@ function vouchedScanStack(
   return [...rels].map(rel => resolve(root, rel));
 }
 
+function isUnchangedVouchedBlob(after: Source | undefined, blob: Buffer | undefined, rule: CrlfRule | undefined): boolean {
+  return after !== undefined && after.readError === undefined && blob !== undefined && heldAs(blob, after.digest, rule) !== undefined;
+}
+
+function addVouchedUnchanged(scan: SourceScan, path: string): void {
+  (scan.vouchedUnchanged ??= new Set()).add(path);
+}
+
+function recordVouchedPreimage(scan: SourceScan, path: string, blob: Buffer, rule: CrlfRule | undefined): void {
+  (scan.vouchedPreimages ??= new Map()).set(path, textAs(blob, rule ?? "stored"));
+}
+
 /** Classifies one touched vouched file against its baseline Git blob and CRLF rule. */
 function classifyVouchedBlob(
   path: string,
@@ -1126,13 +1145,11 @@ function classifyVouchedBlob(
   rule: CrlfRule | undefined,
   scan: SourceScan,
 ): void {
-  if (after !== undefined && after.readError === undefined && blob !== undefined && heldAs(blob, after.digest, rule) !== undefined) {
-    (scan.vouchedUnchanged ??= new Set()).add(path);
+  if (isUnchangedVouchedBlob(after, blob, rule)) {
+    addVouchedUnchanged(scan, path);
     return;
   }
-  if (blob !== undefined && !blob.includes(0)) {
-    (scan.vouchedPreimages ??= new Map()).set(path, textAs(blob, rule ?? "stored"));
-  }
+  if (blob !== undefined && !blob.includes(0)) recordVouchedPreimage(scan, path, blob, rule);
 }
 
 /** Resolves all vouched tracked files whose stat changed since baseline against their baseline Git blobs off-lane. */
@@ -1152,6 +1169,19 @@ async function resolveVouchedTouched(discovery: SourceDiscovery, vouched: GitInd
   }
 }
 
+function allVouchedVisited(vouched: GitIndexBaseline, scan: SourceScan): boolean {
+  const visited = (scan.vouchedVisited ?? 0) + (scan.vouchedTouched?.size ?? 0);
+  return visited >= vouched.entries.size;
+}
+
+function collectDeletedVouched(vouched: GitIndexBaseline, deleted: readonly string[], scan: SourceScan): void {
+  const missing = (scan.vouchedDeleted ??= new Set());
+  for (const gitPath of deleted) {
+    const rel = sessionRelFromGit(gitPath, vouched.prefix);
+    if (rel !== undefined && vouched.entries.has(rel)) missing.add(rel);
+  }
+}
+
 /** Finds deleted vouched tracked files on a fallback full walk when fewer vouched entries were seen than expected. */
 async function findDeletedVouched(
   discovery: SourceDiscovery,
@@ -1159,17 +1189,10 @@ async function findDeletedVouched(
   walk: WalkStart,
   scan: SourceScan,
 ): Promise<void> {
-  if (walk.baseline || scan.gaveUp === true) return;
-  const visited = (scan.vouchedVisited ?? 0) + (scan.vouchedTouched?.size ?? 0);
-  if (visited >= vouched.entries.size) return;
+  if (walk.baseline || scan.gaveUp === true || allVouchedVisited(vouched, scan)) return;
   const subpath = vouched.prefix.replace(/\/$/u, "");
   const deleted = await discovery.git.run(signal => gitDeletedPaths(vouched.checkout, subpath, walk.heads.get(vouched.checkout), { signal }));
-  if (deleted === undefined) return;
-  const missing = (scan.vouchedDeleted ??= new Set());
-  for (const gitPath of deleted) {
-    const rel = sessionRelFromGit(gitPath, vouched.prefix);
-    if (rel !== undefined && vouched.entries.has(rel)) missing.add(rel);
-  }
+  if (deleted !== undefined) collectDeletedVouched(vouched, deleted, scan);
 }
 
 /** Whether a completed baseline walk needs an immediate follow-up walk to catch mid-traversal changes. */
@@ -1189,6 +1212,18 @@ function canUseSessionWatch(discovery: SourceDiscovery): discovery is SourceDisc
     && discovery.missedFiles.size === 0;
 }
 
+function addIncrementalDeleted(scan: SourceScan, path: string): void {
+  (scan.incrementalDeleted ??= new Set()).add(path);
+}
+
+function addVouchedDeleted(scan: SourceScan, path: string): void {
+  (scan.vouchedDeleted ??= new Set()).add(path);
+}
+
+function addPrefixedPaths(source: Iterable<string>, prefix: string, add: (path: string) => void): void {
+  for (const path of source) if (path.startsWith(prefix)) add(path);
+}
+
 /** Marks a vanished path (and descendants if it was a watched folder) as deleted on an incremental scan. */
 function markIncrementalVanished(
   rel: string,
@@ -1196,14 +1231,69 @@ function markIncrementalVanished(
   walk: WalkStart,
   scan: SourceScan,
 ): void {
-  if (walk.previous.has(rel)) (scan.incrementalDeleted ??= new Set()).add(rel);
-  if (walk.vouched?.entries.has(rel) === true) (scan.vouchedDeleted ??= new Set()).add(rel);
+  if (walk.previous.has(rel)) addIncrementalDeleted(scan, rel);
+  if (walk.vouched?.entries.has(rel) === true) addVouchedDeleted(scan, rel);
   if (discovery.sessionWatch?.hadFolder(rel) !== true) return;
   discovery.sessionWatch.forgetFolder(rel);
   const prefix = `${rel}/`;
-  for (const path of walk.previous.keys()) if (path.startsWith(prefix)) (scan.incrementalDeleted ??= new Set()).add(path);
-  if (walk.vouched === undefined) return;
-  for (const path of walk.vouched.entries.keys()) if (path.startsWith(prefix)) (scan.vouchedDeleted ??= new Set()).add(path);
+  addPrefixedPaths(walk.previous.keys(), prefix, path => addIncrementalDeleted(scan, path));
+  if (walk.vouched !== undefined) addPrefixedPaths(walk.vouched.entries.keys(), prefix, path => addVouchedDeleted(scan, path));
+}
+
+function startSessionWatchForWalk(watch: SessionWatch | undefined, folders: ReadonlySet<string>): void {
+  if (watch === undefined) return;
+  watch.start(folders);
+  watch.beginFullWalk();
+}
+
+function startFullWalkWatch(watch: SessionWatch | undefined): void {
+  if (watch === undefined) return;
+  if (!watch.active) watch.start(new Set([""]));
+  watch.beginFullWalk();
+}
+
+function initialScanWithSeen(seen: { folders: Set<string>; leftOut: Set<string> } | undefined): SourceScan {
+  return seen === undefined ? emptyScan() : { ...emptyScan(), seen };
+}
+
+function mergeUnreadEntries(previous: SourceDiscovery["unread"], scan: SourceScan): SourceScan["unread"] {
+  const merged = new Map(previous);
+  for (const path of scan.sources.keys()) merged.delete(path);
+  for (const path of scan.incrementalDeleted ?? []) merged.delete(path);
+  for (const [path, info] of scan.unread) merged.set(path, info);
+  return merged;
+}
+
+function isTouchedVouched(before: ObservedSource | undefined, scan: SourceScan, path: string): boolean {
+  return before === undefined && scan.vouchedTouched?.has(path) === true;
+}
+
+function deletedVouchedEdit(path: string): CodeRuleEdit {
+  return {
+    path,
+    language: sourceLanguageOfPath(path) ?? UNLISTED_TEXT_LANGUAGE,
+    previousReadError: "Source was deleted without a captured preimage",
+    deleted: true,
+  };
+}
+
+function checkVouchedUnchanged(
+  walk: SourceWalk,
+  previous: ObservedSource | undefined,
+  path: string,
+  info: Stats,
+): boolean {
+  if (previous !== undefined || walk.vouched?.entries.has(path) !== true) return false;
+  if (walk.vouched.matchesStat(path, info)) {
+    walk.scan.vouchedVisited = (walk.scan.vouchedVisited ?? 0) + 1;
+    return true;
+  }
+  (walk.scan.vouchedTouched ??= new Set()).add(path);
+  return false;
+}
+
+function acceptsObservedPath(walk: SourceWalk, path: string, notIgnored: boolean): boolean {
+  return notIgnored && walk.view.readsPath !== undefined ? walk.view.readsPath(path) : walk.view.acceptsPath(path);
 }
 
 /** Marks observed paths under `walkedDirs` that disappeared after re-walking those directories. */
@@ -3345,14 +3435,15 @@ export class CodeRuleBridge {
     }
   }
 
-  /** Uses `.git/index` and one `git ls-files` for the baseline walk when clean tracked files can be vouched safely. */
-  async #tryGitIndexBaseline(
+  #canTryGitIndexBaseline(walk: WalkStart, view: WalkView): boolean {
+    return walk.baseline && view.followsGitignore === true && this.#resumedHeld.size === 0;
+  }
+
+  async #readBaselineForWalk(
     discovery: SourceDiscovery,
     walk: WalkStart,
-    worktrees: readonly string[],
     view: WalkView,
-  ): Promise<SourceScan | undefined> {
-    if (!walk.baseline || view.followsGitignore !== true || this.#resumedHeld.size > 0) return undefined;
+  ): Promise<{ checkout: string; baseline: GitIndexBaseline } | undefined> {
     const checkout = this.#owningCheckout(discovery.root, "");
     const head = checkout === undefined ? undefined : walk.heads.get(checkout);
     if (checkout === undefined || head === undefined) return undefined;
@@ -3360,16 +3451,36 @@ export class CodeRuleBridge {
       checkout, sessionRoot: discovery.root, head, startedAt: discovery.startedAt, observedAt: walk.observedAt,
       maxSourceBytes: MAX_SOURCE_BYTES, worktrees: walk.worktrees, view,
     });
-    if (baseline === undefined || this.#abandoned(discovery)) return undefined;
-    discovery.sessionWatch?.start(baseline.folders);
-    discovery.sessionWatch?.beginFullWalk();
+    return baseline === undefined || this.#abandoned(discovery) ? undefined : { checkout, baseline };
+  }
+
+  async #finishWatchWalk(
+    discovery: SourceDiscovery,
+    checkout: string | undefined,
+    folders: ReadonlySet<string>,
+    scan: SourceScan,
+  ): Promise<void> {
+    if (discovery.sessionWatch === undefined || this.#abandoned(discovery)) return;
+    scan.watchSawActivity = await discovery.sessionWatch.endFullWalk(discovery.git, checkout, folders);
+  }
+
+  /** Uses `.git/index` and one `git ls-files` for the baseline walk when clean tracked files can be vouched safely. */
+  async #tryGitIndexBaseline(
+    discovery: SourceDiscovery,
+    walk: WalkStart,
+    worktrees: readonly string[],
+    view: WalkView,
+  ): Promise<SourceScan | undefined> {
+    if (!this.#canTryGitIndexBaseline(walk, view)) return undefined;
+    const loaded = await this.#readBaselineForWalk(discovery, walk, view);
+    if (loaded === undefined) return undefined;
+    const { checkout, baseline } = loaded;
+    startSessionWatchForWalk(discovery.sessionWatch, baseline.folders);
     const subpath = baseline.prefix.replace(/\/$/u, "");
     const listing = await discovery.git.run(signal => gitBaselineStatusListing(checkout, subpath, { signal }));
     if (listing.ended !== "printed" || this.#abandoned(discovery)) return undefined;
     const scan = await this.#observeVouchedBaseline(discovery, walk, worktrees, view, baseline, listing.paths);
-    if (discovery.sessionWatch !== undefined && !this.#abandoned(discovery)) {
-      scan.watchSawActivity = await discovery.sessionWatch.endFullWalk(discovery.git, checkout, baseline.folders);
-    }
+    await this.#finishWatchWalk(discovery, checkout, baseline.folders, scan);
     return scan;
   }
 
@@ -3388,10 +3499,9 @@ export class CodeRuleBridge {
     for (const root of baseline.checkouts) scan.checkouts.add(root);
     scan.baseline = baseline;
     scan.dirtyPaths = dirty;
-    const seed = this.#observations?.get(this.#cwd);
     await this.#observeSources({
       discovery, checkoutOf: path => this.#owningCheckout(discovery.root, path), observedAt: walk.observedAt,
-      previousSources: seed === undefined ? walk.previous : new Map([...seed, ...walk.previous]),
+      previousSources: this.#previousSourcesForWalk(walk),
       captureChanges: false,
       commandRuns: () => discovery.toolCalls.commandSince(walk.callsEnded) !== undefined,
       baselineRoots: discovery.baselineRoots,
@@ -3403,33 +3513,31 @@ export class CodeRuleBridge {
     return scan;
   }
 
-  async #fullScanSources(discovery: SourceDiscovery, walk: WalkStart, worktrees: readonly string[], view: WalkView): Promise<SourceScan> {
-    const watch = discovery.sessionWatch;
-    if (watch !== undefined) {
-      if (!watch.active) watch.start(new Set([""]));
-      watch.beginFullWalk();
-    }
+  #previousSourcesForWalk(walk: WalkStart): ReadonlyMap<string, ObservedSource> {
     // An earlier session's baseline of this workspace lets unchanged sources skip the read.
     const seed = walk.baseline ? this.#observations?.get(this.#cwd) : undefined;
+    return seed === undefined ? walk.previous : new Map([...seed, ...walk.previous]);
+  }
+
+  async #fullScanSources(discovery: SourceDiscovery, walk: WalkStart, worktrees: readonly string[], view: WalkView): Promise<SourceScan> {
+    const watch = discovery.sessionWatch;
+    startFullWalkWatch(watch);
     const seen = watch === undefined ? undefined : { folders: new Set<string>(), leftOut: new Set<string>() };
     const scan = await this.#observeSources({
       discovery, checkoutOf: path => this.#owningCheckout(discovery.root, path), observedAt: walk.observedAt,
-      previousSources: seed === undefined ? walk.previous : new Map([...seed, ...walk.previous]),
+      previousSources: this.#previousSourcesForWalk(walk),
       captureChanges: !walk.baseline,
       commandRuns: () => discovery.toolCalls.commandSince(walk.callsEnded) !== undefined,
       baselineRoots: discovery.baselineRoots,
       buffers: new WalkReadBuffers(MAX_SOURCE_BYTES + 1),
-      scan: seen === undefined ? emptyScan() : { ...emptyScan(), seen },
+      scan: initialScanWithSeen(seen),
       stack: [discovery.root], roots: new Set([discovery.root, ...worktrees]),
       view,
       vouched: walk.vouched,
       held: path => this.#holdsRefusal(path),
       withdrawn: discovery.withdrawn,
     });
-    if (watch !== undefined && seen !== undefined && !this.#abandoned(discovery)) {
-      const checkout = this.#owningCheckout(discovery.root, "");
-      scan.watchSawActivity = await watch.endFullWalk(discovery.git, checkout, seen.folders);
-    }
+    if (seen !== undefined) await this.#finishWatchWalk(discovery, this.#owningCheckout(discovery.root, ""), seen.folders, scan);
     return scan;
   }
 
@@ -3763,10 +3871,14 @@ export class CodeRuleBridge {
     keepWalkedGit(discovery, walk, scan);
     if (walk.inSession) this.#finishSessionWalk(discovery, walk, scan);
     else this.#finishWorktreeWalk(discovery, walk, scan);
-    if (this.#observations !== undefined && (this.#observedDirty || !this.#observations.has(this.#cwd))) {
-      this.#observations.set(this.#cwd, new Map(this.#observed));
-      this.#observedDirty = false;
-    }
+    this.#syncSharedObservations();
+  }
+
+  #syncSharedObservations(): void {
+    if (this.#observations === undefined) return;
+    if (!this.#observedDirty && this.#observations.has(this.#cwd)) return;
+    this.#observations.set(this.#cwd, new Map(this.#observed));
+    this.#observedDirty = false;
   }
 
   /**
@@ -3818,13 +3930,7 @@ export class CodeRuleBridge {
   }
 
   #mergeIncrementalMeta(discovery: SourceDiscovery, scan: SourceScan): void {
-    if (scan.unread.size > 0 || discovery.unread.size > 0) {
-      const merged = new Map(discovery.unread);
-      for (const path of scan.sources.keys()) merged.delete(path);
-      if (scan.incrementalDeleted !== undefined) for (const path of scan.incrementalDeleted) merged.delete(path);
-      for (const [path, info] of scan.unread) merged.set(path, info);
-      discovery.unread = merged;
-    }
+    if (scan.unread.size > 0 || discovery.unread.size > 0) discovery.unread = mergeUnreadEntries(discovery.unread, scan);
     if (scan.checkouts.size > 0) discovery.passedCheckouts = new Set([...discovery.passedCheckouts, ...scan.checkouts]);
   }
 
@@ -3986,10 +4092,25 @@ export class CodeRuleBridge {
     const before = walk.previous.get(path);
     if (this.#unchangedObserved(walk, path, before, after)) return;
     if (!walkAnswersFor(discovery, walk, path) || toolChanged(path, after)) return;
-    if (before === undefined && scan.vouchedTouched?.has(path) === true) {
+    if (isTouchedVouched(before, scan, path)) {
       this.#discoverVouchedTouch(scan, path, after, edits);
       return;
     }
+    this.#recordDiscoveredEdit(discovery, walk, { path, before, after, edits, uncaptured });
+  }
+
+  #recordDiscoveredEdit(
+    discovery: SourceDiscovery,
+    walk: WalkStart,
+    context: {
+      readonly path: string;
+      readonly before: ObservedSource | undefined;
+      readonly after: Source;
+      readonly edits: CodeRuleEdit[];
+      readonly uncaptured: Map<string, string>;
+    },
+  ): void {
+    const { path, before, after, edits, uncaptured } = context;
     const edit = this.#discoveredEdit(discovery, path, before, after, walk.baseline);
     if (edit === undefined) return;
     edits.push(edit);
@@ -4005,6 +4126,10 @@ export class CodeRuleBridge {
     if (edit !== undefined) edits.push(edit);
   }
 
+  #acceptsWalkPath(walk: WalkStart, path: string): boolean {
+    return walk.view?.acceptsPath(path) ?? this.#auditor.acceptsPath(path);
+  }
+
   /** Records deletions of vouched tracked files found missing on disk. */
   #discoverDeletedVouched(
     discovery: SourceDiscovery,
@@ -4014,14 +4139,19 @@ export class CodeRuleBridge {
     edits: CodeRuleEdit[],
   ): void {
     if (scan.vouchedDeleted === undefined) return;
-    for (const path of scan.vouchedDeleted) {
-      if (walk.previous.has(path) || !walkAnswersFor(discovery, walk, path) || toolChanged(path, undefined)) continue;
-      discovery.vouched?.entries.delete(path);
-      const accepted = walk.view?.acceptsPath(path) ?? this.#auditor.acceptsPath(path);
-      if (!accepted) continue;
-      const language = sourceLanguageOfPath(path) ?? UNLISTED_TEXT_LANGUAGE;
-      edits.push({ path, language, previousReadError: "Source was deleted without a captured preimage", deleted: true });
-    }
+    for (const path of scan.vouchedDeleted) this.#discoverOneDeletedVouched(discovery, walk, path, toolChanged, edits);
+  }
+
+  #discoverOneDeletedVouched(
+    discovery: SourceDiscovery,
+    walk: WalkStart,
+    path: string,
+    toolChanged: (path: string, current: Source | undefined) => boolean,
+    edits: CodeRuleEdit[],
+  ): void {
+    if (walk.previous.has(path) || !walkAnswersFor(discovery, walk, path) || toolChanged(path, undefined)) return;
+    discovery.vouched?.entries.delete(path);
+    if (this.#acceptsWalkPath(walk, path)) edits.push(deletedVouchedEdit(path));
   }
 
   /** Fast path: a non-baseline observation identical by reference to what `#observed` already holds needs no work. */
@@ -4527,18 +4657,11 @@ export class CodeRuleBridge {
    */
   async #observedFile(walk: SourceWalk, location: SourceLocation, info: Stats, notIgnored = false): Promise<Source | undefined> {
     const previous = walk.previousSources.get(location.path);
-    if (previous === undefined && walk.vouched?.entries.has(location.path) === true) {
-      if (walk.vouched.matchesStat(location.path, info)) {
-        walk.scan.vouchedVisited = (walk.scan.vouchedVisited ?? 0) + 1;
-        return undefined;
-      }
-      (walk.scan.vouchedTouched ??= new Set()).add(location.path);
-    }
+    if (checkVouchedUnchanged(walk, previous, location.path, info)) return undefined;
     const stamped = { path: location.path, language: location.language, stamp: fileStamp(info), observedAt: walk.observedAt };
     const modifiedAt = Math.max(info.mtimeMs, info.ctimeMs);
     if (staleStamp(previous, stamped.stamp, modifiedAt)) return previous;
-    const accepted = notIgnored && walk.view.readsPath !== undefined ? walk.view.readsPath(location.path) : walk.view.acceptsPath(location.path);
-    if (!accepted) return { ...stamped, ...knownDigest(previous) };
+    if (!acceptsObservedPath(walk, location.path, notIgnored)) return { ...stamped, ...knownDigest(previous) };
     const unread = await unreadFile(location, info);
     if (unread !== undefined) return { ...stamped, modifiedAt, ...unread };
     return await walk.buffers.lend(

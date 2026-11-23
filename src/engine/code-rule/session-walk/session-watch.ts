@@ -67,31 +67,57 @@ function noticeHasActivity(notice: TreeNotice): boolean {
   return notice.ended || notice.lost || notice.changed.length > 0 || notice.renamed.length > 0;
 }
 
-/** Classifies one noticed path; returns false when the whole session folder must be re-walked. */
-function classifyPath(
-  path: string,
-  event: "change" | "rename",
-  ctx: {
-    readonly folders: ReadonlySet<string>;
-    readonly worktrees: ReadonlySet<string>;
-    readonly view: WalkView;
-    readonly paths: Set<string>;
-    readonly dirs: Set<string>;
-  },
-): boolean {
-  if (isTopLevelGit(path)) return true;
-  if (isNestedGit(path)) return false;
-  if (basename(path) === GITIGNORE) {
-    if (path === GITIGNORE) return false;
-    ctx.dirs.add(parentFolder(path));
-    ctx.paths.add(path);
-    return true;
-  }
-  if (inIgnoredFolder(path) || underAnyWorktree(ctx.worktrees, path)) return true;
-  if (event === "change" && ctx.folders.has(path)) return true;
-  if (ctx.view.ignoresPath?.(path, false) === true && !ctx.folders.has(path)) return true;
+interface ClassifyContext {
+  readonly folders: ReadonlySet<string>;
+  readonly worktrees: ReadonlySet<string>;
+  readonly view: WalkView;
+  readonly paths: Set<string>;
+  readonly dirs: Set<string>;
+}
+
+/** Handles a noticed `.gitignore` path; returns false for the root `.gitignore` (requires full walk). */
+function classifyGitignorePath(path: string, ctx: ClassifyContext): boolean {
+  if (path === GITIGNORE) return false;
+  ctx.dirs.add(parentFolder(path));
   ctx.paths.add(path);
   return true;
+}
+
+/** Whether a non-`.git`, non-`.gitignore` noticed path should be ignored without inspecting disk. */
+function skipNoticedPath(path: string, event: "change" | "rename", ctx: ClassifyContext): boolean {
+  if (inIgnoredFolder(path) || underAnyWorktree(ctx.worktrees, path)) return true;
+  const isKnownFolder = ctx.folders.has(path);
+  if (event === "change" && isKnownFolder) return true;
+  return !isKnownFolder && ctx.view.ignoresPath?.(path, false) === true;
+}
+
+/** Classifies one noticed path; returns false when the whole session folder must be re-walked. */
+function classifyPath(path: string, event: "change" | "rename", ctx: ClassifyContext): boolean {
+  if (isTopLevelGit(path)) return true;
+  if (isNestedGit(path)) return false;
+  if (basename(path) === GITIGNORE) return classifyGitignorePath(path, ctx);
+  if (!skipNoticedPath(path, event, ctx)) ctx.paths.add(path);
+  return true;
+}
+
+function classifyPathList(items: readonly string[], event: "change" | "rename", ctx: ClassifyContext): boolean {
+  for (const path of items) if (!classifyPath(path, event, ctx)) return false;
+  return true;
+}
+
+function mergeFolders(target: Set<string>, added: ReadonlySet<string>): boolean {
+  let changed = false;
+  for (const folder of added) {
+    if (target.has(folder)) continue;
+    target.add(folder);
+    changed = true;
+  }
+  return changed;
+}
+
+function hasNewFolder(current: ReadonlySet<string>, next: ReadonlySet<string>): boolean {
+  for (const folder of next) if (!current.has(folder)) return true;
+  return false;
 }
 
 function plainFolderIdentity(root: string): string {
@@ -175,14 +201,8 @@ export class SessionWatch {
   /** Adds newly discovered subfolders from an incremental walk on Linux. */
   followAddedFolders(added: ReadonlySet<string>): boolean {
     if (!this.#watching || added.size === 0) return false;
-    let changed = false;
-    for (const folder of added) {
-      if (this.#folders.has(folder)) continue;
-      this.#folders.add(folder);
-      changed = true;
-    }
-    if (!changed || !this.#byFolder) return changed;
-    if (!this.#watch!.watch(this.#root, [...this.#folders])) this.#dropWatch();
+    if (!mergeFolders(this.#folders, added)) return false;
+    if (this.#byFolder && !this.#watch!.watch(this.#root, [...this.#folders])) this.#dropWatch();
     return true;
   }
 
@@ -225,13 +245,16 @@ export class SessionWatch {
 
   #updateFolders(folders: ReadonlySet<string>): boolean {
     if (!this.#watching) return false;
-    let added = false;
-    for (const folder of folders) if (!this.#folders.has(folder)) added = true;
     if (!this.#byFolder) {
       this.#folders = new Set(folders);
       return false;
     }
+    const added = hasNewFolder(this.#folders, folders);
     if (!added && folders.size === this.#folders.size) return false;
+    return this.#rewatchFolders(folders, added);
+  }
+
+  #rewatchFolders(folders: ReadonlySet<string>, added: boolean): boolean {
     if (!this.#watch!.watch(this.#root, [...folders])) {
       this.#dropWatch();
       return true;
@@ -261,17 +284,21 @@ export class SessionWatch {
   ): SessionWatchChange {
     const paths = new Set<string>();
     const dirs = new Set<string>();
-    const ctx = { folders: this.#folders, worktrees, view, paths, dirs };
+    const ctx: ClassifyContext = { folders: this.#folders, worktrees, view, paths, dirs };
     for (const notice of notices) {
-      if (notice.ended) {
-        this.#watching = false;
-        return { kind: "full" };
-      }
-      if (notice.lost) return { kind: "full" };
-      for (const path of notice.renamed) if (!classifyPath(path, "rename", ctx)) return { kind: "full" };
-      for (const path of notice.changed) if (!classifyPath(path, "change", ctx)) return { kind: "full" };
+      if (!this.#classifyOneNotice(notice, ctx)) return { kind: "full" };
     }
-    if (paths.size === 0 && dirs.size === 0) return { kind: "none" };
-    return { kind: "incremental", paths: [...paths], dirs: [...dirs] };
+    return paths.size === 0 && dirs.size === 0
+      ? { kind: "none" }
+      : { kind: "incremental", paths: [...paths], dirs: [...dirs] };
+  }
+
+  #classifyOneNotice(notice: TreeNotice, ctx: ClassifyContext): boolean {
+    if (notice.ended) {
+      this.#watching = false;
+      return false;
+    }
+    if (notice.lost) return false;
+    return classifyPathList(notice.renamed, "rename", ctx) && classifyPathList(notice.changed, "change", ctx);
   }
 }
