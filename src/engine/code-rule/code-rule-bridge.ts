@@ -33,7 +33,7 @@ import {
   type ChangedPathsListing,
   type CrlfRule,
 } from "../git.js";
-import { readGitIndexBaseline, type GitIndexBaseline } from "./session-walk/git-index-baseline.js";
+import { indexTreeKept, readGitIndexBaseline, type GitIndexBaseline, type IndexTreeState } from "./session-walk/git-index-baseline.js";
 import { SessionWatch } from "./session-walk/session-watch.js";
 import type { TreeWatch } from "./tree-watch.js";
 import { readGitCrlfPaths } from "../git-crlf-reader.js";
@@ -1247,16 +1247,30 @@ function markIncrementalVanished(
   if (walk.vouched !== undefined) addPrefixedPaths(walk.vouched.entries.keys(), prefix, path => addVouchedDeleted(scan, path));
 }
 
-function startSessionWatchForWalk(watch: SessionWatch | undefined, folders: ReadonlySet<string>): void {
+/** Watches the session folder with `folders` as a first walk that read the Git index begins, before it lists any folder. */
+async function startSessionWatchForWalk(
+  discovery: SourceDiscovery,
+  checkout: string,
+  folders: ReadonlySet<string>,
+  index: IndexTreeState,
+): Promise<void> {
+  const watch = discovery.sessionWatch;
   if (watch === undefined) return;
   watch.start(folders);
-  watch.beginFullWalk();
+  await watch.beginFullWalk(discovery.git, checkout, index);
 }
 
-function startFullWalkWatch(watch: SessionWatch | undefined): void {
+/** Watches the session folder, if not yet, as a full walk begins, before it reads any file. */
+async function startFullWalkWatch(discovery: SourceDiscovery, checkout: string | undefined): Promise<void> {
+  const watch = discovery.sessionWatch;
   if (watch === undefined) return;
   if (!watch.active) watch.start(new Set([""]));
-  watch.beginFullWalk();
+  await watch.beginFullWalk(discovery.git, checkout);
+}
+
+/** Whether Git's listing of the files that differ from the index holds for `baseline`: it printed, and the index kept the tree it read. */
+function listingHolds(listing: ChangedPathsListing, baseline: GitIndexBaseline): listing is ChangedPathsListing & { readonly ended: "printed" } {
+  return listing.ended === "printed" && indexTreeKept(baseline.index) !== undefined;
 }
 
 function initialScanWithSeen(seen: { folders: Set<string>; leftOut: Set<string> } | undefined): SourceScan {
@@ -3457,21 +3471,21 @@ export class CodeRuleBridge {
     const baseline = await readGitIndexBaseline({
       checkout, sessionRoot: discovery.root, head, startedAt: discovery.startedAt, observedAt: walk.observedAt,
       maxSourceBytes: MAX_SOURCE_BYTES, worktrees: walk.worktrees, view,
+      onIndexRead: (folders, index) => startSessionWatchForWalk(discovery, checkout, folders, index),
     });
     return baseline === undefined || this.#abandoned(discovery) ? undefined : { checkout, baseline };
   }
 
-  async #finishWatchWalk(
-    discovery: SourceDiscovery,
-    checkout: string | undefined,
-    folders: ReadonlySet<string>,
-    scan: SourceScan,
-  ): Promise<void> {
+  async #finishWatchWalk(discovery: SourceDiscovery, folders: ReadonlySet<string>, scan: SourceScan): Promise<void> {
     if (discovery.sessionWatch === undefined || this.#abandoned(discovery)) return;
-    scan.watchSawActivity = await discovery.sessionWatch.endFullWalk(discovery.git, checkout, folders);
+    scan.watchSawActivity = await discovery.sessionWatch.endFullWalk(folders);
   }
 
-  /** Uses `.git/index` and one `git ls-files` for the baseline walk when clean tracked files can be vouched safely. */
+  /**
+   * Uses `.git/index`, a scan of the folders and one `git diff-files` for the baseline walk when clean tracked files can
+   * be vouched safely. When the index's tree moved between its read and Git's listing (a `git add`, a commit), Git's
+   * listing no longer answers for the blobs the read found, and the full walk reads every file instead.
+   */
   async #tryGitIndexBaseline(
     discovery: SourceDiscovery,
     walk: WalkStart,
@@ -3482,12 +3496,11 @@ export class CodeRuleBridge {
     const loaded = await this.#readBaselineForWalk(discovery, walk, view);
     if (loaded === undefined) return undefined;
     const { checkout, baseline } = loaded;
-    startSessionWatchForWalk(discovery.sessionWatch, baseline.folders);
     const subpath = baseline.prefix.replace(/\/$/u, "");
     const listing = await discovery.git.run(signal => gitBaselineStatusListing(checkout, subpath, { signal }));
-    if (listing.ended !== "printed" || this.#abandoned(discovery)) return undefined;
+    if (!listingHolds(listing, baseline) || this.#abandoned(discovery)) return undefined;
     const scan = await this.#observeVouchedBaseline(discovery, walk, worktrees, view, baseline, listing.paths);
-    await this.#finishWatchWalk(discovery, checkout, baseline.folders, scan);
+    await this.#finishWatchWalk(discovery, baseline.folders, scan);
     return scan;
   }
 
@@ -3528,7 +3541,7 @@ export class CodeRuleBridge {
 
   async #fullScanSources(discovery: SourceDiscovery, walk: WalkStart, worktrees: readonly string[], view: WalkView): Promise<SourceScan> {
     const watch = discovery.sessionWatch;
-    startFullWalkWatch(watch);
+    await startFullWalkWatch(discovery, this.#owningCheckout(discovery.root, ""));
     const seen = watch === undefined ? undefined : { folders: new Set<string>(), leftOut: new Set<string>() };
     const scan = await this.#observeSources({
       discovery, checkoutOf: path => this.#owningCheckout(discovery.root, path), observedAt: walk.observedAt,
@@ -3544,7 +3557,7 @@ export class CodeRuleBridge {
       held: path => this.#holdsRefusal(path),
       withdrawn: discovery.withdrawn,
     });
-    if (seen !== undefined) await this.#finishWatchWalk(discovery, this.#owningCheckout(discovery.root, ""), seen.folders, scan);
+    if (seen !== undefined) await this.#finishWatchWalk(discovery, seen.folders, scan);
     return scan;
   }
 

@@ -2,17 +2,19 @@
  * Fast baseline observation for a Git checkout whose index vouches for clean tracked files.
  *
  * Instead of opening, reading, double-lstatting, and SHA-256 hashing every clean tracked file in a large repository,
- * this module parses `.git/index` (versions 2, 3, and 4, SHA-1 and SHA-256) in event-loop-yielding chunks, walks only
+ * this module parses `.git/index` (versions 2, 3, and 4, SHA-1 and SHA-256) in event-loop-yielding chunks and walks only
  * directories (using `Dirent` types without file `lstat`s) to find empty folders, unreadable folders, nested `.git`
- * checkouts, and `.gitignore` files, and combines that with one `git ls-files --modified --others --exclude-standard`.
- * Clean tracked files stay represented compactly as path -> byte offset into the raw index buffer; only dirty,
- * untracked, racy, uncompared, or oversize files are stat'd and read on the first walk.
+ * checkouts, `.gitignore` files and the untracked files themselves. The caller adds one `git diff-files`
+ * (`gitBaselineStatusListing`) for the tracked files whose disk differs from the index, and checks the index's stamp and
+ * tree (`indexTreeKept`) after it. Clean tracked files stay represented compactly as path -> byte offset into the raw
+ * index buffer; only dirty, untracked, racy, uncompared, or oversize files are stat'd and read on the first walk.
  */
-import type { Stats } from "node:fs";
+import { closeSync, lstatSync, openSync, readSync, type Stats } from "node:fs";
 import { lstat, readdir, readFile } from "node:fs/promises";
 import { basename, join, relative, sep } from "node:path";
+import { fileStamp } from "../../file-stamp.js";
 import { checkoutConfiguration } from "../../git-head-reader.js";
-import { gitHome } from "../../git.js";
+import { gitAttributeFiles } from "../../git.js";
 import { IGNORED_DIRECTORIES } from "../ignored-directories.js";
 import type { WalkView } from "../code-rule.js";
 
@@ -24,7 +26,29 @@ const MODE_GITLINK = 0o16;
 const FLAG_ASSUME_VALID = 0x8000;
 const FLAG_EXTENDED = 0x4000;
 const EXT_UNCOMPARED = 0x6000; // skip-worktree (0x4000) | intent-to-add (0x2000)
-const CUSTOM_FILTER_ATTR = /(?:^|\s)(?:filter=|-?ident(?:\s|$))/mu;
+/** An attribute that makes the file on disk differ from its blob beyond line endings: a filter, `ident`, an encoding. */
+const CUSTOM_FILTER_ATTR = /(?:^|\s)(?:filter=|working-tree-encoding=|-?ident(?:\s|$))/mu;
+const GITATTRIBUTES = ".gitattributes";
+/** The bytes read at a TREE extension: its signature and size, the root entry's empty path and counts, its object id. */
+const TREE_WINDOW_BYTES = 8 + 1 + 48 + 32;
+const TREE_COUNTS = /^\d+ \d+$/u;
+const HASH_LENGTHS = [20, 32] as const;
+
+/**
+ * Where `.git/index` stood when read: its stamp (`""` when there was none), and the root entry of its TREE extension
+ * (the tree Git would write from the index) with where that extension starts, right after the last entry. A rewrite
+ * that only refreshes stats (`git status`) keeps both; staging, unstaging or removing a path moves the root or leaves it
+ * invalid.
+ */
+export interface IndexTreeState {
+  readonly path: string;
+  readonly stamp: string;
+  readonly hashBytes: 20 | 32;
+  /** Byte offset of the TREE extension; undefined when no valid root tree stands right after the entries. */
+  readonly treeOffset: number | undefined;
+  /** The root entry's counts and object id; undefined when the root is invalid or missing. */
+  readonly treeId: string | undefined;
+}
 const MAX_ATTR_BYTES = 1024 * 1024;
 
 /** Compact baseline of clean tracked regular files vouched for by `.git/index`. */
@@ -52,6 +76,8 @@ export interface GitIndexBaseline {
   matchesStat(path: string, info: Pick<Stats, "size" | "mtimeMs" | "ctimeMs" | "birthtimeMs">): boolean;
   /** Converts a session-relative path to its checkout-relative Git path. */
   inCheckout(path: string): string;
+  /** The index as this baseline read it, stamped before the read. */
+  readonly index: IndexTreeState;
 }
 
 export interface ReadGitIndexBaselineOptions {
@@ -64,6 +90,11 @@ export interface ReadGitIndexBaselineOptions {
   readonly worktrees: ReadonlySet<string>;
   readonly view: WalkView;
   readonly signal?: AbortSignal;
+  /**
+   * Called once the index is read and before any folder is listed, with the folders of the vouched files and the index
+   * as read: a watch started here sees every write the folder listing may miss.
+   */
+  readonly onIndexRead?: (folders: ReadonlySet<string>, index: IndexTreeState) => Promise<void>;
 }
 
 interface ParsedHeader {
@@ -331,19 +362,7 @@ async function fileHasCustomFilter(path: string): Promise<boolean | undefined> {
   }
 }
 
-function globalAttributesPath(): string {
-  const xdg = process.env["XDG_CONFIG_HOME"];
-  const base = xdg !== undefined && xdg !== "" ? xdg : join(gitHome(), ".config");
-  return join(base, "git", "attributes");
-}
-
-async function hasCustomFilterAttributes(checkout: string, commonDir: string, attrPaths: readonly string[]): Promise<boolean> {
-  const candidates = [
-    join(commonDir, "info", "attributes"),
-    join(checkout, ".gitattributes"),
-    globalAttributesPath(),
-    ...attrPaths.map(rel => join(checkout, rel)),
-  ];
+async function hasCustomFilter(candidates: readonly string[]): Promise<boolean> {
   for (const candidate of new Set(candidates)) {
     const found = await fileHasCustomFilter(candidate);
     if (found !== false) return true;
@@ -351,11 +370,37 @@ async function hasCustomFilterAttributes(checkout: string, commonDir: string, at
   return false;
 }
 
+/** The `.gitattributes` of each folder from the checkout down to the session folder, which Git reads whether tracked or not. */
+function ancestorAttributes(checkout: string, prefix: string): string[] {
+  const files = [join(checkout, GITATTRIBUTES)];
+  for (let slash = prefix.indexOf("/"); slash >= 0; slash = prefix.indexOf("/", slash + 1)) {
+    files.push(join(checkout, prefix.slice(0, slash), GITATTRIBUTES));
+  }
+  return files;
+}
+
+/**
+ * Whether an attribute file Git reads before any folder is listed sets a filter: the repository's `info/attributes`, the
+ * user's and the system's (as Git names them), the tracked `.gitattributes`, and those above the session folder.
+ */
+async function hasCustomFilterAttributes(options: ReadGitIndexBaselineOptions, layout: LoadedIndexLayout, attrPaths: readonly string[]): Promise<boolean> {
+  const named = await gitAttributeFiles(options.checkout, options.signal === undefined ? {} : { signal: options.signal });
+  if (named === undefined) return true;
+  return await hasCustomFilter([
+    join(layout.commonDir, "info", "attributes"),
+    ...ancestorAttributes(options.checkout, layout.prefix),
+    ...named,
+    ...attrPaths.map(rel => join(options.checkout, rel)),
+  ]);
+}
+
 interface DirScanResult {
   readonly folders: Set<string>;
   readonly untracked: string[];
   readonly extraIgnoreFiles: string[];
   readonly checkouts: Set<string>;
+  /** Every `.gitattributes` file the scan met, tracked or not: Git reads each from disk. */
+  readonly attrFiles: string[];
 }
 
 async function isUnknownDir(absolute: string): Promise<boolean | undefined> {
@@ -388,13 +433,14 @@ async function scanDirectoriesOnly(
   const untracked: string[] = [];
   const extraIgnoreFiles: string[] = [];
   const checkouts = new Set<string>();
+  const attrFiles: string[] = [];
   const stack: DirNode[] = [{ abs: sessionRoot, rel: "" }];
-  const ctx: DirScanContext = { checkout, worktreeAbs, view, entries, unvouchedSet, folders, untracked, extraIgnoreFiles, checkouts, stack };
+  const ctx: DirScanContext = { checkout, worktreeAbs, view, entries, unvouchedSet, folders, untracked, extraIgnoreFiles, checkouts, attrFiles, stack };
   while (stack.length > 0) {
     if (signal?.aborted === true) return undefined;
     if (!await expandDirOnly(stack.pop()!, ctx, signal)) return undefined;
   }
-  return { folders, untracked, extraIgnoreFiles, checkouts };
+  return { folders, untracked, extraIgnoreFiles, checkouts, attrFiles };
 }
 
 async function expandDirChunk(
@@ -445,6 +491,7 @@ interface DirScanContext {
   readonly untracked: string[];
   readonly extraIgnoreFiles: string[];
   readonly checkouts: Set<string>;
+  readonly attrFiles: string[];
   readonly stack: DirNode[];
 }
 
@@ -463,6 +510,7 @@ function isGitignoreFile(entry: DirEntryLike): boolean {
 }
 
 function recordUntrackedFile(rel: string, ctx: DirScanContext): void {
+  if (basename(rel) === GITATTRIBUTES) ctx.attrFiles.push(rel);
   if (ctx.entries.has(rel) || ctx.unvouchedSet.has(rel)) return;
   if (ctx.view.ignoresPath?.(rel, false) !== true) ctx.untracked.push(rel);
 }
@@ -517,19 +565,111 @@ function statMatchesRawIndex(
   return process.platform === "win32" && Math.floor(info.birthtimeMs / 1000) === ctimeSec;
 }
 
+/** The stamp of the file at `path`, `""` when there is none. */
+function indexStamp(path: string): string {
+  try {
+    return fileStamp(lstatSync(path));
+  } catch {
+    return "";
+  }
+}
+
+/** The root tree's counts and object id in the TREE extension at `offset` of `buf`; undefined when none is valid there. */
+function rootTreeIdAt(buf: Buffer, offset: number, hashBytes: 20 | 32): string | undefined {
+  if (!isTreeHeaderAt(buf, offset)) return undefined;
+  const nl = buf.indexOf(0x0a, offset + 9);
+  if (nl < 0 || nl + 1 + hashBytes > buf.length) return undefined;
+  const counts = buf.toString("ascii", offset + 9, nl);
+  return TREE_COUNTS.test(counts) ? `${counts}:${buf.toString("hex", nl + 1, nl + 1 + hashBytes)}` : undefined;
+}
+
+/** Whether a TREE extension starts at `offset`, its first entry the root's (an empty path). */
+function isTreeHeaderAt(buf: Buffer, offset: number): boolean {
+  return offset + 9 <= buf.length && buf.toString("ascii", offset, offset + 4) === "TREE" && buf[offset + 8] === 0;
+}
+
+/** The index state of `raw`, stamped `stamp`, whose entries end at `end`, where its TREE extension starts if it has one. */
+function treeStateOf(path: string, stamp: string, located: { readonly raw: Buffer; readonly end: number; readonly hashBytes: 20 | 32 }): IndexTreeState {
+  const treeId = rootTreeIdAt(located.raw, located.end, located.hashBytes);
+  return { path, stamp, hashBytes: located.hashBytes, treeOffset: treeId === undefined ? undefined : located.end, treeId };
+}
+
+/** Where the entries of `raw` end, read with `hashBytes`-long object ids, yielding as the baseline's parse does. */
+async function indexEntriesEnd(raw: Buffer, header: ParsedHeader, hashBytes: 20 | 32): Promise<number | undefined> {
+  let offset = 12;
+  let prevPath = "";
+  for (let i = 0; i < header.count; i += 1) {
+    await yieldAtChunk(i);
+    const entry = parseOneEntry(raw, offset, header.version, hashBytes, prevPath);
+    if (entry === undefined) return undefined;
+    prevPath = entry.path;
+    offset = entry.next;
+  }
+  return offset;
+}
+
+/** Where the entries of `raw` end, with the object id length whose extensions then end at its checksum. */
+async function locateEntriesEnd(raw: Buffer): Promise<{ raw: Buffer; end: number; hashBytes: 20 | 32 } | undefined> {
+  const header = parseHeader(raw);
+  if (header === undefined) return undefined;
+  for (const hashBytes of HASH_LENGTHS) {
+    const end = await indexEntriesEnd(raw, header, hashBytes);
+    if (end !== undefined && !hasSplitOrInvalidExtensions(raw, end, hashBytes)) return { raw, end, hashBytes };
+  }
+  return undefined;
+}
+
+async function readIndexBytes(path: string): Promise<Buffer | undefined> {
+  try {
+    return await readFile(path);
+  } catch {
+    return undefined;
+  }
+}
+
+/** `.git/index` at `path` as it stands, stamped before it is read; a split index, or none, has no tree to tell by. */
+export async function readIndexTreeState(path: string): Promise<IndexTreeState> {
+  const stamp = indexStamp(path);
+  const raw = stamp === "" ? undefined : await readIndexBytes(path);
+  const located = raw === undefined ? undefined : await locateEntriesEnd(raw);
+  return located === undefined ? { path, stamp, hashBytes: 20, treeOffset: undefined, treeId: undefined } : treeStateOf(path, stamp, located);
+}
+
+/** The root tree id the index at `path` holds at `offset` now, read from the few bytes there. */
+function rootTreeIdNow(path: string, offset: number, hashBytes: 20 | 32): string | undefined {
+  try {
+    const fd = openSync(path, "r");
+    try {
+      const window = Buffer.alloc(TREE_WINDOW_BYTES);
+      return rootTreeIdAt(window.subarray(0, readSync(fd, window, 0, TREE_WINDOW_BYTES, offset)), 0, hashBytes);
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * `recorded` as `.git/index` stands now when Git left its tree as it was: the same file, or one Git rewrote keeping the
+ * root tree at the same place (a stat refresh, as `git status` writes), then with the new stamp. Undefined when the tree
+ * moved, or cannot be told: no valid root was recorded, or the index went.
+ */
+export function indexTreeKept(recorded: IndexTreeState): IndexTreeState | undefined {
+  const stamp = indexStamp(recorded.path);
+  if (stamp === recorded.stamp) return recorded;
+  if (stamp === "" || recorded.treeOffset === undefined) return undefined;
+  return rootTreeIdNow(recorded.path, recorded.treeOffset, recorded.hashBytes) === recorded.treeId ? { ...recorded, stamp } : undefined;
+}
+
 interface LoadedIndexLayout {
   readonly hashBytes: 20 | 32;
   readonly prefix: string;
   readonly commonDir: string;
   readonly raw: Buffer;
-}
-
-async function readRawIndexFile(gitDir: string): Promise<Buffer | undefined> {
-  try {
-    return await readFile(join(gitDir, "index"));
-  } catch {
-    return undefined;
-  }
+  readonly path: string;
+  /** The index file's stamp, taken before it was read. */
+  readonly stamp: string;
 }
 
 async function loadIndexLayout(options: ReadGitIndexBaselineOptions): Promise<LoadedIndexLayout | undefined> {
@@ -538,14 +678,22 @@ async function loadIndexLayout(options: ReadGitIndexBaselineOptions): Promise<Lo
   if (hashBytes === undefined || prefix === undefined) return undefined;
   const config = await checkoutConfiguration(options.checkout, options.signal);
   if (config === undefined) return undefined;
-  const raw = await readRawIndexFile(config.layout.gitDir);
-  return raw === undefined ? undefined : { hashBytes, prefix, commonDir: config.layout.commonDir, raw };
+  const path = join(config.layout.gitDir, "index");
+  const stamp = indexStamp(path);
+  const raw = await readIndexBytes(path);
+  return raw === undefined ? undefined : { hashBytes, prefix, commonDir: config.layout.commonDir, raw, path, stamp };
+}
+
+/** What a validated read of the index found: its entries' sorting, and the index as read. */
+interface ValidatedIndex {
+  readonly state: ParseState;
+  readonly index: IndexTreeState;
 }
 
 async function parseValidatedIndex(
   layout: LoadedIndexLayout,
   options: ReadGitIndexBaselineOptions,
-): Promise<ParseState | undefined> {
+): Promise<ValidatedIndex | undefined> {
   const header = parseHeader(layout.raw);
   if (header === undefined) return undefined;
   const parsed = await parseEntries(layout.raw, header, layout.hashBytes, {
@@ -555,10 +703,12 @@ async function parseValidatedIndex(
     worktrees: options.worktrees,
   }, options.signal);
   if (parsed === undefined || hasSplitOrInvalidExtensions(layout.raw, parsed.endOffset, layout.hashBytes)) return undefined;
-  if (await hasCustomFilterAttributes(options.checkout, layout.commonDir, parsed.state.attrPaths)) return undefined;
-  return parsed.state;
+  if (await hasCustomFilterAttributes(options, layout, parsed.state.attrPaths)) return undefined;
+  const index = treeStateOf(layout.path, layout.stamp, { raw: layout.raw, end: parsed.endOffset, hashBytes: layout.hashBytes });
+  return { state: parsed.state, index };
 }
 
+/** Lists the session folder's folders; undefined when one cannot be listed, or a `.gitattributes` there sets a filter. */
 async function scanBaselineDirs(
   options: ReadGitIndexBaselineOptions,
   state: ParseState,
@@ -567,7 +717,7 @@ async function scanBaselineDirs(
   const dirs = await scanDirectoriesOnly(
     options.sessionRoot, options.checkout, worktreeAbs, options.view, state.entries, new Set(state.unvouched), options.signal,
   );
-  if (dirs === undefined) return undefined;
+  if (dirs === undefined || await hasCustomFilter(dirs.attrFiles.map(rel => join(options.sessionRoot, rel)))) return undefined;
   for (const folder of state.folders) dirs.folders.add(folder);
   return dirs;
 }
@@ -575,10 +725,10 @@ async function scanBaselineDirs(
 function buildGitIndexBaseline(
   options: ReadGitIndexBaselineOptions,
   layout: LoadedIndexLayout,
-  state: ParseState,
+  validated: ValidatedIndex,
   dirs: DirScanResult,
 ): GitIndexBaseline {
-  const { entries, unvouched } = state;
+  const { entries, unvouched } = validated.state;
   const { raw, hashBytes, prefix } = layout;
   return {
     checkout: options.checkout,
@@ -600,6 +750,7 @@ function buildGitIndexBaseline(
       return oidOffset !== undefined && statMatchesRawIndex(raw, oidOffset, options.startedAt, info);
     },
     inCheckout: path => (prefix === "" ? path : `${prefix}${path}`),
+    index: validated.index,
   };
 }
 
@@ -612,8 +763,9 @@ export async function readGitIndexBaseline(options: ReadGitIndexBaselineOptions)
   if (Boolean(process.env["GIT_INDEX_FILE"])) return undefined;
   const layout = await loadIndexLayout(options);
   if (layout === undefined) return undefined;
-  const state = await parseValidatedIndex(layout, options);
-  if (state === undefined) return undefined;
-  const dirs = await scanBaselineDirs(options, state);
-  return dirs === undefined ? undefined : buildGitIndexBaseline(options, layout, state, dirs);
+  const validated = await parseValidatedIndex(layout, options);
+  if (validated === undefined) return undefined;
+  await options.onIndexRead?.(validated.state.folders, validated.index);
+  const dirs = await scanBaselineDirs(options, validated.state);
+  return dirs === undefined ? undefined : buildGitIndexBaseline(options, layout, validated, dirs);
 }

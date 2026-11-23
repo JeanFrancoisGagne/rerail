@@ -4,18 +4,20 @@
  *
  * Disabled on macOS (where FSEvents batches events across ~100 ms, which could miss an immediate shell-command write)
  * unless a caller supplies a custom platform or test watch. Non-notice inputs (folder replacement, `.git/info/exclude`,
- * `core.excludesFile`, Git config, tracked-ignored index entries, and Linux mounts) are verified on every take so a
- * change the file watcher does not emit falls back cleanly to a full walk.
+ * `core.excludesFile`, Git config, tracked-ignored index entries, and Linux mounts) are read as each full walk begins
+ * and verified on every take, so a change the file watcher does not emit, made while a walk ran or after, falls back
+ * cleanly to a full walk. A notice that arrives while a full walk runs may name a file the walk already passed, so the
+ * next take hands it on; on Linux a folder the watch follows only once a walk has read it is read again at the next take.
  */
-import { closeSync, lstatSync, openSync, readSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import { basename, join } from "node:path";
-import { fileStamp } from "../../file-stamp.js";
 import { checkoutConfiguration } from "../../git-head-reader.js";
 import type { GitReads } from "../../git.js";
 import type { WalkView } from "../code-rule.js";
 import { IGNORED_DIRECTORIES } from "../ignored-directories.js";
 import type { TreeNotice, TreeWatch } from "../tree-watch.js";
 import { lookMoved, type WorktreeLook, WorktreeLooks } from "../worktree-look.js";
+import { indexTreeKept, type IndexTreeState, readIndexTreeState } from "./git-index-baseline.js";
 
 const GITIGNORE = ".gitignore";
 /** Maximum age before a watched session folder runs a full walk as a safety net (matches `WORKTREE_FULL_WALK_MS`). */
@@ -65,6 +67,19 @@ function parentFolder(path: string): string {
   return slash < 0 ? "" : path.slice(0, slash);
 }
 
+/** Whether a folder above `path` is in `folders`. */
+function hasFolderAbove(folders: ReadonlySet<string>, path: string): boolean {
+  for (let slash = path.lastIndexOf("/"); slash > 0; slash = path.lastIndexOf("/", slash - 1)) {
+    if (folders.has(path.slice(0, slash))) return true;
+  }
+  return false;
+}
+
+/** The folders of `folders` with none of the others above them: reading those reads the rest. */
+function topmostFolders(folders: ReadonlySet<string>): string[] {
+  return [...folders].filter(folder => !hasFolderAbove(folders, folder));
+}
+
 function noticeHasActivity(notice: TreeNotice): boolean {
   return notice.ended || notice.lost || notice.changed.length > 0 || notice.renamed.length > 0;
 }
@@ -107,19 +122,9 @@ function classifyPathList(items: readonly string[], event: "change" | "rename", 
   return true;
 }
 
-function mergeFolders(target: Set<string>, added: ReadonlySet<string>): boolean {
-  let changed = false;
-  for (const folder of added) {
-    if (target.has(folder)) continue;
-    target.add(folder);
-    changed = true;
-  }
-  return changed;
-}
-
-function hasNewFolder(current: ReadonlySet<string>, next: ReadonlySet<string>): boolean {
-  for (const folder of next) if (!current.has(folder)) return true;
-  return false;
+/** The folders of `next` that `current` does not hold. */
+function newFolders(current: ReadonlySet<string>, next: Iterable<string>): string[] {
+  return [...next].filter(folder => !current.has(folder));
 }
 
 function plainFolderIdentity(root: string): string {
@@ -128,58 +133,6 @@ function plainFolderIdentity(root: string): string {
     return `${info.dev}:${info.ino}`;
   } catch {
     return "";
-  }
-}
-
-const INDEX_TAIL_BYTES = 65_536;
-
-function indexFileStamp(indexPath: string): string {
-  try {
-    return fileStamp(lstatSync(indexPath));
-  } catch {
-    return "";
-  }
-}
-
-function readFileTail(indexPath: string, size: number): Buffer | undefined {
-  const start = Math.max(0, size - INDEX_TAIL_BYTES);
-  const len = size - start;
-  const fd = openSync(indexPath, "r");
-  try {
-    const buf = Buffer.allocUnsafe(len);
-    const got = readSync(fd, buf, 0, len, start);
-    return got === len ? buf : undefined;
-  } finally {
-    closeSync(fd);
-  }
-}
-
-function formatRootTreeId(body: Buffer, nl: number): string | undefined {
-  if (nl < 1 || nl > 40 || nl + 21 > body.length) return undefined;
-  const header = body.toString("ascii", 1, nl);
-  return /^\d+ \d+$/u.test(header) ? `${header}:${body.toString("hex", nl + 1, nl + 21)}` : undefined;
-}
-
-function parseRootTreeId(body: Buffer): string | undefined {
-  if (body.length < 24 || body[0] !== 0) return undefined;
-  return formatRootTreeId(body, body.indexOf(0x0a, 1));
-}
-
-function findTreeExtensionId(buf: Buffer): string | undefined {
-  const idx = buf.lastIndexOf("TREE");
-  if (idx < 0 || idx + 8 > buf.length) return undefined;
-  const extSize = buf.readUInt32BE(idx + 4);
-  if (idx + 8 + extSize > buf.length - 20) return undefined;
-  return parseRootTreeId(buf.subarray(idx + 8, idx + 8 + extSize));
-}
-
-function readIndexState(indexPath: string): { readonly stamp: string; readonly treeId: string | undefined } {
-  try {
-    const info = lstatSync(indexPath);
-    const tail = readFileTail(indexPath, info.size);
-    return { stamp: fileStamp(info), treeId: tail === undefined ? undefined : findTreeExtensionId(tail) };
-  } catch {
-    return { stamp: "", treeId: undefined };
   }
 }
 
@@ -199,14 +152,19 @@ export class SessionWatch {
   readonly #fullWalkMs: number;
   readonly #looks = new WorktreeLooks();
   #watching = false;
+  /** Set by `close`: no walk still in flight watches the folder again. */
+  #closed = false;
   #folders = new Set<string>();
+  /** The notices that arrived while the last full walk ran, which the next take hands on. */
+  #held: TreeNotice[] = [];
+  /** On Linux, the folders the watch began to follow after a walk read them, which the next take reads again. */
+  readonly #unread = new Set<string>();
   #lastFullAt = 0;
   #lastLook: WorktreeLook | undefined;
   #lastPlainFolder: string | undefined;
   #indexCheckout: string | undefined;
   #indexPath: string | undefined;
-  #lastIndexStamp: string | undefined;
-  #lastIndexTreeId: string | undefined;
+  #lastIndex: IndexTreeState | undefined;
 
   constructor(options: SessionWatchOptions) {
     const platform = options.platform ?? process.platform;
@@ -228,9 +186,9 @@ export class SessionWatch {
     return this.#folders.has(rel);
   }
 
-  /** Starts watching `root` with `folders` (on Linux) before a baseline or full walk begins. */
+  /** Starts watching `root` with `folders` (on Linux) before a baseline or full walk begins; false once closed. */
   start(folders: ReadonlySet<string>): boolean {
-    if (!this.#enabled || this.#watch === undefined) return false;
+    if (this.#closed || !this.#enabled || this.#watch === undefined) return false;
     const list = this.#byFolder ? [...folders] : [""];
     if (!this.#watch.watch(this.#root, list)) {
       this.#watching = false;
@@ -242,30 +200,38 @@ export class SessionWatch {
     return true;
   }
 
-  /** Drains notices queued before a full walk starts so notices arriving during it can be told apart. */
-  beginFullWalk(): void {
-    if (this.#watching) this.#drain();
+  /**
+   * A full walk begins: the notices queued so far are its to answer, and what no notice tells of (the look, the Git
+   * index's tree) is read now, before the walk reads any file, so a change to it while the walk runs shows at the next
+   * take. `index`: the index as the walk's own read of it found it, when it read it.
+   */
+  async beginFullWalk(git: GitReads, checkout: string | undefined, index?: IndexTreeState): Promise<void> {
+    if (!this.#watching) return;
+    this.#drain();
+    this.#held = [];
+    this.#unread.clear();
+    await this.#recordLooks(git, checkout, index);
   }
 
   /**
-   * Finishes a full walk: records non-notice look state, updates Linux folder watches, and reports whether any notice
-   * arrived or new folder was added while the walk ran.
+   * Finishes a full walk: keeps the notices that arrived while it ran for the next take, updates Linux folder watches,
+   * and reports whether any notice arrived or a new folder was added while the walk ran.
    */
-  async endFullWalk(git: GitReads, checkout: string | undefined, folders: ReadonlySet<string>): Promise<boolean> {
+  async endFullWalk(folders: ReadonlySet<string>): Promise<boolean> {
     this.#lastFullAt = this.#now();
-    this.#lastLook = checkout === undefined ? undefined : await this.#looks.look(git, this.#looks.begin(), this.#root, []);
-    this.#lastPlainFolder = checkout === undefined ? plainFolderIdentity(this.#root) : undefined;
-    await this.#recordIndexState(checkout);
     const during = this.#watching ? this.#drain() : [];
+    this.#held.push(...during);
     const added = this.#updateFolders(folders);
     return added || during.some(noticeHasActivity);
   }
 
-  /** Adds newly discovered subfolders from an incremental walk on Linux. */
+  /** Adds newly discovered subfolders from an incremental walk; on Linux the next take reads them again. */
   followAddedFolders(added: ReadonlySet<string>): boolean {
-    if (!this.#watching || added.size === 0) return false;
-    if (!mergeFolders(this.#folders, added)) return false;
-    if (this.#byFolder && !this.#watch!.watch(this.#root, [...this.#folders])) this.#dropWatch();
+    if (!this.#watching) return false;
+    const fresh = newFolders(this.#folders, added);
+    if (fresh.length === 0) return false;
+    for (const folder of fresh) this.#folders.add(folder);
+    if (this.#byFolder) this.#followFolders(fresh);
     return true;
   }
 
@@ -277,7 +243,7 @@ export class SessionWatch {
     }
   }
 
-  /** Takes queued OS notices and non-notice checks since the last walk. */
+  /** Takes queued OS notices, those a full walk held, and non-notice checks since the last walk. */
   async take(
     git: GitReads,
     checkout: string | undefined,
@@ -286,12 +252,18 @@ export class SessionWatch {
   ): Promise<SessionWatchChange> {
     if (!this.active || this.#now() - this.#lastFullAt >= this.#fullWalkMs) return { kind: "full" };
     if (await this.#externalStateMoved(git, checkout)) return { kind: "full" };
-    const notices = this.#drain();
-    return this.#classifyNotices(notices, worktrees, view);
+    const notices = [...this.#held, ...this.#drain()];
+    const unread = topmostFolders(this.#unread);
+    this.#held = [];
+    this.#unread.clear();
+    return this.#classifyNotices(notices, worktrees, view, unread);
   }
 
-  /** Releases the watch handle for the session folder. */
+  /** Releases the watch handle for the session folder; a later `start` watches nothing. */
   close(): void {
+    this.#closed = true;
+    this.#held = [];
+    this.#unread.clear();
     this.#dropWatch();
   }
 
@@ -306,24 +278,34 @@ export class SessionWatch {
     return this.#watch.take().filter(notice => notice.root === this.#root);
   }
 
+  /** On Linux, watches `added` beside the folders followed: the next take reads them, which no watch covered before. */
+  #followFolders(added: readonly string[]): void {
+    if (!this.#watch!.watch(this.#root, [...this.#folders])) {
+      this.#dropWatch();
+      return;
+    }
+    for (const folder of added) this.#unread.add(folder);
+  }
+
   #updateFolders(folders: ReadonlySet<string>): boolean {
     if (!this.#watching) return false;
     if (!this.#byFolder) {
       this.#folders = new Set(folders);
       return false;
     }
-    const added = hasNewFolder(this.#folders, folders);
-    if (!added && folders.size === this.#folders.size) return false;
+    const added = newFolders(this.#folders, folders);
+    if (added.length === 0 && folders.size === this.#folders.size) return false;
     return this.#rewatchFolders(folders, added);
   }
 
-  #rewatchFolders(folders: ReadonlySet<string>, added: boolean): boolean {
+  #rewatchFolders(folders: ReadonlySet<string>, added: readonly string[]): boolean {
     if (!this.#watch!.watch(this.#root, [...folders])) {
       this.#dropWatch();
       return true;
     }
     this.#folders = new Set(folders);
-    return added;
+    for (const folder of added) this.#unread.add(folder);
+    return added.length > 0;
   }
 
   async #ensureIndexPath(checkout: string): Promise<string | undefined> {
@@ -334,43 +316,38 @@ export class SessionWatch {
     return this.#indexPath;
   }
 
-  async #recordIndexState(checkout: string | undefined): Promise<void> {
-    if (checkout === undefined) {
-      this.#lastIndexStamp = "";
-      this.#lastIndexTreeId = undefined;
-      return;
-    }
+  async #readIndex(checkout: string): Promise<IndexTreeState | undefined> {
     const path = await this.#ensureIndexPath(checkout);
-    const state = path === undefined ? undefined : readIndexState(path);
-    this.#lastIndexStamp = state?.stamp;
-    this.#lastIndexTreeId = state?.treeId;
+    return path === undefined ? undefined : await readIndexTreeState(path);
   }
 
-  async #indexMoved(checkout: string): Promise<boolean> {
-    const path = await this.#ensureIndexPath(checkout);
-    if (path === undefined) return true;
-    if (indexFileStamp(path) === this.#lastIndexStamp) return false;
-    const now = readIndexState(path);
-    if (this.#lastIndexTreeId !== undefined && now.treeId === this.#lastIndexTreeId) {
-      this.#lastIndexStamp = now.stamp;
-      return false;
-    }
-    return true;
+  async #recordLooks(git: GitReads, checkout: string | undefined, index: IndexTreeState | undefined): Promise<void> {
+    this.#lastPlainFolder = checkout === undefined ? plainFolderIdentity(this.#root) : undefined;
+    this.#lastLook = checkout === undefined ? undefined : await this.#looks.look(git, this.#looks.begin(), this.#root, []);
+    this.#lastIndex = checkout === undefined ? undefined : index ?? await this.#readIndex(checkout);
+  }
+
+  /** Whether the Git index moved its tree since the walk began; a rewrite that kept it (a stat refresh) is kept as the new stamp. */
+  #indexMoved(): boolean {
+    const kept = this.#lastIndex === undefined ? undefined : indexTreeKept(this.#lastIndex);
+    if (kept !== undefined) this.#lastIndex = kept;
+    return kept === undefined;
   }
 
   async #externalStateMoved(git: GitReads, checkout: string | undefined): Promise<boolean> {
     if (checkout === undefined) return this.#lastPlainFolder === undefined || plainFolderIdentity(this.#root) !== this.#lastPlainFolder;
     if (this.#lastLook === undefined) return true;
     const nowLook = await this.#looks.look(git, this.#looks.begin(), this.#root, []);
-    return lookMoved(this.#lastLook, nowLook) || await this.#indexMoved(checkout);
+    return lookMoved(this.#lastLook, nowLook) || this.#indexMoved();
   }
 
   #classifyNotices(
     notices: readonly TreeNotice[],
     worktrees: ReadonlySet<string>,
     view: WalkView,
+    unread: readonly string[],
   ): SessionWatchChange {
-    const paths = new Set<string>();
+    const paths = new Set<string>(unread);
     const dirs = new Set<string>();
     const ctx: ClassifyContext = { folders: this.#folders, worktrees, view, paths, dirs };
     for (const notice of notices) {

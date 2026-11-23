@@ -33,18 +33,36 @@ vi.mock("node:fs/promises", async importOriginal => {
     },
   };
 });
+/** Runs once just before the first walk's `git diff-files`, then clears itself. */
+const listingHook = vi.hoisted(() => ({ before: undefined as (() => void) | undefined }));
+vi.mock("../../../../src/engine/git.js", async importOriginal => {
+  const actual = await importOriginal<typeof GitModule>();
+  return {
+    ...actual,
+    gitBaselineStatusListing: async (...args: Parameters<typeof actual.gitBaselineStatusListing>) => {
+      const before = listingHook.before;
+      listingHook.before = undefined;
+      before?.();
+      return await actual.gitBaselineStatusListing(...args);
+    },
+  };
+});
 
 import { CheckoutOwners } from "../../../../src/engine/catalog/checkout-owner.js";
 import { CheckoutCodeRuleRouter } from "../../../../src/engine/code-rule/checkout-code-rule-router.js";
 import { CodeRuleBridge, type DiscoveryGap } from "../../../../src/engine/code-rule/code-rule-bridge.js";
+import { readGitIndexBaseline } from "../../../../src/engine/code-rule/session-walk/git-index-baseline.js";
+import type { TreeNotice, TreeWatch } from "../../../../src/engine/code-rule/tree-watch.js";
+import type * as GitModule from "../../../../src/engine/git.js";
 import { CheckoutCatalogs, startingCheckout } from "../../../../src/engine/code-rule/code-rule-dsl-catalog.js";
 import { codeRuleSchema } from "../../../../src/engine/code-rule/code-rule-schema.js";
-import type { CodeRuleEditBatch } from "../../../../src/engine/code-rule/code-rule.js";
+import type { CodeRuleAuditor, CodeRuleEditBatch, CodeRuleResponse } from "../../../../src/engine/code-rule/code-rule.js";
 import { removeFolder } from "../../../support/platform/remove-folder.js";
 import { setUpTestRepository } from "../../../support/repository-rules.js";
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
+  listingHook.before = undefined;
   fsCounts.watchPrefix = undefined;
   fsCounts.opens = 0;
   fsCounts.lstats = 0;
@@ -257,5 +275,108 @@ describe("Git-index-vouched first walk", () => {
     await fix.bridge.settleWalk();
     await fix.bridge.checkpoint("turn");
     expect(fix.gaps.some(g => g.path === "src/locked")).toBe(true);
+  });
+});
+
+describe("Git-index baseline against an index Git rewrites meanwhile", () => {
+  it("reads every file when a path is staged before Git lists what differs, so a later write's preimage is what the disk held", async () => {
+    const A = "x = 1\n";
+    const B = "x = 1\nprint('before the session')\n";
+    const root = await realpath(await mkdtemp(join(tmpdir(), "rerail-git-base-moved-")));
+    cleanups.push(() => removeFolder(root));
+    await writeFile(join(root, "foo.py"), A);
+    git(root, "init", "--quiet", "-b", "main");
+    git(root, "add", "foo.py");
+    git(root, "commit", "--quiet", "-m", "init");
+    // Changed before the session and not staged; stamped well before the session starts.
+    await writeFile(join(root, "foo.py"), B);
+    const past = new Date(Date.now() - 60_000);
+    await utimes(join(root, "foo.py"), past, past);
+    listingHook.before = () => git(root, "add", "foo.py");
+
+    const queued: TreeNotice[] = [];
+    const fakeWatch: TreeWatch = { watch: () => true, unwatch: () => undefined, take: () => queued.splice(0), close: () => undefined };
+    const batches: CodeRuleEditBatch[] = [];
+    const auditor: CodeRuleAuditor = {
+      openWorkspace: async () => undefined,
+      acceptsPath: path => path.endsWith(".py"),
+      walkView: () => ({
+        acceptsPath: path => path.endsWith(".py"), readsPath: path => path.endsWith(".py"), ignoresPath: () => false,
+        sourceRoot: () => root, followsGitignore: true,
+      }),
+      auditGeneratedEdits: async (_sid, batch): Promise<CodeRuleResponse> => {
+        batches.push(batch);
+        return { revision: batch.revision, disposition: "continue", violations: [], failures: [] };
+      },
+      settleGeneratedEdits: async () => undefined,
+      settle: async () => undefined,
+      close: async () => undefined,
+    };
+    const bridge = new CodeRuleBridge(root, auditor, { discoveryWaitMs: Infinity, treeWatch: fakeWatch });
+    cleanups.push(() => bridge.close());
+    await bridge.openWorkspace("git-base-moved");
+    await bridge.settleWalk();
+    expect(listingHook.before).toBeUndefined(); // the first walk read the index and listed with Git
+
+    await bridge.begin("c1", "Bash", { command: "echo >> foo.py" });
+    await writeFile(join(root, "foo.py"), `${B}print('agent')\n`);
+    queued.push({ root, changed: ["foo.py"], renamed: [], lost: false, ended: false });
+    await bridge.finish("c1");
+    await bridge.settleWalk();
+    const edits = batches.flatMap(batch => batch.edits).filter(edit => edit.path === "foo.py");
+    expect(edits.length).toBeGreaterThan(0);
+    // The file held B as the session began: A, the index's blob before the `git add`, is no preimage of the write.
+    expect(edits.some(edit => edit.previousText === A)).toBe(false);
+  });
+});
+
+describe("Git-index baseline attribute files", () => {
+  async function attributesRepo(): Promise<{ base: string; repo: string }> {
+    const base = await realpath(await mkdtemp(join(tmpdir(), "rerail-git-base-attrs-")));
+    cleanups.push(() => removeFolder(base));
+    const repo = join(base, "repo");
+    await mkdir(join(repo, "src", "sub"), { recursive: true });
+    await writeFile(join(repo, "src", "a.py"), "a = 1\n");
+    await writeFile(join(repo, "src", "sub", "b.py"), "b = 2\n");
+    git(repo, "init", "--quiet", "-b", "main");
+    git(repo, "add", "-A");
+    git(repo, "commit", "--quiet", "-m", "init");
+    return { base, repo };
+  }
+
+  async function baselineOf(repo: string, sessionRoot: string): Promise<unknown> {
+    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+    const later = Date.now() + 60_000;
+    return await readGitIndexBaseline({
+      checkout: repo, sessionRoot, head, startedAt: later, observedAt: later, maxSourceBytes: 1024 * 1024, worktrees: new Set(),
+      view: { acceptsPath: () => true, ignoresPath: () => false },
+    });
+  }
+
+  it("vouches the tracked files when no attribute file sets a filter", async () => {
+    const { repo } = await attributesRepo();
+    expect(await baselineOf(repo, repo)).toBeDefined();
+  });
+
+  it.each([
+    ["the file core.attributesFile names", "", async (base: string, repo: string) => {
+      await writeFile(join(base, "attributes"), "*.py filter=crypt\n");
+      git(repo, "config", "core.attributesFile", join(base, "attributes"));
+    }],
+    ["an untracked .gitattributes in the session folder", "", async (_base: string, repo: string) => {
+      await writeFile(join(repo, "src", ".gitattributes"), "*.py ident\n");
+    }],
+    ["an untracked .gitattributes above the session folder", "src/sub", async (_base: string, repo: string) => {
+      await writeFile(join(repo, "src", ".gitattributes"), "*.py filter=crypt\n");
+    }],
+    ["a tracked .gitattributes that sets an encoding", "", async (_base: string, repo: string) => {
+      await writeFile(join(repo, "src", ".gitattributes"), "*.py working-tree-encoding=UTF-16LE\n");
+      git(repo, "add", "src/.gitattributes");
+      git(repo, "commit", "--quiet", "-m", "attributes");
+    }],
+  ])("reads every file when %s changes what the disk holds against the blob", async (_name, session, setUp) => {
+    const { base, repo } = await attributesRepo();
+    await setUp(base, repo);
+    expect(await baselineOf(repo, join(repo, session))).toBeUndefined();
   });
 });

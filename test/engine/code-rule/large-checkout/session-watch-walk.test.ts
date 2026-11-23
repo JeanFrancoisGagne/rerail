@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
 import type * as FileSystem from "node:fs/promises";
-import { mkdir, mkdtemp, realpath, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, unlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -32,7 +33,7 @@ vi.mock("node:fs/promises", async importOriginal => {
 
 import { CodeRuleBridge } from "../../../../src/engine/code-rule/code-rule-bridge.js";
 import { codeRuleSchema } from "../../../../src/engine/code-rule/code-rule-schema.js";
-import { SessionWatch } from "../../../../src/engine/code-rule/session-walk/session-watch.js";
+import { SessionWatch, type SessionWatchChange } from "../../../../src/engine/code-rule/session-walk/session-watch.js";
 import { nativeTreeWatch, type TreeNotice, type TreeWatch } from "../../../../src/engine/code-rule/tree-watch.js";
 import type { CodeRuleAuditor, CodeRuleEditBatch, CodeRuleResponse } from "../../../../src/engine/code-rule/code-rule.js";
 import { RepositoryWorktreeWalks } from "../../../../src/engine/code-rule/worktree-walks.js";
@@ -104,6 +105,116 @@ async function openServiceFixture(count: number): Promise<ServiceFixture> {
   const bridge = opens.mock.contexts[0] as CodeRuleBridge;
   await bridge.settleWalk();
   return { root, repo, service, bridge, sessionId };
+}
+
+/** A session folder under a fake watch, and how often each root was watched and let go. */
+interface FakeWatchFixture {
+  readonly root: string;
+  readonly queued: TreeNotice[];
+  /** `TreeWatch.watch` calls less `unwatch` calls, by root. */
+  readonly held: Map<string, number>;
+  readonly bridge: CodeRuleBridge;
+  /** Queues a notice of `path` when the watch covers it now: its root watched, and on Linux its folder too. */
+  readonly notify: (path: string) => void;
+}
+
+/**
+ * A Git checkout holding `src/a.py` (and `src/u.py`, untracked) as the session folder, under a fake watch that queues
+ * only what it covers (`notify`), or every notice pushed on `queued`. `gitIndex`: the rules follow Git's ignore rules,
+ * so the first walk reads the index; `folders`: that many more folders of one file each; `onIgnores` runs as the walk
+ * asks about a path.
+ */
+async function fakeWatchFixture(options: { gitIndex?: boolean; folders?: number; onIgnores?: (path: string) => void } = {}): Promise<FakeWatchFixture> {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "rerail-sw-fake-")));
+  cleanups.push(() => removeFolder(root));
+  await mkdir(join(root, "src"), { recursive: true });
+  await writeFile(join(root, "src", "a.py"), "x = 1\n");
+  for (let i = 0; i < (options.folders ?? 0); i += 1) {
+    const folder = join(root, `folder_with_a_long_name_${String(i).padStart(4, "0")}`);
+    await mkdir(folder);
+    await writeFile(join(folder, "a.py"), "y = 2\n");
+  }
+  git(root, "init", "--quiet", "-b", "main");
+  git(root, "add", "-A");
+  git(root, "commit", "--quiet", "-m", "init");
+  await writeFile(join(root, "src", "u.py"), "u = 0\n");
+  const queued: TreeNotice[] = [];
+  const held = new Map<string, number>();
+  const watching = new Map<string, ReadonlySet<string>>();
+  const fakeWatch: TreeWatch = {
+    watch: (watched, folders) => {
+      held.set(watched, (held.get(watched) ?? 0) + (watching.has(watched) ? 0 : 1));
+      watching.set(watched, new Set(folders));
+      return true;
+    },
+    unwatch: watched => {
+      if (watching.delete(watched)) held.set(watched, (held.get(watched) ?? 0) - 1);
+    },
+    take: () => queued.splice(0),
+    close: () => undefined,
+  };
+  const notify = (path: string): void => {
+    const folders = watching.get(root);
+    const slash = path.lastIndexOf("/");
+    if (folders === undefined || (process.platform === "linux" && !folders.has(slash < 0 ? "" : path.slice(0, slash)))) return;
+    queued.push({ root, changed: [], renamed: [path], lost: false, ended: false });
+  };
+  const view = {
+    acceptsPath: (path: string) => path.endsWith(".py"),
+    readsPath: (path: string) => path.endsWith(".py"),
+    ignoresPath: (path: string) => {
+      options.onIgnores?.(path);
+      return false;
+    },
+    sourceRoot: () => root,
+    followsGitignore: options.gitIndex === true,
+  };
+  const auditor: CodeRuleAuditor = {
+    openWorkspace: async () => undefined,
+    acceptsPath: path => path.endsWith(".py"),
+    walkView: () => view,
+    auditGeneratedEdits: async (_sid, batch): Promise<CodeRuleResponse> => ({ revision: batch.revision, disposition: "continue", violations: [], failures: [] }),
+    settleGeneratedEdits: async () => undefined,
+    settle: async () => undefined,
+    close: async () => undefined,
+  };
+  const bridge = new CodeRuleBridge(root, auditor, { discoveryWaitMs: Infinity, treeWatch: fakeWatch });
+  cleanups.push(() => bridge.close());
+  return { root, queued, held, bridge, notify };
+}
+
+/**
+ * Writes `path` in `root` as the next full walk ends, after the walk read its folder, and has `noticeOf` queue its
+ * notice (by default, whatever the watch covers).
+ */
+function writeAsNextWalkEnds(root: string, path: string, noticeOf: (path: string) => void): void {
+  const original = SessionWatch.prototype.endFullWalk;
+  let armed = true;
+  vi.spyOn(SessionWatch.prototype, "endFullWalk").mockImplementation(async function (this: SessionWatch, ...args: unknown[]) {
+    if (armed) {
+      armed = false;
+      writeFileSync(join(root, path), "z = 3\n");
+      noticeOf(path);
+    }
+    return await (original as (...given: unknown[]) => Promise<boolean>).apply(this, args);
+  });
+}
+
+/** Queues a change notice of `path` whatever the watch covers. */
+function queueChange(root: string, queued: TreeNotice[]): (path: string) => void {
+  return path => {
+    queued.push({ root, changed: [path], renamed: [], lost: false, ended: false });
+  };
+}
+
+/** What each take of a session watch answered so far, in order. */
+async function takenSoFar(takes: { readonly mock: { readonly results: ReadonlyArray<{ readonly value: unknown }> } }): Promise<SessionWatchChange[]> {
+  return await Promise.all(takes.mock.results.map(result => result.value as Promise<SessionWatchChange>));
+}
+
+/** Whether a take handed `path` on to its walk. */
+function tookPath(changes: readonly SessionWatchChange[], path: string): boolean {
+  return changes.some(change => change.kind === "incremental" && change.paths.includes(path));
 }
 
 describe("watched session folder walks", () => {
@@ -246,7 +357,8 @@ describe("watched session folder walks", () => {
       await gitReads.stop();
     });
     watch.start(new Set([""]));
-    await watch.endFullWalk(gitReads, root, new Set([""]));
+    await watch.beginFullWalk(gitReads, root);
+    await watch.endFullWalk(new Set([""]));
 
     const runSpy = vi.spyOn(gitReads, "run");
     const view = { acceptsPath: () => true, ignoresPath: () => false };
@@ -257,5 +369,124 @@ describe("watched session folder walks", () => {
     // Force-adding an ignored file rewrites .git/index; take() must detect it and request a full walk.
     git(root, "add", "-f", "ignored_dir/hidden.py");
     expect(await watch.take(gitReads, root, new Set(), view)).toEqual({ kind: "full" });
+  });
+
+  it.skipIf(process.platform === "darwin")("hands a write noticed while a forced full walk ran to the next take", async () => {
+    const { root, queued, bridge } = await fakeWatchFixture();
+    await bridge.openWorkspace("held-full");
+    await bridge.settleWalk();
+    const takes = vi.spyOn(SessionWatch.prototype, "take");
+    writeAsNextWalkEnds(root, "src/c.py", queueChange(root, queued));
+    // A lost notice makes the next walk a full one.
+    queued.push({ root, changed: [], renamed: [], lost: true, ended: false });
+    await bridge.begin("c1", "Bash", { command: "first" });
+    await bridge.finish("c1");
+    await bridge.begin("c2", "Bash", { command: "second" });
+    await bridge.finish("c2");
+    await bridge.settleWalk();
+    const taken = await takenSoFar(takes);
+    expect(taken.map(change => change.kind)).toContain("full");
+    expect(tookPath(taken, "src/c.py")).toBe(true);
+  });
+
+  it.skipIf(process.platform === "darwin")("hands a write noticed while the baseline walk ran to the next take", async () => {
+    const { root, queued, bridge } = await fakeWatchFixture();
+    const takes = vi.spyOn(SessionWatch.prototype, "take");
+    writeAsNextWalkEnds(root, "src/b.py", queueChange(root, queued));
+    await bridge.openWorkspace("held-baseline");
+    await bridge.settleWalk();
+    await bridge.begin("c1", "Bash", { command: "next" });
+    await bridge.finish("c1");
+    await bridge.settleWalk();
+    expect(tookPath(await takenSoFar(takes), "src/b.py")).toBe(true);
+  });
+
+  it.skipIf(process.platform === "darwin")("takes a full walk next when Git's index moved while the last full walk ran", async () => {
+    const { root, bridge } = await fakeWatchFixture({ gitIndex: true });
+    // As the baseline walk ends, a path is staged: what Git tracks moved after the walk read the index.
+    writeAsNextWalkEnds(root, "src/staged.py", path => git(root, "add", path));
+    const takes = vi.spyOn(SessionWatch.prototype, "take");
+    await bridge.openWorkspace("index-moved");
+    await bridge.settleWalk();
+    await bridge.begin("c1", "Bash", { command: "next" });
+    await bridge.finish("c1");
+    await bridge.settleWalk();
+    const taken = await takenSoFar(takes);
+    expect(taken.length).toBeGreaterThan(0);
+    expect(taken[0]?.kind).toBe("full");
+  });
+
+  it.skipIf(process.platform === "darwin")("watches the session folder before the first walk lists its folders, so a file written meanwhile reaches a take", async () => {
+    let fixture: FakeWatchFixture | undefined;
+    fixture = await fakeWatchFixture({
+      gitIndex: true,
+      onIgnores: path => {
+        if (path !== "src/u.py" || fixture === undefined) return;
+        writeFileSync(join(fixture.root, "src", "late.py"), "late = 1\n");
+        fixture.notify("src/late.py");
+        fixture = undefined;
+      },
+    });
+    const { bridge } = fixture;
+    const takes = vi.spyOn(SessionWatch.prototype, "take");
+    await bridge.openWorkspace("watch-first");
+    await bridge.settleWalk();
+    expect(fixture).toBeUndefined(); // the folder listing wrote the file
+    await bridge.begin("c1", "Bash", { command: "next" });
+    await bridge.finish("c1");
+    await bridge.settleWalk();
+    expect(tookPath(await takenSoFar(takes), "src/late.py")).toBe(true);
+  });
+
+  it.runIf(process.platform === "linux")("reads again at the next take a folder the watch followed only after a walk read it", async () => {
+    const { root, bridge, notify } = await fakeWatchFixture();
+    // The baseline walk read src while the watch followed only the session folder: no notice tells of this file.
+    writeAsNextWalkEnds(root, "src/late.py", notify);
+    const takes = vi.spyOn(SessionWatch.prototype, "take");
+    await bridge.openWorkspace("unread-folder");
+    await bridge.settleWalk();
+    await bridge.begin("c1", "Bash", { command: "next" });
+    await bridge.finish("c1");
+    await bridge.settleWalk();
+    expect(tookPath(await takenSoFar(takes), "src")).toBe(true);
+  });
+
+  it.skipIf(process.platform === "darwin")("lets go of the session folder's watch when the session closes during its first walk", async () => {
+    let closing: Promise<void> | undefined;
+    let bridgeOf: CodeRuleBridge | undefined;
+    const { root, held, bridge } = await fakeWatchFixture({
+      gitIndex: true,
+      onIgnores: path => {
+        if (path === "src/u.py" && closing === undefined) closing = bridgeOf?.close();
+      },
+    });
+    bridgeOf = bridge;
+    await bridge.openWorkspace("close-first");
+    await bridge.settleWalk();
+    await closing;
+    expect(closing).toBeDefined();
+    expect(held.get(root) ?? 0).toBe(0);
+  });
+
+  it.skipIf(process.platform === "darwin").each([
+    ["its own read of the index", false],
+    ["the first walk's read of the index", true],
+  ])("finds the index tree past its last 64 KiB, so a stat refresh moves no walk to a full one (%s)", { timeout: 120_000 }, async (_name, gitIndex) => {
+    const { root, bridge } = await fakeWatchFixture({ gitIndex, folders: 1_600 });
+    const index = readFileSync(join(root, ".git", "index"));
+    expect(index.length - index.lastIndexOf("TREE")).toBeGreaterThan(65_536);
+    await bridge.openWorkspace("tree-far");
+    await bridge.settleWalk();
+    const takes = vi.spyOn(SessionWatch.prototype, "take");
+    const past = new Date(Date.now() - 120_000);
+    await utimes(join(root, "src", "a.py"), past, past);
+    git(root, "update-index", "--refresh");
+    expect(readFileSync(join(root, ".git", "index")).equals(index)).toBe(false);
+    await bridge.begin("c1", "Bash", { command: "git status" });
+    await bridge.finish("c1");
+    await bridge.settleWalk();
+    const taken = await takenSoFar(takes);
+    expect(taken.length).toBeGreaterThan(0);
+    expect(taken.map(change => change.kind)).not.toContain("full");
   });
 });

@@ -1327,6 +1327,18 @@ export async function gitExcludeFiles(cwd: string, options: GitReadOptions = {})
 }
 
 /**
+ * The attribute files Git reads in `cwd` beside the repository's own, as `git var` names them (Git 2.42 or later): the
+ * user's (`core.attributesFile`, else `git/attributes` in Git's config folder) and the system's. Git names no system
+ * file under `GIT_ATTR_NOSYSTEM`, and fails for it; undefined when it did not name the user's file.
+ */
+export async function gitAttributeFiles(cwd: string, options: GitReadOptions = {}): Promise<string[] | undefined> {
+  const [user, system] = await Promise.all(["GIT_ATTR_GLOBAL", "GIT_ATTR_SYSTEM"].map(name => readGit(cwd, ["var", name], options.signal, GIT_OUTPUT_MAX_BYTES)));
+  if (user?.ended !== "printed" || system?.ended === "timed-out") return undefined;
+  const named = system?.ended === "printed" ? [user.stdout, system.stdout] : [user.stdout];
+  return named.map(path => path.trim()).filter(path => path !== "").map(path => resolve(cwd, path));
+}
+
+/**
  * The home folder Git reads `~/.gitconfig` and `~/.config` from: `HOME` when set. Without it Git for Windows takes
  * `HOMEDRIVE` and `HOMEPATH` when that folder exists, which on a machine with a home share is not the profile folder
  * `homedir()` returns, and then the profile folder (`USERPROFILE`). Elsewhere Git takes the account's home.
