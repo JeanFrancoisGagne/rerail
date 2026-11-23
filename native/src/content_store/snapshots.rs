@@ -1,27 +1,283 @@
 //! Git tree and snapshot storage.
 
 use super::compression::{compress_source, compress_tape, file_tag};
+use super::connection::{CACHE_KIB, ThreadConnection};
 use super::objects::{compress_documents, put_source_tx, put_tape_tx, validate_tape_payload};
 #[cfg(any(test, feature = "test-hooks"))]
 use super::rows::intern_string;
-use super::rows::{
-    hash_params, intern_hash, intern_hashed_string, intern_path, validate_relative_path,
-};
+use super::rows::{hash_params, intern_hash, intern_path, validate_relative_path};
 use super::{
-    ContentStore, GitTree, HASH_SHA256, HashKey, MAX_PUBLICATION_BATCH, OperationDeadline,
+    ContentStore, GitTree, GitTreeEntry, HashKey, MAX_PUBLICATION_BATCH, OperationDeadline,
     STRING_PATH_COMPONENT, SnapshotFilePublication, SnapshotId, SourceId, StoreError, StoreResult,
     StoredFile, TapeId, WorkspaceId, WorkspaceRegistration,
 };
 #[allow(unused_imports)]
 use crate::content_store::connection::Cached as _;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use rusqlite::{CachedStatement, Connection, OptionalExtension, TransactionBehavior, params};
+use std::collections::{BTreeSet, HashMap, HashSet};
 #[cfg(any(test, feature = "test-hooks"))]
 use std::sync::atomic::Ordering;
 
 /// Entry budget of one git-tree publication transaction: cold publication of a large checkout
 /// commits a few hundred entries at a time instead of one transaction per tree.
 pub(super) const GIT_TREE_BATCH_ENTRIES: usize = 512;
+
+/// Entry threshold above which bulk Git-tree publication temporarily expands the writer's SQLite
+/// page cache so cold multi-hundred-thousand-file checkouts avoid thrashing a 1 MB cache on
+/// platforms without memory-mapped reads.
+const BULK_CACHE_THRESHOLD: usize = 4_096;
+const BULK_CACHE_KIB: i64 = 131_072;
+
+struct BulkCacheGuard<'a> {
+    connection: &'a ThreadConnection,
+}
+
+impl<'a> BulkCacheGuard<'a> {
+    fn enter(connection: &'a ThreadConnection) -> Self {
+        if let Ok(guard) = connection.lock() {
+            let _ = guard.pragma_update(None, "cache_size", -BULK_CACHE_KIB);
+        }
+        Self { connection }
+    }
+}
+
+impl Drop for BulkCacheGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(guard) = self.connection.lock() {
+            let _ = guard.pragma_update(None, "cache_size", -CACHE_KIB);
+            let _ = guard.execute_batch("PRAGMA shrink_memory");
+        }
+    }
+}
+
+struct PreparedEntry<'a> {
+    name: &'a str,
+    name_hash: HashKey,
+    mode: i64,
+    kind: i64,
+    target: HashKey,
+}
+
+struct PreparedTree<'a> {
+    id: HashKey,
+    entry_count: i64,
+    entries: Vec<PreparedEntry<'a>>,
+}
+
+fn valid_tree_entry_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains('/') && name != "." && name != ".."
+}
+
+fn tree_entry_kind(mode: u16) -> i64 {
+    match mode {
+        0o040000 => 1,
+        0o160000 => 3,
+        _ => 2,
+    }
+}
+
+fn prepare_tree_entry<'a>(
+    entry: &'a GitTreeEntry,
+    name_hashes: &mut HashMap<&'a str, HashKey>,
+) -> StoreResult<PreparedEntry<'a>> {
+    if !valid_tree_entry_name(&entry.name) {
+        return Err(StoreError::Invalid(
+            "Git tree entry name is invalid".to_owned(),
+        ));
+    }
+    let name = entry.name.as_str();
+    let name_hash = *name_hashes
+        .entry(name)
+        .or_insert_with(|| HashKey::sha256(name.as_bytes()));
+    Ok(PreparedEntry {
+        name,
+        name_hash,
+        mode: i64::from(entry.mode),
+        kind: tree_entry_kind(entry.mode),
+        target: entry.target,
+    })
+}
+
+fn prepare_tree<'a>(
+    tree: &'a GitTree,
+    name_hashes: &mut HashMap<&'a str, HashKey>,
+) -> StoreResult<PreparedTree<'a>> {
+    let mut tree_names = HashSet::with_capacity(tree.entries.len());
+    let mut entries = Vec::with_capacity(tree.entries.len());
+    for entry in &tree.entries {
+        let prepared = prepare_tree_entry(entry, name_hashes)?;
+        tree_names.insert(prepared.name);
+        entries.push(prepared);
+    }
+    Ok(PreparedTree {
+        id: tree.id,
+        entry_count: i64::try_from(tree_names.len()).unwrap_or(i64::MAX),
+        entries,
+    })
+}
+
+fn missing_entry_count(trees: &[GitTree], skip: &BTreeSet<HashKey>) -> usize {
+    trees
+        .iter()
+        .filter(|tree| !skip.contains(&tree.id))
+        .map(|tree| tree.entries.len())
+        .sum()
+}
+
+struct HashStringStmts<'conn> {
+    sel_hash: CachedStatement<'conn>,
+    ins_hash: CachedStatement<'conn>,
+    sel_string: CachedStatement<'conn>,
+    ins_string: CachedStatement<'conn>,
+}
+
+impl<'conn> HashStringStmts<'conn> {
+    fn new(tx: &'conn Connection) -> StoreResult<Self> {
+        Ok(Self {
+            sel_hash: tx.prepare_cached(
+                "SELECT hash_id FROM hashes INDEXED BY hashes_by_prefix \
+                 WHERE algorithm_id=?1 AND lane0=?2 AND lane1=?3 AND lane2=?4 AND lane3=?5",
+            )?,
+            ins_hash: tx.prepare_cached(
+                "INSERT INTO hashes(algorithm_id,lane0,lane1,lane2,lane3) VALUES (?1,?2,?3,?4,?5)",
+            )?,
+            sel_string: tx.prepare_cached(
+                "SELECT string_id,collision_ordinal,value FROM strings \
+                 WHERE domain_id=?1 AND content_hash_id=?2 ORDER BY collision_ordinal",
+            )?,
+            ins_string: tx.prepare_cached(
+                "INSERT INTO strings(domain_id,content_hash_id,collision_ordinal,value) VALUES (?1,?2,?3,?4)",
+            )?,
+        })
+    }
+}
+
+fn read_string_candidate(row: &rusqlite::Row<'_>, value: &str) -> StoreResult<Result<i64, i64>> {
+    let text = row.get_ref(2)?.as_str().map_err(rusqlite::Error::from)?;
+    if text == value {
+        return Ok(Ok(row.get(0)?));
+    }
+    Ok(Err(row.get::<_, i64>(1)?.saturating_add(1)))
+}
+
+struct TreeWriterStmts<'conn> {
+    hs: HashStringStmts<'conn>,
+    upsert_tree: CachedStatement<'conn>,
+    ins_entry: CachedStatement<'conn>,
+}
+
+impl<'conn> TreeWriterStmts<'conn> {
+    fn new(tx: &'conn Connection) -> StoreResult<Self> {
+        Ok(Self {
+            hs: HashStringStmts::new(tx)?,
+            upsert_tree: tx.prepare_cached(
+                "INSERT INTO git_trees(tree_hash_id,complete,entry_count) VALUES (?1,1,?2) \
+                 ON CONFLICT(tree_hash_id) DO UPDATE SET complete=1,entry_count=excluded.entry_count \
+                 RETURNING tree_id",
+            )?,
+            ins_entry: tx.prepare_cached(
+                "INSERT INTO git_tree_entries(tree_id,name_string_id,mode_id,object_kind_id,target_hash_id) \
+                 VALUES (?1,?2,?3,?4,?5) \
+                 ON CONFLICT(tree_id,name_string_id) DO UPDATE SET \
+                 mode_id=excluded.mode_id,object_kind_id=excluded.object_kind_id,target_hash_id=excluded.target_hash_id",
+            )?,
+        })
+    }
+
+    fn intern_hash(
+        &mut self,
+        cache: &mut HashMap<HashKey, i64>,
+        key: HashKey,
+    ) -> StoreResult<(i64, bool)> {
+        if let Some(&id) = cache.get(&key) {
+            return Ok((id, false));
+        }
+        let params = hash_params(key);
+        if let Some(id) = self.hs.sel_hash.query_row(params, |row| row.get(0)).optional()? {
+            cache.insert(key, id);
+            return Ok((id, false));
+        }
+        let id = self.hs.ins_hash.insert(params)?;
+        cache.insert(key, id);
+        Ok((id, true))
+    }
+
+    fn find_string(&mut self, hash_id: i64, value: &str) -> StoreResult<Result<i64, i64>> {
+        let mut rows = self
+            .hs
+            .sel_string
+            .query(params![STRING_PATH_COMPONENT, hash_id])?;
+        let mut ordinal = 0_i64;
+        while let Some(row) = rows.next()? {
+            match read_string_candidate(row, value)? {
+                Ok(id) => return Ok(Ok(id)),
+                Err(next) => ordinal = ordinal.max(next),
+            }
+        }
+        Ok(Err(ordinal))
+    }
+
+    fn resolve_name_id(&mut self, hash_id: i64, is_new: bool, name: &str) -> StoreResult<i64> {
+        let ordinal = if is_new {
+            0_i64
+        } else {
+            match self.find_string(hash_id, name)? {
+                Ok(id) => return Ok(id),
+                Err(next) => next,
+            }
+        };
+        Ok(self
+            .hs
+            .ins_string
+            .insert(params![STRING_PATH_COMPONENT, hash_id, ordinal, name])?)
+    }
+
+    fn intern_name<'a>(
+        &mut self,
+        hashes: &mut HashMap<HashKey, i64>,
+        names: &mut HashMap<&'a str, i64>,
+        name: &'a str,
+        name_hash: HashKey,
+    ) -> StoreResult<i64> {
+        if let Some(&id) = names.get(name) {
+            return Ok(id);
+        }
+        let (hash_id, is_new) = self.intern_hash(hashes, name_hash)?;
+        let id = self.resolve_name_id(hash_id, is_new, name)?;
+        names.insert(name, id);
+        Ok(id)
+    }
+
+    fn write_entry<'a>(
+        &mut self,
+        tree_id: i64,
+        entry: &PreparedEntry<'a>,
+        hashes: &mut HashMap<HashKey, i64>,
+        names: &mut HashMap<&'a str, i64>,
+    ) -> StoreResult<()> {
+        let name_id = self.intern_name(hashes, names, entry.name, entry.name_hash)?;
+        let (target_id, _) = self.intern_hash(hashes, entry.target)?;
+        self.ins_entry
+            .execute(params![tree_id, name_id, entry.mode, entry.kind, target_id])?;
+        Ok(())
+    }
+
+    fn write_tree<'a>(
+        &mut self,
+        tree: &PreparedTree<'a>,
+        hashes: &mut HashMap<HashKey, i64>,
+        names: &mut HashMap<&'a str, i64>,
+    ) -> StoreResult<()> {
+        let (tree_hash_id, _) = self.intern_hash(hashes, tree.id)?;
+        let tree_id: i64 = self
+            .upsert_tree
+            .query_row(params![tree_hash_id, tree.entry_count], |row| row.get(0))?;
+        for entry in &tree.entries {
+            self.write_entry(tree_id, entry, hashes, names)?;
+        }
+        Ok(())
+    }
+}
 
 /// The condition under which tree row `t` is complete: publication marked it, and it still has
 /// every entry that publication counted. The count reads the entry key's `tree_id` prefix, so a
@@ -125,23 +381,42 @@ impl ContentStore {
     /// all of its entries therefore always commit together.
     pub fn put_git_trees_bulk(&self, trees: &[GitTree]) -> StoreResult<()> {
         let mut skip = self.present_git_tree_ids(trees)?;
+        let _bulk_cache = (missing_entry_count(trees, &skip) >= BULK_CACHE_THRESHOLD)
+            .then(|| BulkCacheGuard::enter(&self.connection));
         let mut batch = Vec::new();
         let mut batch_entries = 0;
         for tree in trees {
-            if !skip.insert(tree.id) {
-                continue;
+            if skip.insert(tree.id) {
+                self.push_tree_to_batch(tree, &mut batch, &mut batch_entries)?;
             }
-            let entries = tree.entries.len().max(1);
-            if !batch.is_empty() && batch_entries + entries > GIT_TREE_BATCH_ENTRIES {
-                self.put_git_tree_batch(&batch)?;
-                batch.clear();
-                batch_entries = 0;
-            }
-            batch.push(tree);
-            batch_entries += entries;
         }
+        self.flush_tree_batch(&mut batch, &mut batch_entries)
+    }
+
+    fn push_tree_to_batch<'a>(
+        &self,
+        tree: &'a GitTree,
+        batch: &mut Vec<&'a GitTree>,
+        batch_entries: &mut usize,
+    ) -> StoreResult<()> {
+        let entries = tree.entries.len().max(1);
+        if !batch.is_empty() && *batch_entries + entries > GIT_TREE_BATCH_ENTRIES {
+            self.flush_tree_batch(batch, batch_entries)?;
+        }
+        batch.push(tree);
+        *batch_entries += entries;
+        Ok(())
+    }
+
+    fn flush_tree_batch(
+        &self,
+        batch: &mut Vec<&GitTree>,
+        batch_entries: &mut usize,
+    ) -> StoreResult<()> {
         if !batch.is_empty() {
-            self.put_git_tree_batch(&batch)?;
+            self.put_git_tree_batch(batch)?;
+            batch.clear();
+            *batch_entries = 0;
         }
         Ok(())
     }
@@ -209,81 +484,36 @@ impl ContentStore {
         written
     }
 
-    /// Encodes `trees` once, outside any transaction. The writer stores every one of them, row,
-    /// entry count and entries, inside the caller's transaction. Entries are keyed by name, so a
-    /// tree with duplicate names (`git fsck` duplicateEntries) stores one row per name, and its
-    /// count is of distinct names. Each entry carries its name's hash, so the writer resolves the
-    /// name through `strings_by_hash` instead of comparing it with every stored path component.
-    fn git_tree_batch_writer(
-        &self,
-        trees: &[&GitTree],
-    ) -> StoreResult<impl Fn(&Connection) -> StoreResult<()> + '_> {
+    /// Validates and hashes `trees` once, outside any transaction. The writer stores every tree,
+    /// its distinct entry count, and its entries directly through cached prepared statements inside
+    /// the caller's transaction, avoiding per-entry JSON encoding and repeated index cross-joins.
+    fn git_tree_batch_writer<'a>(
+        &'a self,
+        trees: &[&'a GitTree],
+    ) -> StoreResult<impl Fn(&Connection) -> StoreResult<()> + 'a> {
         #[cfg(any(test, feature = "test-hooks"))]
         self.git_tree_lookup_count.fetch_add(1, Ordering::Relaxed);
-        let mut hashes = std::collections::BTreeSet::new();
-        let mut names = BTreeMap::new();
-        let mut entries = Vec::new();
-        let mut tree_keys = Vec::with_capacity(trees.len());
-        let mut tree_names = HashSet::new();
+        let mut name_hashes = HashMap::new();
+        let mut prepared = Vec::with_capacity(trees.len());
+        let mut total_entries = 0usize;
         for tree in trees {
-            hashes.insert(tree.id);
-            tree_names.clear();
-            for entry in &tree.entries {
-                if entry.name.is_empty()
-                    || entry.name.contains('/')
-                    || entry.name == "."
-                    || entry.name == ".."
-                {
-                    return Err(StoreError::Invalid(
-                        "Git tree entry name is invalid".to_owned(),
-                    ));
-                }
-                hashes.insert(entry.target);
-                tree_names.insert(entry.name.as_str());
-                let name_hash = *names
-                    .entry(entry.name.clone())
-                    .or_insert_with(|| HashKey::sha256(entry.name.as_bytes()));
-                let kind = match entry.mode {
-                    0o040000 => 1,
-                    0o160000 => 3,
-                    _ => 2,
-                };
-                entries.push(serde_json::json!([
-                    tree.id.algorithm,
-                    tree.id.lanes,
-                    entry.name,
-                    entry.mode,
-                    kind,
-                    entry.target.algorithm,
-                    entry.target.lanes,
-                    name_hash.lanes
-                ]));
-            }
-            tree_keys.push((tree.id.algorithm, tree.id.lanes, tree_names.len()));
+            let item = prepare_tree(tree, &mut name_hashes)?;
+            total_entries += item.entries.len();
+            prepared.push(item);
         }
-        let encode = |value: serde_json::Value| {
-            serde_json::to_string(&value).map_err(|error| StoreError::Invalid(error.to_string()))
-        };
-        let hashes = encode(serde_json::json!(
-            hashes
-                .into_iter()
-                .map(|h| (h.algorithm, h.lanes))
-                .collect::<Vec<_>>()
-        ))?;
-        let tree_keys = encode(serde_json::json!(tree_keys))?;
-        let entries = encode(serde_json::Value::Array(entries))?;
+        let unique_names = name_hashes.len();
         #[cfg(any(test, feature = "test-hooks"))]
         let tree_count = trees.len();
         Ok(move |tx: &Connection| {
             #[cfg(any(test, feature = "test-hooks"))]
             self.git_tree_write_count
                 .fetch_add(tree_count, Ordering::Relaxed);
-            tx.prepare_cached("WITH input AS (SELECT json_extract(value,'$[0]') a,json_extract(value,'$[1][0]') l0,json_extract(value,'$[1][1]') l1,json_extract(value,'$[1][2]') l2,json_extract(value,'$[1][3]') l3 FROM json_each(?1)) INSERT INTO hashes(algorithm_id,lane0,lane1,lane2,lane3) SELECT a,l0,l1,l2,l3 FROM input i WHERE NOT EXISTS (SELECT 1 FROM hashes h WHERE h.algorithm_id=i.a AND h.lane0=i.l0 AND h.lane1=i.l1 AND h.lane2=i.l2 AND h.lane3=i.l3)")?.execute([&hashes])?;
-            for (name, hash) in &names {
-                intern_hashed_string(tx, STRING_PATH_COMPONENT, name, *hash)?;
+            let mut stmts = TreeWriterStmts::new(tx)?;
+            let mut hashes = HashMap::with_capacity(total_entries + unique_names + prepared.len());
+            let mut names = HashMap::with_capacity(unique_names);
+            for tree in &prepared {
+                stmts.write_tree(tree, &mut hashes, &mut names)?;
             }
-            tx.prepare_cached("INSERT INTO git_trees(tree_hash_id,complete,entry_count) SELECT h.hash_id,1,json_extract(i.value,'$[2]') FROM json_each(?1) i CROSS JOIN hashes h INDEXED BY hashes_by_prefix ON h.algorithm_id=json_extract(i.value,'$[0]') AND h.lane0=json_extract(i.value,'$[1][0]') AND h.lane1=json_extract(i.value,'$[1][1]') AND h.lane2=json_extract(i.value,'$[1][2]') AND h.lane3=json_extract(i.value,'$[1][3]') WHERE 1 ON CONFLICT(tree_hash_id) DO UPDATE SET complete=1,entry_count=excluded.entry_count")?.execute([&tree_keys])?;
-            tx.prepare_cached("INSERT INTO git_tree_entries(tree_id,name_string_id,mode_id,object_kind_id,target_hash_id) SELECT t.tree_id,s.string_id,json_extract(i.value,'$[3]'),json_extract(i.value,'$[4]'),d.hash_id FROM json_each(?1) i CROSS JOIN hashes h INDEXED BY hashes_by_prefix ON h.algorithm_id=json_extract(i.value,'$[0]') AND h.lane0=json_extract(i.value,'$[1][0]') AND h.lane1=json_extract(i.value,'$[1][1]') AND h.lane2=json_extract(i.value,'$[1][2]') AND h.lane3=json_extract(i.value,'$[1][3]') JOIN git_trees t ON t.tree_hash_id=h.hash_id CROSS JOIN hashes nh INDEXED BY hashes_by_prefix ON nh.algorithm_id=?3 AND nh.lane0=json_extract(i.value,'$[7][0]') AND nh.lane1=json_extract(i.value,'$[7][1]') AND nh.lane2=json_extract(i.value,'$[7][2]') AND nh.lane3=json_extract(i.value,'$[7][3]') CROSS JOIN strings s INDEXED BY strings_by_hash ON s.domain_id=?2 AND s.content_hash_id=nh.hash_id AND s.value=json_extract(i.value,'$[2]') CROSS JOIN hashes d INDEXED BY hashes_by_prefix ON d.algorithm_id=json_extract(i.value,'$[5]') AND d.lane0=json_extract(i.value,'$[6][0]') AND d.lane1=json_extract(i.value,'$[6][1]') AND d.lane2=json_extract(i.value,'$[6][2]') AND d.lane3=json_extract(i.value,'$[6][3]') WHERE 1 ON CONFLICT(tree_id,name_string_id) DO UPDATE SET mode_id=excluded.mode_id,object_kind_id=excluded.object_kind_id,target_hash_id=excluded.target_hash_id")?.execute(params![entries,STRING_PATH_COMPONENT,HASH_SHA256])?;
             Ok(())
         })
     }

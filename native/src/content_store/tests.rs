@@ -2239,6 +2239,45 @@ fn tree_publication_work_follows_its_entries_not_the_stores_path_names() {
     );
 }
 
+#[test]
+fn bulk_git_tree_publication_uses_direct_inserts_and_restores_cache_size() {
+    let make_tree = |seed: u8, count: u32| GitTree {
+        id: HashKey::git_sha1([seed; 20]),
+        prefix: "src/".to_owned(),
+        entries: (0..count)
+            .map(|index| {
+                let mut target = [seed.wrapping_add(1); 20];
+                target[..4].copy_from_slice(&index.to_be_bytes());
+                GitTreeEntry {
+                    name: format!("mod_{seed}_{index}.py"),
+                    mode: 0o100644,
+                    target: HashKey::git_sha1(target),
+                }
+            })
+            .collect(),
+    };
+    let (_path, store) = store("bulk-direct-vm");
+    let tree = make_tree(71, 1_000);
+    let steps = vm_steps(&store, || {
+        store.put_git_trees_bulk(std::slice::from_ref(&tree)).unwrap();
+    });
+    assert!(
+        steps <= 220_000,
+        "publishing 1,000 entries took {steps} SQLite VM steps (expected <= 220,000 without JSON/CROSS-JOIN overhead)"
+    );
+
+    // Large tree publication restores the connection's bounded steady-state page cache afterward.
+    let big = make_tree(72, 5_000);
+    store.put_git_trees_bulk(std::slice::from_ref(&big)).unwrap();
+    let cache_size: i64 = store
+        .connection
+        .lock()
+        .unwrap()
+        .query_row("PRAGMA cache_size", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(cache_size, -super::connection::CACHE_KIB);
+}
+
 /// A writer that holds the store longer than SQLite's per-attempt busy timeout delays a snapshot
 /// publication; it does not fail it.
 #[test]
