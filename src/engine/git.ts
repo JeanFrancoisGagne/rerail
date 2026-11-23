@@ -1326,16 +1326,38 @@ export async function gitExcludeFiles(cwd: string, options: GitReadOptions = {})
   return [resolve(cwd, exclude), resolve(cwd, named || defaultExcludesFile())];
 }
 
+/** `git var`'s exit where Git knows no such variable: before Git 2.42 it names none of the attribute files. */
+const UNKNOWN_GIT_VARIABLE = 129;
+
 /**
  * The attribute files Git reads in `cwd` beside the repository's own, as `git var` names them (Git 2.42 or later): the
  * user's (`core.attributesFile`, else `git/attributes` in Git's config folder) and the system's. Git names no system
- * file under `GIT_ATTR_NOSYSTEM`, and fails for it; undefined when it did not name the user's file.
+ * file under `GIT_ATTR_NOSYSTEM`, and fails for it. A Git before 2.42 names neither: then the user's file is found as
+ * Git finds it ({@link userAttributesFile}), and the system's, which only an administrator writes, is left out.
+ * Undefined when Git did not name the user's file.
  */
 export async function gitAttributeFiles(cwd: string, options: GitReadOptions = {}): Promise<string[] | undefined> {
-  const [user, system] = await Promise.all(["GIT_ATTR_GLOBAL", "GIT_ATTR_SYSTEM"].map(name => readGit(cwd, ["var", name], options.signal, GIT_OUTPUT_MAX_BYTES)));
-  if (user?.ended !== "printed" || system?.ended === "timed-out") return undefined;
-  const named = system?.ended === "printed" ? [user.stdout, system.stdout] : [user.stdout];
+  const [user, system] = await Promise.all(["GIT_ATTR_GLOBAL", "GIT_ATTR_SYSTEM"].map(name => gitVar(cwd, name, options.signal)));
+  if (user?.status === UNKNOWN_GIT_VARIABLE) return await userAttributesFile(cwd, options.signal);
+  if (user?.status !== 0 || typeof system?.status !== "number") return undefined;
+  const named = system.status === 0 ? [user.stdout, system.stdout] : [user.stdout];
   return named.map(path => path.trim()).filter(path => path !== "").map(path => resolve(cwd, path));
+}
+
+/** `git var <name>` in `cwd`; undefined where no Git can start. */
+async function gitVar(cwd: string, name: string, signal: AbortSignal | undefined): Promise<GitResult | undefined> {
+  return await runGitAsync(cwd, ["var", name], { signal }).catch(() => undefined);
+}
+
+/**
+ * The user's attribute file as a Git before 2.42 finds it: the one `core.attributesFile` names, else `git/attributes`
+ * beside Git's default excludes file. Undefined when Git ran past its time limit or was stopped.
+ */
+async function userAttributesFile(cwd: string, signal: AbortSignal | undefined): Promise<string[] | undefined> {
+  const configured = await readGit(cwd, ["config", "--path", "--get", "core.attributesFile"], signal, GIT_OUTPUT_MAX_BYTES);
+  if (configured.ended === "timed-out") return undefined;
+  const named = configured.ended === "printed" ? configured.stdout.trim() : "";
+  return [resolve(cwd, named || join(dirname(defaultExcludesFile()), "attributes"))];
 }
 
 /**

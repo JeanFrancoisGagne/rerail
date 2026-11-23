@@ -605,6 +605,14 @@ function sharedConfigs(): ConfigReader {
   return shared;
 }
 
+/**
+ * The Git folders of the checkout at `cwd` (its top), from its `.git` and `commondir` files, which every Git version
+ * writes alike; undefined where they cannot name them, or a variable moves where Git looks.
+ */
+export async function checkoutLayout(cwd: string): Promise<Layout | undefined> {
+  return MOVING_VARIABLES.some(name => process.env[name]) ? undefined : await layoutOf(cwd);
+}
+
 /** A checkout's Git folders and the stamps of every configuration file Git reads for it, as one key. */
 export interface CheckoutConfiguration extends Vouch {
   readonly layout: Layout;
@@ -616,7 +624,7 @@ export interface CheckoutConfiguration extends Vouch {
  * reader that keeps an answer Git gave by this key asks Git again once a configuration file changed.
  */
 export async function checkoutConfiguration(cwd: string, signal?: AbortSignal): Promise<CheckoutConfiguration | undefined> {
-  const layout = MOVING_VARIABLES.some(name => process.env[name]) ? undefined : await layoutOf(cwd);
+  const layout = await checkoutLayout(cwd);
   const config = layout === undefined ? undefined : await sharedConfigs()(cwd, layout, signal);
   return config === undefined ? undefined : { layout: layout!, ...config };
 }

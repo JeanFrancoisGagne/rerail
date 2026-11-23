@@ -122,9 +122,16 @@ interface FakeWatchFixture {
  * A Git checkout holding `src/a.py` (and `src/u.py`, untracked) as the session folder, under a fake watch that queues
  * only what it covers (`notify`), or every notice pushed on `queued`. `gitIndex`: the rules follow Git's ignore rules,
  * so the first walk reads the index; `folders`: that many more folders of one file each; `onIgnores` runs as the walk
- * asks about a path.
+ * asks about a path; `config`: one setting of the repository's, set before its first commit; `attributes`: the text of
+ * a tracked `.gitattributes`.
  */
-async function fakeWatchFixture(options: { gitIndex?: boolean; folders?: number; onIgnores?: (path: string) => void } = {}): Promise<FakeWatchFixture> {
+async function fakeWatchFixture(options: {
+  gitIndex?: boolean;
+  folders?: number;
+  onIgnores?: (path: string) => void;
+  config?: readonly [string, string];
+  attributes?: string;
+} = {}): Promise<FakeWatchFixture> {
   const root = await realpath(await mkdtemp(join(tmpdir(), "rerail-sw-fake-")));
   cleanups.push(() => removeFolder(root));
   await mkdir(join(root, "src"), { recursive: true });
@@ -134,7 +141,9 @@ async function fakeWatchFixture(options: { gitIndex?: boolean; folders?: number;
     await mkdir(folder);
     await writeFile(join(folder, "a.py"), "y = 2\n");
   }
+  if (options.attributes !== undefined) await writeFile(join(root, ".gitattributes"), options.attributes);
   git(root, "init", "--quiet", "-b", "main");
+  if (options.config !== undefined) git(root, "config", ...options.config);
   git(root, "add", "-A");
   git(root, "commit", "--quiet", "-m", "init");
   await writeFile(join(root, "src", "u.py"), "u = 0\n");
@@ -451,6 +460,45 @@ describe("watched session folder walks", () => {
     expect(tookPath(await takenSoFar(takes), "src")).toBe(true);
   });
 
+  it.runIf(process.platform === "linux")("reads again at the next take a folder an incremental walk found before the watch followed it", async () => {
+    const { root, bridge, notify } = await fakeWatchFixture();
+    await bridge.openWorkspace("unread-found");
+    await bridge.settleWalk();
+    // As the walk that found src/new ends, a file is written there: the watch does not follow src/new yet.
+    const original = SessionWatch.prototype.followAddedFolders;
+    vi.spyOn(SessionWatch.prototype, "followAddedFolders").mockImplementationOnce(function (this: SessionWatch, added: ReadonlySet<string>) {
+      writeFileSync(join(root, "src", "new", "late.py"), "late = 1\n");
+      notify("src/new/late.py");
+      return original.call(this, added);
+    });
+    await bridge.begin("c1", "Bash", { command: "mkdir" });
+    await mkdir(join(root, "src", "new"));
+    await writeFile(join(root, "src", "new", "b.py"), "b = 1\n");
+    notify("src/new");
+    await bridge.finish("c1");
+    await bridge.settleWalk();
+    const takes = vi.spyOn(SessionWatch.prototype, "take");
+    await bridge.begin("c2", "Bash", { command: "next" });
+    await bridge.finish("c2");
+    await bridge.settleWalk();
+    expect(tookPath(await takenSoFar(takes), "src/new")).toBe(true);
+  });
+
+  it.runIf(process.platform === "linux")("lists no folder again right after a full walk in a checkout whose attributes set a filter", async () => {
+    const { root, bridge } = await fakeWatchFixture({ gitIndex: true, folders: 8, attributes: "*.bin filter=lfs diff=lfs merge=lfs -text\n" });
+    // From the first walk's end on, count the folders a walk lists.
+    const original = SessionWatch.prototype.endFullWalk;
+    vi.spyOn(SessionWatch.prototype, "endFullWalk").mockImplementation(async function (this: SessionWatch, ...args: unknown[]) {
+      const answer = await (original as (...given: unknown[]) => Promise<boolean>).apply(this, args);
+      fsCounts.watchPrefix ??= `${root}${sep}`;
+      return answer;
+    });
+    await bridge.openWorkspace("filtered");
+    await bridge.settleWalk();
+    expect(fsCounts.watchPrefix).toBeDefined();
+    expect(fsCounts.opendirs).toBe(0);
+  });
+
   it.skipIf(process.platform === "darwin")("lets go of the session folder's watch when the session closes during its first walk", async () => {
     let closing: Promise<void> | undefined;
     let bridgeOf: CodeRuleBridge | undefined;
@@ -478,6 +526,49 @@ describe("watched session folder walks", () => {
     await bridge.openWorkspace("tree-far");
     await bridge.settleWalk();
     const takes = vi.spyOn(SessionWatch.prototype, "take");
+    const past = new Date(Date.now() - 120_000);
+    await utimes(join(root, "src", "a.py"), past, past);
+    git(root, "update-index", "--refresh");
+    expect(readFileSync(join(root, ".git", "index")).equals(index)).toBe(false);
+    await bridge.begin("c1", "Bash", { command: "git status" });
+    await bridge.finish("c1");
+    await bridge.settleWalk();
+    const taken = await takenSoFar(takes);
+    expect(taken.length).toBeGreaterThan(0);
+    expect(taken.map(change => change.kind)).not.toContain("full");
+  });
+
+  it.skipIf(process.platform === "darwin").each([
+    ["index.threads set to a number, which writes IEOT before TREE", ["index.threads", "4"], "IEOT"],
+    ["a split index, which keeps TREE after its link", ["core.splitIndex", "true"], "link"],
+  ] as const)("finds the index tree with %s, so a stat refresh moves no walk to a full one", async (_name, config, first) => {
+    const { root, bridge } = await fakeWatchFixture({ gitIndex: true, folders: 8, config });
+    const index = readFileSync(join(root, ".git", "index"));
+    expect(index.indexOf(first)).toBeGreaterThan(0);
+    expect(index.indexOf(first)).toBeLessThan(index.indexOf("TREE"));
+    await bridge.openWorkspace("tree-after");
+    await bridge.settleWalk();
+    const takes = vi.spyOn(SessionWatch.prototype, "take");
+    const past = new Date(Date.now() - 120_000);
+    await utimes(join(root, "src", "a.py"), past, past);
+    git(root, "update-index", "--refresh");
+    expect(readFileSync(join(root, ".git", "index")).equals(index)).toBe(false);
+    await bridge.begin("c1", "Bash", { command: "git status" });
+    await bridge.finish("c1");
+    await bridge.settleWalk();
+    const taken = await takenSoFar(takes);
+    expect(taken.length).toBeGreaterThan(0);
+    expect(taken.map(change => change.kind)).not.toContain("full");
+  });
+
+  it.skipIf(process.platform === "darwin")("moves no walk to a full one when Git refreshes the stats of an index with work staged", async () => {
+    const { root, bridge } = await fakeWatchFixture({ gitIndex: true });
+    await writeFile(join(root, "src", "a.py"), "x = 2\n");
+    git(root, "add", "src/a.py");
+    await bridge.openWorkspace("staged-refresh");
+    await bridge.settleWalk();
+    const takes = vi.spyOn(SessionWatch.prototype, "take");
+    const index = readFileSync(join(root, ".git", "index"));
     const past = new Date(Date.now() - 120_000);
     await utimes(join(root, "src", "a.py"), past, past);
     git(root, "update-index", "--refresh");

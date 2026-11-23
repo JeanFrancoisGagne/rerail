@@ -11,7 +11,7 @@
  */
 import { lstatSync } from "node:fs";
 import { basename, join } from "node:path";
-import { checkoutConfiguration } from "../../git-head-reader.js";
+import { checkoutLayout } from "../../git-head-reader.js";
 import type { GitReads } from "../../git.js";
 import type { WalkView } from "../code-rule.js";
 import { IGNORED_DIRECTORIES } from "../ignored-directories.js";
@@ -139,8 +139,8 @@ function plainFolderIdentity(root: string): string {
 async function resolveIndexPath(checkout: string): Promise<string | undefined> {
   const override = process.env["GIT_INDEX_FILE"];
   if (override !== undefined && override !== "") return override;
-  const config = await checkoutConfiguration(checkout);
-  return config === undefined ? undefined : join(config.layout.gitDir, "index");
+  const layout = await checkoutLayout(checkout);
+  return layout === undefined ? undefined : join(layout.gitDir, "index");
 }
 
 export class SessionWatch {
@@ -328,8 +328,8 @@ export class SessionWatch {
   }
 
   /** Whether the Git index moved its tree since the walk began; a rewrite that kept it (a stat refresh) is kept as the new stamp. */
-  #indexMoved(): boolean {
-    const kept = this.#lastIndex === undefined ? undefined : indexTreeKept(this.#lastIndex);
+  async #indexMoved(): Promise<boolean> {
+    const kept = this.#lastIndex === undefined ? undefined : await indexTreeKept(this.#lastIndex);
     if (kept !== undefined) this.#lastIndex = kept;
     return kept === undefined;
   }
@@ -338,7 +338,7 @@ export class SessionWatch {
     if (checkout === undefined) return this.#lastPlainFolder === undefined || plainFolderIdentity(this.#root) !== this.#lastPlainFolder;
     if (this.#lastLook === undefined) return true;
     const nowLook = await this.#looks.look(git, this.#looks.begin(), this.#root, []);
-    return lookMoved(this.#lastLook, nowLook) || this.#indexMoved();
+    return lookMoved(this.#lastLook, nowLook) || await this.#indexMoved();
   }
 
   #classifyNotices(

@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { readFileSync, utimesSync } from "node:fs";
 import type * as FileSystem from "node:fs/promises";
 import { chmod, mkdir, mkdtemp, opendir, realpath, unlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -33,6 +34,16 @@ vi.mock("node:fs/promises", async importOriginal => {
     },
   };
 });
+/** With `oldGit`, every `git var` Rerail starts asks a variable Git does not know, as before Git 2.42 (exit 129). */
+const gitVars = vi.hoisted(() => ({ oldGit: false }));
+vi.mock("node:child_process", async importOriginal => {
+  const original = await importOriginal<typeof import("node:child_process")>();
+  const spawn = ((file: string, args: readonly string[], ...rest: never[]) => {
+    const unknown = gitVars.oldGit && /(^|[\\/])git(\.exe)?$/iu.test(file) && args.at(-2) === "var";
+    return original.spawn(file, unknown ? [...args.slice(0, -1), "GIT_RERAIL_NO_SUCH_VARIABLE"] : args, ...rest);
+  }) as typeof original.spawn;
+  return { ...original, spawn };
+});
 /** Runs once just before the first walk's `git diff-files`, then clears itself. */
 const listingHook = vi.hoisted(() => ({ before: undefined as (() => void) | undefined }));
 vi.mock("../../../../src/engine/git.js", async importOriginal => {
@@ -62,6 +73,7 @@ import { setUpTestRepository } from "../../../support/repository-rules.js";
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
+  gitVars.oldGit = false;
   listingHook.before = undefined;
   fsCounts.watchPrefix = undefined;
   fsCounts.opens = 0;
@@ -167,6 +179,28 @@ describe("Git-index-vouched first walk", () => {
     expect(fsCounts.opens).toBeLessThanOrEqual(6);
     expect(fsCounts.lstats).toBeLessThanOrEqual(12);
     expect(fsCounts.opendirs).toBe(0);
+  });
+
+  it("vouches clean tracked files with work staged when Git refreshes the index's stats before it lists what differs", async () => {
+    const fix = await createRepoFixture(120, async repo => {
+      await writeFile(join(repo, "src", "d1", "mod_1.py"), "x = 1\n# staged\n");
+      git(repo, "add", "src/d1/mod_1.py");
+    });
+    const index = join(fix.repo, ".git", "index");
+    const before = readFileSync(index);
+    listingHook.before = () => {
+      const past = new Date(Date.now() - 120_000);
+      utimesSync(join(fix.repo, "src", "d2", "mod_2.py"), past, past);
+      git(fix.repo, "update-index", "--refresh");
+    };
+
+    fsCounts.watchPrefix = `${join(fix.repo, "src")}${sep}`;
+    await fix.bridge.openWorkspace("git-base-staged-refresh");
+    await fix.bridge.settleWalk();
+
+    expect(listingHook.before).toBeUndefined(); // the first walk read the index and listed with Git
+    expect(readFileSync(index).equals(before)).toBe(false);
+    expect(fsCounts.opens).toBeLessThanOrEqual(6);
   });
 
   it("recovers exact preimage from Git index blob when a shell command edits a clean tracked file and steers only on new lines", async () => {
@@ -279,7 +313,10 @@ describe("Git-index-vouched first walk", () => {
 });
 
 describe("Git-index baseline against an index Git rewrites meanwhile", () => {
-  it("reads every file when a path is staged before Git lists what differs, so a later write's preimage is what the disk held", async () => {
+  it.each([
+    ["", false],
+    [" with other work staged, so the index holds no valid tree", true],
+  ])("reads every file when a path is staged before Git lists what differs%s, so a later write's preimage is what the disk held", async (_name, staged) => {
     const A = "x = 1\n";
     const B = "x = 1\nprint('before the session')\n";
     const root = await realpath(await mkdtemp(join(tmpdir(), "rerail-git-base-moved-")));
@@ -288,6 +325,10 @@ describe("Git-index baseline against an index Git rewrites meanwhile", () => {
     git(root, "init", "--quiet", "-b", "main");
     git(root, "add", "foo.py");
     git(root, "commit", "--quiet", "-m", "init");
+    if (staged) {
+      await writeFile(join(root, "other.py"), "y = 2\n");
+      git(root, "add", "other.py");
+    }
     // Changed before the session and not staged; stamped well before the session starts.
     await writeFile(join(root, "foo.py"), B);
     const past = new Date(Date.now() - 60_000);
@@ -314,7 +355,7 @@ describe("Git-index baseline against an index Git rewrites meanwhile", () => {
     };
     const bridge = new CodeRuleBridge(root, auditor, { discoveryWaitMs: Infinity, treeWatch: fakeWatch });
     cleanups.push(() => bridge.close());
-    await bridge.openWorkspace("git-base-moved");
+    await bridge.openWorkspace(staged ? "git-base-moved-staged" : "git-base-moved");
     await bridge.settleWalk();
     expect(listingHook.before).toBeUndefined(); // the first walk read the index and listed with Git
 
@@ -378,5 +419,19 @@ describe("Git-index baseline attribute files", () => {
     const { base, repo } = await attributesRepo();
     await setUp(base, repo);
     expect(await baselineOf(repo, join(repo, session))).toBeUndefined();
+  });
+
+  it("vouches the tracked files on a Git before 2.42, whose git var names no attribute file", async () => {
+    const { repo } = await attributesRepo();
+    gitVars.oldGit = true;
+    expect(await baselineOf(repo, repo)).toBeDefined();
+  });
+
+  it("reads every file on a Git before 2.42 when the file core.attributesFile names sets a filter", async () => {
+    const { base, repo } = await attributesRepo();
+    await writeFile(join(base, "attributes"), "*.py filter=crypt\n");
+    git(repo, "config", "core.attributesFile", join(base, "attributes"));
+    gitVars.oldGit = true;
+    expect(await baselineOf(repo, repo)).toBeUndefined();
   });
 });

@@ -9,11 +9,12 @@
  * tree (`indexTreeKept`) after it. Clean tracked files stay represented compactly as path -> byte offset into the raw
  * index buffer; only dirty, untracked, racy, uncompared, or oversize files are stat'd and read on the first walk.
  */
+import { createHash } from "node:crypto";
 import { closeSync, lstatSync, openSync, readSync, type Stats } from "node:fs";
 import { lstat, readdir, readFile } from "node:fs/promises";
 import { basename, join, relative, sep } from "node:path";
 import { fileStamp } from "../../file-stamp.js";
-import { checkoutConfiguration } from "../../git-head-reader.js";
+import { checkoutLayout } from "../../git-head-reader.js";
 import { gitAttributeFiles } from "../../git.js";
 import { IGNORED_DIRECTORIES } from "../ignored-directories.js";
 import type { WalkView } from "../code-rule.js";
@@ -36,18 +37,21 @@ const HASH_LENGTHS = [20, 32] as const;
 
 /**
  * Where `.git/index` stood when read: its stamp (`""` when there was none), and the root entry of its TREE extension
- * (the tree Git would write from the index) with where that extension starts, right after the last entry. A rewrite
- * that only refreshes stats (`git status`) keeps both; staging, unstaging or removing a path moves the root or leaves it
- * invalid.
+ * (the tree Git would write from the index) with where that extension starts, wherever Git wrote it among the
+ * extensions (`index.threads` set to a number writes IEOT first; a split index keeps TREE in this file, after `link`).
+ * A rewrite that only refreshes stats (`git status`) keeps the root; staging, unstaging or removing a path moves it or
+ * leaves it invalid. Where no valid root stands (a path staged since the last commit), the entries tell instead.
  */
 export interface IndexTreeState {
   readonly path: string;
   readonly stamp: string;
   readonly hashBytes: 20 | 32;
-  /** Byte offset of the TREE extension; undefined when no valid root tree stands right after the entries. */
+  /** Byte offset of the TREE extension; undefined when it holds no valid root tree. */
   readonly treeOffset: number | undefined;
   /** The root entry's counts and object id; undefined when the root is invalid or missing. */
   readonly treeId: string | undefined;
+  /** Where the root is invalid or missing, a digest of the entries without their stats ({@link entriesDigest}). */
+  readonly entries: string | undefined;
 }
 const MAX_ATTR_BYTES = 1024 * 1024;
 
@@ -91,8 +95,10 @@ export interface ReadGitIndexBaselineOptions {
   readonly view: WalkView;
   readonly signal?: AbortSignal;
   /**
-   * Called once the index is read and before any folder is listed, with the folders of the vouched files and the index
-   * as read: a watch started here sees every write the folder listing may miss.
+   * Called once the index is read, before the attribute files are read and any folder is listed, with the folders of
+   * the vouched files and the index as read. A watch started here sees the writes in the folders it follows (on Linux
+   * those folders, elsewhere the whole session folder), whether the walk then vouches files or reads every one; the
+   * folders it follows only once the walk listed them are read again at the next take.
    */
   readonly onIndexRead?: (folders: ReadonlySet<string>, index: IndexTreeState) => Promise<void>;
 }
@@ -214,17 +220,16 @@ function parseEntryHeader(buf: Buffer, offset: number, version: 2 | 3 | 4, hashB
   };
 }
 
-function hasSplitOrInvalidExtensions(buf: Buffer, start: number, hashBytes: 20 | 32): boolean {
+/** Where each extension from `start` begins, by its signature; undefined when they do not end at the checksum. */
+function extensionsAt(buf: Buffer, start: number, hashBytes: 20 | 32): Map<string, number> | undefined {
   const end = buf.length - hashBytes;
+  const found = new Map<string, number>();
   let offset = start;
-  while (offset < end) {
-    if (offset + 8 > end) return true;
-    const sig = buf.toString("ascii", offset, offset + 4);
-    const size = buf.readUInt32BE(offset + 4);
-    if (sig === "link" || offset + 8 + size > end) return true;
-    offset += 8 + size;
+  while (offset + 8 <= end) {
+    found.set(buf.toString("ascii", offset, offset + 4), offset);
+    offset += 8 + buf.readUInt32BE(offset + 4);
   }
-  return offset !== end;
+  return offset === end ? found : undefined;
 }
 
 function inIgnoredDir(relPath: string): boolean {
@@ -588,33 +593,68 @@ function isTreeHeaderAt(buf: Buffer, offset: number): boolean {
   return offset + 9 <= buf.length && buf.toString("ascii", offset, offset + 4) === "TREE" && buf[offset + 8] === 0;
 }
 
-/** The index state of `raw`, stamped `stamp`, whose entries end at `end`, where its TREE extension starts if it has one. */
-function treeStateOf(path: string, stamp: string, located: { readonly raw: Buffer; readonly end: number; readonly hashBytes: 20 | 32 }): IndexTreeState {
-  const treeId = rootTreeIdAt(located.raw, located.end, located.hashBytes);
-  return { path, stamp, hashBytes: located.hashBytes, treeOffset: treeId === undefined ? undefined : located.end, treeId };
+/** An index read whole: its bytes and header, its object id length, and where each extension after its entries begins. */
+interface LocatedIndex {
+  readonly raw: Buffer;
+  readonly header: ParsedHeader;
+  readonly hashBytes: 20 | 32;
+  readonly extensions: ReadonlyMap<string, number>;
 }
 
-/** Where the entries of `raw` end, read with `hashBytes`-long object ids, yielding as the baseline's parse does. */
-async function indexEntriesEnd(raw: Buffer, header: ParsedHeader, hashBytes: 20 | 32): Promise<number | undefined> {
+/** The state of the index `located`, stamped `stamp`: its root tree where valid, else the digest of its entries. */
+async function treeStateOf(path: string, stamp: string, located: LocatedIndex): Promise<IndexTreeState> {
+  const tree = located.extensions.get("TREE");
+  const treeId = tree === undefined ? undefined : rootTreeIdAt(located.raw, tree, located.hashBytes);
+  const entries = treeId === undefined ? await entriesDigest(located) : undefined;
+  return { path, stamp, hashBytes: located.hashBytes, treeOffset: treeId === undefined ? undefined : tree, treeId, entries };
+}
+
+/**
+ * Where the entries of `raw` end, read with `hashBytes`-long object ids, yielding as the baseline's parse does; each
+ * entry's start and end go to `onEntry`.
+ */
+async function indexEntriesEnd(
+  raw: Buffer,
+  header: ParsedHeader,
+  hashBytes: 20 | 32,
+  onEntry?: (start: number, next: number) => void,
+): Promise<number | undefined> {
   let offset = 12;
   let prevPath = "";
   for (let i = 0; i < header.count; i += 1) {
     await yieldAtChunk(i);
     const entry = parseOneEntry(raw, offset, header.version, hashBytes, prevPath);
     if (entry === undefined) return undefined;
+    onEntry?.(offset, entry.next);
     prevPath = entry.path;
     offset = entry.next;
   }
   return offset;
 }
 
-/** Where the entries of `raw` end, with the object id length whose extensions then end at its checksum. */
-async function locateEntriesEnd(raw: Buffer): Promise<{ raw: Buffer; end: number; hashBytes: 20 | 32 } | undefined> {
+/**
+ * A digest of the index's header, of each entry without its stats (its mode, object id, flags and path), and of a split
+ * index's `link` to its shared index: what a rewrite that only refreshes stats keeps, and staging a path moves.
+ */
+async function entriesDigest(located: LocatedIndex): Promise<string | undefined> {
+  const { raw } = located;
+  const digest = createHash("sha256").update(raw.subarray(0, 12));
+  const end = await indexEntriesEnd(raw, located.header, located.hashBytes, (start, next) => {
+    digest.update(raw.subarray(start + 24, start + 28)).update(raw.subarray(start + 40, next));
+  });
+  const link = located.extensions.get("link");
+  if (link !== undefined) digest.update(raw.subarray(link, link + 8 + raw.readUInt32BE(link + 4)));
+  return end === undefined ? undefined : digest.digest("hex");
+}
+
+/** `raw` located: the object id length whose entries' extensions then end at its checksum. */
+async function locateEntriesEnd(raw: Buffer): Promise<LocatedIndex | undefined> {
   const header = parseHeader(raw);
   if (header === undefined) return undefined;
   for (const hashBytes of HASH_LENGTHS) {
     const end = await indexEntriesEnd(raw, header, hashBytes);
-    if (end !== undefined && !hasSplitOrInvalidExtensions(raw, end, hashBytes)) return { raw, end, hashBytes };
+    const extensions = end === undefined ? undefined : extensionsAt(raw, end, hashBytes);
+    if (extensions !== undefined) return { raw, header, hashBytes, extensions };
   }
   return undefined;
 }
@@ -627,12 +667,14 @@ async function readIndexBytes(path: string): Promise<Buffer | undefined> {
   }
 }
 
-/** `.git/index` at `path` as it stands, stamped before it is read; a split index, or none, has no tree to tell by. */
+/** `.git/index` at `path` as it stands, stamped before it is read; none, or a malformed one, has nothing to tell by. */
 export async function readIndexTreeState(path: string): Promise<IndexTreeState> {
   const stamp = indexStamp(path);
   const raw = stamp === "" ? undefined : await readIndexBytes(path);
   const located = raw === undefined ? undefined : await locateEntriesEnd(raw);
-  return located === undefined ? { path, stamp, hashBytes: 20, treeOffset: undefined, treeId: undefined } : treeStateOf(path, stamp, located);
+  return located === undefined
+    ? { path, stamp, hashBytes: 20, treeOffset: undefined, treeId: undefined, entries: undefined }
+    : await treeStateOf(path, stamp, located);
 }
 
 /** The root tree id the index at `path` holds at `offset` now, read from the few bytes there. */
@@ -651,15 +693,24 @@ function rootTreeIdNow(path: string, offset: number, hashBytes: 20 | 32): string
 }
 
 /**
- * `recorded` as `.git/index` stands now when Git left its tree as it was: the same file, or one Git rewrote keeping the
- * root tree at the same place (a stat refresh, as `git status` writes), then with the new stamp. Undefined when the tree
- * moved, or cannot be told: no valid root was recorded, or the index went.
+ * `recorded` as `.git/index` stands now when Git left what it tracks as it was: the same file, or one Git rewrote (a
+ * stat refresh, as `git status` writes) keeping the root tree, first looked for at the same place, else read again
+ * whole: there the same valid root, or with none, the same entries; then as it stands now. Undefined when the tree or
+ * the entries moved, or the index went.
  */
-export function indexTreeKept(recorded: IndexTreeState): IndexTreeState | undefined {
+export async function indexTreeKept(recorded: IndexTreeState): Promise<IndexTreeState | undefined> {
   const stamp = indexStamp(recorded.path);
   if (stamp === recorded.stamp) return recorded;
-  if (stamp === "" || recorded.treeOffset === undefined) return undefined;
-  return rootTreeIdNow(recorded.path, recorded.treeOffset, recorded.hashBytes) === recorded.treeId ? { ...recorded, stamp } : undefined;
+  if (stamp === "") return undefined;
+  if (recorded.treeOffset !== undefined && rootTreeIdNow(recorded.path, recorded.treeOffset, recorded.hashBytes) === recorded.treeId) return { ...recorded, stamp };
+  const now = await readIndexTreeState(recorded.path);
+  return sameTracked(recorded, now) ? now : undefined;
+}
+
+/** Whether `now` tracks what `recorded` did: the same valid root tree, or where none was valid, the same entries. */
+function sameTracked(recorded: IndexTreeState, now: IndexTreeState): boolean {
+  if (recorded.treeId !== undefined) return now.treeId === recorded.treeId;
+  return recorded.entries !== undefined && now.entries === recorded.entries;
 }
 
 interface LoadedIndexLayout {
@@ -676,12 +727,12 @@ async function loadIndexLayout(options: ReadGitIndexBaselineOptions): Promise<Lo
   const hashBytes = hashLengthForHead(options.head);
   const prefix = sessionPrefix(options.checkout, options.sessionRoot);
   if (hashBytes === undefined || prefix === undefined) return undefined;
-  const config = await checkoutConfiguration(options.checkout, options.signal);
-  if (config === undefined) return undefined;
-  const path = join(config.layout.gitDir, "index");
+  const layout = await checkoutLayout(options.checkout);
+  if (layout === undefined) return undefined;
+  const path = join(layout.gitDir, "index");
   const stamp = indexStamp(path);
   const raw = await readIndexBytes(path);
-  return raw === undefined ? undefined : { hashBytes, prefix, commonDir: config.layout.commonDir, raw, path, stamp };
+  return raw === undefined ? undefined : { hashBytes, prefix, commonDir: layout.commonDir, raw, path, stamp };
 }
 
 /** What a validated read of the index found: its entries' sorting, and the index as read. */
@@ -690,10 +741,8 @@ interface ValidatedIndex {
   readonly index: IndexTreeState;
 }
 
-async function parseValidatedIndex(
-  layout: LoadedIndexLayout,
-  options: ReadGitIndexBaselineOptions,
-): Promise<ValidatedIndex | undefined> {
+/** The entries of the index `layout` read, sorted, and its state; undefined for a split or malformed index. */
+async function parseWholeIndex(layout: LoadedIndexLayout, options: ReadGitIndexBaselineOptions): Promise<ValidatedIndex | undefined> {
   const header = parseHeader(layout.raw);
   if (header === undefined) return undefined;
   const parsed = await parseEntries(layout.raw, header, layout.hashBytes, {
@@ -702,10 +751,25 @@ async function parseValidatedIndex(
     maxSourceBytes: options.maxSourceBytes,
     worktrees: options.worktrees,
   }, options.signal);
-  if (parsed === undefined || hasSplitOrInvalidExtensions(layout.raw, parsed.endOffset, layout.hashBytes)) return undefined;
-  if (await hasCustomFilterAttributes(options, layout, parsed.state.attrPaths)) return undefined;
-  const index = treeStateOf(layout.path, layout.stamp, { raw: layout.raw, end: parsed.endOffset, hashBytes: layout.hashBytes });
+  if (parsed === undefined) return undefined;
+  const extensions = extensionsAt(layout.raw, parsed.endOffset, layout.hashBytes);
+  if (extensions === undefined || extensions.has("link")) return undefined;
+  const index = await treeStateOf(layout.path, layout.stamp, { raw: layout.raw, header, hashBytes: layout.hashBytes, extensions });
   return { state: parsed.state, index };
+}
+
+/**
+ * The index `layout` read, where no attribute file sets a filter. `onIndexRead` runs before the attribute files are
+ * read, so a walk they send to reading every file is watched on the index's folders too.
+ */
+async function parseValidatedIndex(
+  layout: LoadedIndexLayout,
+  options: ReadGitIndexBaselineOptions,
+): Promise<ValidatedIndex | undefined> {
+  const parsed = await parseWholeIndex(layout, options);
+  if (parsed === undefined) return undefined;
+  await options.onIndexRead?.(parsed.state.folders, parsed.index);
+  return await hasCustomFilterAttributes(options, layout, parsed.state.attrPaths) ? undefined : parsed;
 }
 
 /** Lists the session folder's folders; undefined when one cannot be listed, or a `.gitattributes` there sets a filter. */
@@ -765,7 +829,6 @@ export async function readGitIndexBaseline(options: ReadGitIndexBaselineOptions)
   if (layout === undefined) return undefined;
   const validated = await parseValidatedIndex(layout, options);
   if (validated === undefined) return undefined;
-  await options.onIndexRead?.(validated.state.folders, validated.index);
   const dirs = await scanBaselineDirs(options, validated.state);
   return dirs === undefined ? undefined : buildGitIndexBaseline(options, layout, validated, dirs);
 }

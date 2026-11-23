@@ -1268,9 +1268,9 @@ async function startFullWalkWatch(discovery: SourceDiscovery, checkout: string |
   await watch.beginFullWalk(discovery.git, checkout);
 }
 
-/** Whether Git's listing of the files that differ from the index holds for `baseline`: it printed, and the index kept the tree it read. */
-function listingHolds(listing: ChangedPathsListing, baseline: GitIndexBaseline): listing is ChangedPathsListing & { readonly ended: "printed" } {
-  return listing.ended === "printed" && indexTreeKept(baseline.index) !== undefined;
+/** Git's listing of the files that differ from the index where it holds for `baseline`: it printed, and the index kept what it tracked. */
+async function heldListing(listing: ChangedPathsListing, baseline: GitIndexBaseline): Promise<readonly string[] | undefined> {
+  return listing.ended === "printed" && await indexTreeKept(baseline.index) !== undefined ? listing.paths : undefined;
 }
 
 function initialScanWithSeen(seen: { folders: Set<string>; leftOut: Set<string> } | undefined): SourceScan {
@@ -3497,9 +3497,9 @@ export class CodeRuleBridge {
     if (loaded === undefined) return undefined;
     const { checkout, baseline } = loaded;
     const subpath = baseline.prefix.replace(/\/$/u, "");
-    const listing = await discovery.git.run(signal => gitBaselineStatusListing(checkout, subpath, { signal }));
-    if (!listingHolds(listing, baseline) || this.#abandoned(discovery)) return undefined;
-    const scan = await this.#observeVouchedBaseline(discovery, walk, worktrees, view, baseline, listing.paths);
+    const listing = await heldListing(await discovery.git.run(signal => gitBaselineStatusListing(checkout, subpath, { signal })), baseline);
+    if (listing === undefined || this.#abandoned(discovery)) return undefined;
+    const scan = await this.#observeVouchedBaseline(discovery, walk, worktrees, view, baseline, listing);
     await this.#finishWatchWalk(discovery, baseline.folders, scan);
     return scan;
   }
