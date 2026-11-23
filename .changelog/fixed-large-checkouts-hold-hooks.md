@@ -1,0 +1,1 @@
+A session in a checkout of 100,000 tracked files no longer holds every hook for over 30 seconds while its first walk reads them. That walk now takes clean files from Git's index, and on Linux and Windows later walks read only the files the system reports changed.
