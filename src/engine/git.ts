@@ -1568,6 +1568,70 @@ export async function gitModifiedOrUntrackedPaths(cwd: string, options: GitReadO
 }
 
 /**
+ * Lists modified and untracked paths under `subpath` (empty for the whole checkout) for a Git-index baseline, piping
+ * stderr so any warning (such as an unreadable directory) makes the listing fail and fall back to a full walk.
+ */
+export async function gitBaselineStatusListing(
+  cwd: string,
+  subpath: string,
+  options: GitReadOptions = {},
+): Promise<ChangedPathsListing> {
+  const args = ["ls-files", "-z", "--modified", "--others", "--exclude-standard", ...(subpath === "" ? [] : ["--", subpath])];
+  const read = await readGitCleanStderr(cwd, args, options.signal, MAX_LISTED_PATH_BYTES);
+  return read.ended === "printed" ? { ended: "printed", paths: read.stdout.split("\0").filter(path => path !== "") } : read;
+}
+
+/**
+ * Lists tracked paths missing from the working tree (`ls-files --deleted`) or removed from the index relative to `head`
+ * (`diff-index --cached --diff-filter=D`), so a fallback walk over a Git-index baseline finds deletions without keeping
+ * a per-file visited set.
+ */
+export async function gitDeletedPaths(
+  cwd: string,
+  subpath: string,
+  head: string | undefined,
+  options: GitReadOptions = {},
+): Promise<string[] | undefined> {
+  const tail = subpath === "" ? [] : ["--", subpath];
+  const wt = await readGit(cwd, ["ls-files", "-z", "--deleted", ...tail], options.signal, MAX_LISTED_PATH_BYTES);
+  if (wt.ended !== "printed") return undefined;
+  const paths = new Set(wt.stdout.split("\0").filter(path => path !== ""));
+  if (head === undefined) return [...paths];
+  const staged = await readGit(cwd, ["diff-index", "-z", "--cached", "--diff-filter=D", "--name-only", head, ...tail], options.signal, MAX_LISTED_PATH_BYTES);
+  if (staged.ended !== "printed") return undefined;
+  for (const path of staged.stdout.split("\0")) if (path !== "") paths.add(path);
+  return [...paths];
+}
+
+/** Like `readGit`, but pipes stderr and fails when Git writes any warning or error to stderr. */
+async function readGitCleanStderr(
+  cwd: string,
+  args: readonly string[],
+  signal: AbortSignal | undefined,
+  maxBuffer: number,
+): Promise<GitRead> {
+  const read = await readWithGit<GitRead>({ timeoutMs: DEFAULT_TIMEOUT_MS, signal }, async (executable, limits) => {
+    const { promise, resolve: settle } = Promise.withResolvers<GitRead>();
+    const child = startOrError(() => startGit(executable, [...SAFE_CONFIG, "-C", cwd, ...args], { ...gitEnvironment(executable), GIT_TERMINAL_PROMPT: "0" }, "pipe"));
+    if (child instanceof Error) return { answer: { ended: "failed" }, missing: false };
+    const missing = startMissing(child);
+    const printed = gitPrinted(child, maxBuffer);
+    let stderrSeen = false;
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      if (chunk.length > 0) stderrSeen = true;
+    });
+    child.on("close", (status: number | null) => {
+      const stdout = printed(status);
+      if (stdout !== undefined && !stderrSeen && signal?.aborted !== true) settle({ ended: "printed", stdout });
+    });
+    settleWhenDone(child, ended => settle({ ended: ended ? "timed-out" : "failed" }), limits);
+    const [answer] = await Promise.all([promise, exited(child)]);
+    return { answer, missing: missing() };
+  });
+  return read ?? { ended: signal?.aborted === true ? "timed-out" : "failed" };
+}
+
+/**
  * The object id of each of `revisions` (as for {@link readGitBlobs}) that names a blob, by one `git cat-file
  * --batch-check`: no blob is read. A revision Git does not resolve to a blob is absent, and so is every revision
  * without Git, outside a repository, or past the timeout; one containing a newline cannot be asked for and is skipped.
