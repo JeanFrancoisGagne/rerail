@@ -1,0 +1,277 @@
+/**
+ * Watches one session folder through the daemon's shared `TreeWatch` so later walks inspect only files and folders
+ * the operating system reported changed, instead of re-walking the whole checkout on every shell command and turn end.
+ *
+ * Disabled on macOS (where FSEvents batches events across ~100 ms, which could miss an immediate shell-command write)
+ * unless a caller supplies a custom platform or test watch. Non-notice inputs (folder replacement, `.git/info/exclude`,
+ * `core.excludesFile`, Git config, tracked-ignored index entries, and Linux mounts) are verified on every take so a
+ * change the file watcher does not emit falls back cleanly to a full walk.
+ */
+import { lstatSync } from "node:fs";
+import { basename } from "node:path";
+import { type GitReads, gitTrackedIgnoredReader } from "../../git.js";
+import type { WalkView } from "../code-rule.js";
+import { IGNORED_DIRECTORIES } from "../ignored-directories.js";
+import type { TreeNotice, TreeWatch } from "../tree-watch.js";
+import { lookMoved, type WorktreeLook, WorktreeLooks } from "../worktree-look.js";
+
+const GITIGNORE = ".gitignore";
+/** Maximum age before a watched session folder runs a full walk as a safety net (matches `WORKTREE_FULL_WALK_MS`). */
+export const SESSION_FULL_WALK_MS = 600_000;
+
+export type SessionWatchChange =
+  | { readonly kind: "none" }
+  | { readonly kind: "full" }
+  | { readonly kind: "incremental"; readonly paths: string[]; readonly dirs: string[] };
+
+export interface SessionWatchOptions {
+  readonly root: string;
+  readonly treeWatch: TreeWatch | undefined;
+  readonly platform?: NodeJS.Platform;
+  readonly now?: () => number;
+  readonly fullWalkMs?: number;
+}
+
+function isTopLevelGit(path: string): boolean {
+  return path === ".git" || path.startsWith(".git/");
+}
+
+function isNestedGit(path: string): boolean {
+  return path.endsWith("/.git") || path.includes("/.git/");
+}
+
+function inIgnoredFolder(path: string): boolean {
+  let start = 0;
+  for (let slash = path.indexOf("/"); slash >= 0; slash = path.indexOf("/", start)) {
+    if (IGNORED_DIRECTORIES.has(path.slice(start, slash))) return true;
+    start = slash + 1;
+  }
+  return IGNORED_DIRECTORIES.has(path.slice(start));
+}
+
+function underAnyWorktree(worktrees: ReadonlySet<string>, path: string): boolean {
+  if (worktrees.size === 0) return false;
+  if (worktrees.has(path)) return true;
+  for (let slash = path.indexOf("/"); slash >= 0; slash = path.indexOf("/", slash + 1)) {
+    if (worktrees.has(path.slice(0, slash))) return true;
+  }
+  return false;
+}
+
+function parentFolder(path: string): string {
+  const slash = path.lastIndexOf("/");
+  return slash < 0 ? "" : path.slice(0, slash);
+}
+
+function noticeHasActivity(notice: TreeNotice): boolean {
+  return notice.ended || notice.lost || notice.changed.length > 0 || notice.renamed.length > 0;
+}
+
+/** Classifies one noticed path; returns false when the whole session folder must be re-walked. */
+function classifyPath(
+  path: string,
+  event: "change" | "rename",
+  ctx: {
+    readonly folders: ReadonlySet<string>;
+    readonly worktrees: ReadonlySet<string>;
+    readonly view: WalkView;
+    readonly paths: Set<string>;
+    readonly dirs: Set<string>;
+  },
+): boolean {
+  if (isTopLevelGit(path)) return true;
+  if (isNestedGit(path)) return false;
+  if (basename(path) === GITIGNORE) {
+    if (path === GITIGNORE) return false;
+    ctx.dirs.add(parentFolder(path));
+    ctx.paths.add(path);
+    return true;
+  }
+  if (inIgnoredFolder(path) || underAnyWorktree(ctx.worktrees, path)) return true;
+  if (event === "change" && ctx.folders.has(path)) return true;
+  if (ctx.view.ignoresPath?.(path, false) === true && !ctx.folders.has(path)) return true;
+  ctx.paths.add(path);
+  return true;
+}
+
+function plainFolderIdentity(root: string): string {
+  try {
+    const info = lstatSync(root, { bigint: true });
+    return `${info.dev}:${info.ino}`;
+  } catch {
+    return "";
+  }
+}
+
+export class SessionWatch {
+  readonly #root: string;
+  readonly #watch: TreeWatch | undefined;
+  readonly #byFolder: boolean;
+  readonly #enabled: boolean;
+  readonly #now: () => number;
+  readonly #fullWalkMs: number;
+  readonly #looks = new WorktreeLooks();
+  readonly #readTrackedIgnored = gitTrackedIgnoredReader();
+  #watching = false;
+  #folders = new Set<string>();
+  #lastFullAt = 0;
+  #lastLook: WorktreeLook | undefined;
+  #lastPlainFolder: string | undefined;
+  #lastTrackedIgnored: string | undefined;
+
+  constructor(options: SessionWatchOptions) {
+    const platform = options.platform ?? process.platform;
+    this.#root = options.root;
+    this.#watch = options.treeWatch;
+    this.#byFolder = platform === "linux";
+    this.#enabled = options.treeWatch !== undefined && platform !== "darwin";
+    this.#now = options.now ?? Date.now;
+    this.#fullWalkMs = options.fullWalkMs ?? SESSION_FULL_WALK_MS;
+  }
+
+  /** Whether the session folder is actively watched and ready for incremental takes. */
+  get active(): boolean {
+    return this.#enabled && this.#watching;
+  }
+
+  /** Whether `rel` was a known non-ignored folder under the session root. */
+  hadFolder(rel: string): boolean {
+    return this.#folders.has(rel);
+  }
+
+  /** Starts watching `root` with `folders` (on Linux) before a baseline or full walk begins. */
+  start(folders: ReadonlySet<string>): boolean {
+    if (!this.#enabled || this.#watch === undefined) return false;
+    const list = this.#byFolder ? [...folders] : [""];
+    if (!this.#watch.watch(this.#root, list)) {
+      this.#watching = false;
+      return false;
+    }
+    this.#watching = true;
+    this.#folders = new Set(folders);
+    this.#drain();
+    return true;
+  }
+
+  /** Drains notices queued before a full walk starts so notices arriving during it can be told apart. */
+  beginFullWalk(): void {
+    if (this.#watching) this.#drain();
+  }
+
+  /**
+   * Finishes a full walk: records non-notice look state, updates Linux folder watches, and reports whether any notice
+   * arrived or new folder was added while the walk ran.
+   */
+  async endFullWalk(git: GitReads, checkout: string | undefined, folders: ReadonlySet<string>): Promise<boolean> {
+    this.#lastFullAt = this.#now();
+    this.#lastLook = checkout === undefined ? undefined : await this.#looks.look(git, this.#looks.begin(), this.#root, []);
+    this.#lastPlainFolder = checkout === undefined ? plainFolderIdentity(this.#root) : undefined;
+    this.#lastTrackedIgnored = await this.#trackedIgnoredOf(git, checkout);
+    const during = this.#watching ? this.#drain() : [];
+    const added = this.#updateFolders(folders);
+    return added || during.some(noticeHasActivity);
+  }
+
+  /** Adds newly discovered subfolders from an incremental walk on Linux. */
+  followAddedFolders(added: ReadonlySet<string>): boolean {
+    if (!this.#watching || added.size === 0) return false;
+    let changed = false;
+    for (const folder of added) {
+      if (this.#folders.has(folder)) continue;
+      this.#folders.add(folder);
+      changed = true;
+    }
+    if (!changed || !this.#byFolder) return changed;
+    if (!this.#watch!.watch(this.#root, [...this.#folders])) this.#dropWatch();
+    return true;
+  }
+
+  /** Removes a deleted folder and its descendants from the tracked folder set. */
+  forgetFolder(rel: string): void {
+    const prefix = `${rel}/`;
+    for (const folder of [...this.#folders]) {
+      if (folder === rel || folder.startsWith(prefix)) this.#folders.delete(folder);
+    }
+  }
+
+  /** Takes queued OS notices and non-notice checks since the last walk. */
+  async take(
+    git: GitReads,
+    checkout: string | undefined,
+    worktrees: ReadonlySet<string>,
+    view: WalkView,
+  ): Promise<SessionWatchChange> {
+    if (!this.active || this.#now() - this.#lastFullAt >= this.#fullWalkMs) return { kind: "full" };
+    if (await this.#externalStateMoved(git, checkout)) return { kind: "full" };
+    const notices = this.#drain();
+    return this.#classifyNotices(notices, worktrees, view);
+  }
+
+  /** Releases the watch handle for the session folder. */
+  close(): void {
+    this.#dropWatch();
+  }
+
+  #dropWatch(): void {
+    if (!this.#watching) return;
+    this.#watching = false;
+    this.#watch?.unwatch(this.#root);
+  }
+
+  #drain(): TreeNotice[] {
+    if (this.#watch === undefined) return [];
+    return this.#watch.take().filter(notice => notice.root === this.#root);
+  }
+
+  #updateFolders(folders: ReadonlySet<string>): boolean {
+    if (!this.#watching) return false;
+    let added = false;
+    for (const folder of folders) if (!this.#folders.has(folder)) added = true;
+    if (!this.#byFolder) {
+      this.#folders = new Set(folders);
+      return false;
+    }
+    if (!added && folders.size === this.#folders.size) return false;
+    if (!this.#watch!.watch(this.#root, [...folders])) {
+      this.#dropWatch();
+      return true;
+    }
+    this.#folders = new Set(folders);
+    return added;
+  }
+
+  async #trackedIgnoredOf(git: GitReads, checkout: string | undefined): Promise<string | undefined> {
+    if (checkout === undefined) return "";
+    return await git.run(signal => this.#readTrackedIgnored(checkout, { signal }));
+  }
+
+  async #externalStateMoved(git: GitReads, checkout: string | undefined): Promise<boolean> {
+    if (checkout === undefined) return this.#lastPlainFolder === undefined || plainFolderIdentity(this.#root) !== this.#lastPlainFolder;
+    if (this.#lastLook === undefined) return true;
+    const nowLook = await this.#looks.look(git, this.#looks.begin(), this.#root, []);
+    if (lookMoved(this.#lastLook, nowLook)) return true;
+    const forced = await this.#trackedIgnoredOf(git, checkout);
+    return forced === undefined || forced !== this.#lastTrackedIgnored;
+  }
+
+  #classifyNotices(
+    notices: readonly TreeNotice[],
+    worktrees: ReadonlySet<string>,
+    view: WalkView,
+  ): SessionWatchChange {
+    const paths = new Set<string>();
+    const dirs = new Set<string>();
+    const ctx = { folders: this.#folders, worktrees, view, paths, dirs };
+    for (const notice of notices) {
+      if (notice.ended) {
+        this.#watching = false;
+        return { kind: "full" };
+      }
+      if (notice.lost) return { kind: "full" };
+      for (const path of notice.renamed) if (!classifyPath(path, "rename", ctx)) return { kind: "full" };
+      for (const path of notice.changed) if (!classifyPath(path, "change", ctx)) return { kind: "full" };
+    }
+    if (paths.size === 0 && dirs.size === 0) return { kind: "none" };
+    return { kind: "incremental", paths: [...paths], dirs: [...dirs] };
+  }
+}

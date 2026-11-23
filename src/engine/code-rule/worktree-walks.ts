@@ -982,6 +982,11 @@ export class RepositoryWorktreeWalks {
     return walks;
   }
 
+  /** A handle on the shared engine watch for one session folder, or undefined when none was given. */
+  watchUser(): TreeWatch | undefined {
+    return this.#treeWatch?.user();
+  }
+
   /** Releases the engine watch and every handle it holds; the sessions, closed first, have let go of their worktrees. */
   close(): void {
     this.#treeWatch?.close();
