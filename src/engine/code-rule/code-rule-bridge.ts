@@ -593,7 +593,7 @@ function failFolder(walk: SourceWalk, path: string, readError: string): void {
   gaveUpOn(scan);
   const failed = new Set([path]);
   for (const [sourcePath, source] of previousSources)
-    if (underBaselineRoot(failed, sourcePath)) scan.sources.set(sourcePath, { path: sourcePath, language: source.language, readError });
+    if (underBaselineRoot(failed, sourcePath)) recordScanSource(scan, sourcePath, { path: sourcePath, language: source.language, readError });
 }
 /** Whether the tool call left the source as its preimage: the same text, or a secret-like file's same digest. */
 function unchangedSince(source: Source, preimage: Preimage | undefined): boolean {
@@ -849,8 +849,11 @@ function takeCheckouts(
  * a source it leaves to the next walk: one it cannot read now, with what it saw before, and one it never saw and finds gone.
  */
 function takeReread(path: string, read: Source | "gone" | "unread", walk: WalkStart, scan: SourceScan, kept: Map<string, ObservedSource | undefined>): void {
-  if (typeof read !== "string") scan.sources.set(path, read);
-  else scan.sources.delete(path);
+  if (typeof read !== "string") recordScanSource(scan, path, read);
+  else {
+    scan.sources.delete(path);
+    scan.ignoreFiles?.delete(path);
+  }
   if (read === "unread") kept.set(path, walk.previous.get(path));
   else if (read === "gone" && !walk.previous.has(path)) kept.set(path, undefined);
 }
@@ -1016,8 +1019,42 @@ export interface ScanError {
   /** Its EPERM was past the first `MAX_LOOKED_AGAIN` the walk looked at again (`settleRefusals`): `WalkGap.unrecorded`. */
   readonly unrecorded?: true;
 }
+/** Appends `item` to `map`'s list for `key` in place, avoiding a per-item array copy. */
+function pushIntoMap<K, V>(map: Map<K, V[]>, key: K, item: V): void {
+  const group = map.get(key);
+  if (group !== undefined) group.push(item);
+  else map.set(key, [item]);
+}
+
+/** Whether any path in `discovery` can be seen for the first time by a walk (`#firstSeen`). */
+function hasFirstSeenScope(discovery: SourceDiscovery, baseline: boolean): boolean {
+  return baseline
+    || discovery.baselineRoots.size > 0
+    || discovery.worktrees.baselineRoots.size > 0
+    || discovery.worktrees.fresh.size > 0;
+}
+
+/** Records `source` in `scan.sources` and notes it in `scan.ignoreFiles` when it is a `.gitignore`. */
+function recordScanSource(scan: SourceScan, path: string, source: Source): void {
+  scan.sources.set(path, source);
+  if (basename(path) === GITIGNORE) scan.ignoreFiles?.add(path);
+}
+
+/** The `.gitignore` paths that `walk` saw before or `scan` saw now. */
+function walkedIgnorePaths(walk: WalkStart, scan: SourceScan): Set<string> {
+  const paths = new Set<string>(walk.previousIgnoreFiles);
+  if (scan.ignoreFiles !== undefined) {
+    for (const path of scan.ignoreFiles) paths.add(path);
+    return paths;
+  }
+  for (const path of scan.sources.keys()) if (basename(path) === GITIGNORE) paths.add(path);
+  return paths;
+}
+
 export interface SourceScan {
   readonly sources: Map<string, Source>;
+  /** The `.gitignore` paths present in `sources`, tracked directly so ignore reconciliation never scans every file. */
+  readonly ignoreFiles?: Set<string>;
   /** The folders the walk could not list: a first sight under one next time is a baseline (`firstSightIsBaseline`). */
   readonly failedRoots: Set<string>;
   /**
@@ -1048,7 +1085,7 @@ export interface SourceScan {
 }
 function emptyScan(): SourceScan {
   return {
-    sources: new Map(), failedRoots: new Set(), errors: [], unread: new Map(), firstSeen: new Map(), checkouts: new Set(), unmerged: new Map(),
+    sources: new Map(), ignoreFiles: new Set(), failedRoots: new Set(), errors: [], unread: new Map(), firstSeen: new Map(), checkouts: new Set(), unmerged: new Map(),
     lateListings: new Map(),
   };
 }
@@ -1126,6 +1163,10 @@ interface WalkStart {
   /** `WorktreeDiscovery.listed` as the walk of the other worktrees began (`walkHeld`); none for the session folder's. */
   readonly listed?: ReadonlyMap<string, symbol>;
   readonly previous: ReadonlyMap<string, ObservedSource>;
+  /** The `.gitignore` paths in `previous`, so `#noteWalkedIgnoreFiles` inspects only ignore files. */
+  readonly previousIgnoreFiles: ReadonlySet<string>;
+  /** The walk's folder-cached view of the auditor, when available, reused for `#byOwningCheckout`. */
+  readonly view?: WalkView;
   readonly versions: ReadonlyMap<string, number>;
   readonly heads: ReadonlyMap<string, string>;
   readonly unmerged: ReadonlyMap<string, ReadonlyMap<string, string>>;
@@ -1830,6 +1871,10 @@ export class CodeRuleBridge {
    * read; of the other worktrees, only where that differs from the snapshot `#worktreeView` holds (`#observe`).
    */
   readonly #observed = new Map<string, ObservedSource>();
+  /** The `.gitignore` paths currently present in `#observed`. */
+  readonly #observedIgnoreFiles = new Set<string>();
+  /** Whether `#observed` changed since it was last published to `#observations`. */
+  #observedDirty = true;
   /** The other worktrees as the shared walk last showed them to this session. */
   readonly #worktreeView = new WorktreeView();
   /** The walk of the other worktrees this session shares with others (`worktreeWalks`), else its own, made on first use. */
@@ -1974,6 +2019,8 @@ export class CodeRuleBridge {
       this.#rewindable.clear();
       this.#commands.clear();
       this.#observed.clear();
+      this.#observedIgnoreFiles.clear();
+      this.#observedDirty = true;
       this.#worktreeView.clear();
       this.#texts.clear();
       this.#resumedHeld.clear();
@@ -2045,7 +2092,10 @@ export class CodeRuleBridge {
   #holdResumed(held: SessionWalkResume["held"]): void {
     for (const [path, observed] of held) {
       this.#resumedHeld.add(path);
-      if (observed !== undefined) this.#observed.set(path, observed);
+      if (observed === undefined) continue;
+      this.#observed.set(path, observed);
+      if (basename(path) === GITIGNORE) this.#observedIgnoreFiles.add(path);
+      this.#observedDirty = true;
     }
   }
 
@@ -2525,6 +2575,8 @@ export class CodeRuleBridge {
       this.#rewindable.clear();
       this.#commands.clear();
       this.#observed.clear();
+      this.#observedIgnoreFiles.clear();
+      this.#observedDirty = true;
       this.#worktreeView.clear();
       this.#texts.clear();
       this.#resumedHeld.clear();
@@ -2762,11 +2814,11 @@ export class CodeRuleBridge {
    * worktree's first walk) is remembered as it is, and one new, changed or gone since the walk before is looked at by
    * the next boundary. A `.gitignore` Git ignores is walked too, so one that ignores itself (`*`) is seen.
    */
-  async #noteWalkedIgnoreFiles(discovery: SourceDiscovery, walk: WalkStart, current: ReadonlyMap<string, Source>): Promise<void> {
+  async #noteWalkedIgnoreFiles(discovery: SourceDiscovery, walk: WalkStart, scan: SourceScan): Promise<void> {
     if (this.#onIgnoreRulesChanged === undefined) return;
     const first: string[] = [];
-    for (const path of new Set([...walk.previous.keys(), ...current.keys()])) {
-      const seen = this.#walkedIgnoreFile(discovery, walk, current, path);
+    for (const path of walkedIgnorePaths(walk, scan)) {
+      const seen = this.#walkedIgnoreFile(discovery, walk, scan.sources, path);
       if (seen === undefined) continue;
       if (seen === "first" && !(await writtenThisSession(discovery, walk, path))) first.push(path);
       else this.#walkedIgnoreChanges.add(path);
@@ -2877,7 +2929,12 @@ export class CodeRuleBridge {
       fresh.delete(worktree);
       listed.delete(worktree);
     }
-    for (const path of this.#observed.keys()) if (underBaselineRoot(removed, path)) this.#observed.delete(path);
+    for (const path of this.#observed.keys()) {
+      if (!underBaselineRoot(removed, path)) continue;
+      this.#observed.delete(path);
+      this.#observedIgnoreFiles.delete(path);
+      this.#observedDirty = true;
+    }
     forgetSnapshots(discovery, removed);
     this.#worktreeView.forget(removed);
   }
@@ -2960,9 +3017,10 @@ export class CodeRuleBridge {
   /** One walk of the session folder; the other worktrees' walk is shared (`#scheduleWorktreeWalk`), and neither changes what the other owns. */
   async #walkSources(discovery: SourceDiscovery, checkpoint: DiscoveryCheckpoint): Promise<void> {
     const worktrees = this.#syncWorktrees(discovery);
+    const view = this.#auditor.walkView?.() ?? this.#auditor;
     const walk: WalkStart = {
       inSession: true, baseline: !discovery.baselineComplete, checkpoint, worktrees: new Set(discovery.worktrees.roots),
-      previous: new Map(this.#observed), versions: new Map(discovery.versions),
+      previous: new Map(this.#observed), previousIgnoreFiles: new Set(this.#observedIgnoreFiles), view, versions: new Map(discovery.versions),
       // Read before the walk, so a move or conflict the walk only partly saw is still one to the next.
       ...await this.#readCheckouts(discovery),
       callsEnded: discovery.toolCalls.ends,
@@ -2982,6 +3040,7 @@ export class CodeRuleBridge {
   async #scanSources(discovery: SourceDiscovery, walk: WalkStart, worktrees: readonly string[]): Promise<SourceScan> {
     // An earlier session's baseline of this workspace lets unchanged sources skip the read.
     const seed = walk.baseline ? this.#observations?.get(this.#cwd) : undefined;
+    const view = walk.view ?? this.#auditor.walkView?.() ?? this.#auditor;
     const scan = await this.#observeSources({
       discovery, checkoutOf: path => this.#owningCheckout(discovery.root, path), observedAt: walk.observedAt,
       previousSources: seed === undefined ? walk.previous : new Map([...seed, ...walk.previous]),
@@ -2991,7 +3050,7 @@ export class CodeRuleBridge {
       buffers: new WalkReadBuffers(MAX_SOURCE_BYTES + 1),
       scan: emptyScan(),
       stack: [discovery.root], roots: new Set([discovery.root, ...worktrees]),
-      view: this.#auditor.walkView?.() ?? this.#auditor,
+      view,
       held: path => this.#holdsRefusal(path),
       withdrawn: discovery.withdrawn,
     });
@@ -3085,9 +3144,11 @@ export class CodeRuleBridge {
       takeCheckouts(root, findings, { heads, unmerged, passed: scan.unmerged });
       this.#takeFindings(discovery, { root, worktree }, findings, kept.get(worktree) ?? [], { previous, scan });
     }
+    const previousIgnoreFiles = new Set<string>();
+    for (const path of previous.keys()) if (basename(path) === GITIGNORE) previousIgnoreFiles.add(path);
     const walk: WalkStart = {
-      inSession: false, baseline: false, checkpoint: "edit", worktrees: new Set(snapshots.keys()), previous, versions: start.versions,
-      heads, unmerged, callsEnded: start.callsEnded, observedAt, listed: start.listed,
+      inSession: false, baseline: false, checkpoint: "edit", worktrees: new Set(snapshots.keys()), previous, previousIgnoreFiles,
+      versions: start.versions, heads, unmerged, callsEnded: start.callsEnded, observedAt, listed: start.listed,
     };
     const views = await this.#readTakenTexts(discovery, walk, scan, found);
     // Not this take's to record: the session keeps what it saw of them (`#takeSnapshots`).
@@ -3100,7 +3161,7 @@ export class CodeRuleBridge {
     const kept = new Map<string, string[]>();
     const keep = (path: string): void => {
       const worktree = rootHolding(worktrees, path);
-      if (worktree !== undefined) kept.set(worktree, [...(kept.get(worktree) ?? []), path]);
+      if (worktree !== undefined) pushIntoMap(kept, worktree, path);
     };
     for (const path of this.#observed.keys()) keep(path);
     for (const worktree of worktrees) for (const path of this.#worktreeView.hidden(worktree)) keep(path);
@@ -3127,7 +3188,7 @@ export class CodeRuleBridge {
       const before = this.#observedSource(path);
       if (before !== undefined) taken.previous.set(path, before);
       const after = takenSource(worktree, findings, path);
-      if (after !== undefined) taken.scan.sources.set(path, after);
+      if (after !== undefined) recordScanSource(taken.scan, path, after);
     }
     takeGaps(worktree, findings, taken.scan, takes);
   }
@@ -3261,7 +3322,7 @@ export class CodeRuleBridge {
         continue;
       }
       const firstSeen = this.#firstSeenOf(discovery, walk, taken, changed.map(path => sessionPath(discovery.root, resolve(checkout, path))));
-      for (const [path, source] of firstSeen) taken.scan.sources.set(path, source);
+      for (const [path, source] of firstSeen) recordScanSource(taken.scan, path, source);
       listed.push(...firstSeen.keys());
     }
     return true;
@@ -3323,13 +3384,16 @@ export class CodeRuleBridge {
     if (!walk.inSession) this.#syncWorktrees(discovery);
     const uncaptured = new Map<string, string>();
     const edits = this.#discoverEdits(discovery, walk, scan.sources, uncaptured);
-    await this.#noteWalkedIgnoreFiles(discovery, walk, scan.sources);
+    await this.#noteWalkedIgnoreFiles(discovery, walk, scan);
     await this.#auditWalkEdits(discovery, walk, edits, uncaptured);
     this.#keepFirstSeenTexts(scan.firstSeen);
     keepWalkedGit(discovery, walk, scan);
     if (walk.inSession) this.#finishSessionWalk(discovery, walk, scan);
     else this.#finishWorktreeWalk(discovery, walk, scan);
-    this.#observations?.set(this.#cwd, new Map(this.#observed));
+    if (this.#observations !== undefined && (this.#observedDirty || !this.#observations.has(this.#cwd))) {
+      this.#observations.set(this.#cwd, new Map(this.#observed));
+      this.#observedDirty = false;
+    }
   }
 
   /**
@@ -3485,17 +3549,58 @@ export class CodeRuleBridge {
   #discoverEdits(discovery: SourceDiscovery, walk: WalkStart, current: ReadonlyMap<string, Source>, uncaptured: Map<string, string>): CodeRuleEdit[] {
     const toolChanged = this.#toolChanges(discovery, walk);
     const edits: CodeRuleEdit[] = [];
-    for (const path of [...new Set([...walk.previous.keys(), ...current.keys()])].sort(compareDeterministicStrings)) {
-      if (!walkAnswersFor(discovery, walk, path) || toolChanged(path, current.get(path))) continue;
-      const previous = walk.previous.get(path);
-      const edit = this.#discoveredEdit(discovery, path, previous, current.get(path), walk.baseline);
-      if (edit === undefined) continue;
-      edits.push(edit);
-      // A source held before a suspension was observed before this walk, though the walk is a baseline (`#baselinePath`).
-      const before = uncapturedDigest(edit, previous, this.#baselinePath(discovery, path, previous, walk.baseline));
-      if (before !== undefined) uncaptured.set(path, before);
+    for (const [path, after] of current) this.#discoverPresentPath(discovery, walk, { path, after, toolChanged, edits, uncaptured });
+    for (const [path, before] of walk.previous) {
+      if (!current.has(path)) this.#discoverDeletedPath(discovery, walk, { path, before, toolChanged, edits });
     }
+    if (edits.length > 1) edits.sort((left, right) => compareDeterministicStrings(left.path, right.path));
     return edits;
+  }
+
+  /** Evaluates one present path from `current`, skipping unchanged identity observations without sorting or rewriting. */
+  #discoverPresentPath(
+    discovery: SourceDiscovery,
+    walk: WalkStart,
+    context: {
+      readonly path: string;
+      readonly after: Source;
+      readonly toolChanged: (path: string, current: Source | undefined) => boolean;
+      readonly edits: CodeRuleEdit[];
+      readonly uncaptured: Map<string, string>;
+    },
+  ): void {
+    const { path, after, toolChanged, edits, uncaptured } = context;
+    const before = walk.previous.get(path);
+    if (this.#unchangedObserved(walk, path, before, after)) return;
+    if (!walkAnswersFor(discovery, walk, path) || toolChanged(path, after)) return;
+    const edit = this.#discoveredEdit(discovery, path, before, after, walk.baseline);
+    if (edit === undefined) return;
+    edits.push(edit);
+    const digest = uncapturedDigest(edit, before, this.#baselinePath(discovery, path, before, walk.baseline));
+    if (digest !== undefined) uncaptured.set(path, digest);
+  }
+
+  /** Fast path: a non-baseline observation identical by reference to what `#observed` already holds needs no work. */
+  #unchangedObserved(walk: WalkStart, path: string, before: ObservedSource | undefined, after: Source): boolean {
+    return !walk.baseline && before !== undefined && before === after
+      && this.#observed.get(path) === after && !this.#worktreeView.isHidden(path);
+  }
+
+  /** Evaluates one path absent from `current` that was present in `walk.previous`. */
+  #discoverDeletedPath(
+    discovery: SourceDiscovery,
+    walk: WalkStart,
+    context: {
+      readonly path: string;
+      readonly before: ObservedSource;
+      readonly toolChanged: (path: string, current: Source | undefined) => boolean;
+      readonly edits: CodeRuleEdit[];
+    },
+  ): void {
+    const { path, before, toolChanged, edits } = context;
+    if (!walkAnswersFor(discovery, walk, path) || toolChanged(path, undefined)) return;
+    const edit = this.#discoveredEdit(discovery, path, before, undefined, walk.baseline);
+    if (edit !== undefined) edits.push(edit);
   }
 
   /**
@@ -3581,7 +3686,7 @@ export class CodeRuleBridge {
     uncaptured: Map<string, string>,
   ): Promise<{ own: CodeRuleEdit[]; notOwn: CodeRuleEdit[] }> {
     const sorted: SortedWrites = { unwritten: [], notOwn: [], uncaptured };
-    const { owned, unowned } = this.#byOwningCheckout(discovery.root, edits, edit => edit.path);
+    const { owned, unowned } = this.#byOwningCheckout(discovery.root, edits, edit => edit.path, walk.view?.sourceRoot);
     sorted.unwritten.push(...unowned);
     for (const [checkout, group] of owned) {
       const verdicts = await this.#gitVerdicts(discovery, walk, checkout, group, uncaptured);
@@ -3840,9 +3945,16 @@ export class CodeRuleBridge {
    */
   #observe(source: Source): void {
     const observed = observation(source);
-    this.#worktreeView.unhide(observed.path);
-    if (this.#worktreeView.holds(observed.path, observed)) this.#observed.delete(observed.path);
-    else this.#observed.set(observed.path, observed);
+    const path = observed.path;
+    this.#worktreeView.unhide(path);
+    if (this.#worktreeView.holds(path, observed)) {
+      if (this.#observed.delete(path)) this.#observedDirty = true;
+      this.#observedIgnoreFiles.delete(path);
+      return;
+    }
+    if (this.#observed.get(path) !== observed) this.#observedDirty = true;
+    this.#observed.set(path, observed);
+    if (basename(path) === GITIGNORE) this.#observedIgnoreFiles.add(path);
   }
 
   /**
@@ -3948,13 +4060,14 @@ export class CodeRuleBridge {
    */
   async #observeRegularFile(walk: SourceWalk, absolute: string, info: Stats): Promise<void> {
     const path = sessionPath(walk.discovery.root, absolute);
-    if (basename(path) === GITIGNORE || !walk.view.ignoresPath?.(path, false)) await this.#observeFile(walk, sourceLocation(absolute, path), info);
+    const isGitignore = basename(path) === GITIGNORE;
+    if (isGitignore || !walk.view.ignoresPath?.(path, false)) await this.#observeFile(walk, sourceLocation(absolute, path), info, !isGitignore);
     else walk.scan.seen?.leftOut.add(path);
   }
 
-  async #observeFile(walk: SourceWalk, location: SourceLocation, info: Stats): Promise<void> {
-    const observed = await this.#observedFile(walk, location, info);
-    if (observed !== undefined) walk.scan.sources.set(location.path, observed);
+  async #observeFile(walk: SourceWalk, location: SourceLocation, info: Stats, notIgnored = false): Promise<void> {
+    const observed = await this.#observedFile(walk, location, info, notIgnored);
+    if (observed !== undefined) recordScanSource(walk.scan, location.path, observed);
   }
 
   /**
@@ -3962,13 +4075,14 @@ export class CodeRuleBridge {
    * digest it had, and one whose stamp holds keeps its observation. An unlisted binary file is observed without a read,
    * nor a read error, so it is not read again while its stamp holds.
    */
-  async #observedFile(walk: SourceWalk, location: SourceLocation, info: Stats): Promise<Source | undefined> {
+  async #observedFile(walk: SourceWalk, location: SourceLocation, info: Stats, notIgnored = false): Promise<Source | undefined> {
     const stamped = { path: location.path, language: location.language, stamp: fileStamp(info), observedAt: walk.observedAt };
     const previous = walk.previousSources.get(location.path);
 
     const modifiedAt = Math.max(info.mtimeMs, info.ctimeMs);
     if (staleStamp(previous, stamped.stamp, modifiedAt)) return previous;
-    if (!walk.view.acceptsPath(location.path)) return { ...stamped, ...knownDigest(previous) };
+    const accepted = notIgnored && walk.view.readsPath !== undefined ? walk.view.readsPath(location.path) : walk.view.acceptsPath(location.path);
+    if (!accepted) return { ...stamped, ...knownDigest(previous) };
     const unread = await unreadFile(location, info);
     if (unread !== undefined) return { ...stamped, modifiedAt, ...unread };
     return await walk.buffers.lend(
@@ -3998,7 +4112,7 @@ export class CodeRuleBridge {
     const language = sourceLanguageOfPath(path) ?? (file ? UNLISTED_TEXT_LANGUAGE : undefined);
     const readError = errorMessage(error);
     if (language === undefined) failFolder(walk, path, readError);
-    else walk.scan.sources.set(path, { path, language, readError });
+    else recordScanSource(walk.scan, path, { path, language, readError });
   }
 
   #readEdit(source: Source, preimage: Preimage | undefined): CodeRuleEdit | undefined {
@@ -4033,7 +4147,8 @@ export class CodeRuleBridge {
 
   /** Forgets `path`, gone; in another worktree, it is marked gone where the snapshot the session took holds it. */
   #unobserve(path: string): void {
-    this.#observed.delete(path);
+    if (this.#observed.delete(path)) this.#observedDirty = true;
+    this.#observedIgnoreFiles.delete(path);
     this.#worktreeView.hide(path);
   }
 
@@ -4156,13 +4271,19 @@ export class CodeRuleBridge {
    * `items` by the checkout that owns each one's path, whose Git holds its blobs (a worktree in the session's folder is
    * not the session's checkout); `unowned` has those no checkout owns, which no lane audits.
    */
-  #byOwningCheckout<T>(root: string, items: readonly T[], pathOf: (item: T) => string): { owned: Map<string, T[]>; unowned: T[] } {
+  #byOwningCheckout<T>(
+    root: string,
+    items: readonly T[],
+    pathOf: (item: T) => string,
+    ownerOf?: (path: string) => string | undefined,
+  ): { owned: Map<string, T[]>; unowned: T[] } {
     const owned = new Map<string, T[]>();
     const unowned: T[] = [];
+    const resolveOwner = ownerOf ?? (path => this.#owningCheckout(root, path));
     for (const item of items) {
-      const checkout = this.#owningCheckout(root, pathOf(item));
+      const checkout = resolveOwner(pathOf(item));
       if (checkout === undefined) unowned.push(item);
-      else owned.set(checkout, [...(owned.get(checkout) ?? []), item]);
+      else pushIntoMap(owned, checkout, item);
     }
     return { owned, unowned };
   }
@@ -4201,9 +4322,10 @@ export class CodeRuleBridge {
    * what it found would be checked at a later boundary.
    */
   async #firstSeenModifiedOrUntracked(discovery: SourceDiscovery, walk: WalkStart, scan: SourceScan): Promise<string[]> {
+    if (!hasFirstSeenScope(discovery, walk.baseline)) return [];
     const firstSeen = [...scan.sources.keys()].filter(path => this.#firstSeen(discovery, walk, path));
     const listed: string[] = [];
-    for (const [checkout, paths] of this.#byOwningCheckout(discovery.root, firstSeen, path => path).owned) {
+    for (const [checkout, paths] of this.#byOwningCheckout(discovery.root, firstSeen, path => path, walk.view?.sourceRoot).owned) {
       const seen = new Set(paths);
       const changed = await discovery.git.run(signal => gitModifiedOrUntrackedPaths(checkout, { signal }));
       if (changed === undefined) {

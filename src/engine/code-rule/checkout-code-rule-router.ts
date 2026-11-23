@@ -81,6 +81,13 @@ function folderHolds(folder: string, path: string): boolean {
   return folder === "" || path === folder || path.startsWith(`${folder}/`);
 }
 
+/** Appends `item` to `map`'s list for `key` in place, avoiding a per-item array copy. */
+function pushIntoMap<K, V>(map: Map<K, V[]>, key: K, item: V): void {
+  const group = map.get(key);
+  if (group !== undefined) group.push(item);
+  else map.set(key, [item]);
+}
+
 export class CheckoutCodeRuleRouter implements CodeRuleAuditor {
   readonly #options: CheckoutCodeRuleRouterOptions;
   readonly #sessionRoot: string;
@@ -354,8 +361,19 @@ export class CheckoutCodeRuleRouter implements CodeRuleAuditor {
     };
     return {
       acceptsPath: path => this.#accepts(fileOwner(path)),
+      readsPath: path => this.#readsOwner(fileOwner(path)),
       ignoresPath: (path, directory) => this.#ignores(directory ? folderOwner(path) : fileOwner(path), directory),
+      sourceRoot: path => fileOwner(path)?.checkoutRoot,
+      followsGitignore: this.#options.followGitignore === true,
     };
+  }
+
+  /** Whether the lane of `owner`'s checkout reads its path apart from Git's ignore rules. */
+  #readsOwner(owner: CheckoutOwner | undefined): boolean {
+    if (owner === undefined) return false;
+    const root = owner.checkoutRoot;
+    const lane = this.#lanes.has(root) ? this.#lane(root) : this.#laneWithRulesOf(root) ?? this.#lane(root);
+    return lane !== undefined && lane.enforcer.readsPath(owner.path);
   }
 
   /**
@@ -578,8 +596,7 @@ export class CheckoutCodeRuleRouter implements CodeRuleAuditor {
     const partitioned = new Map<Lane, CodeRuleEdit[]>();
     for (const edit of batch.edits) {
       const routed = this.#route(edit.path);
-      if (routed === undefined) continue;
-      partitioned.set(routed.lane, [...(partitioned.get(routed.lane) ?? []), { ...edit, path: routed.path }]);
+      if (routed !== undefined) pushIntoMap(partitioned, routed.lane, { ...edit, path: routed.path });
     }
     const responses: CodeRuleResponse[] = [];
     for (const lane of [...this.#lanes.values()]) {
@@ -636,7 +653,7 @@ export class CheckoutCodeRuleRouter implements CodeRuleAuditor {
     const partitioned = new Map<Lane, string[]>();
     for (const path of paths) {
       const routed = this.#route(path);
-      if (routed !== undefined) partitioned.set(routed.lane, [...(partitioned.get(routed.lane) ?? []), routed.path]);
+      if (routed !== undefined) pushIntoMap(partitioned, routed.lane, routed.path);
     }
     return partitioned;
   }

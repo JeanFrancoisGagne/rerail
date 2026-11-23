@@ -1583,7 +1583,12 @@ export interface IgnoredEditMatch {
 }
 
 /** What a walk of the session's folder asks of each file and folder it finds (`CodeRuleAuditor.walkView`). */
-export type WalkView = Pick<CodeRuleAuditor, "acceptsPath" | "ignoresPath">;
+export interface WalkView extends Pick<CodeRuleAuditor, "acceptsPath" | "ignoresPath" | "sourceRoot"> {
+  /** Whether the walk's rules read `path`, without asking Git's ignore rules again. */
+  readsPath?(path: string): boolean;
+  /** Whether the walk leaves out what Git ignores, so clean tracked files in Git's index stand for themselves. */
+  readonly followsGitignore?: boolean;
+}
 
 export interface CodeRuleAuditor {
   openWorkspace(sessionId: string): Promise<void>;
