@@ -194,7 +194,12 @@ impl<'conn> TreeWriterStmts<'conn> {
             return Ok((id, false));
         }
         let params = hash_params(key);
-        if let Some(id) = self.hs.sel_hash.query_row(params, |row| row.get(0)).optional()? {
+        if let Some(id) = self
+            .hs
+            .sel_hash
+            .query_row(params, |row| row.get(0))
+            .optional()?
+        {
             cache.insert(key, id);
             return Ok((id, false));
         }

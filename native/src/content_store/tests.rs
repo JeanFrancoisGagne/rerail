@@ -2259,7 +2259,9 @@ fn bulk_git_tree_publication_uses_direct_inserts_and_restores_cache_size() {
     let (_path, store) = store("bulk-direct-vm");
     let tree = make_tree(71, 1_000);
     let steps = vm_steps(&store, || {
-        store.put_git_trees_bulk(std::slice::from_ref(&tree)).unwrap();
+        store
+            .put_git_trees_bulk(std::slice::from_ref(&tree))
+            .unwrap();
     });
     assert!(
         steps <= 220_000,
@@ -2268,7 +2270,9 @@ fn bulk_git_tree_publication_uses_direct_inserts_and_restores_cache_size() {
 
     // Large tree publication restores the connection's bounded steady-state page cache afterward.
     let big = make_tree(72, 5_000);
-    store.put_git_trees_bulk(std::slice::from_ref(&big)).unwrap();
+    store
+        .put_git_trees_bulk(std::slice::from_ref(&big))
+        .unwrap();
     let cache_size: i64 = store
         .connection
         .lock()
