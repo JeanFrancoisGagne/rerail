@@ -37,6 +37,17 @@ vi.mock("node:fs/promises", async importOriginal => {
   };
 });
 
+/** With `oldGit`, every `git var` Rerail starts asks a variable Git does not know, as before Git 2.42 (exit 129). */
+const gitVars = vi.hoisted(() => ({ oldGit: false }));
+vi.mock("node:child_process", async importOriginal => {
+  const original = await importOriginal<typeof import("node:child_process")>();
+  const spawn = ((file: string, args: readonly string[], ...rest: never[]) => {
+    const unknown = gitVars.oldGit && /(^|[\\/])git(\.exe)?$/iu.test(file) && args.at(-2) === "var";
+    return original.spawn(file, unknown ? [...args.slice(0, -1), "GIT_RERAIL_NO_SUCH_VARIABLE"] : args, ...rest);
+  }) as typeof original.spawn;
+  return { ...original, spawn };
+});
+
 import { CodeRuleBridge } from "../../../../src/engine/code-rule/code-rule-bridge.js";
 import { codeRuleSchema } from "../../../../src/engine/code-rule/code-rule-schema.js";
 import { SessionWatch, type SessionWatchChange } from "../../../../src/engine/code-rule/session-walk/session-watch.js";
@@ -55,6 +66,7 @@ afterEach(async () => {
   fsCounts.opendirs = 0;
   fsCounts.lstats = 0;
   fsCounts.indexReads = 0;
+  gitVars.oldGit = false;
   vi.restoreAllMocks();
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
@@ -589,5 +601,30 @@ describe("watched session folder walks", () => {
     const taken = await takenSoFar(takes);
     expect(taken.length).toBeGreaterThan(0);
     expect(taken.map(change => change.kind)).not.toContain("full");
+  });
+
+  it.skipIf(process.platform === "darwin")("finds the index after a full walk on a Git before 2.42, whose git var names no configuration file", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "rerail-sw-old-git-")));
+    cleanups.push(() => removeFolder(root));
+    await writeFile(join(root, "a.py"), "y = 2\n");
+    git(root, "init", "--quiet", "-b", "main");
+    git(root, "add", "a.py");
+    git(root, "commit", "--quiet", "-m", "init");
+    // Modules of their own: the configuration reader keeps for the process what Git named, or that it named nothing.
+    gitVars.oldGit = true;
+    vi.resetModules();
+    const { SessionWatch: OwnWatch } = await import("../../../../src/engine/code-rule/session-walk/session-watch.js");
+    const { GitReads: OwnReads } = await import("../../../../src/engine/git.js");
+    const fakeWatch: TreeWatch = { watch: () => true, unwatch: () => undefined, take: () => [], close: () => undefined };
+    const watch = new OwnWatch({ root, treeWatch: fakeWatch });
+    const gitReads = new OwnReads();
+    cleanups.push(async () => {
+      watch.close();
+      await gitReads.stop();
+    });
+    watch.start(new Set([""]));
+    await watch.beginFullWalk(gitReads, root);
+    await watch.endFullWalk(new Set([""]));
+    expect(await watch.take(gitReads, root, new Set(), { acceptsPath: () => true, ignoresPath: () => false })).toEqual({ kind: "none" });
   });
 });
