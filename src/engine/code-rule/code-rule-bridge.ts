@@ -1059,8 +1059,15 @@ function incrementalIgnorePaths(scan: SourceScan): Set<string> {
   return paths;
 }
 
+function previousIgnorePaths(walk: WalkStart): Set<string> {
+  if (walk.previousIgnoreFiles !== undefined) return new Set<string>(walk.previousIgnoreFiles);
+  const paths = new Set<string>();
+  addGitignorePaths(walk.previous.keys(), paths);
+  return paths;
+}
+
 function fullWalkIgnorePaths(walk: WalkStart, scan: SourceScan): Set<string> {
-  const paths = new Set<string>(walk.previousIgnoreFiles);
+  const paths = previousIgnorePaths(walk);
   if (scan.ignoreFiles !== undefined) {
     for (const path of scan.ignoreFiles) paths.add(path);
   } else {
@@ -1450,8 +1457,8 @@ interface WalkStart {
   /** `WorktreeDiscovery.listed` as the walk of the other worktrees began (`walkHeld`); none for the session folder's. */
   readonly listed?: ReadonlyMap<string, symbol>;
   readonly previous: ReadonlyMap<string, ObservedSource>;
-  /** The `.gitignore` paths in `previous`, so `#noteWalkedIgnoreFiles` inspects only ignore files. */
-  readonly previousIgnoreFiles: ReadonlySet<string>;
+  /** The `.gitignore` paths in `previous`, when pre-indexed by the session walk. */
+  readonly previousIgnoreFiles?: ReadonlySet<string>;
   /** The walk's folder-cached view of the auditor, when available, reused for `#byOwningCheckout`. */
   readonly view?: WalkView;
   /** Compact Git-index baseline active when this walk began. */
@@ -3625,11 +3632,9 @@ export class CodeRuleBridge {
       takeCheckouts(root, findings, { heads, unmerged, passed: scan.unmerged });
       this.#takeFindings(discovery, { root, worktree }, findings, kept.get(worktree) ?? [], { previous, scan });
     }
-    const previousIgnoreFiles = new Set<string>();
-    for (const path of previous.keys()) if (basename(path) === GITIGNORE) previousIgnoreFiles.add(path);
     const walk: WalkStart = {
-      inSession: false, baseline: false, checkpoint: "edit", worktrees: new Set(snapshots.keys()), previous, previousIgnoreFiles,
-      versions: start.versions, heads, unmerged, callsEnded: start.callsEnded, observedAt, listed: start.listed,
+      inSession: false, baseline: false, checkpoint: "edit", worktrees: new Set(snapshots.keys()), previous, versions: start.versions,
+      heads, unmerged, callsEnded: start.callsEnded, observedAt, listed: start.listed,
     };
     const views = await this.#readTakenTexts(discovery, walk, scan, found);
     // Not this take's to record: the session keeps what it saw of them (`#takeSnapshots`).
