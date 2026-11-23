@@ -11,6 +11,8 @@ const fsCounts = vi.hoisted(() => ({
   watchPrefix: undefined as string | undefined,
   opendirs: 0,
   lstats: 0,
+  /** Whole reads of a checkout's `.git/index`, wherever it is. */
+  indexReads: 0,
 }));
 vi.mock("node:fs/promises", async importOriginal => {
   const actual = await importOriginal<typeof FileSystem>();
@@ -28,6 +30,10 @@ vi.mock("node:fs/promises", async importOriginal => {
       if (underWatch(args[0])) fsCounts.lstats += 1;
       return await actual.lstat(...args);
     },
+    readFile: (async (path: Parameters<typeof actual.readFile>[0], ...rest: never[]) => {
+      if (/[\\/]\.git[\\/]index$/u.test(String(path))) fsCounts.indexReads += 1;
+      return await actual.readFile(path, ...rest);
+    }) as typeof actual.readFile,
   };
 });
 
@@ -48,6 +54,7 @@ afterEach(async () => {
   fsCounts.watchPrefix = undefined;
   fsCounts.opendirs = 0;
   fsCounts.lstats = 0;
+  fsCounts.indexReads = 0;
   vi.restoreAllMocks();
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
@@ -539,9 +546,10 @@ describe("watched session folder walks", () => {
   });
 
   it.skipIf(process.platform === "darwin").each([
-    ["index.threads set to a number, which writes IEOT before TREE", ["index.threads", "4"], "IEOT"],
-    ["a split index, which keeps TREE after its link", ["core.splitIndex", "true"], "link"],
-  ] as const)("finds the index tree with %s, so a stat refresh moves no walk to a full one", async (_name, config, first) => {
+    // IEOT keeps TREE where it was, so the take reads the few bytes there; `link` may grow, so it may read the index again.
+    ["index.threads set to a number, which writes IEOT before TREE", ["index.threads", "4"], "IEOT", 0],
+    ["a split index, which keeps TREE after its link", ["core.splitIndex", "true"], "link", 1],
+  ] as const)("finds the index tree with %s, so a stat refresh moves no walk to a full one", async (_name, config, first, wholeReads) => {
     const { root, bridge } = await fakeWatchFixture({ gitIndex: true, folders: 8, config });
     const index = readFileSync(join(root, ".git", "index"));
     expect(index.indexOf(first)).toBeGreaterThan(0);
@@ -549,6 +557,7 @@ describe("watched session folder walks", () => {
     await bridge.openWorkspace("tree-after");
     await bridge.settleWalk();
     const takes = vi.spyOn(SessionWatch.prototype, "take");
+    fsCounts.indexReads = 0;
     const past = new Date(Date.now() - 120_000);
     await utimes(join(root, "src", "a.py"), past, past);
     git(root, "update-index", "--refresh");
@@ -559,6 +568,7 @@ describe("watched session folder walks", () => {
     const taken = await takenSoFar(takes);
     expect(taken.length).toBeGreaterThan(0);
     expect(taken.map(change => change.kind)).not.toContain("full");
+    expect(fsCounts.indexReads).toBeLessThanOrEqual(wholeReads);
   });
 
   it.skipIf(process.platform === "darwin")("moves no walk to a full one when Git refreshes the stats of an index with work staged", async () => {
