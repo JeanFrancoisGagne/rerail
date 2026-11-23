@@ -9,6 +9,7 @@ const fsCounts = vi.hoisted(() => ({
   watchPrefix: undefined as string | undefined,
   opens: 0,
   lstats: 0,
+  opendirs: 0,
 }));
 vi.mock("node:fs/promises", async importOriginal => {
   const actual = await importOriginal<typeof FileSystem>();
@@ -25,6 +26,10 @@ vi.mock("node:fs/promises", async importOriginal => {
     lstat: async (...args: Parameters<typeof actual.lstat>) => {
       if (underWatch(args[0])) fsCounts.lstats += 1;
       return await actual.lstat(...args);
+    },
+    opendir: async (...args: Parameters<typeof actual.opendir>) => {
+      if (underWatch(args[0])) fsCounts.opendirs += 1;
+      return await actual.opendir(...args);
     },
   };
 });
@@ -43,6 +48,7 @@ afterEach(async () => {
   fsCounts.watchPrefix = undefined;
   fsCounts.opens = 0;
   fsCounts.lstats = 0;
+  fsCounts.opendirs = 0;
   vi.restoreAllMocks();
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
@@ -134,12 +140,15 @@ describe("Git-index-vouched first walk", () => {
     fsCounts.watchPrefix = `${join(fix.repo, "src")}${sep}`;
     fsCounts.opens = 0;
     fsCounts.lstats = 0;
+    fsCounts.opendirs = 0;
     await fix.bridge.openWorkspace("git-base-counts");
     await fix.bridge.settleWalk();
 
-    // Only the 1 dirty file and 1 untracked file under src/ should be opened and lstat'd (0 of the 119 clean tracked files).
+    // Only the 1 dirty file and 1 untracked file under src/ should be opened and lstat'd (0 of the 119 clean tracked files),
+    // and the directory scan uses bulk readdir rather than per-entry async opendir iteration.
     expect(fsCounts.opens).toBeLessThanOrEqual(6);
     expect(fsCounts.lstats).toBeLessThanOrEqual(12);
+    expect(fsCounts.opendirs).toBe(0);
   });
 
   it("recovers exact preimage from Git index blob when a shell command edits a clean tracked file and steers only on new lines", async () => {

@@ -1104,7 +1104,7 @@ function collectDirtyBaselinePaths(
   listingPaths: readonly string[],
   worktrees: ReadonlySet<string>,
 ): Set<string> {
-  const dirty = new Set<string>();
+  const dirty = new Set<string>(baseline.untracked);
   for (const gitPath of listingPaths) {
     const rel = sessionRelFromGit(gitPath, baseline.prefix);
     if (rel === undefined || rel === "" || inSkippedFolder(rel) || underBaselineRoot(worktrees, rel)) continue;

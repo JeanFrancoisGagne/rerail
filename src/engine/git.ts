@@ -1568,15 +1568,16 @@ export async function gitModifiedOrUntrackedPaths(cwd: string, options: GitReadO
 }
 
 /**
- * Lists modified and untracked paths under `subpath` (empty for the whole checkout) for a Git-index baseline, piping
- * stderr so any warning (such as an unreadable directory) makes the listing fail and fall back to a full walk.
+ * Lists tracked paths whose working-tree file differs from `.git/index` under `subpath` (empty for the whole checkout)
+ * using multi-threaded `core.preloadIndex=true diff-files`. Untracked files come from the baseline directory scan, so
+ * Git never repeats a directory walk or runs single-threaded `ls-files`; stderr is piped so warnings fall back cleanly.
  */
 export async function gitBaselineStatusListing(
   cwd: string,
   subpath: string,
   options: GitReadOptions = {},
 ): Promise<ChangedPathsListing> {
-  const args = ["ls-files", "-z", "--modified", "--others", "--exclude-standard", ...(subpath === "" ? [] : ["--", subpath])];
+  const args = ["-c", "core.preloadIndex=true", "diff-files", "-z", "--name-only", ...(subpath === "" ? [] : ["--", subpath])];
   const read = await readGitCleanStderr(cwd, args, options.signal, MAX_LISTED_PATH_BYTES);
   return read.ended === "printed" ? { ended: "printed", paths: read.stdout.split("\0").filter(path => path !== "") } : read;
 }

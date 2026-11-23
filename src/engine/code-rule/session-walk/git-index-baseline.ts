@@ -9,7 +9,7 @@
  * untracked, racy, uncompared, or oversize files are stat'd and read on the first walk.
  */
 import type { Stats } from "node:fs";
-import { lstat, opendir, readFile } from "node:fs/promises";
+import { lstat, readdir, readFile } from "node:fs/promises";
 import { basename, join, relative, sep } from "node:path";
 import { checkoutConfiguration } from "../../git-head-reader.js";
 import { gitHome } from "../../git.js";
@@ -40,6 +40,8 @@ export interface GitIndexBaseline {
   readonly folders: Set<string>;
   /** Tracked paths in session scope that cannot be vouched (racy, unmerged, assume-unchanged, oversize, `.gitignore`). */
   readonly unvouched: string[];
+  /** Untracked non-ignored regular files discovered during the bulk directory scan. */
+  readonly untracked: string[];
   /** Extra `.gitignore` files discovered by the directory-only scan (including self-ignoring ones). */
   readonly extraIgnoreFiles: string[];
   /** Checkouts whose `.git` entry was passed at the root. */
@@ -351,6 +353,7 @@ async function hasCustomFilterAttributes(checkout: string, commonDir: string, at
 
 interface DirScanResult {
   readonly folders: Set<string>;
+  readonly untracked: string[];
   readonly extraIgnoreFiles: string[];
   readonly checkouts: Set<string>;
 }
@@ -364,52 +367,60 @@ async function isUnknownDir(absolute: string): Promise<boolean | undefined> {
   }
 }
 
+async function readDirEntries(abs: string): Promise<readonly DirEntryLike[] | undefined> {
+  try {
+    return await readdir(abs, { withFileTypes: true });
+  } catch {
+    return undefined;
+  }
+}
+
 async function scanDirectoriesOnly(
   sessionRoot: string,
   checkout: string,
   worktreeAbs: ReadonlySet<string>,
   view: WalkView,
+  entries: ReadonlyMap<string, number>,
+  unvouchedSet: ReadonlySet<string>,
   signal?: AbortSignal,
 ): Promise<DirScanResult | undefined> {
   const folders = new Set<string>([""]);
+  const untracked: string[] = [];
   const extraIgnoreFiles: string[] = [];
   const checkouts = new Set<string>();
-  const stack: Array<{ abs: string; rel: string }> = [{ abs: sessionRoot, rel: "" }];
+  const stack: DirNode[] = [{ abs: sessionRoot, rel: "" }];
+  const ctx: DirScanContext = { checkout, worktreeAbs, view, entries, unvouchedSet, folders, untracked, extraIgnoreFiles, checkouts, stack };
   while (stack.length > 0) {
     if (signal?.aborted === true) return undefined;
-    const dir = stack.pop()!;
-    const ok = await expandDirOnly(dir, { checkout, worktreeAbs, view, folders, extraIgnoreFiles, checkouts, stack });
-    if (!ok) return undefined;
+    if (!await expandDirOnly(stack.pop()!, ctx, signal)) return undefined;
   }
-  return { folders, extraIgnoreFiles, checkouts };
+  return { folders, untracked, extraIgnoreFiles, checkouts };
 }
 
-async function expandDirOnly(
-  dir: { abs: string; rel: string },
-  ctx: {
-    checkout: string;
-    worktreeAbs: ReadonlySet<string>;
-    view: WalkView;
-    folders: Set<string>;
-    extraIgnoreFiles: string[];
-    checkouts: Set<string>;
-    stack: Array<{ abs: string; rel: string }>;
-  },
+async function expandDirChunk(
+  dir: DirNode,
+  listing: readonly DirEntryLike[],
+  start: number,
+  ctx: DirScanContext,
 ): Promise<boolean> {
-  let listing;
-  try {
-    listing = await opendir(dir.abs);
-  } catch {
-    return false;
+  const end = Math.min(start + CHUNK_ENTRIES, listing.length);
+  for (let i = start; i < end; i += 1) {
+    const entry = listing[i]!;
+    const sync = handleSyncDirEntry(dir, entry, ctx);
+    if (sync === false) return false;
+    if (sync === undefined && !await handlePotentialDir(dir, entry, entryRelPath(dir.rel, entry.name), ctx)) return false;
   }
-  try {
-    for await (const entry of listing) {
-      if (!await handleDirEntry(dir, entry, ctx)) return false;
-    }
-    return true;
-  } catch {
-    return false;
+  return true;
+}
+
+async function expandDirOnly(dir: DirNode, ctx: DirScanContext, signal?: AbortSignal): Promise<boolean> {
+  const listing = await readDirEntries(dir.abs);
+  if (listing === undefined) return false;
+  for (let start = 0; start < listing.length; start += CHUNK_ENTRIES) {
+    if (await yieldAtChunk(start, signal)) return false;
+    if (!await expandDirChunk(dir, listing, start, ctx)) return false;
   }
+  return true;
 }
 
 interface DirNode {
@@ -428,7 +439,10 @@ interface DirScanContext {
   readonly checkout: string;
   readonly worktreeAbs: ReadonlySet<string>;
   readonly view: WalkView;
+  readonly entries: ReadonlyMap<string, number>;
+  readonly unvouchedSet: ReadonlySet<string>;
   readonly folders: Set<string>;
+  readonly untracked: string[];
   readonly extraIgnoreFiles: string[];
   readonly checkouts: Set<string>;
   readonly stack: DirNode[];
@@ -448,8 +462,9 @@ function isGitignoreFile(entry: DirEntryLike): boolean {
   return entry.name === ".gitignore" && !entry.isSymbolicLink() && !entry.isDirectory();
 }
 
-function isPlainFileOrLink(entry: DirEntryLike): boolean {
-  return entry.isFile() || entry.isSymbolicLink();
+function recordUntrackedFile(rel: string, ctx: DirScanContext): void {
+  if (ctx.entries.has(rel) || ctx.unvouchedSet.has(rel)) return;
+  if (ctx.view.ignoresPath?.(rel, false) !== true) ctx.untracked.push(rel);
 }
 
 function shouldDescendDir(entryName: string, rel: string, childAbs: string, ctx: DirScanContext): boolean {
@@ -461,22 +476,30 @@ async function handlePotentialDir(dir: DirNode, entry: DirEntryLike, rel: string
   const childAbs = join(dir.abs, entry.name);
   const isDir = entry.isDirectory() ? true : await isUnknownDir(childAbs);
   if (isDir === undefined) return false;
-  if (isDir && shouldDescendDir(entry.name, rel, childAbs, ctx)) {
+  if (!isDir) {
+    recordUntrackedFile(rel, ctx);
+    return true;
+  }
+  if (shouldDescendDir(entry.name, rel, childAbs, ctx)) {
     ctx.folders.add(rel);
     ctx.stack.push({ abs: childAbs, rel });
   }
   return true;
 }
 
-async function handleDirEntry(dir: DirNode, entry: DirEntryLike, ctx: DirScanContext): Promise<boolean> {
+function handleSyncDirEntry(dir: DirNode, entry: DirEntryLike, ctx: DirScanContext): boolean | undefined {
   if (entry.name === ".git") return handleGitEntry(dir, ctx);
   const rel = entryRelPath(dir.rel, entry.name);
   if (isGitignoreFile(entry)) {
     ctx.extraIgnoreFiles.push(rel);
     return true;
   }
-  if (isPlainFileOrLink(entry)) return true;
-  return await handlePotentialDir(dir, entry, rel, ctx);
+  if (entry.isSymbolicLink()) return true;
+  if (entry.isFile()) {
+    recordUntrackedFile(rel, ctx);
+    return true;
+  }
+  return undefined;
 }
 
 function statMatchesRawIndex(
@@ -538,12 +561,14 @@ async function parseValidatedIndex(
 
 async function scanBaselineDirs(
   options: ReadGitIndexBaselineOptions,
-  indexFolders: ReadonlySet<string>,
+  state: ParseState,
 ): Promise<DirScanResult | undefined> {
   const worktreeAbs = new Set([...options.worktrees].map(rel => join(options.sessionRoot, rel)));
-  const dirs = await scanDirectoriesOnly(options.sessionRoot, options.checkout, worktreeAbs, options.view, options.signal);
+  const dirs = await scanDirectoriesOnly(
+    options.sessionRoot, options.checkout, worktreeAbs, options.view, state.entries, new Set(state.unvouched), options.signal,
+  );
   if (dirs === undefined) return undefined;
-  for (const folder of indexFolders) dirs.folders.add(folder);
+  for (const folder of state.folders) dirs.folders.add(folder);
   return dirs;
 }
 
@@ -563,6 +588,7 @@ function buildGitIndexBaseline(
     entries,
     folders: dirs.folders,
     unvouched,
+    untracked: dirs.untracked,
     extraIgnoreFiles: dirs.extraIgnoreFiles,
     checkouts: dirs.checkouts,
     blobOid: path => {
@@ -588,6 +614,6 @@ export async function readGitIndexBaseline(options: ReadGitIndexBaselineOptions)
   if (layout === undefined) return undefined;
   const state = await parseValidatedIndex(layout, options);
   if (state === undefined) return undefined;
-  const dirs = await scanBaselineDirs(options, state.folders);
+  const dirs = await scanBaselineDirs(options, state);
   return dirs === undefined ? undefined : buildGitIndexBaseline(options, layout, state, dirs);
 }
