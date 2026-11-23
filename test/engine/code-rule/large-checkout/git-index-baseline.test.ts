@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { type ChildProcess, execFileSync } from "node:child_process";
 import { readFileSync, utimesSync } from "node:fs";
 import type * as FileSystem from "node:fs/promises";
 import { chmod, mkdir, mkdtemp, opendir, realpath, unlink, utimes, writeFile } from "node:fs/promises";
@@ -34,13 +34,22 @@ vi.mock("node:fs/promises", async importOriginal => {
     },
   };
 });
-/** With `oldGit`, every `git var` Rerail starts asks a variable Git does not know, as before Git 2.42 (exit 129). */
-const gitVars = vi.hoisted(() => ({ oldGit: false }));
+/**
+ * With `oldGit`, every `git var` Rerail starts asks a variable Git does not know, as before Git 2.42 (exit 129). With
+ * `slow`, each one is a process that runs 20 s, kept in `started`, and `slow` is called as it starts.
+ */
+const gitVars = vi.hoisted(() => ({ oldGit: false, slow: undefined as (() => void) | undefined, started: [] as ChildProcess[] }));
 vi.mock("node:child_process", async importOriginal => {
   const original = await importOriginal<typeof import("node:child_process")>();
   const spawn = ((file: string, args: readonly string[], ...rest: never[]) => {
-    const unknown = gitVars.oldGit && /(^|[\\/])git(\.exe)?$/iu.test(file) && args.at(-2) === "var";
-    return original.spawn(file, unknown ? [...args.slice(0, -1), "GIT_RERAIL_NO_SUCH_VARIABLE"] : args, ...rest);
+    const gitVar = /(^|[\\/])git(\.exe)?$/iu.test(file) && args.at(-2) === "var";
+    if (gitVar && gitVars.slow !== undefined) {
+      const child = original.spawn(process.execPath, ["-e", "setTimeout(() => {}, 20000)"], ...rest);
+      gitVars.started.push(child);
+      gitVars.slow();
+      return child;
+    }
+    return original.spawn(file, gitVar && gitVars.oldGit ? [...args.slice(0, -1), "GIT_RERAIL_NO_SUCH_VARIABLE"] : args, ...rest);
   }) as typeof original.spawn;
   return { ...original, spawn };
 });
@@ -74,6 +83,8 @@ import { setUpTestRepository } from "../../../support/repository-rules.js";
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
   gitVars.oldGit = false;
+  gitVars.slow = undefined;
+  for (const child of gitVars.started.splice(0)) child.kill();
   listingHook.before = undefined;
   fsCounts.watchPrefix = undefined;
   fsCounts.opens = 0;
@@ -433,5 +444,38 @@ describe("Git-index baseline attribute files", () => {
     git(repo, "config", "core.attributesFile", join(base, "attributes"));
     gitVars.oldGit = true;
     expect(await baselineOf(repo, repo)).toBeUndefined();
+  });
+});
+
+describe("Git-index baseline and the session's close", () => {
+  it("leaves no Git running once a session closed while its first walk asked Git for the attribute files", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "rerail-git-base-close-")));
+    cleanups.push(() => removeFolder(root));
+    await writeFile(join(root, "a.py"), "x = 1\n");
+    git(root, "init", "--quiet", "-b", "main");
+    git(root, "add", "a.py");
+    git(root, "commit", "--quiet", "-m", "init");
+    const auditor: CodeRuleAuditor = {
+      openWorkspace: async () => undefined,
+      acceptsPath: path => path.endsWith(".py"),
+      walkView: () => ({
+        acceptsPath: path => path.endsWith(".py"), readsPath: path => path.endsWith(".py"), ignoresPath: () => false,
+        sourceRoot: () => root, followsGitignore: true,
+      }),
+      auditGeneratedEdits: async (_sid, batch): Promise<CodeRuleResponse> => ({ revision: batch.revision, disposition: "continue", violations: [], failures: [] }),
+      settleGeneratedEdits: async () => undefined,
+      settle: async () => undefined,
+      close: async () => undefined,
+    };
+    const bridge = new CodeRuleBridge(root, auditor, { discoveryWaitMs: Infinity });
+    let closing: Promise<void> | undefined;
+    gitVars.slow = () => {
+      setImmediate(() => { closing ??= bridge.close(); });
+    };
+    await bridge.openWorkspace("git-base-close");
+    await vi.waitFor(() => expect(closing).toBeDefined(), { timeout: 30_000, interval: 20 });
+    await closing;
+    expect(gitVars.started.length).toBeGreaterThan(0);
+    expect(gitVars.started.filter(child => child.exitCode === null && child.signalCode === null)).toHaveLength(0);
   });
 });

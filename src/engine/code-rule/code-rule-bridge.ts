@@ -3468,11 +3468,12 @@ export class CodeRuleBridge {
     const checkout = this.#owningCheckout(discovery.root, "");
     const head = checkout === undefined ? undefined : walk.heads.get(checkout);
     if (checkout === undefined || head === undefined) return undefined;
-    const baseline = await readGitIndexBaseline({
+    // Run as the session's Git reads, so its close stops and waits for the Git this read starts.
+    const baseline = await discovery.git.run(signal => readGitIndexBaseline({
       checkout, sessionRoot: discovery.root, head, startedAt: discovery.startedAt, observedAt: walk.observedAt,
-      maxSourceBytes: MAX_SOURCE_BYTES, worktrees: walk.worktrees, view,
+      maxSourceBytes: MAX_SOURCE_BYTES, worktrees: walk.worktrees, view, signal,
       onIndexRead: (folders, index) => startSessionWatchForWalk(discovery, checkout, folders, index),
-    });
+    }));
     return baseline === undefined || this.#abandoned(discovery) ? undefined : { checkout, baseline };
   }
 
