@@ -32,9 +32,11 @@ vi.mock("node:fs/promises", async importOriginal => {
 
 import { CodeRuleBridge } from "../../../../src/engine/code-rule/code-rule-bridge.js";
 import { codeRuleSchema } from "../../../../src/engine/code-rule/code-rule-schema.js";
+import { SessionWatch } from "../../../../src/engine/code-rule/session-walk/session-watch.js";
 import { nativeTreeWatch, type TreeNotice, type TreeWatch } from "../../../../src/engine/code-rule/tree-watch.js";
 import type { CodeRuleAuditor, CodeRuleEditBatch, CodeRuleResponse } from "../../../../src/engine/code-rule/code-rule.js";
 import { RepositoryWorktreeWalks } from "../../../../src/engine/code-rule/worktree-walks.js";
+import { GitReads } from "../../../../src/engine/git.js";
 import { startEngineService, type EngineService } from "../../../../src/runtime/index.js";
 import { testEmbedder } from "../../../support/hook-events.js";
 import { removeFolder } from "../../../support/platform/remove-folder.js";
@@ -218,5 +220,42 @@ describe("watched session folder walks", () => {
     queued.push({ root, changed: [], renamed: [], lost: false, ended: true });
     await bridge.finish("c2");
     expect(batches.some(b => b.edits.some(e => e.path === "src/c.py"))).toBe(true);
+  });
+
+  it.skipIf(process.platform === "darwin")("detects index changes via .git/index stat without spawning git ls-files on every take", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "rerail-sw-idx-")));
+    cleanups.push(() => removeFolder(root));
+    await writeFile(join(root, ".gitignore"), "ignored_dir/\n");
+    await mkdir(join(root, "ignored_dir"), { recursive: true });
+    await writeFile(join(root, "ignored_dir", "hidden.py"), "x = 1\n");
+    await writeFile(join(root, "a.py"), "y = 2\n");
+    git(root, "init", "--quiet", "-b", "main");
+    git(root, "add", ".gitignore", "a.py");
+    git(root, "commit", "--quiet", "-m", "init");
+
+    const fakeWatch: TreeWatch = {
+      watch: () => true,
+      unwatch: () => undefined,
+      take: () => [],
+      close: () => undefined,
+    };
+    const watch = new SessionWatch({ root, treeWatch: fakeWatch });
+    const gitReads = new GitReads();
+    cleanups.push(async () => {
+      watch.close();
+      await gitReads.stop();
+    });
+    watch.start(new Set([""]));
+    await watch.endFullWalk(gitReads, root, new Set([""]));
+
+    const runSpy = vi.spyOn(gitReads, "run");
+    const view = { acceptsPath: () => true, ignoresPath: () => false };
+    expect(await watch.take(gitReads, root, new Set(), view)).toEqual({ kind: "none" });
+    // No git process should be spawned on take() when .git/index and exclude files did not change.
+    expect(runSpy).toHaveBeenCalledTimes(0);
+
+    // Force-adding an ignored file rewrites .git/index; take() must detect it and request a full walk.
+    git(root, "add", "-f", "ignored_dir/hidden.py");
+    expect(await watch.take(gitReads, root, new Set(), view)).toEqual({ kind: "full" });
   });
 });

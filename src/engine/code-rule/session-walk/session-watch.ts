@@ -7,9 +7,11 @@
  * `core.excludesFile`, Git config, tracked-ignored index entries, and Linux mounts) are verified on every take so a
  * change the file watcher does not emit falls back cleanly to a full walk.
  */
-import { lstatSync } from "node:fs";
-import { basename } from "node:path";
-import { type GitReads, gitTrackedIgnoredReader } from "../../git.js";
+import { closeSync, lstatSync, openSync, readSync } from "node:fs";
+import { basename, join } from "node:path";
+import { fileStamp } from "../../file-stamp.js";
+import { checkoutConfiguration } from "../../git-head-reader.js";
+import type { GitReads } from "../../git.js";
 import type { WalkView } from "../code-rule.js";
 import { IGNORED_DIRECTORIES } from "../ignored-directories.js";
 import type { TreeNotice, TreeWatch } from "../tree-watch.js";
@@ -129,6 +131,65 @@ function plainFolderIdentity(root: string): string {
   }
 }
 
+const INDEX_TAIL_BYTES = 65_536;
+
+function indexFileStamp(indexPath: string): string {
+  try {
+    return fileStamp(lstatSync(indexPath));
+  } catch {
+    return "";
+  }
+}
+
+function readFileTail(indexPath: string, size: number): Buffer | undefined {
+  const start = Math.max(0, size - INDEX_TAIL_BYTES);
+  const len = size - start;
+  const fd = openSync(indexPath, "r");
+  try {
+    const buf = Buffer.allocUnsafe(len);
+    const got = readSync(fd, buf, 0, len, start);
+    return got === len ? buf : undefined;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function formatRootTreeId(body: Buffer, nl: number): string | undefined {
+  if (nl < 1 || nl > 40 || nl + 21 > body.length) return undefined;
+  const header = body.toString("ascii", 1, nl);
+  return /^\d+ \d+$/u.test(header) ? `${header}:${body.toString("hex", nl + 1, nl + 21)}` : undefined;
+}
+
+function parseRootTreeId(body: Buffer): string | undefined {
+  if (body.length < 24 || body[0] !== 0) return undefined;
+  return formatRootTreeId(body, body.indexOf(0x0a, 1));
+}
+
+function findTreeExtensionId(buf: Buffer): string | undefined {
+  const idx = buf.lastIndexOf("TREE");
+  if (idx < 0 || idx + 8 > buf.length) return undefined;
+  const extSize = buf.readUInt32BE(idx + 4);
+  if (idx + 8 + extSize > buf.length - 20) return undefined;
+  return parseRootTreeId(buf.subarray(idx + 8, idx + 8 + extSize));
+}
+
+function readIndexState(indexPath: string): { readonly stamp: string; readonly treeId: string | undefined } {
+  try {
+    const info = lstatSync(indexPath);
+    const tail = readFileTail(indexPath, info.size);
+    return { stamp: fileStamp(info), treeId: tail === undefined ? undefined : findTreeExtensionId(tail) };
+  } catch {
+    return { stamp: "", treeId: undefined };
+  }
+}
+
+async function resolveIndexPath(checkout: string): Promise<string | undefined> {
+  const override = process.env["GIT_INDEX_FILE"];
+  if (override !== undefined && override !== "") return override;
+  const config = await checkoutConfiguration(checkout);
+  return config === undefined ? undefined : join(config.layout.gitDir, "index");
+}
+
 export class SessionWatch {
   readonly #root: string;
   readonly #watch: TreeWatch | undefined;
@@ -137,13 +198,15 @@ export class SessionWatch {
   readonly #now: () => number;
   readonly #fullWalkMs: number;
   readonly #looks = new WorktreeLooks();
-  readonly #readTrackedIgnored = gitTrackedIgnoredReader();
   #watching = false;
   #folders = new Set<string>();
   #lastFullAt = 0;
   #lastLook: WorktreeLook | undefined;
   #lastPlainFolder: string | undefined;
-  #lastTrackedIgnored: string | undefined;
+  #indexCheckout: string | undefined;
+  #indexPath: string | undefined;
+  #lastIndexStamp: string | undefined;
+  #lastIndexTreeId: string | undefined;
 
   constructor(options: SessionWatchOptions) {
     const platform = options.platform ?? process.platform;
@@ -192,7 +255,7 @@ export class SessionWatch {
     this.#lastFullAt = this.#now();
     this.#lastLook = checkout === undefined ? undefined : await this.#looks.look(git, this.#looks.begin(), this.#root, []);
     this.#lastPlainFolder = checkout === undefined ? plainFolderIdentity(this.#root) : undefined;
-    this.#lastTrackedIgnored = await this.#trackedIgnoredOf(git, checkout);
+    await this.#recordIndexState(checkout);
     const during = this.#watching ? this.#drain() : [];
     const added = this.#updateFolders(folders);
     return added || during.some(noticeHasActivity);
@@ -263,18 +326,43 @@ export class SessionWatch {
     return added;
   }
 
-  async #trackedIgnoredOf(git: GitReads, checkout: string | undefined): Promise<string | undefined> {
-    if (checkout === undefined) return "";
-    return await git.run(signal => this.#readTrackedIgnored(checkout, { signal }));
+  async #ensureIndexPath(checkout: string): Promise<string | undefined> {
+    if (this.#indexCheckout !== checkout || this.#indexPath === undefined) {
+      this.#indexCheckout = checkout;
+      this.#indexPath = await resolveIndexPath(checkout);
+    }
+    return this.#indexPath;
+  }
+
+  async #recordIndexState(checkout: string | undefined): Promise<void> {
+    if (checkout === undefined) {
+      this.#lastIndexStamp = "";
+      this.#lastIndexTreeId = undefined;
+      return;
+    }
+    const path = await this.#ensureIndexPath(checkout);
+    const state = path === undefined ? undefined : readIndexState(path);
+    this.#lastIndexStamp = state?.stamp;
+    this.#lastIndexTreeId = state?.treeId;
+  }
+
+  async #indexMoved(checkout: string): Promise<boolean> {
+    const path = await this.#ensureIndexPath(checkout);
+    if (path === undefined) return true;
+    if (indexFileStamp(path) === this.#lastIndexStamp) return false;
+    const now = readIndexState(path);
+    if (this.#lastIndexTreeId !== undefined && now.treeId === this.#lastIndexTreeId) {
+      this.#lastIndexStamp = now.stamp;
+      return false;
+    }
+    return true;
   }
 
   async #externalStateMoved(git: GitReads, checkout: string | undefined): Promise<boolean> {
     if (checkout === undefined) return this.#lastPlainFolder === undefined || plainFolderIdentity(this.#root) !== this.#lastPlainFolder;
     if (this.#lastLook === undefined) return true;
     const nowLook = await this.#looks.look(git, this.#looks.begin(), this.#root, []);
-    if (lookMoved(this.#lastLook, nowLook)) return true;
-    const forced = await this.#trackedIgnoredOf(git, checkout);
-    return forced === undefined || forced !== this.#lastTrackedIgnored;
+    return lookMoved(this.#lastLook, nowLook) || await this.#indexMoved(checkout);
   }
 
   #classifyNotices(
