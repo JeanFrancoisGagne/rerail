@@ -23,8 +23,9 @@ use std::sync::atomic::Ordering;
 pub(super) const GIT_TREE_BATCH_ENTRIES: usize = 512;
 
 /// Entry threshold above which bulk Git-tree publication temporarily expands the writer's SQLite
-/// page cache so cold multi-hundred-thousand-file checkouts avoid thrashing a 1 MB cache on
-/// platforms without memory-mapped reads.
+/// page cache, on every platform: the pages a batch writes stay in SQLite's own cache whether or
+/// not reads come through the store's memory map (off on Windows), so a cold
+/// multi-hundred-thousand-file checkout would spill them from a 1 MB cache.
 const BULK_CACHE_THRESHOLD: usize = 4_096;
 const BULK_CACHE_KIB: i64 = 131_072;
 
