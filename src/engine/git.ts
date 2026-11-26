@@ -1000,10 +1000,13 @@ export function gitEnding({ status, signal, error, stderr }: GitResult): string 
   return `${exit}, signal ${signal ?? "none"}, stderr: ${first ?? "nothing"}`;
 }
 
-/** Git could not answer a question about a folder, and the message names how Git ended ({@link gitEnding}). */
+/**
+ * Git could not answer a question about a folder, and the message names how Git ended ({@link gitEnding}); `cause` is
+ * the error of Git's start, when it has one (could not start, past its time limit, ended by a signal).
+ */
 export class GitCouldNotAnswerError extends Error {
-  constructor(readonly folder: string, readonly ending: string, question: string) {
-    super(`Git could not say ${question}: ${ending}`);
+  constructor(readonly folder: string, readonly ending: string, question: string, cause?: Error) {
+    super(`Git could not say ${question}: ${ending}`, { cause });
     this.name = "GitCouldNotAnswerError";
   }
 }
@@ -1014,7 +1017,7 @@ export class GitCouldNotAnswerError extends Error {
  * gave no answer as one of Git's answers.
  */
 export function gitAnswerOf(cwd: string, args: readonly string[], result: GitResult, answers: readonly number[]): string | undefined {
-  if (!gitAnswered(result, answers)) throw new GitCouldNotAnswerError(cwd, gitEnding(result), `what \`git ${args.join(" ")}\` answers in ${cwd}`);
+  if (!gitAnswered(result, answers)) throw new GitCouldNotAnswerError(cwd, gitEnding(result), `what \`git ${args.join(" ")}\` answers in ${cwd}`, result.error);
   return result.status === 0 ? result.stdout : undefined;
 }
 
