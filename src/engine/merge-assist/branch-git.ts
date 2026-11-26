@@ -8,7 +8,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { readFile, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { type GitReads, runGitAsync, type GitResult, type RunGitOptions } from "../git.js";
+import { GIT_DIES, gitAnswerOf, type GitReads, runGitAsync, type GitResult, type RunGitOptions } from "../git.js";
 
 /** The owner of the Git reads of the work a read runs in, as {@link readsStoppedBy} set it; none outside such work. */
 const readOwner = new AsyncLocalStorage<GitReads | undefined>();
@@ -44,9 +44,16 @@ export function revisionArgument(revision: string): boolean {
   return revision.length > 0 && !revision.startsWith("-") && !/[\0\n:]/u.test(revision);
 }
 
-/** The branch checked out in `root`, or null when HEAD is detached. */
+/** What Merge Assist asks Git for the branch checked out: the ref HEAD names, with no error for a detached one. */
+const HEAD_REF_ARGS: readonly string[] = ["symbolic-ref", "--quiet", "HEAD"];
+
+/**
+ * The branch checked out in `root`, or null when HEAD is detached: Git's answer for that is exit 1, and it dies for a
+ * folder in no repository ({@link GIT_DIES}). Throws `GitCouldNotAnswerError` for every other ending (a Git that could
+ * not start, ran past its time limit, was killed or stopped), which says nothing of the branch.
+ */
 export async function currentBranchAsync(root: string): Promise<string | null> {
-  const ref = (await gitReadAsync(root, ["symbolic-ref", "--quiet", "HEAD"]))?.trim();
+  const ref = gitAnswerOf(root, HEAD_REF_ARGS, await runRead(root, HEAD_REF_ARGS), [1, GIT_DIES])?.trim();
   return ref?.startsWith("refs/heads/") === true ? ref.slice("refs/heads/".length) : null;
 }
 

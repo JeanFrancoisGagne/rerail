@@ -15,7 +15,7 @@ import { access } from "node:fs/promises";
 import { basename } from "node:path";
 import type { CheckoutContext } from "../../engine/catalog/repository-model.js";
 import { mergeAssistEnabled } from "../../engine/catalog/repository-registry.js";
-import type { GitReads } from "../../engine/git.js";
+import { GitCouldNotAnswerError, type GitReads } from "../../engine/git.js";
 import {
   baseBranchAsync,
   branchBeingRebased,
@@ -156,7 +156,16 @@ async function ownBranches(root: string): Promise<{ checkedOut: string | null; b
   return { checkedOut, branch, own: new Set(upstream === null ? [branch] : [branch, branchKey(upstream)]) };
 }
 
-/** This checkout's side, or why it has none: no commit or base branch, or a base that shares no history with it. */
+/** Why a pass compares nothing when Git gave no answer for the branch checked out: whose work is this checkout's is unknown. */
+function branchUnread(error: unknown): string {
+  if (error instanceof GitCouldNotAnswerError) return `Could not read the branch checked out: ${error.message}`;
+  throw error;
+}
+
+/**
+ * This checkout's side, or why it has none: no commit or base branch, a base that shares no history with it, or a
+ * branch Git gave no answer for.
+ */
 async function mineView(root: string): Promise<MineView | string> {
   const base = await baseBranchAsync(root);
   if (base === null) return NO_BASE_PROBLEM;
@@ -164,7 +173,9 @@ async function mineView(root: string): Promise<MineView | string> {
   if (head === null || baseTip === null) return NO_BASE_PROBLEM;
   const start = await mergeBaseAsync(root, baseTip, head);
   if (start === null) return noSharedHistoryProblem(base.name);
-  const [{ checkedOut, branch, own }, person, ranges] = await Promise.all([ownBranches(root), personName(root), workspaceRanges(root, start)]);
+  const [mine, person, ranges] = await Promise.all([ownBranches(root).catch(branchUnread), personName(root), workspaceRanges(root, start)]);
+  if (typeof mine === "string") return mine;
+  const { checkedOut, branch, own } = mine;
   return { head, checkedOut, branch, base, baseTip, start, person, ranges, own };
 }
 

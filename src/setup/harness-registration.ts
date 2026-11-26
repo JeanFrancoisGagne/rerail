@@ -33,7 +33,7 @@ import { stableJsonText } from "../engine/stable-json.js";
 import { ENTRY_POINTS, RERAIL_PACKAGE_NAME } from "../engine/package-root.js";
 import { CURRENT_LINK, DAEMON_ACCESS_TOKEN_FILE, defaultRerailHome, STATUS_LINES_FOLDER, VERSIONS_DIR } from "../engine/storage/rerail-home.js";
 import { mainContentStoreDirectory } from "../engine/native/rerail-build.js";
-import { runGit } from "../engine/git.js";
+import { GIT_DIES, gitAnswerOf, GitCouldNotAnswerError, runGit } from "../engine/git.js";
 import { spawn } from "../engine/child-process.js";
 import { replaceFile } from "../engine/file-replace.js";
 import { pinnedNodePath } from "./node-path.js";
@@ -1448,16 +1448,20 @@ async function claudeLocalDirectory(workspaceDir: string, context: Context): Pro
 
 /**
  * The main checkout of the repository at `directory`, the first worktree Git lists, with its symlinks resolved;
- * undefined when Git names none. rev-parse rejects non-repositories and bare repositories; Git also enforces
- * safe.directory.
+ * undefined when Git names none. rev-parse rejects non-repositories and bare repositories, as Git does any folder it
+ * places in none, by dying ({@link GIT_DIES}); Git also enforces safe.directory. Throws {@link GitCouldNotAnswerError}
+ * when Git gave no other answer (it could not start, ran past its time limit, was killed): set-up then stops and says
+ * so, rather than write local settings into a linked worktree Claude Code does not read them from.
  */
 async function mainCheckoutRoot(directory: string): Promise<string | undefined> {
   try {
-    if (runGit(directory, ["rev-parse", "--show-toplevel"]).status !== 0) return undefined;
-    const worktrees = runGit(directory, ["worktree", "list", "--porcelain", "-z"]);
-    const first = worktrees.status === 0 ? worktrees.stdout.split("\0", 1)[0] : undefined;
+    const top = ["rev-parse", "--show-toplevel"];
+    if (gitAnswerOf(directory, top, runGit(directory, top), [GIT_DIES]) === undefined) return undefined;
+    const list = ["worktree", "list", "--porcelain", "-z"];
+    const first = gitAnswerOf(directory, list, runGit(directory, list), [GIT_DIES])?.split("\0", 1)[0];
     return first?.startsWith("worktree ") ? await realpath(first.slice("worktree ".length)) : undefined;
-  } catch {
+  } catch (error) {
+    if (error instanceof GitCouldNotAnswerError) throw error;
     return undefined;
   }
 }

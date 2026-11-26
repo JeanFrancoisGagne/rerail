@@ -283,9 +283,30 @@ describe("gitModifiedOrUntrackedListing", () => {
     await expect(gitModifiedOrUntrackedListing(root)).resolves.toEqual({ ended: "printed", paths: ["b.py"] });
     // Git cannot start in a folder that is not there.
     const gone = join(root, "gone");
-    await expect(gitModifiedOrUntrackedListing(gone)).resolves.toEqual({ ended: "failed" });
+    await expect(gitModifiedOrUntrackedListing(gone)).resolves.toEqual({ ended: "failed", status: 128 });
     await expect(gitModifiedOrUntrackedPaths(gone)).resolves.toEqual([]);
   });
+
+  /** Gits that give no answer: one that could not start (Windows' 0xC0000142, the loader's exit 127), one killed. */
+  const NO_ANSWER = {
+    "never-ran": String.raw`if (process.platform === "win32") process.exit(3221225794);
+process.stderr.write("git: error while loading shared libraries: libpcre2-8.so.0: cannot open shared object file\n");
+process.exit(127);`,
+    killed: `process.kill(process.pid, "SIGKILL");`,
+  };
+
+  for (const [ending, script] of Object.entries(NO_ANSWER)) {
+    it(`answers no listing, not none changed, for a listing whose Git gave no answer (${ending})`, async () => {
+      const root = await repository({ "a.py": "1\n" });
+      await writeFile(join(root, "b.py"), "untracked\n");
+      void listingInPlace(script);
+      await expect(gitModifiedOrUntrackedPaths(root)).resolves.toBeUndefined();
+      void listingInPlace(script);
+      await expect(gitModifiedOrUntrackedListing(root)).resolves.toMatchObject({ ended: "failed" });
+      // Asked again, Git answers.
+      await expect(gitModifiedOrUntrackedPaths(root)).resolves.toEqual(["b.py"]);
+    });
+  }
 });
 
 /** How many bytes the process `heldListing`'s filter leaves writes to the stderr it holds: 16 times a Linux pipe's 64 KiB. */

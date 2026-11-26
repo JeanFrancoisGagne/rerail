@@ -38,7 +38,7 @@ import { READS_LEFT_OUT_TOKEN_CODE } from "../engine/code-rule/code-rule-compile
 import { clean } from "../harness/setup-screens.js";
 import type { CodeRuleViolation } from "../engine/code-rule/code-rule.js";
 import { CheckoutCatalogs, type CheckoutEligibility, startingCheckout } from "../engine/code-rule/code-rule-dsl-catalog.js";
-import { readGitBlobs, runGit, runGitWithoutBlocking, type GitResult } from "../engine/git.js";
+import { GIT_DIES, gitAnswerOf, readGitBlobs, runGit, runGitWithoutBlocking, type GitResult } from "../engine/git.js";
 import { defaultRerailDatabasePath, openRerailDatabase, openRerailDatabaseAsIs, type RerailDatabase } from "../engine/storage/database.js";
 import { repositories } from "../engine/storage/schema.js";
 import { tableColumns } from "../engine/storage/table-probe.js";
@@ -160,9 +160,19 @@ function answered(args: readonly string[], result: GitResult): string {
   return result.stdout;
 }
 
-function gitMaybe(cwd: string, args: readonly string[]): string | null {
-  const result = runGit(cwd, args);
-  return result.status === 0 ? result.stdout.trim() : null;
+/**
+ * Git's answers that there is none to the questions the scan asks it: exit 1 for `rev-parse --verify --quiet` of a name
+ * that names no commit, for `merge-base` of commits that share none, and for `symbolic-ref --quiet` of a detached HEAD;
+ * Git dies ({@link GIT_DIES}) for a name it cannot read.
+ */
+const NONE_OR_DIES: readonly number[] = [1, GIT_DIES];
+
+/**
+ * Git's trimmed stdout for `args` in `cwd`; null for one of `answers`, Git's answers that there is none. Throws when Git
+ * gave no answer ({@link gitAnswerOf}): a Git that could not start or was ended is never read as one that found none.
+ */
+function gitMaybe(cwd: string, args: readonly string[], answers = NONE_OR_DIES): string | null {
+  return gitAnswerOf(cwd, args, runGit(cwd, args), answers)?.trim() ?? null;
 }
 
 function nulList(text: string): string[] {
@@ -195,7 +205,8 @@ interface RefRules {
 async function rulesAtRef(root: string, ref: string, scratch: string, installed: RuleCatalog): Promise<RefRules> {
   const resolved = gitMaybe(root, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
   if (resolved === null) throw new Error(`--rules-ref ${ref} is not a commit in ${root}`);
-  if (runGit(root, ["cat-file", "-e", `${resolved}:${WORKTREE_RULES_FOLDER}`]).status !== 0) return { documents: [], skipped: [] };
+  // Git dies for a path the commit's tree lacks.
+  if (gitMaybe(root, ["cat-file", "-e", `${resolved}:${WORKTREE_RULES_FOLDER}`], [GIT_DIES]) === null) return { documents: [], skipped: [] };
   const copy = join(scratch, "rules-ref");
   const folder = join(copy, WORKTREE_RULES_FOLDER);
   mkdirSync(folder, { recursive: true });
@@ -414,7 +425,7 @@ function position(line: number, column: number): ScanPosition {
 /** The checkout `options.repo` is in, once the options that depend on the scope are checked. */
 function scanRoot(options: HeadlessScanOptions): string {
   const requested = realpathSync(resolve(options.repo));
-  const top = gitMaybe(requested, ["rev-parse", "--show-toplevel"]);
+  const top = gitMaybe(requested, ["rev-parse", "--show-toplevel"], [GIT_DIES]);
   if (top === null) throw new Error(`${requested} is not inside a Git checkout`);
   const root = realpathSync(top);
   if (options.base !== undefined && options.scope !== "git-diff") throw new Error("--base applies only to --scope git-diff");

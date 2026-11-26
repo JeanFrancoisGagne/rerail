@@ -1,0 +1,1 @@
+Five places took a Git that could not start or was ended for an answer: `rerail scan --rules-ref` ran none of the ref's rules, a session steered the agent on the person's changes, set-up put Claude Code's local settings in a linked worktree, pack recommendations read a worktree, Merge Assist showed a detached HEAD. Each now retries or says why.

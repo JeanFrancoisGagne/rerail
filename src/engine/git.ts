@@ -977,6 +977,47 @@ export interface GitResult {
   error?: Error;
 }
 
+/**
+ * The exit status of a Git that dies (`die()` in Git's usage.c): its answer that it cannot do what was asked, whatever
+ * reason it prints and in whatever language, such as for a folder in no repository or a path a commit's tree lacks.
+ */
+export const GIT_DIES = 128;
+
+/**
+ * Whether `result` is one of Git's own answers to what was asked: exit 0, or one of `answers`, the statuses Git gives
+ * for its other answers to that question ({@link GIT_DIES}, or 1 for `rev-parse --verify --quiet` of a name that
+ * names no commit). Every other ending is no answer from Git: a Git that could not start (on Linux the loader's exit
+ * 127, on Windows 0xC0000142), one ended at its time limit or by a signal, one a wrapper ran that failed.
+ */
+export function gitAnswered(result: Pick<GitResult, "status">, answers: readonly number[]): boolean {
+  return result.status === 0 || (result.status !== null && answers.includes(result.status));
+}
+
+/** How `result` ended: its exit status in decimal and hex, or why it has none; its signal; the first line of its stderr. */
+export function gitEnding({ status, signal, error, stderr }: GitResult): string {
+  const exit = status === null ? `no exit status (${error?.message ?? "no error either"})` : `exit status ${status} (0x${(status >>> 0).toString(16).toUpperCase().padStart(8, "0")})`;
+  const first = stderr.split("\n").find(line => line.trim() !== "")?.trim();
+  return `${exit}, signal ${signal ?? "none"}, stderr: ${first ?? "nothing"}`;
+}
+
+/** Git could not answer a question about a folder, and the message names how Git ended ({@link gitEnding}). */
+export class GitCouldNotAnswerError extends Error {
+  constructor(readonly folder: string, readonly ending: string, question: string) {
+    super(`Git could not say ${question}: ${ending}`);
+    this.name = "GitCouldNotAnswerError";
+  }
+}
+
+/**
+ * What Git answered in `result` to `git <args>`, asked in `cwd`: its stdout for exit 0, undefined for one of `answers`
+ * ({@link gitAnswered}). Throws {@link GitCouldNotAnswerError} for every other ending, so no caller reads a Git that
+ * gave no answer as one of Git's answers.
+ */
+export function gitAnswerOf(cwd: string, args: readonly string[], result: GitResult, answers: readonly number[]): string | undefined {
+  if (!gitAnswered(result, answers)) throw new GitCouldNotAnswerError(cwd, gitEnding(result), `what \`git ${args.join(" ")}\` answers in ${cwd}`);
+  return result.status === 0 ? result.stdout : undefined;
+}
+
 export interface RunGitOptions {
   maxBuffer?: number;
   timeout?: number;
@@ -1427,9 +1468,13 @@ async function gitStdout(cwd: string, args: readonly string[], signal: AbortSign
 
 /**
  * How a Git read ended: with what Git printed, failing (no Git, an error, past `maxBuffer`), or ended past its time limit;
- * one its `signal` stopped reads the same ({@link GitReadOptions}).
+ * one its `signal` stopped reads the same ({@link GitReadOptions}). A failed read keeps the exit status of a Git that
+ * exited by itself, so a caller can tell Git's own answers from no answer ({@link gitAnswered}).
  */
-type GitRead = { readonly ended: "printed"; readonly stdout: string } | { readonly ended: "failed" | "timed-out" };
+type GitRead =
+  | { readonly ended: "printed"; readonly stdout: string }
+  | { readonly ended: "failed"; readonly status?: number }
+  | { readonly ended: "timed-out" };
 
 /**
  * Runs a Git command as `gitOutput` does, and says how it ended. Git's stderr goes to the null device, as `streamGit`'s
@@ -1499,11 +1544,16 @@ async function readGitWith(cwd: string, args: readonly string[], { signal, maxBu
       const stdout = printed(status);
       if (stdout !== undefined && signal?.aborted !== true) settle({ ended: "printed", stdout });
     });
-    settleWhenDone(child, ended => settle({ ended: ended ? "timed-out" : "failed" }), limits);
+    settleWhenDone(child, ended => settle(ended ? { ended: "timed-out" } : failedRead(child.exitCode)), limits);
     const [answer] = await Promise.all([promise, exited(child)]);
     return { answer, missing: missing() };
   });
   return read ?? { ended: signal?.aborted === true ? "timed-out" : "failed" };
+}
+
+/** A failed read ({@link GitRead}) of a Git that exited with `status`, or of one that never exited by itself (null). */
+function failedRead(status: number | null): GitRead {
+  return status === null ? { ended: "failed" } : { ended: "failed", status };
 }
 
 /**
@@ -1772,14 +1822,18 @@ export async function gitCrlfPaths(
 // The pieces of `gitCrlfPaths` a reader that keeps its answers by the stamps of their inputs asks again (`git-crlf-reader.ts`).
 export { crlfRule, lineEndingAttributes, lineEndingAttributesFrom, type LineEndingAttributes, type LineEndingConfig };
 
-/** The most bytes of a listing `gitModifiedOrUntrackedPaths`, `gitFirstSightListing` and `unmergedEntries` read: past it, the first lists none and the others cannot say. */
+/** The most bytes of a listing `gitModifiedOrUntrackedPaths`, `gitFirstSightListing` and `unmergedEntries` read: past it, none of them can say. */
 const MAX_LISTED_PATH_BYTES = 64 * 1024 * 1024;
 
 /**
  * How a listing of `gitModifiedOrUntrackedListing` ended: with the paths Git listed, failing (no Git, an error, outside a
- * repository, past `MAX_LISTED_PATH_BYTES` of paths), or past its time limit or stopped ({@link GitRead}).
+ * repository, past `MAX_LISTED_PATH_BYTES` of paths) with the exit status of a Git that exited by itself, or past its
+ * time limit or stopped ({@link GitRead}).
  */
-export type ChangedPathsListing = { readonly ended: "printed"; readonly paths: string[] } | { readonly ended: "failed" | "timed-out" };
+export type ChangedPathsListing =
+  | { readonly ended: "printed"; readonly paths: string[] }
+  | { readonly ended: "failed"; readonly status?: number }
+  | { readonly ended: "timed-out" };
 
 /** The paths a `-z` listing printed, split at Git's NULs; a listing that printed none of its own ends as it ended. */
 function listedPaths(read: GitRead): ChangedPathsListing {
@@ -1793,15 +1847,16 @@ export async function gitModifiedOrUntrackedListing(cwd: string, options: GitRea
 
 /** What `gitModifiedOrUntrackedPaths` answers of a listing that ended as `listing` did. */
 function modifiedOrUntracked(listing: ChangedPathsListing): string[] | undefined {
-  if (listing.ended === "timed-out") return undefined;
-  return listing.ended === "printed" ? listing.paths : [];
+  if (listing.ended === "printed") return listing.paths;
+  return listing.ended === "failed" && listing.status === GIT_DIES ? [] : undefined;
 }
 
 /**
  * The files of the checkout at `cwd` whose text its index may not hold: modified since staged (or deleted), and untracked
- * but not ignored; relative to `cwd`. Empty without Git, outside a repository, or past `MAX_LISTED_PATH_BYTES` of paths.
- * Undefined when Git ran past its time limit, or `options.signal` stopped it: it did not say which files changed, and
- * none is not its answer.
+ * but not ignored; relative to `cwd`. Empty outside a repository: Git's answer for one is to die ({@link GIT_DIES}).
+ * Undefined for every other ending, which says nothing of which files changed: without Git, a Git that could not start,
+ * was killed or failed otherwise, past `MAX_LISTED_PATH_BYTES` of paths, past its time limit, or stopped by
+ * `options.signal`.
  */
 export async function gitModifiedOrUntrackedPaths(cwd: string, options: GitReadOptions = {}): Promise<string[] | undefined> {
   return modifiedOrUntracked(await gitModifiedOrUntrackedListing(cwd, options));

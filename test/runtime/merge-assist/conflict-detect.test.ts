@@ -20,11 +20,20 @@ import { withExperiments } from "../../support/environment/experiments.js";
 type GitRead = (root: string, args: readonly string[], options?: never) => Promise<string | undefined>;
 
 // Every Git read of a pass goes through `gitReadAsync`; a test can make one fail, or wait.
-const reads = vi.hoisted(() => ({ real: undefined as unknown as GitRead, use: undefined as GitRead | undefined }));
+const reads = vi.hoisted(() => ({
+  real: undefined as unknown as GitRead,
+  use: undefined as GitRead | undefined,
+  // The read of the branch checked out, in place of `currentBranchAsync`'s own.
+  branch: undefined as ((root: string) => Promise<string | null>) | undefined,
+}));
 vi.mock("../../../src/engine/merge-assist/branch-git.js", async () => {
   const actual = await vi.importActual<typeof import("../../../src/engine/merge-assist/branch-git.js")>("../../../src/engine/merge-assist/branch-git.js");
   reads.real = actual.gitReadAsync;
-  return { ...actual, gitReadAsync: (root: string, args: readonly string[], options?: object) => (reads.use ?? reads.real)(root, args, options as never) };
+  return {
+    ...actual,
+    gitReadAsync: (root: string, args: readonly string[], options?: object) => (reads.use ?? reads.real)(root, args, options as never),
+    currentBranchAsync: (root: string) => (reads.branch ?? actual.currentBranchAsync)(root),
+  };
 });
 
 // A pull request listing, and so the remote-tracking branches a pass compares, holds one: a test needs two branches, not 201.
@@ -36,6 +45,9 @@ vi.mock("../../../src/runtime/merge-assist/github.js", async () => ({
 // A test can stop a pass's reads right after its store has committed.
 vi.mock("../../../src/runtime/merge-assist/conflict-store.js", { spy: true });
 const { GitReads } = await vi.importActual<typeof import("../../../src/engine/git.js")>("../../../src/engine/git.js");
+const { GitCouldNotAnswerError } = await vi.importActual<typeof import("../../../src/engine/catalog/checkouts/git-locate.js")>(
+  "../../../src/engine/catalog/checkouts/git-locate.js",
+);
 const { writeConflicts: actualWriteConflicts } = await vi.importActual<typeof import("../../../src/runtime/merge-assist/conflict-store.js")>(
   "../../../src/runtime/merge-assist/conflict-store.js",
 );
@@ -44,6 +56,7 @@ const { writeConflicts: actualWriteConflicts } = await vi.importActual<typeof im
 withExperiments("MERGE_ASSIST");
 beforeEach(() => {
   reads.use = undefined;
+  reads.branch = undefined;
 });
 
 const workspace = mergeAssistWorkspaces();
@@ -135,6 +148,23 @@ describe("a detection pass", { timeout: 30_000 }, () => {
 
     expect(detected?.problems).toEqual([UNLISTED_BRANCHES_PROBLEM]);
     expect(detected?.after.map(entry => entry.conflict.theirs.ref)).toEqual(["jdoe-orders"]);
+    expect(open(ws)).toEqual(["jdoe-orders"]);
+  });
+
+  it("compares nothing, keeping the open conflicts and saying why, when Git gives no answer for the branch checked out", async () => {
+    const { ws, context } = await enabled();
+    commit(ws.worktree("jdoe-orders"), THEIR_ORDERS, "Version the orders path");
+    await detectConflicts(context([]));
+    expect(open(ws)).toEqual(["jdoe-orders"]);
+
+    // A Git that could not start, as `currentBranchAsync` says it.
+    reads.branch = root => Promise.reject(new GitCouldNotAnswerError(root, "exit status 127 (0x0000007F), signal none, stderr: nothing", `what \`git symbolic-ref --quiet HEAD\` answers in ${root}`));
+    const detected = await detectConflicts(context([]));
+
+    expect(detected?.problems).toEqual([
+      expect.stringMatching(/^Could not read the branch checked out: Git could not say what `git symbolic-ref --quiet HEAD` answers in .*: exit status 127 /u),
+      UNCOMPARED_KEPT_PROBLEM,
+    ]);
     expect(open(ws)).toEqual(["jdoe-orders"]);
   });
 

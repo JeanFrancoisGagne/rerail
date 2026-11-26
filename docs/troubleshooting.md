@@ -464,6 +464,20 @@ holds` comes from the read of a clone id kept in Git's config (`rerail.repositor
 new id is made in its place. The daemon writes each line to `daemon.log` once for each folder and reason. When it keeps
 coming, run `git -C <folder> rev-parse --show-toplevel` in a terminal: Git's own error says what to mend.
 
+### `Git could not say what … answers in …`
+
+```text
+Git could not say what `git cat-file -e 1f3c9a…:.rerail/rules` answers in /home/me/app: exit status 127 (0x0000007F), signal none, stderr: git: error while loading shared libraries: …
+```
+
+Rerail asked Git what the line names, and that Git gave no answer, for one of the reasons above. Rather than read that
+as Git's answer that there is nothing, the command stops with the line: `rerail scan`, set-up in a linked worktree,
+Merge Assist's read of the branch checked out. A request for a repository's main checkout (its pack recommendations,
+its published packs) fails with the code `git-no-answer` when Git gave no answer about a checkout that may be it. A
+session's list of the files changed before it began is asked again instead, as one past its time limit is. Run the
+command again; when the line keeps coming, run the `git` command it names in that folder: Git's own error says what to
+mend.
+
 ### Node was upgraded or removed after set-up
 
 If the Node that ran set-up is gone and the next `node` on `PATH` is older than 24, `rerail` stops with

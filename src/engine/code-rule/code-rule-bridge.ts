@@ -1195,7 +1195,7 @@ export interface SourceScan {
   /** For a read of another worktree (`#scanWorktree`): what it walked into and what it left out, which a notice is weighed against. */
   readonly seen?: { readonly folders: Set<string>; readonly leftOut: Set<string> };
   /**
-   * The checkouts whose Git did not list their changed files in time (`#firstSeenModifiedOrUntracked`,
+   * The checkouts whose Git gave no listing of their changed files (`#firstSeenModifiedOrUntracked`,
    * `#firstSeenInWorktrees`), each with the sources the walk saw first there, by path.
    */
   readonly lateListings: Map<string, ReadonlyMap<string, Source>>;
@@ -1333,8 +1333,8 @@ interface SortedWrites {
   readonly uncaptured: Map<string, string>;
 }
 /**
- * What the Git of `checkout` lists as modified or untracked: as the walk listed it, else listed now; undefined when it
- * ran past its time limit.
+ * What the Git of `checkout` lists as modified or untracked: as the walk listed it, else listed now; undefined when Git
+ * gave no answer (`gitModifiedOrUntrackedPaths`).
  */
 async function listedChanges(discovery: SourceDiscovery, findings: WorktreeFindings, checkout: string): Promise<readonly string[] | undefined> {
   return findings.listed.has(checkout)
@@ -3857,7 +3857,7 @@ export class CodeRuleBridge {
    * session first taking the worktree (`WorktreeFindings.listed`); a worktree it did not list for this session is listed
    * here: one the session had not named as the walk began, or one an earlier walk it was still taking then showed it
    * first, where that take did not end its first sight. One the session had not taken is added to `scan.sources` from
-   * the snapshot, so its text is checked against the digest observed. A checkout whose Git ran past its time limit lists
+   * the snapshot, so its text is checked against the digest observed. A checkout whose Git gave no answer lists
    * none: what the walk shows the session first there goes in `scan.lateListings`, for a listing asked again once the
    * walk is applied (`#listLateAgain`), as for the session folder's walk (`#firstSeenModifiedOrUntracked`).
    */
@@ -4093,7 +4093,7 @@ export class CodeRuleBridge {
   }
 
   /**
-   * Asks Git once more which files changed in each of `late`'s checkouts, whose listing ran past its time limit for the
+   * Asks Git once more which files changed in each of `late`'s checkouts, whose listing gave no answer for the
    * walk just applied, off every walk's path: no walk or boundary waits for it, so what that walk and the next find is
    * checked at the boundary each reaches. Each checkout's listing asks Git once it holds one of `LISTINGS_AGAIN_AT_ONCE`
    * slots, in the order asked, and hands its slot on once Git has answered or has run `LISTING_AGAIN_WAIT_MS`: the load
@@ -5025,8 +5025,8 @@ export class CodeRuleBridge {
   }
 
   /**
-   * The sources `walk` saw first that their checkout's Git lists as modified or untracked. A checkout whose Git ran past
-   * its time limit lists none: the walk goes on, and puts what it saw first there in `scan.lateListings`, for a listing
+   * The sources `walk` saw first that their checkout's Git lists as modified or untracked. A checkout whose Git gave no
+   * answer (`gitModifiedOrUntrackedPaths`) lists none: the walk goes on, and puts what it saw first there in `scan.lateListings`, for a listing
    * asked again once the walk is applied (`#listLateAgain`). Had the walk taken it as listing none, each such file
    * would be measured whole at the session's next shell write to it; had it waited for a second listing, or failed,
    * what it found would be checked at a later boundary.

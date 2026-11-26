@@ -26,7 +26,7 @@ import {
   type PublishedPack,
   type RepositoryPack,
 } from "../engine/catalog/packs-file/packs-file.js";
-import { readGitBlobs, runGit } from "../engine/git.js";
+import { GIT_DIES, gitAnswerOf, readGitBlobs, runGit } from "../engine/git.js";
 import { fetchProblemReason, npmPackStore, type PackStore } from "../setup/rule-pack-store.js";
 
 /** One pack a scan ran, as its report names it. */
@@ -75,10 +75,12 @@ export interface DeclaredScanPacks {
 /** A file of a pack at a ref larger than this is left out, and the pack then fails to load with why. */
 const MAX_REF_PACK_FILE_BYTES = 16 * 1024 * 1024;
 
-function gitOutput(root: string, args: readonly string[]): string | null {
-  const result = runGit(root, args, { maxBuffer: 256 * 1024 * 1024 });
-  if (result.error !== undefined) throw result.error;
-  return result.status === 0 ? result.stdout : null;
+/**
+ * Git's stdout for `args` in `root`; null for one of `answers`, Git's answers that there is none. Throws when Git gave no
+ * answer ({@link gitAnswerOf}): a Git that could not start or was ended is never read as one that found none.
+ */
+function gitOutput(root: string, args: readonly string[], answers: readonly number[] = []): string | null {
+  return gitAnswerOf(root, args, runGit(root, args, { maxBuffer: 256 * 1024 * 1024 }), answers) ?? null;
 }
 
 /** `<mode> <type> <object>\t<path>` entries of `git ls-tree -z` output. */
@@ -101,7 +103,8 @@ export async function declaredPacksOf(root: string, rulesRef: string | undefined
     const packs = readPacksFile(root);
     return packs === undefined ? undefined : { packs, label: PACKS_FILE };
   }
-  const commit = gitOutput(root, ["rev-parse", "--verify", "--quiet", `${rulesRef}^{commit}`])?.trim();
+  // Git answers a name that names no commit with exit 1, and dies for one it cannot read.
+  const commit = gitOutput(root, ["rev-parse", "--verify", "--quiet", `${rulesRef}^{commit}`], [1, GIT_DIES])?.trim();
   if (commit === undefined) throw new Error(`--rules-ref ${rulesRef} is not a commit in ${root}`);
   const label = `${rulesRef}:${PACKS_FILE}`;
   // Each part of the path is looked up in its own tree, so a symbolic link `.rerail` lists nothing, as it would be
@@ -122,7 +125,7 @@ export async function declaredPacksOf(root: string, rulesRef: string | undefined
  * nothing is written outside `into`.
  */
 async function repositoryPackAtCommit(root: string, commit: string, label: string, pack: RepositoryPack, into: string): Promise<string> {
-  if (gitOutput(root, ["cat-file", "-t", `${commit}:${pack.path}`])?.trim() !== "tree") {
+  if (gitOutput(root, ["cat-file", "-t", `${commit}:${pack.path}`], [GIT_DIES])?.trim() !== "tree") {
     throw new PacksFileError(`${label} lists ${pack.path}, which is not a folder at that commit`);
   }
   const directory = join(into, basename(pack.path));
@@ -186,7 +189,7 @@ function loadedPack(catalog: RuleCatalog, entry: DeclaredPackDirectory): ScanPac
 function checkPackFoldersAtCommit(root: string, commit: string, label: string, pack: DeclaredPack): void {
   for (const folder of pack.folders ?? []) {
     const parts = folder.split("/");
-    const inTree = parts.every((_, index) => gitOutput(root, ["cat-file", "-t", `${commit}:${parts.slice(0, index + 1).join("/")}`])?.trim() === "tree");
+    const inTree = parts.every((_, index) => gitOutput(root, ["cat-file", "-t", `${commit}:${parts.slice(0, index + 1).join("/")}`], [GIT_DIES])?.trim() === "tree");
     if (!inTree) throw new PacksFileError(`${label} lists the folder ${folder} for ${declaredPackLabel(pack)}, which is not a folder at that commit`);
   }
 }

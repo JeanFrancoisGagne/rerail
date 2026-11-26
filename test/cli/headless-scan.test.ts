@@ -8,6 +8,13 @@ import * as fs from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("node:fs", { spy: true });
+// One Git ask a case arms ends as a Git that gave no answer (`git-stand-in.ts`); every other Git is the machine's.
+const standIn = vi.hoisted((): GitStandIn => ({ ending: undefined, ask: [], after: 0 }));
+vi.mock("../../src/engine/child-process.js", async () => {
+  const actual = await vi.importActual<typeof import("../../src/engine/child-process.js")>("../../src/engine/child-process.js");
+  const { standInStarts } = await import("../support/processes/git-stand-in.js");
+  return { ...actual, ...standInStarts(actual, standIn) };
+});
 import { runAuditCommand, SCAN_VIOLATIONS_EXIT } from "../../src/cli/audit-cli.js";
 import { runRuleApproveCommand } from "../../src/cli/rule-approval-cli.js";
 import { describeScan, runHeadlessScan, type ScanReport } from "../../src/cli/headless-scan.js";
@@ -17,12 +24,14 @@ import { honoursNoLazyFetch, partialCloneLacks } from "../support/partial-clone.
 import { setUpTestRepository } from "../support/repository-rules.js";
 import { removeFolderSync } from "../support/platform/remove-folder.js";
 import { withExperiments } from "../support/environment/experiments.js";
+import { noAnswerEndings, SAID, type GitStandIn } from "../support/processes/git-stand-in.js";
 
 withExperiments("HEADLESS_SCAN", "REMOTE_SINK");
 
 const roots: string[] = [];
 afterEach(() => {
   vi.mocked(fs.symlinkSync).mockRestore();
+  Object.assign(standIn, { ending: undefined, ask: [], after: 0 });
   for (const root of roots.splice(0)) removeFolderSync(root);
 });
 
@@ -366,5 +375,65 @@ describe("headless rerail scan", () => {
     expect(JSON.parse(output)).toMatchObject({ schema: "rerail.scan/1", tool: { version: "1.2.3" } });
     expect(await runAuditCommand("scan", ["--repo", root, "--fail-on-violations"], { home: root, stdout })).toBe(SCAN_VIOLATIONS_EXIT);
     await expect(runAuditCommand("scan", ["--repo", root, "--base", "main"], { home: root, stdout })).rejects.toThrow("--base applies only to --scope git-diff");
+  });
+});
+
+/** A checkout on `feature`, a branch that weakens the NEEDLE rule `main` holds; and main's commit. */
+function weakened(): { root: string; main: string } {
+  const root = checkout();
+  const main = git(root, "rev-parse", "HEAD");
+  git(root, "checkout", "--quiet", "-b", "feature");
+  writeRule(root, "needle.json", needle("needle", "NOTHING_MATCHES"));
+  git(root, "commit", "--quiet", "-am", "weaken");
+  return { root, main };
+}
+
+/**
+ * Each Git ask of a scan by main's rules, in the order the scan makes them: its arguments (`main` stands for main's
+ * commit), how many like it run before it, and Git's other answers to it.
+ */
+const ASKS: ReadonlyArray<{ readonly name: string; readonly ask: readonly string[]; readonly after?: number; readonly answers: readonly number[] }> = [
+  { name: "the checkout's top level", ask: ["rev-parse", "--show-toplevel"], answers: [128] },
+  { name: "the ref's commit, for its packs", ask: ["rev-parse", "--verify", "--quiet", "main^{commit}"], answers: [1, 128] },
+  { name: "the ref's packs file", ask: ["ls-tree", "-z", "main", "--", ".rerail/packs.json"], answers: [] },
+  { name: "the ref's commit, for its rules", ask: ["rev-parse", "--verify", "--quiet", "main^{commit}"], after: 1, answers: [1, 128] },
+  { name: "whether the ref holds rules", ask: ["cat-file", "-e", "main:.rerail/rules"], answers: [128] },
+  { name: "the checkout's commit, for the report", ask: ["rev-parse", "--verify", "--quiet", "HEAD"], answers: [1, 128] },
+  { name: "the checkout's branch, for the report", ask: ["symbolic-ref", "--quiet", "HEAD"], answers: [1, 128] },
+];
+
+/**
+ * A Git ask that gave no answer (a Git that could not start: Windows' 0xC0000142, on Linux the loader's exit 127; or one
+ * killed) was read as one of Git's answers: a ref that holds no rules, which passed a change the ref's rules fail, a
+ * ref that lists no packs, one that is not a commit, a checkout with no branch. The scan now fails, naming the ask and
+ * how Git ended.
+ */
+describe("rerail scan --rules-ref, when one Git ask gives no answer", () => {
+  it("judges the change by the ref's rules while Git answers", async () => {
+    const { root } = weakened();
+    await expect(scan(root, { rulesRef: "main" })).resolves.toMatchObject({ rules: [{ ruleId: "needle" }], summary: { violations: 1, failures: 0 } });
+  });
+
+  for (const { name, ask, after = 0, answers } of ASKS) {
+    for (const ending of noAnswerEndings(answers)) {
+      it(`fails naming the ask for ${name} when its Git ends so (${ending}), rather than read it as Git's answer`, async () => {
+        const { root, main } = weakened();
+        Object.assign(standIn, { ending, ask: ask.map(word => word.replace(/^main(?=:|$)/u, main)), after });
+        const failed = await scan(root, { rulesRef: "main" }).then(() => undefined, (error: unknown) => error);
+        expect(standIn.ending).toBeUndefined();
+        expect(failed).toBeInstanceOf(Error);
+        expect((failed as Error).message).toContain(`Git could not say what \`git ${standIn.ask.join(" ")}\` answers in `);
+        expect((failed as Error).message).toMatch(SAID[ending]);
+      }, 30_000);
+    }
+  }
+
+  it("still reads Git's own answers: a ref with no rules folder scans with none, and a name that is no commit is refused", async () => {
+    const { root } = weakened();
+    git(root, "switch", "--quiet", "--orphan", "bare");
+    git(root, "commit", "--quiet", "--allow-empty", "-m", "empty");
+    git(root, "switch", "--quiet", "feature");
+    await expect(scan(root, { rulesRef: "bare" })).resolves.toMatchObject({ rules: [], summary: { violations: 0, failures: 0 } });
+    await expect(scan(root, { rulesRef: "no-such-branch" })).rejects.toThrow(`--rules-ref no-such-branch is not a commit in ${root}`);
   });
 });

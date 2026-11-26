@@ -8,7 +8,9 @@
  * or record from it refuses to. The read of a clone's legacy id from Git's config ({@link LEGACY_ID_ARGS}) takes the
  * same rule with Git's answers for it, exit 0 the value and exit 1 no such key, and fails on every other ending.
  */
-import { gitLivesOnHere, type GitResult } from "../../git.js";
+import { GIT_DIES, gitAnswered, GitCouldNotAnswerError, gitEnding, gitLivesOnHere, type GitResult } from "../../git.js";
+
+export { GitCouldNotAnswerError };
 
 /** What Rerail asks Git for a folder: its top level, then its common and Git folders, as absolute paths. */
 export const LOCATE_ARGS: readonly string[] = ["rev-parse", "--show-toplevel", "--path-format=absolute", "--git-common-dir", "--git-dir"];
@@ -26,16 +28,8 @@ interface Ask {
   readonly question: (folder: string) => string;
 }
 
-const LOCATE: Ask = { none: 128, question: folder => `where the repository of ${folder} is` };
+const LOCATE: Ask = { none: GIT_DIES, question: folder => `where the repository of ${folder} is` };
 const LEGACY_ID: Ask = { none: 1, question: folder => `which clone id the config of the repository of ${folder} holds` };
-
-/** Git could not answer a question about a folder's repository, and the message names how Git ended. */
-export class GitCouldNotAnswerError extends Error {
-  constructor(readonly folder: string, readonly ending: string, question = LOCATE.question(folder)) {
-    super(`Git could not say ${question}: ${ending}`);
-    this.name = "GitCouldNotAnswerError";
-  }
-}
 
 /** Git's answer to where a folder's repository is: placed, with what Git printed; outside any; or none at all. */
 export type LocateAnswer =
@@ -73,21 +67,14 @@ export function legacyIdAnswer(requested: string, result: GitResult): string {
  * how Git ended, its line written by the daemon once for each folder and line until an ask there is answered.
  */
 function noAnswer(requested: string, result: GitResult, ask: Ask): GitCouldNotAnswerError | undefined {
-  if (result.status === 0 || result.status === ask.none) {
+  if (gitAnswered(result, [ask.none])) {
     said.delete(requested);
     return undefined;
   }
-  const error = new GitCouldNotAnswerError(requested, endingOf(result), ask.question(requested));
+  const error = new GitCouldNotAnswerError(requested, gitEnding(result), ask.question(requested));
   if (gitLivesOnHere() && said.get(requested) !== error.message) {
     said.set(requested, error.message);
     process.stderr.write(`rerail: ${error.message}\n`);
   }
   return error;
-}
-
-/** How `result` ended: its exit status in decimal and hex, or why it has none; its signal; the first line of its stderr. */
-function endingOf({ status, signal, error, stderr }: GitResult): string {
-  const exit = status === null ? `no exit status (${error?.message ?? "no error either"})` : `exit status ${status} (0x${(status >>> 0).toString(16).toUpperCase().padStart(8, "0")})`;
-  const first = stderr.split("\n").find(line => line.trim() !== "")?.trim();
-  return `${exit}, signal ${signal ?? "none"}, stderr: ${first ?? "nothing"}`;
 }

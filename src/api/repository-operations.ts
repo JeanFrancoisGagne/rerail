@@ -28,6 +28,7 @@ import {
 } from "../engine/catalog/repository-model.js";
 import { checkoutRealpath } from "../engine/catalog/checkout-control.js";
 import { repositoryIdentityLocationAsync } from "../engine/catalog/repository-identity.js";
+import { GitCouldNotAnswerError } from "../engine/git.js";
 import {
   checkoutStatus,
   linkAlias,
@@ -478,22 +479,34 @@ function attachmentsOf(db: RerailDatabase, repositoryKey: string): z.infer<typeo
 
 /**
  * A checkout of the repository that is on disk to scan: the target's, else the main checkout, else the most recently
- * seen. Git tells the main checkout from linked worktrees off the thread, so the daemon answers hooks meanwhile.
+ * seen. Git tells the main checkout from linked worktrees off the thread, so the daemon answers hooks meanwhile. A
+ * checkout Git gave no answer about is passed over; when that leaves no main checkout, the request fails saying so,
+ * since the checkout passed over may be the main one.
  */
 export async function checkoutOnDisk(target: Target): Promise<string> {
   if (target.checkout !== undefined && existsSync(target.checkout.checkoutPath)) return target.checkout.checkoutPath;
   const present = target.repository.checkouts.filter(checkout => existsSync(checkout.checkoutPath));
   const main = await mainCheckout(present);
+  if (main instanceof GitCouldNotAnswerError) throw new ApiError(503, "git-no-answer", main.message);
   const recent = [...present].sort((left, right) => right.lastSeenAt - left.lastSeenAt)[0];
   const chosen = main ?? recent;
   if (chosen === undefined) throw new ApiError(409, "no-checkout-on-disk", `no checkout of ${target.repository.repositoryKey} is on this machine's disk`);
   return chosen.checkoutPath;
 }
 
-/** The first of `present` that Git reads as a main checkout, not a linked worktree, asking about one at a time. */
-async function mainCheckout<C extends { readonly checkoutPath: string }>(present: readonly C[]): Promise<C | undefined> {
-  for (const checkout of present) if ((await repositoryIdentityLocationAsync(checkout.checkoutPath)).main) return checkout;
-  return undefined;
+/**
+ * The first of `present` that Git places as a main checkout, not a linked worktree, asking about one at a time; one Git
+ * gave no answer about (`RepositoryIdentityLocation.unanswered`) is none. Else the error of the first Git that gave no
+ * answer, since its checkout may be the main one; else undefined.
+ */
+async function mainCheckout<C extends { readonly checkoutPath: string }>(present: readonly C[]): Promise<C | GitCouldNotAnswerError | undefined> {
+  let unanswered: GitCouldNotAnswerError | undefined;
+  for (const checkout of present) {
+    const location = await repositoryIdentityLocationAsync(checkout.checkoutPath);
+    if (location.unanswered === undefined && location.main) return checkout;
+    unanswered ??= location.unanswered;
+  }
+  return unanswered;
 }
 
 /** Library and engine errors as API errors. */

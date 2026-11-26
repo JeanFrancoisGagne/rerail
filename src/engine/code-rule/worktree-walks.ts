@@ -83,7 +83,8 @@ export interface WorktreeFindings {
   /**
    * For each of `checkouts`, the files its Git lists as modified or untracked (`gitModifiedOrUntrackedPaths`), relative
    * to it: listed once for every session that takes the worktree for the first time in this walk, and only then
-   * (`firstSeenIn`). Undefined for a checkout whose Git ran past its time limit: it did not say which files changed.
+   * (`firstSeenIn`). Undefined for a checkout whose Git gave no answer (`gitModifiedOrUntrackedPaths`): it did not say
+   * which files changed.
    */
   readonly listed: ReadonlyMap<string, readonly string[] | undefined>;
   /**
