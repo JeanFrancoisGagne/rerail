@@ -1469,11 +1469,12 @@ async function gitStdout(cwd: string, args: readonly string[], signal: AbortSign
 /**
  * How a Git read ended: with what Git printed, failing (no Git, an error, past `maxBuffer`), or ended past its time limit;
  * one its `signal` stopped reads the same ({@link GitReadOptions}). A failed read keeps the exit status of a Git that
- * exited by itself, so a caller can tell Git's own answers from no answer ({@link gitAnswered}).
+ * exited by itself, so a caller can tell Git's own answers from no answer ({@link gitAnswered}), and says when Git
+ * printed past `maxBuffer` (`pastLimit`).
  */
 type GitRead =
   | { readonly ended: "printed"; readonly stdout: string }
-  | { readonly ended: "failed"; readonly status?: number }
+  | { readonly ended: "failed"; readonly status?: number; readonly pastLimit?: true }
   | { readonly ended: "timed-out" };
 
 /**
@@ -1541,27 +1542,37 @@ async function readGitWith(cwd: string, args: readonly string[], { signal, maxBu
     // every other end, saying whether the time limit or `signal` ended the read, and a Git that was ended and whose
     // output stays open.
     child.on("close", (status: number | null) => {
-      const stdout = printed(status);
+      const stdout = printed.text(status);
       if (stdout !== undefined && signal?.aborted !== true) settle({ ended: "printed", stdout });
     });
-    settleWhenDone(child, ended => settle(ended ? { ended: "timed-out" } : failedRead(child.exitCode)), limits);
+    settleWhenDone(child, ended => settle(ended ? { ended: "timed-out" } : failedRead(child.exitCode, printed.pastLimit())), limits);
     const [answer] = await Promise.all([promise, exited(child)]);
     return { answer, missing: missing() };
   });
   return read ?? { ended: signal?.aborted === true ? "timed-out" : "failed" };
 }
 
-/** A failed read ({@link GitRead}) of a Git that exited with `status`, or of one that never exited by itself (null). */
-function failedRead(status: number | null): GitRead {
+/**
+ * A failed read ({@link GitRead}): of a Git that printed past its read's `maxBuffer` (`pastLimit`), else of one that
+ * exited with `status`, or never exited by itself (null).
+ */
+function failedRead(status: number | null, pastLimit: boolean): GitRead {
+  if (pastLimit) return { ended: "failed", pastLimit };
   return status === null ? { ended: "failed" } : { ended: "failed", status };
+}
+
+/** What a read's Git printed ({@link gitPrinted}): its text for the status Git exited with, and whether it went past the read's limit. */
+interface Printed {
+  readonly text: (status: number | null) => string | undefined;
+  readonly pastLimit: () => boolean;
 }
 
 /**
  * Reads what `child`, the Git of a read, prints: as UTF-8, and at most `maxBuffer` bytes, past which it ends Git
  * ({@link endPastMaxBuffer}). Answers that text for the `status` Git exited with: only for 0, and only within
- * `maxBuffer`.
+ * `maxBuffer`; and says whether Git printed past it.
  */
-function gitPrinted(child: GitProcess, maxBuffer: number): (status: number | null) => string | undefined {
+function gitPrinted(child: GitProcess, maxBuffer: number): Printed {
   const chunks: string[] = [];
   let bytes = 0;
   child.stdout?.setEncoding("utf8");
@@ -1570,7 +1581,7 @@ function gitPrinted(child: GitProcess, maxBuffer: number): (status: number | nul
     if (bytes <= maxBuffer) chunks.push(chunk);
     else endPastMaxBuffer(child);
   });
-  return status => (status === 0 && bytes <= maxBuffer ? chunks.join("") : undefined);
+  return { text: status => (status === 0 && bytes <= maxBuffer ? chunks.join("") : undefined), pastLimit: () => bytes > maxBuffer };
 }
 
 /** Ends a Git that printed more than its read takes: closes its output, then sends it SIGTERM. */
@@ -1822,7 +1833,7 @@ export async function gitCrlfPaths(
 // The pieces of `gitCrlfPaths` a reader that keeps its answers by the stamps of their inputs asks again (`git-crlf-reader.ts`).
 export { crlfRule, lineEndingAttributes, lineEndingAttributesFrom, type LineEndingAttributes, type LineEndingConfig };
 
-/** The most bytes of a listing `gitModifiedOrUntrackedPaths`, `gitFirstSightListing` and `unmergedEntries` read: past it, none of them can say. */
+/** The most bytes of a listing `gitModifiedOrUntrackedPaths`, `gitFirstSightListing` and `unmergedEntries` read: past it, the first lists none and the others cannot say. */
 const MAX_LISTED_PATH_BYTES = 64 * 1024 * 1024;
 
 /**
@@ -1832,7 +1843,7 @@ const MAX_LISTED_PATH_BYTES = 64 * 1024 * 1024;
  */
 export type ChangedPathsListing =
   | { readonly ended: "printed"; readonly paths: string[] }
-  | { readonly ended: "failed"; readonly status?: number }
+  | { readonly ended: "failed"; readonly status?: number; readonly pastLimit?: true }
   | { readonly ended: "timed-out" };
 
 /** The paths a `-z` listing printed, split at Git's NULs; a listing that printed none of its own ends as it ended. */
@@ -1848,14 +1859,14 @@ export async function gitModifiedOrUntrackedListing(cwd: string, options: GitRea
 /** What `gitModifiedOrUntrackedPaths` answers of a listing that ended as `listing` did. */
 function modifiedOrUntracked(listing: ChangedPathsListing): string[] | undefined {
   if (listing.ended === "printed") return listing.paths;
-  return listing.ended === "failed" && listing.status === GIT_DIES ? [] : undefined;
+  return listing.ended === "failed" && (listing.status === GIT_DIES || listing.pastLimit === true) ? [] : undefined;
 }
 
 /**
  * The files of the checkout at `cwd` whose text its index may not hold: modified since staged (or deleted), and untracked
- * but not ignored; relative to `cwd`. Empty outside a repository: Git's answer for one is to die ({@link GIT_DIES}).
- * Undefined for every other ending, which says nothing of which files changed: without Git, a Git that could not start,
- * was killed or failed otherwise, past `MAX_LISTED_PATH_BYTES` of paths, past its time limit, or stopped by
+ * but not ignored; relative to `cwd`. Empty outside a repository, Git's answer for which is to die ({@link GIT_DIES}),
+ * or past `MAX_LISTED_PATH_BYTES` of paths. Undefined for every other ending, which says nothing of which files
+ * changed: without Git, a Git that could not start, was killed or failed otherwise, past its time limit, or stopped by
  * `options.signal`.
  */
 export async function gitModifiedOrUntrackedPaths(cwd: string, options: GitReadOptions = {}): Promise<string[] | undefined> {
