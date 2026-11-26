@@ -219,19 +219,7 @@ async function rulesAtRef(root: string, ref: string, scratch: string, installed:
     return name.includes("/") || name === "." || name === ".." ? [] : [{ mode, type, object, name }];
   });
   const blobs = await readGitBlobs(root, entries.filter(entry => entry.type === "blob").map(entry => entry.object), { maxBlobBytes: MAX_REF_RULE_BYTES });
-  for (const { mode, type, object, name } of entries) {
-    const target = join(folder, name);
-    const blob = blobs.get(object);
-    // A symlink entry becomes a folder, which the loader leaves out as it leaves out a link: Windows refuses to make a
-    // symlink without Developer Mode or admin rights, and the link's target never mattered.
-    if (type === "blob" && mode === "120000") mkdirSync(target);
-    else if (type === "blob" && blob !== undefined) writeFileSync(target, blob);
-    else if (type === "blob") {
-      // Larger than the loader reads: a file of that size, which it leaves out as too large.
-      writeFileSync(target, "");
-      truncateSync(target, MAX_REF_RULE_BYTES + 1);
-    } else mkdirSync(target);
-  }
+  for (const entry of entries) writeRefRuleEntry(join(folder, entry.name), entry, blobs.get(entry.object));
   const catalog = worktreeRuleCatalog(installed, copy);
   const pack = catalog.packs.get(WORKTREE_PACK_ID);
   const documents = pack === undefined || !isWorktreePack(pack)
@@ -247,6 +235,22 @@ async function rulesAtRef(root: string, ref: string, scratch: string, installed:
     ruleId: null,
   }));
   return { documents, skipped };
+}
+
+/**
+ * Writes one entry of the ref's rules folder at `target` as the loader meets it in a checkout: a regular file as it is
+ * (`blob`, its text), a file past the loader's limit as an empty file of that size, and anything else as a folder.
+ */
+function writeRefRuleEntry(target: string, { mode, type }: { readonly mode: string; readonly type: string }, blob: Buffer | undefined): void {
+  // A symlink entry becomes a folder, which the loader leaves out as it leaves out a link: Windows refuses to make a
+  // symlink without Developer Mode or admin rights, and the link's target never mattered.
+  if (type === "blob" && mode === "120000") mkdirSync(target);
+  else if (type === "blob" && blob !== undefined) writeFileSync(target, blob);
+  else if (type === "blob") {
+    // Larger than the loader reads: a file of that size, which it leaves out as too large.
+    writeFileSync(target, "");
+    truncateSync(target, MAX_REF_RULE_BYTES + 1);
+  } else mkdirSync(target);
 }
 
 /** Past the loader's own limit for a rule file (1 MiB), so a larger one is left out as it would be in a checkout. */

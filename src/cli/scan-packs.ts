@@ -103,6 +103,11 @@ export async function declaredPacksOf(root: string, rulesRef: string | undefined
     const packs = readPacksFile(root);
     return packs === undefined ? undefined : { packs, label: PACKS_FILE };
   }
+  return await declaredPacksAtRef(root, rulesRef);
+}
+
+/** {@link declaredPacksOf} for the file at `rulesRef`, read from Git. */
+async function declaredPacksAtRef(root: string, rulesRef: string): Promise<DeclaredPacks | undefined> {
   // Git answers a name that names no commit with exit 1, and dies for one it cannot read.
   const commit = gitOutput(root, ["rev-parse", "--verify", "--quiet", `${rulesRef}^{commit}`], [1, GIT_DIES])?.trim();
   if (commit === undefined) throw new Error(`--rules-ref ${rulesRef} is not a commit in ${root}`);
