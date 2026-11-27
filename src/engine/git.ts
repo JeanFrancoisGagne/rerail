@@ -1006,7 +1006,8 @@ export function gitEnding({ status, signal, error, stderr }: GitResult): string 
  */
 export class GitCouldNotAnswerError extends Error {
   constructor(readonly folder: string, readonly ending: string, question: string, cause?: Error) {
-    super(`Git could not say ${question}: ${ending}`, { cause });
+    // An own `cause` set to undefined would print as `[cause]: undefined` wherever the error is inspected.
+    super(`Git could not say ${question}: ${ending}`, cause === undefined ? undefined : { cause });
     this.name = "GitCouldNotAnswerError";
   }
 }

@@ -15,6 +15,7 @@
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { inspect } from "node:util";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { physicalPath } from "../../../../src/engine/catalog/checkout-control.js";
 import { CheckoutOwners } from "../../../../src/engine/catalog/checkout-owner.js";
@@ -243,6 +244,14 @@ describe("a read of where a folder's repository is, whose Git gives no answer", 
     const cause = new Error("spawnSync git ETIMEDOUT");
     const answer = locateAnswer(join(root, "any"), { status: null, stdout: "", stderr: "", error: cause });
     expect(answer.kind === "no-answer" ? answer.error.cause : answer).toBe(cause);
+  });
+
+  it("gives Git's missing answer no cause where Git's start had no error", () => {
+    const answer = locateAnswer(join(root, "any"), { status: 127, stdout: "", stderr: "git: error while loading shared libraries" });
+    expect(answer.kind).toBe("no-answer");
+    if (answer.kind !== "no-answer") return;
+    expect(Object.hasOwn(answer.error, "cause")).toBe(false);
+    expect(inspect(answer.error)).not.toContain("[cause]");
   });
 
   it("reads a stopped read as outside Git, as before, and says nothing", async () => {
