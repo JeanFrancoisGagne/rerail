@@ -1150,7 +1150,13 @@ describe("CodeRuleBridge", () => {
     await writeFile(later, "bbbb\n");
     await awaitClockAfter(later);
     const auditGeneratedEdits = vi.fn(async (_sessionId: string, batch: CodeRuleEditBatch) => response(batch));
-    // The budget holds one of the two texts: the one changed last, though the walk sees the other first.
+    // The budget holds one of the two texts: the one changed last, though the walk sees the other first (the later
+    // file's read ends only once the earlier file's has, and 50 ms after).
+    const earlierRead = readEnded(earlier);
+    discovery.reads.set(later, [async () => {
+      await earlierRead;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }]);
     const bridge = createBridge(root, auditor(auditGeneratedEdits), { firstSightTextBytes: 5 });
     listings.late.push(root);
     asyncGitCalls.failing = "--modified";
