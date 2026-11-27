@@ -12,7 +12,7 @@
  * folder is, or for the config's legacy id ({@link STAND_IN}); every other Git is the machine's, and each one a case
  * starts for its set-up goes through `runProgram`, whose failure says how it ended.
  */
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { inspect } from "node:util";
@@ -222,6 +222,39 @@ describe("a read of where a folder's repository is, whose Git gives no answer", 
     next.ending = "never-ran";
     expect(owners.isDeclaredSubmodule(inner)).toBe(false);
     expect(next.ending).toBeUndefined();
+    expect(owners.isDeclaredSubmodule(inner)).toBe(true);
+  });
+
+  it("asks Git again whether a submodule is declared once the read of its checkout's .gitmodules gave no answer", () => {
+    const outer = checkout();
+    const inner = checkout(outer);
+    declare(outer, inner);
+    const owners = new CheckoutOwners();
+    expect(owners.ownerOf(join(outer, "a.txt"))?.checkoutRoot).toBe(outer);
+    next.ask = "--get-regexp";
+    next.ending = "never-ran";
+    expect(owners.isDeclaredSubmodule(inner)).toBe(false);
+    expect(next.ending).toBeUndefined();
+    expect(owners.isDeclaredSubmodule(inner)).toBe(true);
+  });
+
+  it("takes a submodule for declared once its .gitmodules reads again after Git died on it, and asks Git nothing meanwhile", () => {
+    const outer = checkout();
+    const inner = checkout(outer);
+    declare(outer, inner);
+    const modules = join(outer, ".gitmodules");
+    const text = readFileSync(modules, "utf8");
+    // As an unfinished merge leaves it: Git's own `git config` dies on it, exit 128.
+    writeFileSync(modules, `<<<<<<< HEAD\n${text}=======\n${text}>>>>>>> other\n`);
+    const owners = new CheckoutOwners();
+    expect(owners.isDeclaredSubmodule(inner)).toBe(false);
+    // Git's answer stands while the file reads the same: a Git that could not start is never asked.
+    next.ask = "--get-regexp";
+    next.ending = "never-ran";
+    expect(owners.isDeclaredSubmodule(inner)).toBe(false);
+    expect(next.ending).toBe("never-ran");
+    next.ending = undefined;
+    writeFileSync(modules, text);
     expect(owners.isDeclaredSubmodule(inner)).toBe(true);
   });
 
