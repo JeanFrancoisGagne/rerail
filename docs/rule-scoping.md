@@ -293,7 +293,7 @@ Shell writes are found by walking files, so each session also watches the reposi
 
 The owner is found from both the file's lexical and real paths; a symlink into another checkout or out of its owner is not evaluated.
 
-A nested checkout owns its files when it is a submodule the checkout around it declares, or a checkout Rerail has recorded (such as a worktree kept inside the main checkout). While it is stopped or not set up it runs nothing, and the checkout around it does not judge its files either. Only a nested repository Rerail never recorded and Git does not list as a worktree (an untracked `git init`, a stray `.git`, even one naming this repository's Git folder) is judged with the checkout around it.
+A nested checkout owns its files when it is a submodule the checkout around it declares, or a checkout Rerail has recorded (such as a worktree kept inside the main checkout). While it is stopped or not set up it runs nothing, and the checkout around it does not judge its files either. Only a nested repository Rerail never recorded and Git does not list as a worktree (an untracked `git init`, a stray `.git`, even one naming this repository's Git folder) is judged with the checkout around it. Rerail asks the checkout around it, through Git, which submodules it declares: where Git gives no answer, that one lookup judges the file with the checkout around it and the next asks again, and where Git cannot read `.gitmodules` (a merge's conflict markers in it), none is declared until the file changes.
 
 A session that starts in a stopped or unrecorded checkout judges nothing.
 

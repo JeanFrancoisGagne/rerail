@@ -1,0 +1,1 @@
+A submodule the checkout around it declares had its files judged by that checkout's rules, and the agent steered on them, until the daemon restarted, once one read of `.gitmodules` gave no answer from Git or held conflict markers. Rerail now asks Git again at the next lookup, or once the file changes.

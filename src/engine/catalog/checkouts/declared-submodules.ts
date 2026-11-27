@@ -8,14 +8,14 @@
 import { existsSync, lstatSync } from "node:fs";
 import { join } from "node:path";
 import { fileText, placementInputs, type PlacementInputs } from "./git-placement.js";
-import { runGit, runGitAsync, type GitReadOptions, type GitResult } from "../../git.js";
+import { GIT_DIES, runGit, runGitAsync, type GitReadOptions, type GitResult } from "../../git.js";
 
 /**
  * Each checkout's declared submodule paths, relative to its top level, with the facts Git's answer rested on and the
  * real path of the checkout's common Git folder, by which the answer leaves once the checkout is gone
  * ({@link forgetGoneSubmodules}).
  */
-const kept = new Map<string, { readonly facts: string; readonly paths: readonly string[]; readonly common: string }>();
+const kept = new Map<string, { readonly facts: string; readonly paths: readonly string[]; readonly common: string; readonly lasting: boolean }>();
 
 /** What Git's answer for a checkout rests on, and the real path of the checkout's common Git folder. */
 interface Facts {
@@ -38,13 +38,30 @@ export function keptSubmoduleCount(): number {
  * same, else asked of Git. Empty when Git cannot answer.
  */
 export function declaredSubmodulePaths(root: string): readonly string[] {
+  return declaredSubmoduleAnswer(root).paths;
+}
+
+/**
+ * The submodules a checkout declares ({@link declaredSubmodulePaths}), and whether a caller may keep what it decides
+ * from them past this call (`lasting`): only where Git answered each read, or where no `.gitmodules` declares any. Where
+ * Git gave no answer (could not start, was ended, ran past its time limit) the paths are none for this call alone, and
+ * where Git died on what it read (exit 128, as on a `.gitmodules` holding a merge's conflict markers) its answer holds
+ * only while the facts it read stay the same, which this module keeps and checks at each call.
+ */
+export function declaredSubmoduleAnswer(root: string): SubmoduleAnswer {
   const facts = submoduleFacts(root);
-  if (facts === NONE) return [];
+  if (facts === NONE) return { paths: [], lasting: true };
   const known = facts === undefined ? undefined : kept.get(root);
-  if (known !== undefined && known.facts === facts?.text) return known.paths;
+  if (known !== undefined && known.facts === facts?.text) return { paths: known.paths, lasting: known.lasting };
   const answers: GitResult[] = [];
   for (let step = submoduleStep(answers); "ask" in step; step = submoduleStep(answers)) answers.push(runGit(root, step.ask));
   return keep(root, facts, answers);
+}
+
+/** What {@link declaredSubmoduleAnswer} gives: the declared paths, and whether what they decide may be kept past the call. */
+export interface SubmoduleAnswer {
+  readonly paths: readonly string[];
+  readonly lasting: boolean;
 }
 
 /**
@@ -59,7 +76,7 @@ export async function learnDeclaredSubmodules(root: string, options: GitReadOpti
   if (known?.facts === facts.text) return known.paths;
   const answers: GitResult[] = [];
   for (let step = submoduleStep(answers); "ask" in step; step = submoduleStep(answers)) answers.push(await runGitAsync(root, step.ask, options));
-  return keep(root, facts, answers);
+  return keep(root, facts, answers).paths;
 }
 
 const NONE = "none";
@@ -114,16 +131,25 @@ function gitlinks(stdout: string): string[] {
   return stdout.split("\0").filter(entry => entry.startsWith("160000 ")).map(entry => entry.slice(entry.indexOf("\t") + 1));
 }
 
-/** The paths `answers` give, kept under `facts` only when Git answered each question to its end. */
-function keep(root: string, facts: Facts | undefined, answers: readonly GitResult[]): readonly string[] {
+/**
+ * The paths `answers` give, kept under `facts` only when each is one of Git's answers: lasting when Git answered each
+ * question to its end, held by the facts alone when it died on one.
+ */
+function keep(root: string, facts: Facts | undefined, answers: readonly GitResult[]): SubmoduleAnswer {
   const step = submoduleStep(answers);
   const paths = "paths" in step ? step.paths : [];
-  if (facts !== undefined && answers.every(answeredToItsEnd)) kept.set(root, { facts: facts.text, paths, common: facts.common });
+  const lasting = answers.every(answeredToItsEnd);
+  if (facts !== undefined && answers.every(gitsOwnAnswer)) kept.set(root, { facts: facts.text, paths, common: facts.common, lasting });
   else kept.delete(root);
-  return paths;
+  return { paths, lasting };
 }
 
 /** Whether Git answered: `git config --get-regexp` exits 1 when nothing matches, and that is an answer too. */
 function answeredToItsEnd(answer: GitResult, index: number): boolean {
   return answer.status === 0 || (index === 0 && answer.status === 1);
+}
+
+/** Whether `answer` is one of Git's own: answered to its end, or Git dying on what it read ({@link GIT_DIES}). */
+function gitsOwnAnswer(answer: GitResult, index: number): boolean {
+  return answeredToItsEnd(answer, index) || answer.status === GIT_DIES;
 }

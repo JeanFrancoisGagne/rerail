@@ -6,7 +6,7 @@
 import { lstatSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { physicalPath } from "./checkout-control.js";
-import { declaredSubmodulePaths } from "./checkouts/declared-submodules.js";
+import { declaredSubmoduleAnswer, declaredSubmodulePaths } from "./checkouts/declared-submodules.js";
 import { FolderPlaces } from "./checkouts/folder-places.js";
 import { repositoryIdentityLocation } from "./repository-identity.js";
 
@@ -220,25 +220,31 @@ export class CheckoutOwners {
 
   /**
    * Whether the checkout at `root` (a physical checkout top level) is a submodule the checkout around it declares: a
-   * gitlink in that checkout's index. Git runs only in the enclosing checkout, once per root.
+   * gitlink in that checkout's index. Git runs only in the enclosing checkout, once per root while Git answers.
    */
   isDeclaredSubmodule(root: string): boolean {
     this.#revalidate();
     const kept = this.#submodules.get(root);
     if (kept !== undefined) return kept;
-    const declared = this.#declaredAround(root);
-    // Git gave no answer for a folder it rests on: undeclared for this lookup alone, as before, and kept by nothing.
-    if (declared === UNANSWERED) return false;
-    this.#submodules.set(root, declared);
-    return declared;
+    const found = this.#declaredAround(root);
+    // Git gave no answer for a folder it rests on or for the submodules, or died on a `.gitmodules` it could not read:
+    // this lookup's answer alone, kept by nothing here, so a later lookup sees the submodule once Git can say.
+    if (found === UNANSWERED) return false;
+    if (found.lasting) this.#submodules.set(root, found.declared);
+    return found.declared;
   }
 
-  /** Whether the checkout around `root` declares it, or {@link UNANSWERED} when Git gave no answer for either. */
-  #declaredAround(root: string): boolean | Unanswered {
+  /**
+   * Whether the checkout around `root` declares it, and whether that may be kept ({@link declaredSubmoduleAnswer}), or
+   * {@link UNANSWERED} when Git gave no answer for either folder.
+   */
+  #declaredAround(root: string): { readonly declared: boolean; readonly lasting: boolean } | Unanswered {
     const enclosing = this.#ownerOf(dirname(root));
-    if (enclosing === undefined || enclosing === UNANSWERED) return enclosing ?? false;
+    if (enclosing === undefined || enclosing === UNANSWERED) return enclosing ?? { declared: false, lasting: true };
     const own = this.#confirm(root);
-    return own === UNANSWERED ? own : this.declaredSubmodules(enclosing.checkoutRoot).includes(root);
+    if (own === UNANSWERED) return own;
+    const answer = declaredSubmoduleAnswer(enclosing.checkoutRoot);
+    return { declared: this.#checkedOutSubmodules(enclosing.checkoutRoot, answer.paths).includes(root), lasting: answer.lasting };
   }
 
   /**
@@ -247,7 +253,12 @@ export class CheckoutOwners {
    * checkouts changing asks Git nothing again) and that Git confirms as a checkout top level now. Physical roots.
    */
   declaredSubmodules(root: string): string[] {
-    return declaredSubmodulePaths(root)
+    return this.#checkedOutSubmodules(root, declaredSubmodulePaths(root));
+  }
+
+  /** The folders of `paths`, submodules the checkout at `root` declares, that Git confirms as checkout top levels now. */
+  #checkedOutSubmodules(root: string, paths: readonly string[]): string[] {
+    return paths
       .map(path => join(root, path))
       .filter(folder => within(root, folder) && this.#confirm(folder) === this.#places.physical(folder));
   }
