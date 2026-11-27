@@ -16,12 +16,13 @@
  * slow to answer. The last case checks that a session's edits are still checked after its daemon restarts. One more
  * writes the file through a Bash command while another process keeps it from being read, from its first byte until the
  * session's record shows that the check at the command's result could not read it: the agent's next command is
- * steered on it.
+ * steered on it. And one more makes Git unable to start for the daemon's listing of the files a person changed before
+ * the session: a shell write to them is steered only on what it changed.
  */
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import Database from "better-sqlite3";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, realpath, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, realpath, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { text } from "node:stream/consumers";
@@ -33,6 +34,7 @@ import { DAEMON_STATE_FILE } from "../src/runtime/index.js";
 import { removeFolder } from "../test/support/platform/remove-folder.js";
 import { setUpTestRepository } from "../test/support/repository-rules.js";
 import { awaitCodeRulesOpenThrough } from "./support/code-rules-open.js";
+import { gitCannotList, type GitCannotList } from "./support/git-cannot-list.js";
 
 const PACKAGE_ROOT = resolve(".");
 const CLI = join(PACKAGE_ROOT, "dist", "cli", "cli.js");
@@ -48,6 +50,8 @@ let daemon: ChildProcess | undefined;
 let slowEnginePath: string;
 /** How many times this file started the daemon, which names each start's slow engine. */
 let daemonStarts = 0;
+/** A Git that cannot start for the daemon's listing of one checkout's changed files, while a case arms it. */
+let cannotList: GitCannotList;
 
 const environment = (extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => ({ ...process.env, BROWSER: "none", ...extra });
 
@@ -112,15 +116,17 @@ if (isMainThread && path !== undefined) {
 /**
  * A daemon of this build in the file's Rerail home, in the foreground, answering once its state file is written, with
  * its slow engine (`SLOW_ENGINE`) at a new `slowEnginePath`: a pipe on Windows, elsewhere a socket in the test's folder
- * with a name short enough for the 107 bytes a Linux socket path may take (`run-folder.ts`).
+ * with a name short enough for the 107 bytes a Linux socket path may take (`run-folder.ts`). Its Git is the machine's
+ * but for the listings `cannotList` fails while a case arms it.
  */
 async function startDaemon(): Promise<void> {
   const home = process.env.RERAIL_HOME!;
   daemonStarts += 1;
   slowEnginePath = process.platform === "win32" ? `\\\\.\\pipe\\rerail-slow-engine-${process.pid}-${daemonStarts}` : join(root, `slow-${daemonStarts}.sock`);
   const slowEngine = `data:text/javascript,${encodeURIComponent(SLOW_ENGINE)}`;
-  const child = spawn(process.execPath, ["--import", slowEngine, join(PACKAGE_ROOT, ENTRY_POINTS.daemon), "--port", "0", "--state-file", join(home, DAEMON_STATE_FILE)], {
-    env: environment({ SLOW_ENGINE_PATH: slowEnginePath }), stdio: ["ignore", "pipe", "ignore"], windowsHide: true,
+  const entry = [join(PACKAGE_ROOT, ENTRY_POINTS.daemon), "--port", "0", "--state-file", join(home, DAEMON_STATE_FILE)];
+  const child = spawn(process.execPath, [...cannotList.daemonArgs, "--import", slowEngine, ...entry], {
+    env: environment({ SLOW_ENGINE_PATH: slowEnginePath, ...cannotList.daemonEnv }), stdio: ["ignore", "pipe", "ignore"], windowsHide: true,
   });
   daemon = child;
   await Promise.race([
@@ -350,6 +356,7 @@ beforeAll(async () => {
   await rerail(["packs", "add", join(PACKAGE_ROOT, "packs", "complexity")], root);
   await rerail(["rules", "approve", PACK], root);
   setUpTestRepository(repo, { packs: ["complexity"] });
+  cannotList = await gitCannotList(root);
   await startDaemon();
 }, 120_000);
 
@@ -389,6 +396,43 @@ describe("the Claude Code hook against a daemon of this build", () => {
     expectSteeredInOne(await runCommand(session, "toolu_after_held_write", async () => undefined), file);
     await endTurn(session);
     await expectRulesFired(session, [file]);
+  }, 120_000);
+
+  // With no listing, a session took the person's own changes for the agent's and steered the agent to fix them.
+  it("steers a shell write to files a person changed before the session only on what it changed, while Git cannot start to list them", async () => {
+    // A checkout no session has seen, set up as the file's own. Before the session, the person adds a function over the
+    // ceiling to a tracked file and writes a new file with another.
+    const own = join(root, "person");
+    const calc = join(own, "src", "app", "calc.py");
+    const draft = join(own, "src", "app", "draft.py");
+    const mine = join(own, "src", "app", "mine.py");
+    await mkdir(join(own, "src", "app"), { recursive: true });
+    await writeFile(join(own, "src", "app", "__init__.py"), "");
+    await writeFile(join(own, "pyproject.toml"), "[project]\nname = \"app\"\nversion = \"0.1.0\"\n");
+    await writeFile(calc, "def add(a, b):\n    return a + b\n");
+    await git(["init", "-q", "-b", "main"], own);
+    await git(["add", "."], own);
+    await git(["commit", "-q", "-m", "base"], own);
+    setUpTestRepository(own, { packs: ["complexity"] });
+    await appendFile(calc, `\n\n${tooComplex("busy")}`);
+    await writeFile(draft, tooComplex("draft_busy"));
+    const session: Session = { id: "person-changed-files", projectDir: own };
+    // From the session's start through the agent's command, Git cannot start to list the checkout's changed files.
+    await cannotList.arm(own);
+    try {
+      await startSession(session);
+      await vi.waitFor(async () => expect(await cannotList.failed()).toBeGreaterThan(0), { timeout: 30_000, interval: 50 });
+      // The agent's command adds a line to both and writes a file of its own with a function over the ceiling.
+      const answers = await runCommand(session, "toolu_person_files", async () => {
+        await appendFile(calc, "\n# checked\n");
+        await appendFile(draft, "\n# checked\n");
+        await writeFile(mine, tooComplex("mine"));
+      });
+      expectSteeredInOne(answers, mine);
+      expect(answers.map(contextOf).join("\n")).not.toMatch(/calc\.py|draft\.py/u);
+    } finally {
+      await cannotList.disarm();
+    }
   }, 120_000);
 
   it.runIf(process.platform === "win32")("steers and logs it in a session opened from VS Code, which spells the drive letter in lower case", async () => {

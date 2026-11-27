@@ -1095,13 +1095,18 @@ describe("CodeRuleBridge", () => {
     // The second late listing enters checkpoint's answer once, and is the last.
     expect((await bridge.checkpoint("turn")).failures).toEqual([expect.objectContaining({
       code: "source-incomplete",
-      message: ".: Git did not list the checkout's changed files in time again: a shell edit to a file changed there before the session is checked against Git's text of it, or whole",
+      message: ".: Git did not list the checkout's changed files in time again: the session keeps the text it first saw of each file there, the latest changed first, while its first-sight budget lasts",
     })]);
     expect((await bridge.checkpoint("turn")).failures).toEqual([]);
     expect(listings.calls).toEqual([`walk ${root}`, `again ${root}`]);
+    // With no listing from Git, the file changed before the session kept the text the session first saw of it.
+    await shell(bridge, () => writeFile(dirty, "uncommitted\nmine\n"));
+    expect(auditGeneratedEdits.mock.calls.at(-1)?.[1].edits).toEqual([
+      { path: "src/dirty.py", language: "python", previousText: "uncommitted\n", generatedText: "uncommitted\nmine\n" },
+    ]);
   });
 
-  it("puts a checkout whose listing asked again failed in checkpoint's answer once, and its files changed before the session keep no first sight", async () => {
+  it("puts a checkout whose listing asked again failed in checkpoint's answer once, and keeps the first sight of the files changed there before the session", async () => {
     const root = await workspace();
     const dirty = join(root, "src", "dirty.py");
     await writeFile(dirty, "committed\n");
@@ -1124,9 +1129,49 @@ describe("CodeRuleBridge", () => {
     answered.push(...(await bridge.checkpoint("turn")).failures.map(failure => failure.message));
     // In one answer: the first boundary's after it, or that one beside the late listing when it failed first.
     expect(answered.flatMap(message => message.split("; ")).filter(message => message.includes("asked again"))).toEqual([
-      ".: Git could not list the checkout's changed files when asked again: a shell edit to a file changed there before the session is checked against Git's text of it, or whole",
+      ".: Git could not list the checkout's changed files when asked again: the session keeps the text it first saw of each file there, the latest changed first, while its first-sight budget lasts",
     ]);
     expect((await bridge.checkpoint("turn")).failures).toEqual([]);
+    // Git gave no listing twice: a shell write to the file is measured from the text the session first saw of it.
+    await shell(bridge, () => writeFile(dirty, "uncommitted\nmine\n"));
+    expect(auditGeneratedEdits.mock.calls.map(([, batch]) => batch.edits)).toEqual([
+      [{ path: "src/dirty.py", language: "python", previousText: "uncommitted\n", generatedText: "uncommitted\nmine\n" }],
+    ]);
+  });
+
+  it("keeps, when a checkout's listing gives no answer twice, the first sight of the files changed there last while its budget lasts", async () => {
+    const root = await workspace();
+    const [earlier, later] = [join(root, "src", "a.py"), join(root, "src", "b.py")];
+    await writeFile(earlier, "old\n");
+    await writeFile(later, "old\n");
+    commitAll(root);
+    await writeFile(earlier, "aaaa\n");
+    await awaitClockAfter(earlier);
+    await writeFile(later, "bbbb\n");
+    await awaitClockAfter(later);
+    const auditGeneratedEdits = vi.fn(async (_sessionId: string, batch: CodeRuleEditBatch) => response(batch));
+    // The budget holds one of the two texts: the one changed last, though the walk sees the other first.
+    const bridge = createBridge(root, auditor(auditGeneratedEdits), { firstSightTextBytes: 5 });
+    listings.late.push(root);
+    asyncGitCalls.failing = "--modified";
+    try {
+      await bridge.openWorkspace("session-1");
+      await bridge.checkpoint("turn");
+      await bridge.settleListingsAgain();
+    } finally {
+      asyncGitCalls.failing = undefined;
+    }
+    await shell(bridge, async () => {
+      await writeFile(earlier, "aaaa\nmine\n");
+      await writeFile(later, "bbbb\nmine\n");
+    });
+    expect(auditGeneratedEdits.mock.calls.map(([, batch]) => batch.edits)).toEqual([[
+      {
+        path: "src/a.py", language: "python",
+        previousReadError: "Source changed outside a tool with a captured preimage", generatedText: "aaaa\nmine\n",
+      },
+      { path: "src/b.py", language: "python", previousText: "bbbb\n", generatedText: "bbbb\nmine\n" },
+    ]]);
   });
 
   it("asks Git again at the next late listing of a checkout whose listing asked again threw, and puts the throw in checkpoint's answer once", async () => {
@@ -1195,7 +1240,7 @@ describe("CodeRuleBridge", () => {
     secondWalk.release();
     // The first boundary's answer holds what the failure cost the files changed before the session, besides the late listings.
     expect((await bridge.checkpoint("turn")).failures.map(failure => failure.message)).toEqual([
-      ".: Git did not list the checkout's changed files in time; .: Git could not list the checkout's changed files when asked again: a shell edit to a file changed there before the session is checked against Git's text of it, or whole",
+      ".: Git did not list the checkout's changed files in time; .: Git could not list the checkout's changed files when asked again: the session keeps the text it first saw of each file there, the latest changed first, while its first-sight budget lasts",
     ]);
     await bridge.settleListingsAgain();
     expect((await bridge.checkpoint("turn")).failures).toEqual([]);
