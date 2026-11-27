@@ -474,9 +474,10 @@ Rerail asked Git what the line names, and that Git gave no answer, for one of th
 as Git's answer that there is nothing, the command stops with the line: `rerail scan`, set-up in a linked worktree,
 Merge Assist's read of the branch checked out. A request for a repository's main checkout (its pack recommendations,
 its published packs) fails with the code `git-no-answer` when Git gave no answer about a checkout that may be it. A
-session's list of the files changed before it began is asked again instead, as one past its time limit is. Run the
-command again; when the line keeps coming, run the `git` command it names in that folder: Git's own error says what to
-mend.
+session's list of the files changed before it began is asked again instead, as one past its time limit is; when that
+gives no answer either, the session keeps the text it first saw of each file, the latest changed first, up to 8 MB, so
+a shell command's write to a file you changed is judged only on what the command changed. Run the command again; when
+the line keeps coming, run the `git` command it names in that folder: Git's own error says what to mend.
 
 ### Node was upgraded or removed after set-up
 

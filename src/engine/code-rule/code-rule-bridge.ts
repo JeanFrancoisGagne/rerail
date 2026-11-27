@@ -1596,11 +1596,22 @@ function newlyLate(discovery: SourceDiscovery): string[] {
  * after the listing asked again; and after a listing asked again that failed. The daemon does not read that answer.
  */
 const LATE_LISTING = "Git did not list the checkout's changed files in time";
-const KEPT_NO_FIRST_SIGHT = "a shell edit to a file changed there before the session is checked against Git's text of it, or whole";
-const LATE_AGAIN = `${LATE_LISTING} again: ${KEPT_NO_FIRST_SIGHT}`;
-const FAILED_AGAIN = `Git could not list the checkout's changed files when asked again: ${KEPT_NO_FIRST_SIGHT}`;
+const KEPT_FIRST_SEEN = "the session keeps the text it first saw of each file there, the latest changed first, while its first-sight budget lasts";
+const LATE_AGAIN = `${LATE_LISTING} again: ${KEPT_FIRST_SEEN}`;
+const FAILED_AGAIN = `Git could not list the checkout's changed files when asked again: ${KEPT_FIRST_SEEN}`;
 function lateListing(discovery: SourceDiscovery, checkout: string, message: string): string {
   return `${sessionPath(discovery.root, checkout) || "."}: ${message}`;
+}
+/**
+ * The sources of `seen`, what a late walk saw first of `checkout` at or under the session folder `root`, whose
+ * first-sight text the session may keep once `listing`, asked again, has ended: those Git lists as modified or
+ * untracked. With no answer from Git a second time, every one, the latest changed first: any of them may hold changes
+ * made before the session, and the session's first-sight budget then holds the files changed last. A file Git would
+ * not list matches its index, so keeping its text only takes budget: a shell write to it is judged as against Git's.
+ */
+function firstSightAfterListing(root: string, checkout: string, seen: ReadonlyMap<string, Source>, listing: ChangedPathsListing): string[] {
+  if (listing.ended === "printed") return listing.paths.map(path => sessionPath(root, resolve(checkout, path))).filter(path => seen.has(path));
+  return [...seen].sort(([, one], [, other]) => (other.modifiedAt ?? 0) - (one.modifiedAt ?? 0)).map(([path]) => path);
 }
 /**
  * A timer that calls `resolve` after `ms`, or none when `ms` is not finite: such a wait (`discoveryWaitMs: Infinity`) ends
@@ -4411,22 +4422,18 @@ export class CodeRuleBridge {
   }
 
   /**
-   * Keeps the first-sight text of each of `seen` that `listing`, of `checkout` asked again, lists and that is still as
-   * the late walk saw it and as the session last observed it (`#keepFirstSeenTexts`). A second late listing is the last,
-   * as is one that fails or throws: its text goes once into the next `checkpoint` answer, which the daemon does not
-   * read, and the checkout's files changed before the session keep no first-sight text. Either way the checkout is no
-   * longer waited for, so its next late listing is asked again.
+   * Keeps the first-sight text of each of `seen` that `listing`, of `checkout` asked again, leaves to the session
+   * (`firstSightAfterListing`) and that is still as the late walk saw it and as the session last observed it
+   * (`#keepFirstSeenTexts`). A second late listing is the last, as is one that fails or throws: its text goes once into
+   * the next `checkpoint` answer, which the daemon does not read. Either way the checkout is no longer waited for, so
+   * its next late listing is asked again.
    */
   async #takeListedAgain(discovery: SourceDiscovery, checkout: string, seen: ReadonlyMap<string, Source>, listing: ChangedPathsListing): Promise<void> {
     discovery.askingAgain.delete(checkout);
     if (this.#abandoned(discovery)) return;
-    if (listing.ended !== "printed") {
-      discovery.late.add(lateListing(discovery, checkout, listing.ended === "failed" ? FAILED_AGAIN : LATE_AGAIN));
-      return;
-    }
-    const listed = listing.paths.map(path => sessionPath(discovery.root, resolve(checkout, path))).filter(path => seen.has(path));
+    if (listing.ended !== "printed") discovery.late.add(lateListing(discovery, checkout, listing.ended === "failed" ? FAILED_AGAIN : LATE_AGAIN));
     const taking: FirstSightTake = { sources: seen, firstSeen: new Map() };
-    await this.#takeFirstSeenTexts(discovery, listed, taking);
+    await this.#takeFirstSeenTexts(discovery, firstSightAfterListing(discovery.root, checkout, seen, listing), taking);
     await this.#enqueue(async () => {
       if (!this.#abandoned(discovery)) this.#keepFirstSeenTexts(taking.firstSeen);
     });
