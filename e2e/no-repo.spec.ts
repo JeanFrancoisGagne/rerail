@@ -68,3 +68,12 @@ test("several repositories seen: the page lists them, and the pill switches betw
   await page.locator('#sidenav [data-i="history"]').click();
   await expect(page).toHaveURL(url => url.searchParams.get("repository") === other.repositoryKey && url.hash === "#history");
 });
+
+test("several repositories seen: while the repositories read fails the page says Loading…, nothing about the repos", async ({ page, rerail }) => {
+  const { origin } = await rerail.scenario("multi-repo");
+  await page.route(target => target.pathname === "/api/repositories", route => route.abort("failed"));
+  await page.goto(origin);
+
+  await expect(page.locator("#statusText")).toHaveText(/^(Reconnecting…|Daemon not responding)$/u);
+  await expect(page.locator("#content .norepo")).toHaveText("Loading…");
+});

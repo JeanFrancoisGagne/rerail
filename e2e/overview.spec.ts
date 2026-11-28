@@ -108,6 +108,22 @@ test.describe("mature", () => {
     for (const tile of await tiles.all()) await expect(tile).toBeEnabled();
   });
 
+  test("while the rules read is out, the sidebar does not say there are no rule packs", async ({ page, rerail }) => {
+    const rules = await holdRead(page, RULES_READ);
+    // The packs read starts once the repository's context is stored, so what follows draws with the context known.
+    const packsAsked = page.waitForRequest(request => new URL(request.url()).pathname === "/api/rule-packs");
+    await page.goto(await rerail.dashboard("mature"));
+    await packsAsked;
+
+    // A range click draws the page again, the rules still out.
+    await rangeButton(page, 30).click();
+    await expect(page.locator("#sidenav")).toContainText("Add rule packs");
+    await expect(page.locator("#sidenav")).not.toContainText("No rule packs yet.");
+
+    rules.answer();
+    await expect(tileValue(page, "on")).toHaveText(/^\d+ of \d+$/u);
+  });
+
   test("a read that fails after the first keeps the tiles' figures and clicks, and the catalog's packs", async ({ page, rerail }) => {
     await page.goto(await rerail.dashboard("mature"));
     await expect(tileValue(page, "steered")).toHaveText("30 of 53");
@@ -372,4 +388,25 @@ test("multi-repo: a repo picked after another's Overview was drawn waits for its
   await expect(page.locator("#statusText")).toHaveText(/^(Reconnecting…|Daemon not responding)$/u);
   await expect(content(page).locator('[data-tile="steered"]')).toBeDisabled();
   await expect(content(page).locator('[data-tile="steered"] .s')).toHaveText("Loading…");
+});
+
+test("multi-repo: while a repo's rules read is out, the repository menu does not say it has no rules", async ({ page, rerail }) => {
+  const rules = await holdRead(page, RULES_READ);
+  // The packs read starts once the repository's context is stored, so the menu draws with the context known.
+  const packsAsked = page.waitForRequest(request => new URL(request.url()).pathname === "/api/rule-packs");
+  await page.goto(await rerail.dashboard("multi-repo"));
+  await packsAsked;
+
+  // The poll draws nothing while the rules are out; a range click draws the page, and the pill switches once the
+  // repositories read is in.
+  await expect(async () => {
+    await rangeButton(page, 30).click();
+    await expect(page.locator("#repopick button.repopill")).toBeVisible({ timeout: 500 });
+  }).toPass();
+  await page.locator("#repopick .repopill").click();
+  const shown = page.locator('#repolayer .repomenu [role="option"][aria-selected="true"] .rline');
+  await expect(shown).toHaveText(/^Set up · (On|Off)\b/u);
+  await expect(shown).not.toContainText("No rules added");
+  await page.keyboard.press("Escape");
+  rules.answer();
 });
