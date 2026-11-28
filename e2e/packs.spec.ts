@@ -147,6 +147,13 @@ test.describe("rule pack pages and the catalog over mature", () => {
     // "–" with "Not run yet." would say a rule never ran.
     await expect(page.locator('#content .rtable .count[title="Not run yet."]')).toHaveCount(0);
     await expect(counts.locator("b").filter({ hasText: "–" })).toHaveCount(0);
+
+    // A rule's sheet: no count and no "No violations logged yet." it did not read.
+    await page.locator("#content .rtable .row").first().locator(".rmeta").click();
+    await expect(page.locator("#panel")).toBeVisible();
+    await expect(page.locator("#panel .pstats-none")).toHaveText("Loading…");
+    await expect(page.locator("#panel .pstats")).toBeHidden();
+    await expect(page.locator("#panel").getByText("None yet.")).toHaveCount(0);
   });
 
   test("the whole-pack switch turns the rest of a partly-on pack on, then all off, and both survive a reload", async ({ page, rerail }) => {

@@ -8,7 +8,7 @@
 import { h, setAttr, setText, setContent, icon, pendingIcon } from "../dom.js";
 import { fmt, plural, whenLabel, clock, violationOwner } from "../format.js";
 import { ruleMode, modeLabel, isLog, isFromPack, packOriginName, UNKNOWN_PACK_ORIGIN, awaitingApproval, awaitingYourApproval, notRunningReason, scopeText, conditionText, messageText, MODE_PLAIN } from "../derive.js";
-import { data, ui, rangeCaption, fires, allFires, isMeasured, ruleFindings, ruleFindingsTotal, titleOf, packOfRule, attachedPackOf, repoName } from "../state.js";
+import { data, ui, answered, rangeCaption, fires, allFires, isMeasured, readsOf, ruleFindings, ruleFindingsTotal, titleOf, packOfRule, attachedPackOf, repoName } from "../state.js";
 import { renderPackPanel } from "./pack-panel.js";
 import { MODE_READ_ONLY, enforcementTag, updateEnforcementTag } from "./enforcement.js";
 import { outcomesOf } from "../history-model.js";
@@ -116,10 +116,13 @@ function statCards(id) {
 }
 
 function renderStats(stored, id) {
+  // Until the activity is read for the range shown, the cards would read 0 and the line would say none was logged.
+  const read = readsOf("activity", "activityAll") === "shown";
   // A measured rule that never logged one says so in a line; the three cells would all read nothing.
-  const none = isMeasured(id) && allFires(id) === 0;
+  const none = !read || (isMeasured(id) && allFires(id) === 0);
   setAttr(p.stats, "hidden", none);
   setAttr(p.statsNone, "hidden", !none);
+  if (!read) { setText(p.statsNone, "Loading…"); return; }
   // Off is off in every folder: `enabled` also reads off for a rule on in only some of them.
   if (none) { setText(p.statsNone, stored.folderStates.every(state => !state.on) ? "Off. Nothing is logged or steered." : "No violations logged yet."); return; }
   statCards(id).forEach(([count, caption], i) => {
@@ -255,9 +258,12 @@ function violationRow(x, said) {
 }
 
 function renderRecent(stored, id) {
+  // Until this rule's violations in range are read, "None yet." would say it never logged one.
+  const read = answered("ruleFindings", "activityAll") && data.ruleFindings.owner === id;
   const top = ruleFindings(id).slice(0, RECENT_SHOWN), all = allFires(id), total = ruleFindingsTotal(id);
   const said = agentSees(stored, id);
-  setContent(p.recent, `${id}|${top.map(x => `${x.auditId}:${x.id}`).join(",")}|${total}|${all}|${ui.range}|${said}`, () => {
+  setContent(p.recent, `${read}|${id}|${top.map(x => `${x.auditId}:${x.id}`).join(",")}|${total}|${all}|${ui.range}|${said}`, () => {
+    if (!read) return h("p.muted", null, "Loading…");
     // A measured rule that never logged one already says so above the description.
     if (top.length === 0) return h("p.muted", null, all ? "Nothing in this range."
       : isMeasured(id) ? "None yet." : "Not counted in this release.");
