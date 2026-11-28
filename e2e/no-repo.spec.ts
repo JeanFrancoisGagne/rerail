@@ -46,14 +46,25 @@ test("several repositories seen: the page lists them, and the pill switches betw
   await expect(page).toHaveURL(url => url.searchParams.get("repository") === picked.repositoryKey);
   await expect(pill(page)).toHaveText(picked.displayName);
 
-  // Another repository picked from History opens its Overview, and the address follows the views opened after.
+  // Another repository, set up, picked from History opens its Overview, whose tiles wait for that repository's own
+  // first read; the address follows the views opened after.
   await page.locator('#sidenav [data-i="history"]').click();
   await expect(page).toHaveURL(/#history$/u);
-  const other = manifest.repositories.find(repository => repository !== picked);
-  if (other === undefined) throw new Error("multi-repo seeds several repositories");
+  const other = manifest.repositories.find(repository => repository !== picked && /acme\/(billing|storefront)$/u.test(repository.repositoryKey));
+  if (other === undefined) throw new Error("multi-repo seeds billing and storefront, both set up");
+  let answer = (): void => undefined;
+  const answered = new Promise<void>(resolve => { answer = resolve; });
+  await page.route(url => url.pathname === "/api/repository/rules" && url.searchParams.get("repository") === other.repositoryKey, async route => {
+    await answered;
+    await route.continue();
+  });
   await pill(page).click();
   await page.locator(`#repolayer .repomenu [role="option"][data-i="${other.repositoryKey}"]`).click();
   await expect(page).toHaveURL(url => url.searchParams.get("repository") === other.repositoryKey && url.hash === "#overview");
+  const rulesOn = page.locator('#content [data-tile="on"]');
+  await expect(rulesOn).toBeDisabled();
+  answer();
+  await expect(rulesOn).toBeEnabled();
   await page.locator('#sidenav [data-i="history"]').click();
   await expect(page).toHaveURL(url => url.searchParams.get("repository") === other.repositoryKey && url.hash === "#history");
 });

@@ -108,6 +108,20 @@ test.describe("mature", () => {
     for (const tile of await tiles.all()) await expect(tile).toBeEnabled();
   });
 
+  test("a read that fails after the first keeps the tiles' figures and clicks, and the catalog's packs", async ({ page, rerail }) => {
+    await page.goto(await rerail.dashboard("mature"));
+    await expect(tileValue(page, "steered")).toHaveText("30 of 53");
+    await page.route(url => url.pathname === RULES_READ, route => route.abort());
+    // A range button asks the daemon again at once, and that read fails.
+    await rangeButton(page, 7).click();
+    await expect(page.locator("#statusText")).toHaveText("Reconnecting…");
+
+    await expect(tileValue(page, "steered")).toHaveText("30 of 53");
+    await expect(content(page).locator('[data-tile="on"]')).toBeEnabled();
+    await page.locator('#sidenav [data-i="packs"]').click();
+    await expect(content(page).locator('[data-act=viewpack][data-i="typescript"]').getByRole("button", { name: "Remove pack" })).toBeVisible();
+  });
+
   test("Most violations logged ranks the range's rules and opens a rule's sheet", async ({ page, rerail }) => {
     const url = await rerail.dashboard("mature");
     const { manifest } = await rerail.scenario("mature");

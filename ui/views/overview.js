@@ -225,9 +225,9 @@ function setTile(el, hash, big, of, line) {
 }
 
 /**
- * A tile before the page's first read answers, or while the daemon cannot be reached: its figures would read 0 and
- * Rules on would open the catalog, so it shows no figure, says Loading…, and takes no click (the browser sends none
- * to a disabled button), as the body below shows nothing until then.
+ * A tile before the repository's first read answers: its figures would read 0 and Rules on would open the catalog,
+ * so it shows no figure, says Loading…, and takes no click (the browser sends none to a disabled button), as the
+ * body below shows nothing until then.
  */
 function waitingTile(el) {
   setAttr(el, "disabled", true);
@@ -424,7 +424,7 @@ export function render(root) {
   renderApprovals(page.approvals);
   renderUpdate(page.update);
   syncRange(page.range);
-  if (data.loaded) renderTiles(page.tiles, sources, ruleCount, sessionsEver); else page.tiles.forEach(waitingTile);
+  if (data.firstReadAnswered) renderTiles(page.tiles, sources, ruleCount, sessionsEver); else page.tiles.forEach(waitingTile);
   renderBody({ ruleCount, sessionsEver }, sources, repo);
 }
 

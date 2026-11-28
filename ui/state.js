@@ -116,6 +116,11 @@ export const data = {
   /** The daemon answered `401`: this browser has not opened the dashboard link, so it holds no capability. */
   accessRequired: false,
   loaded: false,
+  /**
+   * A poll for the scoped repository has answered: what the page holds is that repository's. A scope change clears
+   * it; a read that fails later leaves it, so the figures read stay shown while the daemon is asked again.
+   */
+  firstReadAnswered: false,
 };
 
 /** The Since install range: every range button's `data-i` is its days, and this one reaches back to the first record. */

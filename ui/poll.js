@@ -825,6 +825,7 @@ function pollAnswered(results, since) {
   data.accessRequired = false;
   data.missing = false;
   data.loaded = true;
+  data.firstReadAnswered = true;
   backoff = INTERVAL;
   onChange(results.some(Boolean));
 }
@@ -1175,7 +1176,7 @@ export function changeScope(scope) {
   Object.assign(data, {
     repository: null, checkout: null, rules: new Map(), attachedPacks: new Map(), activity: {}, activityAll: {},
     activitySessions: null, activityAllSessions: null, findings: pagedList(), ruleFindings: pagedList(), sessions: pagedList(),
-    sessionFindings: pagedList(), recentSessions: null, recommendations: null, publishedPacks: null, followGitignore: null, loaded: false, missing: false,
+    sessionFindings: pagedList(), recentSessions: null, recommendations: null, publishedPacks: null, followGitignore: null, loaded: false, firstReadAnswered: false, missing: false,
     mergeAssist: null, mergeAssistError: null, behindSince: 0,
   });
   mergeAssistRead = { at: 0, loading: null, generation: -1 };

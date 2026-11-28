@@ -199,16 +199,16 @@ function review() {
 }
 
 /**
- * Before the page's first read answers, or while the daemon cannot be reached: which packs are added here is not
- * known, so the page lists no pack and offers no Add pack, which would add one already added.
+ * Before the repository's first read answers: which packs are added here is not known, so the page lists no pack and
+ * offers no Add pack, which would add one already added.
  */
 const loading = () => h("div.catalog", null, h("div.list", null, h("div.empty", null, h("p", null, "Loading…"))));
 
 export function render(root) {
   const view = ui.view;
-  const sig = JSON.stringify([data.loaded, view, kind, data.packs.map(p => [p.id, p.version]), [...data.attachedPacks.keys()], isSetUp(), data.recommendations, data.publishedPacks, ui.catView, ui.removeAsk,
+  const sig = JSON.stringify([data.firstReadAnswered, view, kind, data.packs.map(p => [p.id, p.version]), [...data.attachedPacks.keys()], isSetUp(), data.recommendations, data.publishedPacks, ui.catView, ui.removeAsk,
     [...ui.removedPacks], repoName(), stateHere(), runningCount()]);
-  setContent(root, sig, () => (!data.loaded ? loading() : view === "review" ? review() : catalog()));
+  setContent(root, sig, () => (!data.firstReadAnswered ? loading() : view === "review" ? review() : catalog()));
 }
 
 /**
