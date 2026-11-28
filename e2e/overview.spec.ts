@@ -82,6 +82,28 @@ test.describe("mature", () => {
     await expect(page.locator("#panel")).toBeVisible();
   });
 
+  test("a read that fails once Overview is drawn leaves its lists shown; a new range's lists wait for their own read", async ({ page, rerail }) => {
+    await page.goto(await rerail.dashboard("mature"));
+    await expect(tileValue(page, "steered")).toHaveText("30 of 53");
+    await expect(content(page).locator(".ovtop")).toBeVisible();
+    let failures = 0;
+    await page.route(target => target.pathname === "/api/rules/activity", async route => { failures += 1; await route.abort("failed"); });
+
+    // A rule's sheet reads again, and that read fails.
+    await topRows(page).first().locator(".rmeta").click();
+    await expect(page.locator("#statusText")).toHaveText("Reconnecting…");
+    await page.keyboard.press("Escape");
+    await expect(page.locator("#panel")).toBeHidden();
+
+    await expect(content(page).locator(".ovtop")).toBeVisible();
+    await expect(tileValue(page, "steered")).toHaveText("30 of 53");
+    expect(failures).toBeGreaterThan(0);
+
+    // 30 days was never read: its lists are not the 7 days' under another name.
+    await rangeButton(page, 30).click();
+    await expect(content(page).locator(".ovlists")).toBeHidden();
+  });
+
   test("a rule's switch on Overview saves", async ({ page, rerail }) => {
     await page.goto(await rerail.dashboard("mature"));
     const row = topRows(page).first();

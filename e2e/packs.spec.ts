@@ -61,6 +61,30 @@ test.describe("rule pack pages and the catalog over mature", () => {
     await page.getByLabel("Filter rules").selectOption("all");
   });
 
+  test("a pack page whose first repositories read fails shows the rules its other reads brought, without waiting for the next read", async ({ page, rerail }) => {
+    const url = await rerail.dashboard("mature", { hash: "pack/typescript" });
+    // The change stream held whole, as a proxy that buffers responses holds it: no message of the daemon's draws the
+    // page, so the poll that read the rules must draw them, not the read after it (10 s later).
+    await page.route("**/api/changes**", async route => {
+      try {
+        await route.fulfill({ response: await route.fetch() });
+      } catch {
+        // The page gave up on the stream and aborted it, or the test ended: nothing reached it.
+      }
+    });
+    let failed = false;
+    await page.route(target => target.pathname === "/api/repositories", async route => {
+      if (failed) { await route.continue(); return; }
+      failed = true;
+      await route.abort("failed");
+    });
+
+    await page.goto(url);
+
+    await expect(packSwitch(page, "TypeScript")).toHaveAttribute("aria-checked", "mixed");
+    expect(failed).toBe(true);
+  });
+
   test("the whole-pack switch turns the rest of a partly-on pack on, then all off, and both survive a reload", async ({ page, rerail }) => {
     const url = await rerail.dashboard("mature", { hash: "pack/typescript" });
     await page.goto(url);

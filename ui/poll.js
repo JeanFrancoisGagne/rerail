@@ -815,15 +815,18 @@ async function poll() {
   const results = (await Promise.all([loadRepositories(), loadHealth(), scoped].map(ended))).flat();
   if (started !== generation) return;
   if (failures.length === 0) pollAnswered(results, since);
-  else pollFailed(failures[0]);
+  else pollFailed(failures[0], since);
 }
 
-/** Whether a poll for the scope shown answered in full: a read that fails after it leaves the page as it was drawn. */
-let scopeAnswered = false;
+/**
+ * The activity window (`since`) of the scope's last poll that answered in full, `null` before one: what the page holds
+ * was read for it, so a later poll for that window that fails leaves the page as it was drawn.
+ */
+let answeredSince = null;
 
 /** A poll's reads all answered: the page holds what the daemon had, and the pause is the pace again. */
 function pollAnswered(results, since) {
-  scopeAnswered = true;
+  answeredSince = since;
   if (since === 0) { data.activityAll = data.activity; data.activityAllSessions = data.activitySessions; }
   data.updatedAt = Date.now();
   data.disconnected = false;
@@ -838,13 +841,14 @@ function pollAnswered(results, since) {
  * A poll's read failed with `error`. A repository or checkout the daemon does not know is an answer, not a lost
  * connection: the context or rules read answering 404, not some other read (a session that went away is handled where
  * it is read). Neither is a 401: the daemon is up, and this browser has not opened its link. A page drawn from a poll
- * that answered stays drawn (`data.loaded`), as the status's "Showing data from" says, until a read answers again.
+ * that answered for the window `since` stays drawn (`data.loaded`), as the status's "Showing data from" says; another
+ * window's figures are not the ones it asked for, so a failed read for a new range shows the page loading.
  */
-function pollFailed(error) {
+function pollFailed(error, since) {
   data.accessRequired = error.name === "AccessRequired";
   data.missing = !data.accessRequired && /^\/api\/repository(\/rules)?\?.* answered 404$/u.test(error.message);
   data.disconnected = !data.missing && !data.accessRequired;
-  data.loaded = data.missing || scopeAnswered;
+  data.loaded = data.missing || answeredSince === since;
   // Only a daemon that did not answer is asked less often. One that refused this browser is asked at the usual pace,
   // so the page that asks to connect it continues soon after `rerail manage` does.
   backoff = data.disconnected ? failedPause() : INTERVAL;
@@ -1164,7 +1168,7 @@ export async function refreshNow() {
  */
 export function changeScope(scope) {
   generation += 1;
-  scopeAnswered = false;
+  answeredSince = null;
   etags.clear();
   setScope(scope);
   ui.panel = null;
