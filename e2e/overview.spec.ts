@@ -20,6 +20,19 @@ const MATURE = [
 
 const sinceOf = (days: number) => (days === 0 ? Date.UTC(2026, 9, 22) : days === 9999 ? 0 : SEED_NOW - days * DAY);
 
+const RULES_READ = "/api/repository/rules";
+
+/** The page's reads of `path` answer only after `answer()`, as from a daemon slow to answer them. */
+async function holdRead(page: Page, path: string): Promise<{ answer: () => void }> {
+  let answer = (): void => {};
+  const answered = new Promise<void>(resolve => { answer = resolve; });
+  await page.route(url => url.pathname === path, async route => {
+    await answered;
+    await route.continue();
+  });
+  return { answer: () => { answer(); } };
+}
+
 async function api<T>(rerail: RerailScenarios, url: string, path: string): Promise<T> {
   const response = await rerail.get(new URL(path, url).href);
   expect(response.ok()).toBe(true);
@@ -54,13 +67,45 @@ test.describe("mature", () => {
     await expect(page).toHaveURL(/#sessions\?filter=violations$/u);
     await expect(content(page).locator('.sess aside .chip[aria-pressed="true"]')).toHaveText("With violations");
     await page.goto(await rerail.dashboard("mature"));
-    // Two rules created by you: Rules on opens them, the first rule source in the sidebar.
+    // Two rules created by you: Rules on opens them, the first rule source in the sidebar, once the rules are read.
+    await expect(tileValue(page, "on")).toHaveText(/^\d+ of \d+$/u);
     await content(page).locator('[data-tile="on"]').click();
     await expect(page).toHaveURL(/#created$/u);
 
     // The wordmark in the top bar goes back to Overview.
     await page.locator(".topbar h1").getByRole("button", { name: "Rerail" }).click();
     await expect(page).toHaveURL(/#overview$/u);
+  });
+
+  test("Rules on clicked before the rules are read goes nowhere; clicked after, it opens Created by you", async ({ page, rerail }) => {
+    const rules = await holdRead(page, RULES_READ);
+    await page.goto(await rerail.dashboard("mature"));
+    const on = content(page).locator('[data-tile="on"]');
+    await expect(on).toBeVisible();
+    // A person's click as soon as the tile shows, the rules read still out.
+    await on.click({ force: true });
+    rules.answer();
+    await expect(page.locator('#sidenav [data-i="created"]')).toBeVisible();
+    await expect(page).toHaveURL(/#overview$/u);
+
+    await expect(tileValue(page, "on")).toHaveText(/^\d+ of \d+$/u);
+    await on.click();
+    await expect(page).toHaveURL(/#created$/u);
+  });
+
+  test("until the rules are read, each tile shows no figure and takes no click", async ({ page, rerail }) => {
+    const rules = await holdRead(page, RULES_READ);
+    await page.goto(await rerail.dashboard("mature"));
+    const tiles = content(page).locator(".tiles .tile");
+    await expect(tiles).toHaveCount(4);
+    for (const tile of await tiles.all()) {
+      await expect(tile).toBeDisabled();
+      await expect(tile.locator(".v")).toHaveText("");
+      await expect(tile.locator(".s")).toHaveText("Loading…");
+    }
+    rules.answer();
+    await expect(tileValue(page, "steered")).toHaveText("30 of 53");
+    for (const tile of await tiles.all()) await expect(tile).toBeEnabled();
   });
 
   test("Most violations logged ranks the range's rules and opens a rule's sheet", async ({ page, rerail }) => {

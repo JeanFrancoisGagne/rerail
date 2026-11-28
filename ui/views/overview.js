@@ -217,10 +217,23 @@ const tile = spec => h("button.tile", { "data-act": "nav", "data-tile": spec.key
 
 /** A figure, " of <of>" beside it when there is something to count against, and the line under it. */
 function setTile(el, hash, big, of, line) {
+  setAttr(el, "disabled", false);
   setAttr(el, "data-i", hash);
   setText(el.querySelector(".big"), fmt(big));
   setText(el.querySelector("small"), of > 0 ? ` of ${fmt(of)}` : "");
   setText(el.querySelector(".s"), line);
+}
+
+/**
+ * A tile before the page's first read answers, or while the daemon cannot be reached: its figures would read 0 and
+ * Rules on would open the catalog, so it shows no figure, says Loading…, and takes no click (the browser sends none
+ * to a disabled button), as the body below shows nothing until then.
+ */
+function waitingTile(el) {
+  setAttr(el, "disabled", true);
+  setText(el.querySelector(".big"), "");
+  setText(el.querySelector("small"), "");
+  setText(el.querySelector(".s"), "Loading…");
 }
 
 /** Rules on opens the sidebar's first rule source: Created by you, else the first pack, else the catalog. */
@@ -411,7 +424,7 @@ export function render(root) {
   renderApprovals(page.approvals);
   renderUpdate(page.update);
   syncRange(page.range);
-  renderTiles(page.tiles, sources, ruleCount, sessionsEver);
+  if (data.loaded) renderTiles(page.tiles, sources, ruleCount, sessionsEver); else page.tiles.forEach(waitingTile);
   renderBody({ ruleCount, sessionsEver }, sources, repo);
 }
 
