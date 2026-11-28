@@ -223,3 +223,22 @@ test("multi-repo: without a repo the page lists every repo Rerail has seen, and 
   // Set up with packs, no session yet: the welcome banner.
   await expect(content(page).locator(".welcome")).toHaveCount(1);
 });
+
+test("multi-repo: a repo picked while its activity read fails shows its Overview loading, not an empty block", async ({ page, rerail }) => {
+  const { manifest } = await rerail.scenario("multi-repo");
+  const scoped = new URL(await rerail.dashboard("multi-repo"));
+  scoped.search = "";
+  scoped.hash = "";
+  await page.goto(scoped.href);
+  await expect(page.locator("#statusText")).toHaveText("Live");
+  await page.route(target => target.pathname === "/api/rules/activity", route => route.abort("failed"));
+
+  const billing = manifest.repositories.find(r => r.repositoryKey.endsWith("acme/billing"))!;
+  await content(page).locator(`.repolist [data-i="${billing.repositoryKey}"]`).click();
+  await expect(page.locator("#statusText")).toHaveText("Reconnecting…");
+
+  // Its sessions were not read: no "No sessions yet." and no welcome, which say there are none.
+  await expect(content(page).locator(".rollup")).toBeVisible();
+  await expect(content(page).locator(".ovempty")).toBeHidden();
+  await expect(content(page).locator(".welcome")).toHaveCount(0);
+});
