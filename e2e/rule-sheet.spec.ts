@@ -92,6 +92,8 @@ test("the sheet shows the rule's enforcement read-only; Block, still experimenta
   await expect(sheet(page).locator(".enf button")).toHaveCount(0);
 
   await page.goto(await rerail.dashboard("mature", { hash: `rule/${BLOCK_LIBRARY_RULE}` }));
+  // The address changed only its hash: the old sheet also reads Steer until the page applies it.
+  await expect(sheet(page)).toContainText(BLOCK_LIBRARY_RULE);
   await expect(tag).toHaveText("Steer");
   await expect(tag).toHaveAttribute("title", /^Set to Block, which steers for now\./u);
 });
@@ -174,6 +176,7 @@ test("a rule created by you is deleted from the repository after a confirm, and 
   await expect(ruleRow(other, BLOCK_LIBRARY_RULE)).toHaveCount(0);
   // Its violations stay: History by rule still lists it.
   await other.goto(new URL("#history", url).href);
+  await expect(other.locator("#content")).toHaveAttribute("data-view", "history");
   await other.locator('#content [data-act="range"][data-i="9999"]').first().click();
   await expect(other.locator("#content")).toContainText("No longer in this repo");
   await other.close();
