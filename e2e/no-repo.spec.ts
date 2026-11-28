@@ -45,4 +45,15 @@ test("several repositories seen: the page lists them, and the pill switches betw
   await listed(page).filter({ hasText: picked.displayName }).click();
   await expect(page).toHaveURL(url => url.searchParams.get("repository") === picked.repositoryKey);
   await expect(pill(page)).toHaveText(picked.displayName);
+
+  // Another repository picked from History opens its Overview, and the address follows the views opened after.
+  await page.locator('#sidenav [data-i="history"]').click();
+  await expect(page).toHaveURL(/#history$/u);
+  const other = manifest.repositories.find(repository => repository !== picked);
+  if (other === undefined) throw new Error("multi-repo seeds several repositories");
+  await pill(page).click();
+  await page.locator(`#repolayer .repomenu [role="option"][data-i="${other.repositoryKey}"]`).click();
+  await expect(page).toHaveURL(url => url.searchParams.get("repository") === other.repositoryKey && url.hash === "#overview");
+  await page.locator('#sidenav [data-i="history"]').click();
+  await expect(page).toHaveURL(url => url.searchParams.get("repository") === other.repositoryKey && url.hash === "#history");
 });

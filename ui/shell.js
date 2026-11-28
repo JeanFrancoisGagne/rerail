@@ -239,12 +239,27 @@ let pendingSession = null;
 /** A `#rule/<id>` link, checked once the first rules list is in. */
 let pendingRule = null;
 
-/** Mirror the page into the URL (`replaceState`): the view, its pack, rule or chip, the open rule sheet and the selected session. */
+/**
+ * The address's hash as the page last applied it (at its start, and in `hashchange`, which Back and Forward fire too
+ * when the hash differs) or wrote it. A different one is a navigation whose `hashchange` the browser has queued and
+ * not run yet.
+ */
+let shownHash = null;
+
+/** The page as a route: the view, its pack, rule or chip, and the open rule sheet. */
+const shownRoute = () => ({ view: ui.view, pack: ui.pack ?? undefined, filterRule: ui.actRule ?? undefined, outcome: ui.histOutcome, sessionFilter: ui.sessFilter, rule: panelRuleId() ?? undefined });
+
+/**
+ * Mirror the page into the URL (`replaceState`): the view, its pack, rule or chip, the open rule sheet and the selected
+ * session. An address the page has not applied yet stays as it is: its `hashchange` applies it, and the render after
+ * that writes it.
+ */
 export function syncUrl() {
   if (pendingSession !== null) return; // the deep link is still to be applied; a render must not overwrite it
-  const route = { view: ui.view, pack: ui.pack ?? undefined, filterRule: ui.actRule ?? undefined, outcome: ui.histOutcome, sessionFilter: ui.sessFilter, rule: panelRuleId() ?? undefined };
-  const href = urlFor(location.href, route, ui.view === "sessions" ? ui.selectedSession : null);
+  if (location.hash !== shownHash) return;
+  const href = urlFor(location.href, shownRoute(), ui.view === "sessions" ? ui.selectedSession : null);
   if (href !== location.href) history.replaceState(null, "", href);
+  shownHash = location.hash;
 }
 
 /** What belongs to one repository's page: its banners, History filters and open sheet. */
@@ -259,6 +274,7 @@ function resetRepositoryView() {
 /** Show repository `key`'s Overview, or with `null` the page that asks for a repository, as a new history entry. */
 export function showRepository(key) {
   history.pushState(null, "", repositoryUrl(location.href, key));
+  shownHash = location.hash;
   pendingSession = null;
   resetRepositoryView();
   ui.view = "overview";
@@ -341,6 +357,7 @@ export function afterPoll() {
 /** Fix the scope and view from the URL before the first render, so a deep link never flashes Overview; then follow it. */
 export function startRouting() {
   setScope(readScope(location.search));
+  shownHash = location.hash;
   const route = bootRoute(location.search, location.hash);
   ui.view = route.view;
   ui.pack = route.pack ?? null;
@@ -348,6 +365,6 @@ export function startRouting() {
   // A session link is entered once the first sessions list is in, so a missing session can fall back.
   if (route.session !== undefined) pendingSession = route.session; else hooks.enter(route);
   window.addEventListener("popstate", onPopState);
-  window.addEventListener("hashchange", () => applyRoute(parseRoute(location.hash)));
+  window.addEventListener("hashchange", () => { shownHash = location.hash; applyRoute(parseRoute(location.hash)); });
   invalidate();
 }

@@ -106,6 +106,37 @@ test.describe("History by rule over a mature repository", () => {
     await expect(rule.locator(".c b")).toHaveText(steered!.replace(" steered", ""));
   });
 
+  test("#history entered on Overview opens History by rule, though a click renders before the page applies it", async ({ page, rerail }) => {
+    await page.goto(await rerail.dashboard("mature"));
+    await expect(content(page).locator(".ovtop .row").first()).toBeVisible();
+    // In one task, so the click's render runs before the page's hashchange listener: the order a click meets when it
+    // lands a moment after the address changed.
+    await page.evaluate(() => {
+      location.hash = "#history";
+      document.querySelector<HTMLElement>('#content [data-act="range"][data-i="9999"]')?.click();
+    });
+
+    await expect(content(page)).toHaveAttribute("data-view", "history");
+    await expect(page).toHaveURL(/#history$/u);
+    await expect(rangeButton(page, 9999)).toHaveAttribute("aria-pressed", "true");
+  });
+
+  test("Back and Forward between Overview and History by rule show each, and the address follows the page after", async ({ page, rerail }) => {
+    const url = await rerail.dashboard("mature");
+    await page.goto(url);
+    await expect(content(page)).toHaveAttribute("data-view", "overview");
+    await page.goto(new URL("#history", url).href);
+    await expect(content(page)).toHaveAttribute("data-view", "history");
+
+    await page.goBack();
+    await expect(content(page)).toHaveAttribute("data-view", "overview");
+    await expect(page).toHaveURL(/#overview$/u);
+    await page.goForward();
+    await expect(content(page)).toHaveAttribute("data-view", "history");
+    await ruleRows(page).and(page.locator('[data-i="eslint-eqeqeq"]')).click();
+    await expect(page).toHaveURL(/#history\?rule=eslint-eqeqeq$/u);
+  });
+
   test("a legacy #activity?rule= link shows that rule", async ({ page, rerail }) => {
     await page.goto(await rerail.dashboard("mature", { hash: "activity?rule=eslint-eqeqeq" }));
 

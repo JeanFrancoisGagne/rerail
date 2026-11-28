@@ -1,1 +1,1 @@
-The dashboard's Overview tiles show no figure and take no click until the page's first read answers, so Rules on clicked as the page opens no longer lands on the rule pack catalog.
+The dashboard's Overview tiles show no figure and take no click until the page's first read answers, so Rules on clicked as the page opens no longer lands on the rule pack catalog; and a click made as the address changes no longer sends the page back to the view it was leaving.
