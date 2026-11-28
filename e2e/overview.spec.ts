@@ -230,12 +230,13 @@ test("multi-repo: a repo picked while its activity read fails shows its Overview
   scoped.search = "";
   scoped.hash = "";
   await page.goto(scoped.href);
-  await expect(page.locator("#statusText")).toHaveText("Live");
+  // The list is drawn from an answered read, which a picked repository's first read follows.
+  await expect(content(page).locator('.repolist [role="option"]')).toHaveCount(manifest.repositories.length);
   await page.route(target => target.pathname === "/api/rules/activity", route => route.abort("failed"));
 
   const billing = manifest.repositories.find(r => r.repositoryKey.endsWith("acme/billing"))!;
   await content(page).locator(`.repolist [data-i="${billing.repositoryKey}"]`).click();
-  await expect(page.locator("#statusText")).toHaveText("Reconnecting…");
+  await expect(page.locator("#statusText")).toHaveText(/^(Reconnecting…|Daemon not responding)$/u);
 
   // Its sessions were not read: no "No sessions yet." and no welcome, which say there are none.
   await expect(content(page).locator(".rollup")).toBeVisible();

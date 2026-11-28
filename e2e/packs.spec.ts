@@ -82,6 +82,8 @@ test.describe("rule pack pages and the catalog over mature", () => {
     await page.goto(url);
 
     await expect(packSwitch(page, "TypeScript")).toHaveAttribute("aria-checked", "mixed");
+    // A read failed: the page does not say it holds what the daemon has.
+    await expect(page.locator("#statusText")).not.toHaveText("Live");
     expect(failed).toBe(true);
   });
 
