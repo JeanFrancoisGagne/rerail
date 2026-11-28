@@ -204,6 +204,22 @@ test.describe("rule pack pages and the catalog over mature", () => {
     await expect(page.locator("#content .pubnote")).toHaveCount(0);
   });
 
+  test("until the rules are read, the catalog lists no pack and offers no Add pack; then an added pack offers Remove", async ({ page, rerail }) => {
+    let answer = (): void => undefined;
+    const answered = new Promise<void>(resolve => { answer = resolve; });
+    await page.route(url => url.pathname === "/api/repository/rules", async route => {
+      await answered;
+      await route.continue();
+    });
+    await page.goto(await rerail.dashboard("mature", { hash: "packs" }));
+    await expect(page.locator("#content .empty")).toHaveText("Loading…");
+    await expect(page.locator('#content [data-act="addpack"]')).toHaveCount(0);
+
+    answer();
+    const typescript = page.locator('#content [data-act=viewpack][data-i="typescript"]');
+    await expect(typescript.getByRole("button", { name: "Remove pack" })).toBeVisible();
+  });
+
   test("a catalog row asks on a line of its own, then reads Removed with Undo until the page is left", async ({ page, rerail }) => {
     const url = await rerail.dashboard("mature", { hash: "packs" });
     await page.goto(url);
