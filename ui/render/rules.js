@@ -5,7 +5,7 @@
 import { h, setAttr, setText, setClass, syncChildren } from "../dom.js";
 import { fmt, plural, whenLabel } from "../format.js";
 import { INTERNAL_TESTING, isInternalTesting, isLog, isRunning, notRunningReason, riskLabel, violationOutcomes } from "../derive.js";
-import { isMeasured, isAudited, fires, allFires, activityOf, activityAllOf, rangeLabel, titleOf, panelRuleId, dimensionsOf } from "../state.js";
+import { isMeasured, isAudited, fires, allFires, activityOf, activityAllOf, rangeLabel, readsOf, titleOf, panelRuleId, dimensionsOf } from "../state.js";
 import { enforcementTag, ruleTableHead, updateEnforcementTag } from "./enforcement.js";
 
 export const CREATE_COMMAND = "/rerail-create";
@@ -50,6 +50,20 @@ function countContent(stored) {
   return { text: "–", zero: true, tip: "Not run yet." };
 }
 
+/**
+ * The count cell, once the activity is read: none until it answered for the repository ("–" would say the rule never
+ * ran), and as drawn while the range shown is still to answer.
+ */
+function updateCount(cell, stored) {
+  const reads = readsOf("activity", "activityAll");
+  if (reads === "kept") return;
+  const count = reads === "shown" ? countContent(stored) : { text: "", zero: true, tip: "Loading…" };
+  const b = cell.firstChild;
+  setText(b, count.text);
+  setClass(b, "zero", count.zero);
+  setAttr(cell, "title", count.tip);
+}
+
 /** The "Not running" badge: a rule switched on that Rerail runs nowhere, and why in its hover. */
 function updateStopped(badge, stored) {
   setAttr(badge, "hidden", isRunning(stored) || !stored.enabled);
@@ -72,11 +86,7 @@ function updateRow(row, stored) {
   setAttr(row, "aria-selected", panelRuleId() === id ? "true" : null);
   setText(r.title, title);
   setAttr(r.title, "title", title);
-  const count = countContent(stored);
-  const b = r.count.firstChild;
-  setText(b, count.text);
-  setClass(b, "zero", count.zero);
-  setAttr(r.count, "title", count.tip);
+  updateCount(r.count, stored);
   updateEnforcementTag(r.enforcement, stored);
   setAttr(r.sw, "aria-checked", String(stored.enabled));
   setAttr(r.sw, "aria-label", `Turn ${title} ${stored.enabled ? "off" : "on"}`);

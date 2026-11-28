@@ -6,7 +6,7 @@
 import { h, setText, setAttr, setClass, setContent, syncChildren, icon, pendingIcon } from "../dom.js";
 import { ago, andList, clock, fmt, plural, shortSessionId, whenLabel, HOST_NAME } from "../format.js";
 import { awaitingApproval, awaitingYourApproval, isFromPack, isLog, isRunning, worktreeLeftOut } from "../derive.js";
-import { data, ui, ALL_TIME, activityAllOf, allFires, fires, isSetUp, packById, packOfRule, rangeLabel, repoName, rulesArray, ruleSections, stateHere, titleOf } from "../state.js";
+import { data, ui, ALL_TIME, activityAllOf, allFires, answered, fires, isSetUp, packById, packOfRule, rangeLabel, readsOf, repoName, rulesArray, ruleSections, stateHere, titleOf } from "../state.js";
 import { newerRelease } from "../settings-model.js";
 import { ensureTitle } from "../poll.js";
 import { invalidate } from "../shell.js";
@@ -86,7 +86,7 @@ function welcomeBanner(repo) {
 }
 
 function renderBanner(root, state) {
-  const kind = data.loaded ? bannerFor(state, welcomeDismissed()) : null;
+  const kind = answered("context", "rules", "packs", "activityAll") ? bannerFor(state, welcomeDismissed()) : null;
   const repo = repoName();
   const on = rulesArray().filter(isRunning).length;
   setContent(root, JSON.stringify([kind, repo, on, data.repository?.repositoryKey, [...data.attachedPacks.keys()], rulesArray().filter(isRunning).map(r => r.rule.mode)]), () =>
@@ -117,7 +117,7 @@ function dismissUpdate() {
  * and its release notes. It sits below the banners that ask for something, since it doesn't.
  */
 function renderUpdate(root) {
-  const latest = data.loaded && isSetUp() ? newerRelease(data.health) : null;
+  const latest = answered("context", "health") && isSetUp() ? newerRelease(data.health) : null;
   const show = latest !== null && !updateDismissed(latest);
   setContent(root, show ? latest : "", () => (!show ? null : h("div.welcome", { role: "status" }, icon("rocket", 22), h("div", null,
     h("b", null, `Rerail ${latest} just launched.`),
@@ -128,7 +128,7 @@ function renderUpdate(root) {
 
 /** The worktree's `.rerail/rules` files left out, each with why; they run nothing until fixed. Not dismissible. */
 function renderLeftOut(root) {
-  const leftOut = data.loaded ? worktreeLeftOut(data.packsSkipped, data.checkout?.checkoutPath) : [];
+  const leftOut = answered("context", "packs") ? worktreeLeftOut(data.packsSkipped, data.checkout?.checkoutPath) : [];
   const n = leftOut.length;
   setContent(root, JSON.stringify(leftOut), () => (n === 0 ? null : h("div.welcome.warn", { role: "status" }, icon("steered", 22), h("div", null,
     h("b", null, `${fmt(n)} ${plural(n, "file")} in this worktree's .rerail/rules ${n === 1 ? "was" : "were"} left out, so ${n === 1 ? "its rule does" : "their rules do"} not run.`),
@@ -137,7 +137,7 @@ function renderLeftOut(root) {
 }
 
 /** The rules created by you that wait for your approval, by title: the ones `/rerail-create` added in Log. */
-export const yourRulesToApprove = () => (data.loaded ? rulesArray().filter(awaitingYourApproval) : [])
+export const yourRulesToApprove = () => (answered("rules") ? rulesArray().filter(awaitingYourApproval) : [])
   .sort((a, b) => titleOf(a).localeCompare(titleOf(b), undefined, { sensitivity: "base" }) || a.rule.id.localeCompare(b.rule.id));
 
 /**
@@ -169,7 +169,7 @@ function approvalItem(stored) {
 /** The rules and packs here that someone else wrote and that wait for approval, one item each. */
 function othersToApprove() {
   const items = new Map();
-  for (const stored of data.loaded ? rulesArray() : []) {
+  for (const stored of answered("rules", "packs") ? rulesArray() : []) {
     if (!awaitingApproval(stored) || awaitingYourApproval(stored)) continue;
     const { kind, id } = stored.approval.subject;
     if (!items.has(`${kind}\0${id}`)) items.set(`${kind}\0${id}`, approvalItem(stored));
@@ -198,18 +198,21 @@ const approvalsBanner = (list, copies) => h("div.welcome.warn", { role: "status"
  */
 function renderApprovals(root) {
   const list = othersToApprove();
-  const copies = data.loaded && rulesArray().some(stored => awaitingApproval(stored) && stored.copiedFromRuleId);
+  const copies = answered("rules") && rulesArray().some(stored => awaitingApproval(stored) && stored.copiedFromRuleId);
   setContent(root, JSON.stringify([list, copies]), () => (list.length === 0 ? null : approvalsBanner(list, copies)));
 }
 
 /* ---------- tiles ---------- */
 
-/** Each tile lands on the list that produced its number; Rules on opens the first rule pack (`rulesOnHash`). */
+/**
+ * Each tile lands on the list that produced its number; Rules on opens the first rule pack (`rulesOnHash`). `reads`
+ * names the reads its figures and its line come from; `figures` gives them (`setTile`'s arguments) from the page's facts.
+ */
 const TILES = [
-  { key: "steered", label: "Violations steered", title: "Open History by rule, steered only" },
-  { key: "sessions", label: "Sessions with violations logged", title: "Open History by session, with violations" },
-  { key: "fired", label: "Rules with violations logged", title: "Open History by rule" },
-  { key: "on", label: "Rules on", title: "Open your rule packs" },
+  { key: "steered", label: "Violations steered", title: "Open History by rule, steered only", reads: ["rules", "activity", "activityAll"], figures: steeredFigures },
+  { key: "sessions", label: "Sessions with violations logged", title: "Open History by session, with violations", reads: ["activity", "activityAll"], figures: sessionsFigures },
+  { key: "fired", label: "Rules with violations logged", title: "Open History by rule", reads: ["rules", "activity", "activityAll"], figures: firedFigures },
+  { key: "on", label: "Rules on", title: "Open your rule packs", reads: ["rules", "packs"], figures: onFigures },
 ];
 
 const tile = spec => h("button.tile", { "data-act": "nav", "data-tile": spec.key, title: spec.title },
@@ -225,9 +228,8 @@ function setTile(el, hash, big, of, line) {
 }
 
 /**
- * A tile before the repository's first read answers: its figures would read 0 and Rules on would open the catalog,
- * so it shows no figure, says Loading…, and takes no click (the browser sends none to a disabled button), as the
- * body below shows nothing until then.
+ * A tile whose reads have not answered for the repository shown: its figures would read 0 and Rules on would open the
+ * catalog, so it shows no figure, says Loading…, and takes no click (the browser sends none to a disabled button).
  */
 function waitingTile(el) {
   setAttr(el, "disabled", true);
@@ -246,21 +248,37 @@ function rulesOnHash({ packs, mine }) {
 /** Before any session the range says nothing, so the activity tiles say there has been none yet. */
 const NO_SESSIONS = "no sessions yet";
 
-function renderTiles(tiles, sources, ruleCount, sessionsEver) {
-  const label = rangeLabel();
-  const rules = rulesArray();
-  const on = rules.filter(isRunning).length;
+function steeredFigures({ label, ruleCount, sessionsEver }) {
   const { steered, total } = steeredTally(data.activity);
-  setTile(tiles[0], "history?outcome=steered", steered, total, total > 0 ? label : ruleCount === 0 ? "nothing to steer yet" : sessionsEver === 0 ? NO_SESSIONS : `none ${label}`);
+  return ["history?outcome=steered", steered, total, total > 0 ? label : ruleCount === 0 ? "nothing to steer yet" : sessionsEver === 0 ? NO_SESSIONS : `none ${label}`];
+}
 
-  const started = data.activitySessions?.started ?? 0;
-  setTile(tiles[1], "sessions?filter=violations", started > 0 ? data.activitySessions.withViolations : 0, started,
-    started > 0 ? label : sessionsEver > 0 ? `no sessions ${label}` : NO_SESSIONS);
+function sessionsFigures({ label, sessionsEver }) {
+  const { started, withViolations } = data.activitySessions ?? { started: 0, withViolations: 0 };
+  return ["sessions?filter=violations", started > 0 ? withViolations : 0, started, started > 0 ? label : sessionsEver > 0 ? `no sessions ${label}` : NO_SESSIONS];
+}
 
+function firedFigures({ label, sessionsEver }) {
+  const rules = rulesArray();
   const fired = rules.filter(r => fires(r.rule.id) > 0).length;
-  setTile(tiles[2], "history", fired, on, fired > 0 ? label : sessionsEver === 0 ? NO_SESSIONS : `none ${label}`);
+  return ["history", fired, rules.filter(isRunning).length, fired > 0 ? label : sessionsEver === 0 ? NO_SESSIONS : `none ${label}`];
+}
 
-  setTile(tiles[3], rulesOnHash(sources), on, rules.length, rulesOnSource(sources.packs.length, sources.mine));
+function onFigures({ sources }) {
+  const rules = rulesArray();
+  return [rulesOnHash(sources), rules.filter(isRunning).length, rules.length, rulesOnSource(sources.packs.length, sources.mine)];
+}
+
+/**
+ * Each tile from its own reads: drawn once they answered for the range shown; Loading… with no click while one has not
+ * answered for the repository; left as drawn, its line naming the range read, while the range shown is still to answer.
+ */
+function renderTiles(tiles, facts) {
+  TILES.forEach((spec, i) => {
+    const reads = readsOf(...spec.reads);
+    if (reads === "waiting") waitingTile(tiles[i]);
+    else if (reads === "shown") setTile(tiles[i], ...spec.figures(facts));
+  });
 }
 
 /* ---------- Most violations logged ---------- */
@@ -399,16 +417,25 @@ function build() {
 }
 
 function renderLists(top, repo) {
-  const label = rangeLabel();
-  setText(page.topNote, `Rules ranked by violations logged, ${label}.`);
+  setText(page.topNote, `Rules ranked by violations logged, ${rangeLabel()}.`);
   syncChildren(page.topList, top, item => item.id, ruleRow, updateRuleRow);
+  renderRecent(repo);
+}
 
-  const recent = data.recentSessions;
-  const rows = (recent?.rows ?? []).slice(0, RECENT_SESSIONS);
+/**
+ * Recent sessions, once the range's sessions are read: hidden until they answered for the repository, as drawn while
+ * the range shown is still to answer.
+ */
+function renderRecent(repo) {
+  const reads = readsOf("recentSessions");
+  if (reads === "kept") return;
+  const label = rangeLabel();
+  const recent = reads === "shown" ? data.recentSessions : { rows: [], total: 0 };
+  const rows = recent.rows.slice(0, RECENT_SESSIONS);
   rows.forEach(ensureTitle);
   page.recent.hidden = rows.length === 0;
   setText(page.recentNote, `Sessions in ${repo}, newest first, ${label}.`);
-  setText(page.recentAll, `View all ${fmt(recent?.total ?? 0)}`);
+  setText(page.recentAll, `View all ${fmt(recent.total)}`);
   syncChildren(page.recentList, rows, s => s.sessionId, sessionRow, updateSessionRow);
 }
 
@@ -424,14 +451,19 @@ export function render(root) {
   renderApprovals(page.approvals);
   renderUpdate(page.update);
   syncRange(page.range);
-  if (data.firstReadAnswered) renderTiles(page.tiles, sources, ruleCount, sessionsEver); else page.tiles.forEach(waitingTile);
+  renderTiles(page.tiles, { label: rangeLabel(), ruleCount, sessionsEver, sources });
   renderBody({ ruleCount, sessionsEver }, sources, repo);
 }
 
-/** Below the tiles: the most violations logged and the newest sessions, or the empty block that says what to do next. */
+/**
+ * Below the tiles: the most violations logged and the newest sessions, or the empty block that says what to do next,
+ * once the rules and their activity are read; nothing while they are not, and as drawn while the range shown is still to answer.
+ */
 function renderBody({ ruleCount, sessionsEver }, sources, repo) {
+  const reads = readsOf("rules", "activity", "activityAll");
+  if (reads === "kept") return;
   const top = topRules(rulesArray().map(stored => ({ id: stored.rule.id, title: titleOf(stored), fires: fires(stored.rule.id), stored })));
-  const body = data.loaded ? overviewBody({ ruleCount, sessionsEver, topCount: top.length }) : "loading";
+  const body = reads === "shown" ? overviewBody({ ruleCount, sessionsEver, topCount: top.length }) : "loading";
   page.lists.hidden = body !== "lists";
   page.empty.hidden = body === "lists" || body === "loading";
   if (body === "lists") renderLists(top, repo);

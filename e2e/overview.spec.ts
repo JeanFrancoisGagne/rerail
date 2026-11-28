@@ -141,7 +141,7 @@ test.describe("mature", () => {
     await expect(page.locator("#panel")).toBeVisible();
   });
 
-  test("a read that fails once Overview is drawn leaves its lists shown; a new range's lists wait for their own read", async ({ page, rerail }) => {
+  test("a read that fails once Overview is drawn leaves its lists shown; a range whose read fails keeps the range read", async ({ page, rerail }) => {
     await page.goto(await rerail.dashboard("mature"));
     await expect(tileValue(page, "steered")).toHaveText("30 of 53");
     await expect(content(page).locator(".ovtop")).toBeVisible();
@@ -158,9 +158,56 @@ test.describe("mature", () => {
     await expect(tileValue(page, "steered")).toHaveText("30 of 53");
     expect(failures).toBeGreaterThan(0);
 
-    // 30 days was never read: its lists are not the 7 days' under another name.
+    // 30 days was never read: the tiles and lists keep the 7 days' figures, named as the 7 days', not as 30 days'.
+    const before = failures;
     await rangeButton(page, 30).click();
+    await expect(rangeButton(page, 30)).toHaveAttribute("aria-pressed", "true");
+    await expect.poll(() => failures).toBeGreaterThan(before);
+    await expect(tileValue(page, "steered")).toHaveText("30 of 53");
+    await expect(content(page).locator('[data-tile="steered"] .s')).toHaveText("in the last 7 days");
+    await expect(content(page).locator(".ovtop")).toBeVisible();
+    await expect(content(page).locator(".ovtop .ghead p")).toHaveText("Rules ranked by violations logged, in the last 7 days.");
+  });
+
+  test("a range whose sessions read fails draws its tiles and keeps Recent sessions named as the range read", async ({ page, rerail }) => {
+    await page.goto(await rerail.dashboard("mature"));
+    await expect(tileValue(page, "steered")).toHaveText("30 of 53");
+    await expect(content(page).locator(".ovrecent")).toBeVisible();
+    let failures = 0;
+    await page.route(target => target.pathname === "/api/sessions", async route => { failures += 1; await route.abort("failed"); });
+
+    await rangeButton(page, 30).click();
+    await expect.poll(() => failures).toBeGreaterThan(0);
+    // The activity read answered for 30 days: the tiles show it.
+    await expect(tileValue(page, "steered")).toHaveText("41 of 97");
+    await expect(content(page).locator('[data-tile="steered"] .s')).toHaveText("in the last 30 days");
+    // The sessions read did not: Recent sessions keeps the 7 days', under the 7 days' name.
+    await expect(content(page).locator(".ovrecent")).toBeVisible();
+    await expect(content(page).locator(".ovrecent .ghead p")).toHaveText(/, in the last 7 days\.$/u);
+  });
+
+  test("a read that fails for good leaves Overview's other parts drawn: Rules on shows its figure, the activity tiles wait", async ({ page, rerail }) => {
+    // The activity read answers 500 for as long as the page reads it, as a damaged stored row once made it answer.
+    await page.route(target => target.pathname === "/api/rules/activity", route => route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "stand-in" }) }));
+    await page.goto(await rerail.dashboard("mature"));
+    await expect(page.locator("#statusText")).toHaveText(/^(Reconnecting…|Daemon not responding)$/u);
+
+    // The rules and packs answered: Rules on shows its figure and opens Created by you.
+    await expect(tileValue(page, "on")).toHaveText(/^\d+ of \d+$/u);
+    await expect(content(page).locator('[data-tile="on"]')).toBeEnabled();
+    // The activity did not: no figure and no click on the tiles it counts, and no list or empty block below.
+    for (const key of ["steered", "sessions", "fired"]) {
+      const tile = content(page).locator(`[data-tile="${key}"]`);
+      await expect(tile).toBeDisabled();
+      await expect(tile.locator(".v")).toHaveText("");
+      await expect(tile.locator(".s")).toHaveText("Loading…");
+    }
+    await expect(content(page).locator(".ovempty")).toBeHidden();
     await expect(content(page).locator(".ovlists")).toBeHidden();
+
+    // The catalog's own reads answered: it lists the packs added here.
+    await page.locator('#sidenav [data-i="packs"]').click();
+    await expect(content(page).locator('[data-act=viewpack][data-i="typescript"]').getByRole("button", { name: "Remove pack" })).toBeVisible();
   });
 
   test("a rule's switch on Overview saves", async ({ page, rerail }) => {
@@ -301,4 +348,28 @@ test("multi-repo: a repo picked while its activity read fails shows its Overview
   await expect(content(page).locator(".rollup")).toBeVisible();
   await expect(content(page).locator(".ovempty")).toBeHidden();
   await expect(content(page).locator(".welcome")).toHaveCount(0);
+});
+
+test("multi-repo: a repo picked after another's Overview was drawn waits for its own activity read", async ({ page, rerail }) => {
+  const { manifest } = await rerail.scenario("multi-repo");
+  const scoped = new URL(await rerail.dashboard("multi-repo"));
+  scoped.search = "";
+  scoped.hash = "";
+  await page.goto(scoped.href);
+  const options = content(page).locator('.repolist [role="option"]');
+  await expect(options).toHaveCount(manifest.repositories.length);
+  const key = (name: string) => manifest.repositories.find(r => r.repositoryKey.endsWith(`acme/${name}`))!.repositoryKey;
+
+  // Storefront's activity is read and drawn; Back returns to the list.
+  await content(page).locator(`.repolist [data-i="${key("storefront")}"]`).click();
+  await expect(tileValue(page, "steered")).toHaveText(/^\d/u);
+  await page.goBack();
+  await expect(options).toHaveCount(manifest.repositories.length);
+
+  // Billing's activity read fails: what storefront's read answered says nothing of billing's.
+  await page.route(target => target.pathname === "/api/rules/activity", route => route.abort("failed"));
+  await content(page).locator(`.repolist [data-i="${key("billing")}"]`).click();
+  await expect(page.locator("#statusText")).toHaveText(/^(Reconnecting…|Daemon not responding)$/u);
+  await expect(content(page).locator('[data-tile="steered"]')).toBeDisabled();
+  await expect(content(page).locator('[data-tile="steered"] .s')).toHaveText("Loading…");
 });

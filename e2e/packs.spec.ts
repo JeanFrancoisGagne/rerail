@@ -34,6 +34,20 @@ const packSwitch = (page: Page, name: string) => page.locator("#content .packall
   .and(page.getByLabel(new RegExp(`^Turn all \\d+ ${name.replace(/[.()]/gu, "\\$&")} rules`, "u")));
 const ruleSwitches = (page: Page) => page.locator("#content [role=switch][data-act=toggle]");
 
+/**
+ * The change stream held whole, as a proxy that buffers responses holds it: no message of the daemon's draws the page,
+ * so what the page shows is what its reads drew.
+ */
+async function holdStream(page: Page): Promise<void> {
+  await page.route("**/api/changes**", async route => {
+    try {
+      await route.fulfill({ response: await route.fetch() });
+    } catch {
+      // The page gave up on the stream and aborted it, or the test ended: nothing reached it.
+    }
+  });
+}
+
 test.describe("rule pack pages and the catalog over mature", () => {
   // One seeded daemon per worker: the writes of one test are the next one's starting point.
   test.describe.configure({ mode: "serial" });
@@ -63,15 +77,8 @@ test.describe("rule pack pages and the catalog over mature", () => {
 
   test("a pack page whose first repositories read fails shows the rules its other reads brought, without waiting for the next read", async ({ page, rerail }) => {
     const url = await rerail.dashboard("mature", { hash: "pack/typescript" });
-    // The change stream held whole, as a proxy that buffers responses holds it: no message of the daemon's draws the
-    // page, so the poll that read the rules must draw them, not the read after it (10 s later).
-    await page.route("**/api/changes**", async route => {
-      try {
-        await route.fulfill({ response: await route.fetch() });
-      } catch {
-        // The page gave up on the stream and aborted it, or the test ended: nothing reached it.
-      }
-    });
+    // The poll that read the rules must draw them, not the read after it (10 s later).
+    await holdStream(page);
     let failed = false;
     await page.route(target => target.pathname === "/api/repositories", async route => {
       if (failed) { await route.continue(); return; }
@@ -85,6 +92,47 @@ test.describe("rule pack pages and the catalog over mature", () => {
     // A read failed: the page does not say it holds what the daemon has.
     await expect(page.locator("#statusText")).not.toHaveText("Live");
     expect(failed).toBe(true);
+  });
+
+  test("a read that never answers beside one that fails: the status says so at the failure, the answered reads draw, and the retry comes", async ({ page, rerail }) => {
+    test.setTimeout(40_000);
+    const url = await rerail.dashboard("mature", { hash: "pack/typescript" });
+    await holdStream(page);
+    // The activity read never answers until the case ends.
+    let release = (): void => undefined;
+    const released = new Promise<void>(resolve => { release = resolve; });
+    await page.route(target => target.pathname === "/api/rules/activity", async route => {
+      await released;
+      await route.abort().catch(() => undefined);
+    });
+    let repositoryReads = 0;
+    await page.route(target => target.pathname === "/api/repositories", async route => {
+      repositoryReads += 1;
+      if (repositoryReads === 1) await route.abort("failed");
+      else await route.continue();
+    });
+
+    await page.goto(url);
+
+    // The first read failed, which the status says at once, though the activity read is still out.
+    await expect(page.locator("#statusText")).toHaveText(/^(Reconnecting…|Daemon not responding)$/u);
+    // The repository, rules and packs answered after that failure: the page draws them.
+    await expect(packSwitch(page, "TypeScript")).toHaveAttribute("aria-checked", "mixed");
+    // The retry the failure set reads again, the activity read still out.
+    await expect.poll(() => repositoryReads, { timeout: 20_000 }).toBeGreaterThan(1);
+    release();
+  });
+
+  test("a pack page whose activity read fails shows its rules and switches, and no count it did not read", async ({ page, rerail }) => {
+    await page.route(target => target.pathname === "/api/rules/activity", route => route.abort("failed"));
+    await page.goto(await rerail.dashboard("mature", { hash: "pack/typescript" }));
+
+    await expect(packSwitch(page, "TypeScript")).toHaveAttribute("aria-checked", "mixed");
+    const counts = page.locator("#content .rtable .count");
+    await expect(counts.first()).toHaveAttribute("title", "Loading…");
+    // "–" with "Not run yet." would say a rule never ran.
+    await expect(page.locator('#content .rtable .count[title="Not run yet."]')).toHaveCount(0);
+    await expect(counts.locator("b").filter({ hasText: "–" })).toHaveCount(0);
   });
 
   test("the whole-pack switch turns the rest of a partly-on pack on, then all off, and both survive a reload", async ({ page, rerail }) => {

@@ -323,4 +323,15 @@ test.describe("History by session", () => {
     await expect(page.locator("#content .sess")).toBeHidden();
     await expect(page.locator('#content [data-act="slisttoggle"]')).toBeHidden();
   });
+
+  test("mature: while the sessions read fails the page says Loading…, not that there are no sessions", async ({ page, rerail }) => {
+    let failures = 0;
+    await page.route(target => target.pathname === "/api/sessions", async route => { failures += 1; await route.abort("failed"); });
+    await page.goto(await rerail.dashboard("mature", { hash: "sessions" }));
+
+    await expect(page.locator("#statusText")).toHaveText(/^(Reconnecting…|Daemon not responding)$/u);
+    expect(failures).toBeGreaterThan(0);
+    await expect(page.locator("#content").getByText("Loading…")).toBeVisible();
+    await expect(page.locator("#content").getByText("No sessions yet.")).toBeHidden();
+  });
 });

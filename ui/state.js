@@ -115,12 +115,14 @@ export const data = {
   missing: false,
   /** The daemon answered `401`: this browser has not opened the dashboard link, so it holds no capability. */
   accessRequired: false,
+  /** The last poll's reads all answered, or it found the repository missing: the top bar's status and the routing read it. */
   loaded: false,
   /**
-   * A poll for the scoped repository has answered: what the page holds is that repository's. A scope change clears
-   * it; a read that fails later leaves it, so the figures read stay shown while the daemon is asked again.
+   * What each read stored is for: the name of what it stores (`rules`, `activity`, …) → the range (`ui.range`) it was
+   * asked for, `null` for a read that takes no range. Set with what the read stored, emptied by a scope change, and left
+   * as it was by a read that fails or answers 304, so a part shows what its own reads stored (`readsOf`).
    */
-  firstReadAnswered: false,
+  answered: new Map(),
 };
 
 /** The Since install range: every range button's `data-i` is its days, and this one reaches back to the first record. */
@@ -191,6 +193,21 @@ export function sinceFor(range = ui.range) {
   if (range >= ALL_TIME) return 0;
   return Math.floor((Date.now() - range * 86_400_000) / QUANTUM) * QUANTUM;
 }
+
+/**
+ * What the reads `names` stored, as a part of the page may show it: "shown" when each answered for the scope shown
+ * (`data.answered`), and one that takes a range for the range shown; "kept" when one answered for another range only,
+ * so the part keeps what it drew, labelled with the range it was read for; "waiting" when one has not answered for the
+ * scope, so the part says Loading… and takes no click.
+ */
+export function readsOf(...names) {
+  const ranges = names.map(name => data.answered.get(name));
+  if (ranges.includes(undefined)) return "waiting";
+  return ranges.every(range => range === null || range === ui.range) ? "shown" : "kept";
+}
+
+/** Whether each read of `names` answered for the scope shown, for any range. */
+export const answered = (...names) => readsOf(...names) !== "waiting";
 
 const RANGE_LABEL = { 0: "today", 7: "in the last 7 days", 30: "in the last 30 days" };
 export const rangeLabel = () => RANGE_LABEL[ui.range] ?? "since install";

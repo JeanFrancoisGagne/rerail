@@ -3,7 +3,7 @@
  * so it asks for one, listing every repository Rerail has seen with what it holds.
  */
 import { h, setContent, icon } from "../dom.js";
-import { data } from "../state.js";
+import { data, answered } from "../state.js";
 import { invalidate } from "../shell.js";
 import { loadRepoRuleCounts } from "../repo-rule-counts.js";
 import { repoHint, repoMeta, repoOption } from "../render/repos.js";
@@ -32,10 +32,11 @@ function loadCounts(list) {
 export function render(root) {
   const list = data.repositories;
   loadCounts(list);
-  const signature = `${data.loaded}|${list.map(r => [r.repositoryKey, r.name, repoMeta(r)].join(",")).join("|")}`;
+  const read = answered("repositories");
+  const signature = `${read}|${list.map(r => [r.repositoryKey, r.name, repoMeta(r)].join(",")).join("|")}`;
   setContent(root, signature, () => h("div.norepo", null,
-    data.loaded ? note(list.length) : null,
-    list.length === 0 ? (data.loaded ? null : h("div.list", null, h("div.empty", null, h("p", null, "Loading…"))))
+    read ? note(list.length) : null,
+    list.length === 0 ? (read ? null : h("div.list", null, h("div.empty", null, h("p", null, "Loading…"))))
       : h("section.group", null,
         h("div.ghead", null, h("h2", null, "Repos"), h("p", null, repoHint())),
         h("div.list.repolist", { role: "listbox", "aria-label": "Repos" }, list.map(repo => repoOption(repo, false))))));

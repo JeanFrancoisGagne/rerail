@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadEarlier, loadMoreFindings, loadSession, loadSessionFindings, refresh, refreshNow, setNeeds } from "../../ui/poll.js";
 import { placeCorrections, sessionCorrections, sessionTurns } from "../../ui/sessions-model.js";
-import { data, pagedList, setScope, ui, type Violation } from "../../ui/state.js";
+import { data, pagedList, readsOf, setScope, ui, type Violation } from "../../ui/state.js";
 import { currentNeeds } from "../../ui/views/index.js";
 
 /** How the test daemon answers one GET: the body, a `Response` (another status), or a promise of either. */
@@ -28,7 +28,7 @@ beforeEach(() => {
   setScope({ repository: "A" });
   data.repository = { setUp: true, repositoryKey: "A" };
   data.rules = new Map([["r", { rule: { id: "r" } }]]);
-  Object.assign(data, { findings: pagedList(), ruleFindings: pagedList(), sessions: pagedList(), sessionFindings: pagedList(), mergeAssist: null, mergeAssistError: null, mergeAssistExperiment: null, loaded: false });
+  Object.assign(data, { findings: pagedList(), ruleFindings: pagedList(), sessions: pagedList(), sessionFindings: pagedList(), mergeAssist: null, mergeAssistError: null, mergeAssistExperiment: null, loaded: false, answered: new Map(), disconnected: false, missing: false, accessRequired: false });
   data.sessionDetail.clear();
   ui.panel = null;
   ui.selectedSession = null;
@@ -166,6 +166,59 @@ describe("a poll", () => {
     const visible = requested.length;
     await vi.advanceTimersByTimeAsync(60_000);
     expect(requested.length).toBe(visible);
+  });
+});
+
+describe("a poll whose reads fail", () => {
+  beforeEach(() => {
+    ui.view = "overview";
+    ui.range = 7;
+    // A hidden tab arms no retry, so no read of this case's daemon runs into the next case.
+    vi.stubGlobal("document", { hidden: true });
+  });
+  afterEach(() => { ui.range = 7; });
+
+  it("keeps what each other read answered, and the range a read answered for when the next range's read fails", async () => {
+    let activityFails = true;
+    answer = url => (url.pathname === "/api/rules/activity" && activityFails ? new Response("{}", { status: 500 }) : emptyDaemon(url));
+
+    await refresh();
+    await vi.waitFor(() => { expect(readsOf("repositories", "health", "context", "rules", "packs", "recentSessions")).toBe("shown"); });
+    expect(data.disconnected).toBe(true);
+    expect(readsOf("activity")).toBe("waiting");
+
+    activityFails = false;
+    await refresh();
+    expect(readsOf("activity", "activityAll")).toBe("shown");
+
+    activityFails = true;
+    ui.range = 30;
+    await refresh();
+    // 30 days was not read: the page holds the 7 days', which a part keeps as drawn, named as the 7 days'.
+    expect(data.answered.get("activity")).toBe(7);
+    expect(readsOf("activity")).toBe("kept");
+    expect(readsOf("rules", "activityAll")).toBe("shown");
+  });
+
+  it.each([
+    ["a 401", "/api/repositories", 401, "accessRequired"],
+    ["a 404 for the repository's rules", "/api/repository/rules", 404, "missing"],
+  ] as const)("takes the first failure when %s comes before a network failure", async (_, path, status, fact) => {
+    let refused = (): void => undefined;
+    const answered = new Promise<void>(resolve => { refused = resolve; });
+    answer = async url => {
+      if (url.pathname === path) { refused(); return new Response("{}", { status }); }
+      if (url.pathname !== "/healthz") return emptyDaemon(url);
+      // The daemon stops answering once it refused: the network failure comes second.
+      await answered;
+      await new Promise(resolve => { setTimeout(resolve, 50); });
+      throw new TypeError("fetch failed");
+    };
+
+    await refresh();
+
+    expect(data[fact]).toBe(true);
+    expect(data.disconnected).toBe(false);
   });
 });
 

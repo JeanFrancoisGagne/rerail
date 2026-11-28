@@ -4,7 +4,7 @@
  * whether it was set up, then its rule count (`repo-rules.js`), since set-up can record no rules.
  */
 import { h, icon } from "../dom.js";
-import { data, runningCount } from "../state.js";
+import { data, answered, runningCount } from "../state.js";
 import { repoRuleCounts } from "../repo-rule-counts.js";
 import { repoLine } from "../repo-rules.js";
 
@@ -15,7 +15,7 @@ import { repoLine } from "../repo-rules.js";
 export function repoCounts(repo) {
   const read = repoRuleCounts(repo.repositoryKey);
   if (read !== null) return read;
-  const shown = data.loaded && repo.repositoryKey === data.repository?.repositoryKey;
+  const shown = answered("context", "rules") && repo.repositoryKey === data.repository?.repositoryKey;
   return shown ? { total: data.rules.size, on: runningCount() } : null;
 }
 

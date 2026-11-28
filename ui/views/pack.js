@@ -8,7 +8,7 @@
 import { h, setAttr, setClass, setContent, setText, icon } from "../dom.js";
 import { fmt } from "../format.js";
 import { isWorktreePack } from "../derive.js";
-import { data, ui, packById, repoName, totalFires, rangeLabel, fires, filtering, isAttached, RISK_FILTER } from "../state.js";
+import { data, ui, answered, packById, repoName, totalFires, rangeLabel, fires, filtering, isAttached, RISK_FILTER } from "../state.js";
 import { writes } from "../shell.js";
 import { enforcementCounts, pageKey, pageRiskFilters, pageRules, packSwitch, runningOf, shownRules, switchTurnsOn } from "../pack-model.js";
 import { CREATE_COMMAND, renderRuleTable } from "../render/rules.js";
@@ -37,9 +37,9 @@ function build() {
 function renderNotice(root) {
   if (notice.parentNode !== root) root.replaceChildren(notice);
   const created = ui.view === "created", pack = created ? null : packById(ui.pack), repo = repoName() || "this repo";
-  const added = pack ? isAttached(pack) : false;
-  setContent(notice, JSON.stringify([data.loaded, ui.view, ui.pack, pack?.name, added, ui.removeAsk, repo]), () => h("div.list", null, h("div.empty", null,
-    !data.loaded ? h("h3", null, "Loading…")
+  const added = pack ? isAttached(pack) : false, read = answered("context", "rules", "packs");
+  setContent(notice, JSON.stringify([read, ui.view, ui.pack, pack?.name, added, ui.removeAsk, repo]), () => h("div.list", null, h("div.empty", null,
+    !read ? h("h3", null, "Loading…")
       : created ? [h("h3", null, "No rules of your own yet."),
         h("p", null, "Write one with your coding agent: run ", h("span.mono", null, CREATE_COMMAND), " in a session and it lands here."),
         h("p.acts", null, h("button.btn.sm.solid", { "data-act": "nav", "data-i": "create" }, icon("plus"), "Create a rule"))]

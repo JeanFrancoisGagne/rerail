@@ -13,7 +13,7 @@
 import { h, setContent, icon } from "../dom.js";
 import { failed, fmt, plural } from "../format.js";
 import { isRerailPack, isRunning, isWorktreePack, publisherLabel } from "../derive.js";
-import { data, ui, isAttached, repoName, stateHere, isSetUp, keptPacks, runningCount } from "../state.js";
+import { data, ui, answered, isAttached, repoName, stateHere, isSetUp, keptPacks, runningCount } from "../state.js";
 import { captureScope, inScope, publishedPacksFor, recommendationsFor } from "../poll.js";
 import { invalidate, toast } from "../shell.js";
 import { commonActions, keepPack } from "../actions.js";
@@ -199,16 +199,17 @@ function review() {
 }
 
 /**
- * Before the repository's first read answers: which packs are added here is not known, so the page lists no pack and
- * offers no Add pack, which would add one already added.
+ * Until the repository, its rules and the packs are read: which packs are added here is not known, so the page lists
+ * no pack and offers no Add pack, which would add one already added.
  */
 const loading = () => h("div.catalog", null, h("div.list", null, h("div.empty", null, h("p", null, "Loading…"))));
 
 export function render(root) {
   const view = ui.view;
-  const sig = JSON.stringify([data.firstReadAnswered, view, kind, data.packs.map(p => [p.id, p.version]), [...data.attachedPacks.keys()], isSetUp(), data.recommendations, data.publishedPacks, ui.catView, ui.removeAsk,
+  const read = answered("context", "rules", "packs");
+  const sig = JSON.stringify([read, view, kind, data.packs.map(p => [p.id, p.version]), [...data.attachedPacks.keys()], isSetUp(), data.recommendations, data.publishedPacks, ui.catView, ui.removeAsk,
     [...ui.removedPacks], repoName(), stateHere(), runningCount()]);
-  setContent(root, sig, () => (!data.firstReadAnswered ? loading() : view === "review" ? review() : catalog()));
+  setContent(root, sig, () => (!read ? loading() : view === "review" ? review() : catalog()));
 }
 
 /**

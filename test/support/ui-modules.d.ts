@@ -194,8 +194,10 @@ declare module "*/ui/state.js" {
     disconnected: boolean;
     /** The daemon answered 401: this browser holds no access capability. */
     accessRequired: boolean;
-    /** Whether a poll has answered for the scope: the sidebar's Merge Assist count waits for it. */
+    /** Whether the last poll answered in full: the sidebar's Merge Assist count waits for it. */
     loaded: boolean;
+    /** What each read stored is for: its name → the range it was asked for, `null` for a read that takes none. */
+    answered: Map<string, number | null>;
     /** `GET /api/merge-assist` for the scoped checkout (`MergeAssistStatus`). */
     mergeAssist: import("../../src/engine/index.js").MergeAssistStatus | null;
     mergeAssistError: string | null;
@@ -203,6 +205,8 @@ declare module "*/ui/state.js" {
     mergeAssistExperiment: boolean | null;
   };
   export function setScope(scope: { repository?: string; checkout?: string } | null): void;
+  /** What the reads `names` stored, as a part may show it: for the range shown, kept from another range, or waiting. */
+  export function readsOf(...names: string[]): "shown" | "kept" | "waiting";
   export const ui: {
     filter: string; query: string; range: number; actRule: string | null; histOutcome: "all" | "logged" | "steered" | "declined"; view: string; settingUp: boolean;
     selectedSession: string | null; panel: object | null;

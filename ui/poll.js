@@ -201,18 +201,26 @@ function repositoryFilter() {
   return key === undefined ? "" : `&repository=${encodeURIComponent(key)}`;
 }
 
+/**
+ * Store what read `name` answered (`fields` of `data`) and, in the same step, that it answered for the scope shown and
+ * for `range` when it takes one (`data.answered`): no render sees the one without the other.
+ */
+function store(name, fields, range = null) {
+  Object.assign(data, fields);
+  data.answered.set(name, range);
+}
+
 async function loadRepositories() {
   const body = await fetchFresh("/api/repositories", "repositories");
   if (body === undefined) return false;
-  data.repositories = body.repositories;
+  store("repositories", { repositories: body.repositories });
   return true;
 }
 
 async function loadContext() {
   const body = await fetchFresh(`/api/repository?${scopeQuery()}`, "context");
   if (body === undefined) return false;
-  data.repository = body.repository;
-  data.checkout = body.checkout;
+  store("context", { repository: body.repository, checkout: body.checkout });
   return true;
 }
 
@@ -234,8 +242,7 @@ export function attachedPacksOf(entries, unavailable) {
 async function loadRules() {
   const body = await fetchFresh(`/api/repository/rules?${scopeQuery()}`, "rules");
   if (body === undefined) return false;
-  data.rules = toStoredRules(body.rules);
-  data.attachedPacks = attachedPacksOf(body.rules, body.unavailable);
+  store("rules", { rules: toStoredRules(body.rules), attachedPacks: attachedPacksOf(body.rules, body.unavailable) });
   return true;
 }
 
@@ -244,8 +251,7 @@ async function loadPacks() {
   const checkout = ui.scope?.checkout;
   const body = await fetchFresh(checkout === undefined ? "/api/rule-packs" : `/api/rule-packs?${new URLSearchParams({ checkout })}`, "packs");
   if (body === undefined) return false;
-  data.packs = body.packs;
-  data.packsSkipped = body.skipped;
+  store("packs", { packs: body.packs, packsSkipped: body.skipped });
   return true;
 }
 
@@ -254,7 +260,7 @@ async function loadHealth() {
   const { body } = await get("/healthz");
   const changed = data.health?.version !== body.version || data.health?.pid !== body.pid;
   if (changed && data.health !== null && data.mergeAssistExperiment === false) data.mergeAssistExperiment = null;
-  data.health = body;
+  store("health", { health: body });
   return changed;
 }
 
@@ -325,19 +331,23 @@ export async function publishedPacksFor(scope) {
   if (inScope(scope)) data.publishedPacks = published;
 }
 
-async function loadActivity(since, target) {
+/**
+ * The rules' activity since `since` into `target`: the range's (`activity`, read for `range`) or all time's
+ * (`activityAll`). The range Since install reads all time, so its answer is all time's too.
+ */
+async function loadActivity(since, target, range = null) {
   const body = await fetchFresh(`/api/rules/activity?since=${since}${repositoryFilter()}`, target);
   if (body === undefined) return false;
-  data[target] = body.rules;
-  data[`${target}Sessions`] = body.sessions;
+  store(target, { [target]: body.rules, [`${target}Sessions`]: body.sessions }, range);
+  if (since === 0 && target === "activity") store("activityAll", { activityAll: body.rules, activityAllSessions: body.sessions });
   return true;
 }
 
 /** Overview's Recent sessions: the range's newest few, and how many started in it. */
-async function loadRecentSessions(since) {
+async function loadRecentSessions(since, range) {
   const body = await fetchFresh(`/api/sessions?since=${since}&limit=${RECENT_SESSIONS}${repositoryFilter()}`, "recentSessions");
   if (body === undefined) return false;
-  data.recentSessions = { rows: body.sessions, total: body.total };
+  store("recentSessions", { recentSessions: { rows: body.sessions, total: body.total } }, range);
   return true;
 }
 
@@ -520,6 +530,7 @@ async function loadFirstPage(name, field, key, owner = null) {
   if (data[name].key !== key) {
     etags.delete(name);
     data[name] = pagedList(key, owner);
+    data.answered.delete(name);
   }
   const body = await fetchFresh(key, name, () => data[name].key === key);
   if (body === undefined) return false;
@@ -530,11 +541,11 @@ async function loadFirstPage(name, field, key, owner = null) {
   const complete = body.nextCursor === null;
   const reaches = rows.length > 0 && kept.has(id(rows.at(-1)));
   if (current.pages <= 1 || complete || !reaches) {
-    data[name] = { ...current, rows, total: body.total, next: body.nextCursor, pages: 1 };
+    store(name, { [name]: { ...current, rows, total: body.total, next: body.nextCursor, pages: 1 } });
     return true;
   }
   const fresh = new Set(rows.map(id));
-  data[name] = { ...current, rows: rows.concat(current.rows.filter(r => !fresh.has(id(r)))), total: body.total };
+  store(name, { [name]: { ...current, rows: rows.concat(current.rows.filter(r => !fresh.has(id(r)))), total: body.total } });
   return true;
 }
 
@@ -761,8 +772,8 @@ function pumpTitles() {
 const NEEDS = {
   rules: () => loadRules(),
   packs: () => loadPacks(),
-  activity: since => [loadActivity(since, "activity"), since === 0 ? false : loadActivity(0, "activityAll")],
-  recentSessions: since => loadRecentSessions(since),
+  activity: (since, range) => [loadActivity(since, "activity", range), since === 0 ? false : loadActivity(0, "activityAll")],
+  recentSessions: (since, range) => loadRecentSessions(since, range),
   findings: since => {
     const ruleId = historyRuleId();
     return ruleId === null ? [] : loadFirstPage("findings", "violations",
@@ -787,53 +798,53 @@ export function setNeeds(needs) {
   pageNeeds = needs;
 }
 
-function neededJobs(since) {
+/** What the page needs for the activity window `since`, which the range `range` gives. */
+function neededJobs(since, range) {
   const jobs = [];
   for (const name of new Set(pageNeeds())) {
     const load = NEEDS[name];
     if (load === undefined) throw new Error(`No poll need is called "${name}"`);
-    jobs.push(...[load(since)].flat());
+    jobs.push(...[load(since, range)].flat());
   }
   return jobs;
 }
 
 /** The scoped repository's context (first, when its key is not known yet), then what the page needs. */
-async function scopedJobs(since) {
+async function scopedJobs(since, range) {
   const context = data.repository === null ? [await loadContext()] : [loadContext()];
-  return [...context, ...neededJobs(since)];
-}
-
-async function poll() {
-  const since = sinceFor();
-  const started = generation;
-  // Every read runs to its end, an answer or a failure, before the poll says which: the page then draws what the reads
-  // that answered stored, where a poll that ended at its first failure left them undrawn until the next render. Each
-  // failure is caught as it comes, so none goes unhandled; the first is the poll's.
-  const failures = [];
-  const ended = read => Promise.resolve(read).catch(error => { failures.push(error); return false; });
-  const scoped = ui.scope === null ? [] : scopedJobs(since).then(jobs => Promise.all(jobs.map(ended)));
-  const results = (await Promise.all([loadRepositories(), loadHealth(), scoped].map(ended))).flat();
-  if (started !== generation) return;
-  if (failures.length === 0) pollAnswered(results, since);
-  else pollFailed(failures[0], since);
+  return [...context, ...neededJobs(since, range)];
 }
 
 /**
- * The activity window (`since`) of the scope's last poll that answered in full, `null` before one: what the page holds
- * was read for it, so a later poll for that window that fails leaves the page as it was drawn.
+ * Every read the page needs, at once. The poll ends at its first failed read, which decides what the status says and
+ * when the next read is tried (`pollFailed`), or once every read answered. A read still out when the poll failed draws
+ * what it stored as it ends; each read stores its answer whenever it comes (`store`), and a part of the page shows it
+ * once its own reads are in (`readsOf`).
  */
-let answeredSince = null;
+async function poll() {
+  const range = ui.range, since = sinceFor(range);
+  const started = generation;
+  let failed = false;
+  const drawn = read => Promise.resolve(read).then(changed => { if (failed && started === generation) onChange(changed); return changed; });
+  try {
+    // Every read is under the one `Promise.all` from the start: a context read that fails while the shared reads are
+    // still out must not leave their failures unhandled.
+    const scoped = ui.scope === null ? [] : scopedJobs(since, range).then(jobs => Promise.all(jobs.map(drawn)));
+    const results = (await Promise.all([drawn(loadRepositories()), drawn(loadHealth()), scoped])).flat();
+    if (started === generation) pollAnswered(results);
+  } catch (error) {
+    failed = true;
+    if (started === generation) pollFailed(error);
+  }
+}
 
 /** A poll's reads all answered: the page holds what the daemon had, and the pause is the pace again. */
-function pollAnswered(results, since) {
-  answeredSince = since;
-  if (since === 0) { data.activityAll = data.activity; data.activityAllSessions = data.activitySessions; }
+function pollAnswered(results) {
   data.updatedAt = Date.now();
   data.disconnected = false;
   data.accessRequired = false;
   data.missing = false;
   data.loaded = true;
-  data.firstReadAnswered = true;
   backoff = INTERVAL;
   onChange(results.some(Boolean));
 }
@@ -841,15 +852,14 @@ function pollAnswered(results, since) {
 /**
  * A poll's read failed with `error`. A repository or checkout the daemon does not know is an answer, not a lost
  * connection: the context or rules read answering 404, not some other read (a session that went away is handled where
- * it is read). Neither is a 401: the daemon is up, and this browser has not opened its link. A page drawn from a poll
- * that answered for the window `since` stays drawn (`data.loaded`), as the status's "Showing data from" says; another
- * window's figures are not the ones it asked for, so a failed read for a new range shows the page loading.
+ * it is read). Neither is a 401: the daemon is up, and this browser has not opened its link. What the other reads
+ * stored stays, and each part of the page goes on showing what its own reads stored (`readsOf`).
  */
-function pollFailed(error, since) {
+function pollFailed(error) {
   data.accessRequired = error.name === "AccessRequired";
   data.missing = !data.accessRequired && /^\/api\/repository(\/rules)?\?.* answered 404$/u.test(error.message);
   data.disconnected = !data.missing && !data.accessRequired;
-  data.loaded = data.missing || answeredSince === since;
+  data.loaded = data.missing;
   // Only a daemon that did not answer is asked less often. One that refused this browser is asked at the usual pace,
   // so the page that asks to connect it continues soon after `rerail manage` does.
   backoff = data.disconnected ? failedPause() : INTERVAL;
@@ -1169,7 +1179,6 @@ export async function refreshNow() {
  */
 export function changeScope(scope) {
   generation += 1;
-  answeredSince = null;
   etags.clear();
   setScope(scope);
   ui.panel = null;
@@ -1187,7 +1196,7 @@ export function changeScope(scope) {
   Object.assign(data, {
     repository: null, checkout: null, rules: new Map(), attachedPacks: new Map(), activity: {}, activityAll: {},
     activitySessions: null, activityAllSessions: null, findings: pagedList(), ruleFindings: pagedList(), sessions: pagedList(),
-    sessionFindings: pagedList(), recentSessions: null, recommendations: null, publishedPacks: null, followGitignore: null, loaded: false, firstReadAnswered: false, missing: false,
+    sessionFindings: pagedList(), recentSessions: null, recommendations: null, publishedPacks: null, followGitignore: null, loaded: false, answered: new Map(), missing: false,
     mergeAssist: null, mergeAssistError: null, behindSince: 0,
   });
   mergeAssistRead = { at: 0, loading: null, generation: -1 };

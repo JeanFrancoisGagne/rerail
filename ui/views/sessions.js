@@ -6,7 +6,7 @@
  */
 import { h, setAttr, setText, setClass, chevron, searchIcon, syncChildren } from "../dom.js";
 import { fmt, plural, ago, clock, stamp, dayLabel, daysAgo, shortSessionId, startOfDay, truncate } from "../format.js";
-import { data, ui, repoName, titleOf as ruleTitle, packRuleOf } from "../state.js";
+import { data, ui, answered, repoName, titleOf as ruleTitle, packRuleOf } from "../state.js";
 import { ensureTitle, loadSession, loadSessionFindings, loadMoreSessions, loadEarlier } from "../poll.js";
 import { sessionTurns, sessionCorrections, sessionViolationTotal, sessionDeclinedTotal, loadedFrom, placeCorrections, resumeCommand, openState, lastEventAt, violationCounts } from "../sessions-model.js";
 import { copyText, invalidate, loadMore, renderNow, toast } from "../shell.js";
@@ -127,6 +127,8 @@ function build() {
   el.tl = h("div.tl", { id: "tl" });
   el.scroll = h("div.scroll", { id: "sscroll" }, h("div.tlwrap", null, el.rail, el.tl));
   el.empty = h("div.list", { hidden: true }, h("div.empty", null, h("h3", null, "No sessions yet."), h("p", null, "The first coding agent session in this repo shows here.")));
+  // Until the sessions are read for this repo: "No sessions yet." would say there are none.
+  el.loading = h("div.list", { hidden: true }, h("div.empty", null, h("p", null, "Loading…")));
   el.listToggle = h("button.ltoggle", { "data-act": "slisttoggle", "aria-pressed": "true" });
   el.ltrow = h("div.ltrow", null, el.listToggle);
   el.aside = h("aside", null,
@@ -143,7 +145,7 @@ function build() {
         el.resumeBox),
       h("div.tfilter", null, el.ruleCtl, h("label.tall", null, el.showAll, " Show all events")),
       el.scroll)));
-  el.root = h("div", null, h("div.ghead.hhead", null, h("h2", null, "History by session"), el.lead), el.ltrow, el.empty, el.sess);
+  el.root = h("div", null, h("div.ghead.hhead", null, h("h2", null, "History by session"), el.lead), el.ltrow, el.loading, el.empty, el.sess);
   v = el;
 }
 
@@ -207,7 +209,9 @@ export function render(root) {
   if (v.root.parentNode !== root) root.replaceChildren(v.root);
   const all = data.sessions.rows;
   const sess = currentSession();
-  setAttr(v.empty, "hidden", sess !== null);
+  const read = answered("sessions");
+  setAttr(v.loading, "hidden", sess !== null || read);
+  setAttr(v.empty, "hidden", sess !== null || !read);
   setAttr(v.sess, "hidden", sess === null);
   setAttr(v.ltrow, "hidden", sess === null);
   setAttr(v.lead, "hidden", sess === null);

@@ -8,7 +8,7 @@
 import { h, setContent, icon } from "../dom.js";
 import { fmt, plural } from "../format.js";
 import { isRunning } from "../derive.js";
-import { data, ui, ruleSections, repoName } from "../state.js";
+import { data, ui, answered, ruleSections, repoName } from "../state.js";
 import { packIcon } from "../render/pack-panel.js";
 import { openConflictCount } from "../merge-model.js";
 
@@ -72,7 +72,7 @@ function experimentalSection(scoped) {
 function packsNote(scoped, setUp, items) {
   if (!scoped) return null;
   if (!setUp) return `${repoName()} is not set up.`;
-  return items.length === 0 && data.loaded ? "No rule packs yet." : null;
+  return items.length === 0 && answered("rules", "packs") ? "No rule packs yet." : null;
 }
 
 const isScoped = () => ui.scope !== null && !data.missing && data.repository !== null;
