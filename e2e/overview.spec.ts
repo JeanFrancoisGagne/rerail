@@ -141,6 +141,28 @@ test.describe("mature", () => {
     await expect(page.locator("#panel")).toBeVisible();
   });
 
+  test("a read that fails once Overview is drawn leaves its lists shown; a new range's lists wait for their own read", async ({ page, rerail }) => {
+    await page.goto(await rerail.dashboard("mature"));
+    await expect(tileValue(page, "steered")).toHaveText("30 of 53");
+    await expect(content(page).locator(".ovtop")).toBeVisible();
+    let failures = 0;
+    await page.route(target => target.pathname === "/api/rules/activity", async route => { failures += 1; await route.abort("failed"); });
+
+    // A rule's sheet reads again, and that read fails.
+    await topRows(page).first().locator(".rmeta").click();
+    await expect(page.locator("#statusText")).toHaveText("Reconnecting…");
+    await page.keyboard.press("Escape");
+    await expect(page.locator("#panel")).toBeHidden();
+
+    await expect(content(page).locator(".ovtop")).toBeVisible();
+    await expect(tileValue(page, "steered")).toHaveText("30 of 53");
+    expect(failures).toBeGreaterThan(0);
+
+    // 30 days was never read: its lists are not the 7 days' under another name.
+    await rangeButton(page, 30).click();
+    await expect(content(page).locator(".ovlists")).toBeHidden();
+  });
+
   test("a rule's switch on Overview saves", async ({ page, rerail }) => {
     await page.goto(await rerail.dashboard("mature"));
     const row = topRows(page).first();
@@ -259,4 +281,24 @@ test("multi-repo: without a repo the page lists every repo Rerail has seen, and 
   await expect(content(page).locator(".rollup")).toBeVisible();
   // Set up with packs, no session yet: the welcome banner.
   await expect(content(page).locator(".welcome")).toHaveCount(1);
+});
+
+test("multi-repo: a repo picked while its activity read fails shows its Overview loading, not an empty block", async ({ page, rerail }) => {
+  const { manifest } = await rerail.scenario("multi-repo");
+  const scoped = new URL(await rerail.dashboard("multi-repo"));
+  scoped.search = "";
+  scoped.hash = "";
+  await page.goto(scoped.href);
+  // The list is drawn from an answered read, which a picked repository's first read follows.
+  await expect(content(page).locator('.repolist [role="option"]')).toHaveCount(manifest.repositories.length);
+  await page.route(target => target.pathname === "/api/rules/activity", route => route.abort("failed"));
+
+  const billing = manifest.repositories.find(r => r.repositoryKey.endsWith("acme/billing"))!;
+  await content(page).locator(`.repolist [data-i="${billing.repositoryKey}"]`).click();
+  await expect(page.locator("#statusText")).toHaveText(/^(Reconnecting…|Daemon not responding)$/u);
+
+  // Its sessions were not read: no "No sessions yet." and no welcome, which say there are none.
+  await expect(content(page).locator(".rollup")).toBeVisible();
+  await expect(content(page).locator(".ovempty")).toBeHidden();
+  await expect(content(page).locator(".welcome")).toHaveCount(0);
 });

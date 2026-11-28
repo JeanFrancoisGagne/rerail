@@ -806,19 +806,27 @@ async function scopedJobs(since) {
 async function poll() {
   const since = sinceFor();
   const started = generation;
-  try {
-    // Every read is under the one `Promise.all` from the start: a context read that fails while the shared reads are
-    // still out must not leave their failures unhandled.
-    const scoped = ui.scope === null ? [] : scopedJobs(since).then(jobs => Promise.all(jobs));
-    const results = (await Promise.all([loadRepositories(), loadHealth(), scoped])).flat();
-    if (started === generation) pollAnswered(results, since);
-  } catch (error) {
-    if (started === generation) pollFailed(error);
-  }
+  // Every read runs to its end, an answer or a failure, before the poll says which: the page then draws what the reads
+  // that answered stored, where a poll that ended at its first failure left them undrawn until the next render. Each
+  // failure is caught as it comes, so none goes unhandled; the first is the poll's.
+  const failures = [];
+  const ended = read => Promise.resolve(read).catch(error => { failures.push(error); return false; });
+  const scoped = ui.scope === null ? [] : scopedJobs(since).then(jobs => Promise.all(jobs.map(ended)));
+  const results = (await Promise.all([loadRepositories(), loadHealth(), scoped].map(ended))).flat();
+  if (started !== generation) return;
+  if (failures.length === 0) pollAnswered(results, since);
+  else pollFailed(failures[0], since);
 }
+
+/**
+ * The activity window (`since`) of the scope's last poll that answered in full, `null` before one: what the page holds
+ * was read for it, so a later poll for that window that fails leaves the page as it was drawn.
+ */
+let answeredSince = null;
 
 /** A poll's reads all answered: the page holds what the daemon had, and the pause is the pace again. */
 function pollAnswered(results, since) {
+  answeredSince = since;
   if (since === 0) { data.activityAll = data.activity; data.activityAllSessions = data.activitySessions; }
   data.updatedAt = Date.now();
   data.disconnected = false;
@@ -833,13 +841,15 @@ function pollAnswered(results, since) {
 /**
  * A poll's read failed with `error`. A repository or checkout the daemon does not know is an answer, not a lost
  * connection: the context or rules read answering 404, not some other read (a session that went away is handled where
- * it is read). Neither is a 401: the daemon is up, and this browser has not opened its link.
+ * it is read). Neither is a 401: the daemon is up, and this browser has not opened its link. A page drawn from a poll
+ * that answered for the window `since` stays drawn (`data.loaded`), as the status's "Showing data from" says; another
+ * window's figures are not the ones it asked for, so a failed read for a new range shows the page loading.
  */
-function pollFailed(error) {
+function pollFailed(error, since) {
   data.accessRequired = error.name === "AccessRequired";
   data.missing = !data.accessRequired && /^\/api\/repository(\/rules)?\?.* answered 404$/u.test(error.message);
   data.disconnected = !data.missing && !data.accessRequired;
-  data.loaded = data.missing;
+  data.loaded = data.missing || answeredSince === since;
   // Only a daemon that did not answer is asked less often. One that refused this browser is asked at the usual pace,
   // so the page that asks to connect it continues soon after `rerail manage` does.
   backoff = data.disconnected ? failedPause() : INTERVAL;
@@ -1159,6 +1169,7 @@ export async function refreshNow() {
  */
 export function changeScope(scope) {
   generation += 1;
+  answeredSince = null;
   etags.clear();
   setScope(scope);
   ui.panel = null;

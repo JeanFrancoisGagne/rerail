@@ -1,0 +1,1 @@
+A dashboard page whose read fails while its other reads answer now shows what those reads returned at once, where it stayed on Loading… until the daemon's next message, 5 s or more later. A read that fails after Overview is drawn no longer hides its lists and banners until a read answers.
