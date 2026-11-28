@@ -534,19 +534,19 @@ async function loadFirstPage(name, field, key, owner = null) {
   }
   const body = await fetchFresh(key, name, () => data[name].key === key);
   if (body === undefined) return false;
-  const current = data[name], rows = body[field];
-  const id = ROW_ID[field];
+  store(name, { [name]: withFirstPage(data[name], body, body[field], ROW_ID[field]) });
+  return true;
+}
+
+/** The paged list `current` with its fresh first page (`rows` of the answer `body`, told apart by `id`), as `loadFirstPage` says. */
+function withFirstPage(current, body, rows, id) {
   const kept = new Set(current.rows.map(id));
   // The fresh page is the whole list, or it does not reach the kept pages: it replaces them.
   const complete = body.nextCursor === null;
   const reaches = rows.length > 0 && kept.has(id(rows.at(-1)));
-  if (current.pages <= 1 || complete || !reaches) {
-    store(name, { [name]: { ...current, rows, total: body.total, next: body.nextCursor, pages: 1 } });
-    return true;
-  }
+  if (current.pages <= 1 || complete || !reaches) return { ...current, rows, total: body.total, next: body.nextCursor, pages: 1 };
   const fresh = new Set(rows.map(id));
-  store(name, { [name]: { ...current, rows: rows.concat(current.rows.filter(r => !fresh.has(id(r)))), total: body.total } });
-  return true;
+  return { ...current, rows: rows.concat(current.rows.filter(r => !fresh.has(id(r)))), total: body.total };
 }
 
 /**

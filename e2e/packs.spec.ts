@@ -123,6 +123,20 @@ test.describe("rule pack pages and the catalog over mature", () => {
     release();
   });
 
+  test("a pack page whose rules are still out says Loading…, not that the pack is unknown or not added", async ({ page, rerail }) => {
+    let answer = (): void => undefined;
+    const answered = new Promise<void>(resolve => { answer = resolve; });
+    await page.route(target => target.pathname === "/api/repository/rules", async route => {
+      await answered;
+      await route.continue();
+    });
+    await page.goto(await rerail.dashboard("mature", { hash: "pack/typescript" }));
+
+    await expect(page.locator("#content .empty h3")).toHaveText("Loading…");
+    answer();
+    await expect(packSwitch(page, "TypeScript")).toHaveAttribute("aria-checked", "mixed");
+  });
+
   test("a pack page whose activity read fails shows its rules and switches, and no count it did not read", async ({ page, rerail }) => {
     await page.route(target => target.pathname === "/api/rules/activity", route => route.abort("failed"));
     await page.goto(await rerail.dashboard("mature", { hash: "pack/typescript" }));

@@ -200,6 +200,17 @@ describe("a poll whose reads fail", () => {
     expect(readsOf("rules", "activityAll")).toBe("shown");
   });
 
+  it("takes the Since install range's one activity read as all time's too", async () => {
+    answer = emptyDaemon;
+    ui.range = 9999;
+
+    await refresh();
+
+    expect(requested.filter(url => url.pathname === "/api/rules/activity")).toHaveLength(1);
+    expect(readsOf("activity", "activityAll")).toBe("shown");
+    expect(data.activityAllSessions).toEqual(data.activitySessions);
+  });
+
   it.each([
     ["a 401", "/api/repositories", 401, "accessRequired"],
     ["a 404 for the repository's rules", "/api/repository/rules", 404, "missing"],
