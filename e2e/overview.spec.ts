@@ -33,14 +33,24 @@ async function holdRead(page: Page, path: string): Promise<{ answer: () => void 
   return { answer: () => { answer(); } };
 }
 
-/** `/healthz` as the daemon answers it, but for the version running, the channel it updates from and the release it read. */
-async function reportRelease(page: Page, release: { version: string; updateChannel: string; latest: string }): Promise<void> {
+/**
+ * Runs `steps` with `/healthz` answered as the daemon answers it, but for the version running, the channel it updates
+ * from and the release it read. The page polls `/healthz` all along, so one of its requests can still be in the route's
+ * hands when the steps end; the route goes with `ignoreErrors`, which lets that request go where its read of a closed
+ * page's answer would fail the case ("Response has been disposed").
+ */
+async function withRelease(page: Page, release: { version: string; updateChannel: string; latest: string }, steps: () => Promise<void>): Promise<void> {
   await page.route(url => url.pathname === "/healthz", async route => {
     const response = await route.fetch();
     const body = (await response.json()) as Record<string, unknown>;
     const { version, updateChannel, latest } = release;
     await route.fulfill({ response, json: { ...body, version, updateChannel, update: { latest, checkedAt: SEED_NOW } } });
   });
+  try {
+    await steps();
+  } finally {
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+  }
 }
 
 async function api<T>(rerail: RerailScenarios, url: string, path: string): Promise<T> {
@@ -237,24 +247,26 @@ test.describe("mature", () => {
   });
 
   test("a next install whose version latest reached is offered that release, and told updating moves it to releases", async ({ page, rerail }) => {
-    await reportRelease(page, { version: "0.3.0", updateChannel: "next", latest: "0.3.0" });
-    await page.goto(await rerail.dashboard("mature"));
-    const update = content(page).locator(".welcome", { hasText: "just launched" });
-    await expect(update.locator("b")).toHaveText("Rerail 0.3.0 just launched.");
-    await expect(update).toContainText("Updating moves this computer from next to releases. To update, paste");
+    await withRelease(page, { version: "0.3.0", updateChannel: "next", latest: "0.3.0" }, async () => {
+      await page.goto(await rerail.dashboard("mature"));
+      const update = content(page).locator(".welcome", { hasText: "just launched" });
+      await expect(update.locator("b")).toHaveText("Rerail 0.3.0 just launched.");
+      await expect(update).toContainText("Updating moves this computer from next to releases. To update, paste");
+    });
   });
 
   test("a read that fails for good does not hold back the newer release Overview offers", async ({ page, rerail }) => {
-    await reportRelease(page, { version: "0.2.0", updateChannel: "latest", latest: "0.3.0" });
-    await page.route(target => target.pathname === "/api/sessions", route => route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "stand-in" }) }));
-    await page.goto(await rerail.dashboard("mature"));
-    await expect(page.locator("#statusText")).toHaveText(/^(Reconnecting…|Daemon not responding)$/u);
+    await withRelease(page, { version: "0.2.0", updateChannel: "latest", latest: "0.3.0" }, async () => {
+      await page.route(target => target.pathname === "/api/sessions", route => route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "stand-in" }) }));
+      await page.goto(await rerail.dashboard("mature"));
+      await expect(page.locator("#statusText")).toHaveText(/^(Reconnecting…|Daemon not responding)$/u);
 
-    // The repository's context and the daemon's health answered: the release they name shows.
-    const update = content(page).locator(".welcome", { hasText: "just launched" });
-    await expect(update.locator("b")).toHaveText("Rerail 0.3.0 just launched.");
-    await expect(update).toContainText("To update, paste");
-    await expect(update).not.toContainText("Updating moves");
+      // The repository's context and the daemon's health answered: the release they name shows.
+      const update = content(page).locator(".welcome", { hasText: "just launched" });
+      await expect(update.locator("b")).toHaveText("Rerail 0.3.0 just launched.");
+      await expect(update).toContainText("To update, paste");
+      await expect(update).not.toContainText("Updating moves");
+    });
   });
 
   test("a rule's switch on Overview saves", async ({ page, rerail }) => {
