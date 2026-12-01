@@ -140,6 +140,19 @@ function approvalsIn(home: string): ReadonlySet<string> {
   }
 }
 
+/**
+ * The approvals in `home`'s database (`approvalsIn`), read before `rerail packs add` or `remove` changes the home's
+ * packs, for the list it prints after: a database Rerail refuses (one a newer Rerail wrote, a file that is no
+ * database) stops the command here, before the change, rather than after it with only the refusal said.
+ */
+function approvalsBeforeChanging(home: string): ReadonlySet<string> {
+  try {
+    return approvalsIn(home);
+  } catch (error) {
+    throw new Error(`${error instanceof Error ? error.message : String(error)} Nothing was changed.`, { cause: error });
+  }
+}
+
 /** Why `subject` steers no one yet, with what approves it, or "" when it needs no approval or has it. */
 function waitingNote(subject: RuleApprovalSubject | undefined, name: string, approvals: ReadonlySet<string>): string {
   return subject === undefined || approvals.has(approvalKey(subject)) ? "" : `  waiting for approval, runs in Log until then: rerail rules approve ${clean(name)}`;
@@ -154,12 +167,11 @@ function notRunNote(ids: readonly string[]): string {
 /**
  * The packs installed in `home` and those left out, as `rerail packs list` prints them. A pack installed from a folder
  * or tarball says so, with its path: its name is whatever that folder's `package.json` says, published by no one. A
- * pack waiting for a person's approval says so, with the command that approves it.
+ * pack waiting for a person's approval says so, with the command that approves it, by `approvals` (`approvalsIn`).
  */
-function installedLines(home: string): string[] {
+function installedLines(home: string, approvals: ReadonlySet<string>): string[] {
   const catalog = loadRuleCatalog(home);
   const packs = [...catalog.packs.values()];
-  const approvals = approvalsIn(home);
   const lines = packs.length === 0
     ? [catalog.skipped.length === 0
       ? "No rule packs are installed. `rerail packs recommend` suggests them for what a repository is built with."
@@ -600,11 +612,13 @@ function addToCheckout(packs: readonly NamedPack[], args: readonly string[], hom
 /**
  * `rerail packs add`: installs the packs named, adds them to the repository of the checkout it is run in, or of the one
  * holding a pack's folder (`addToCheckout`), then lists what is installed, warning of each pack Rerail has not reviewed. It fails, after that
- * list, when the database kept it from adding the packs.
+ * list, when the database kept it from adding the packs. A database Rerail refuses stops it before it installs anything
+ * (`approvalsBeforeChanging`).
  */
 async function add(args: readonly string[], usage: () => string, store: PackStore): Promise<number> {
   if (args.length === 0) throw new Error(`Name a rule pack to add, for example rerail packs add typescript\n\n${usage()}`);
   const specs = args.map(packAddSpec);
+  const approvals = approvalsBeforeChanging(store.home);
   // Checked as set-up's install is: a pack that installs but is left out is put back, and the command fails.
   const added = await addPackSpecs(specs, store);
   if ("problem" in added) throw new Error(added.problem);
@@ -614,31 +628,35 @@ async function add(args: readonly string[], usage: () => string, store: PackStor
     return rulePackPublisher(pack.packageName) === RERAIL_PUBLISHER && localSource === undefined ? [] : [unreviewedWarning(pack, localSource)];
   });
   const here = addToCheckout(namedPacks(specs, catalog), args, store.home, process.cwd());
-  write([...installedLines(store.home), ...warnings, ...here.lines]);
+  write([...installedLines(store.home, approvals), ...warnings, ...here.lines]);
   if (here.problem !== undefined) throw new Error(here.problem);
   return 0;
 }
 
-/** `rerail packs remove`: uninstalls the packs named under the packs lock, then lists what is installed. */
+/**
+ * `rerail packs remove`: uninstalls the packs named under the packs lock, then lists what is installed. A database
+ * Rerail refuses stops it before it removes anything (`approvalsBeforeChanging`).
+ */
 async function remove(args: readonly string[], usage: () => string, store: PackStore): Promise<number> {
   if (args.length === 0 || args.some(argument => packagesToRemove(argument, store.home) === undefined)) {
     throw new Error(`Name the rule packs to remove by id or package, for example rerail packs remove typescript\n\n${usage()}`);
   }
   const removed = [...new Set(args.flatMap(argument => packagesToRemove(argument, store.home)!))];
+  const approvals = approvalsBeforeChanging(store.home);
   await withPacksLock(store.home, async () => {
     // Read under the lock, so no install in between changes which package holds an id.
     const problem = takeoverProblem(removed, store.home);
     if (problem !== undefined) throw new Error(problem);
     await store.remove(removed);
   });
-  write(installedLines(store.home));
+  write(installedLines(store.home, approvals));
   return 0;
 }
 
 /** `rerail packs list`: the packs installed, and the rules of this checkout's own `.rerail/rules`. */
 function list(args: readonly string[], usage: () => string, store: PackStore): number {
   parseArguments(args, { flags: [], options: [] }, argument => `Unknown packs list option: ${argument}\n\n${usage()}`);
-  write([...installedLines(store.home), ...worktreeLines(store.home, repositoryIdentityLocation(process.cwd()).workspaceRoot)]);
+  write([...installedLines(store.home, approvalsIn(store.home)), ...worktreeLines(store.home, repositoryIdentityLocation(process.cwd()).workspaceRoot)]);
   return 0;
 }
 

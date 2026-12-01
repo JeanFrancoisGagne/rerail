@@ -1,0 +1,1 @@
+`rerail packs add` and `rerail packs remove` no longer change the installed packs when Rerail refuses `rerail.sqlite` (a file a newer Rerail wrote, or one that is no database): each stops before installing or removing anything, prints the refusal and says nothing was changed. Before, `add` installed the pack and printed only the refusal.

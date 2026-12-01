@@ -560,6 +560,75 @@ describe("rerail packs add in a checkout", () => {
   });
 });
 
+describe("rerail packs add and remove with a database Rerail refuses", () => {
+  /** Makes `home`'s `rerail.sqlite` one Rerail refuses: stamped by a newer Rerail, or a file that is no database. */
+  function refusedDatabase(home: string, kind: "newer" | "not a database"): void {
+    const path = join(home, "rerail.sqlite");
+    if (kind === "not a database") {
+      writeFileSync(path, "x".repeat(8192));
+      return;
+    }
+    openRerailDatabase(path).$client.close();
+    // One above the stamp this build writes, as a newer Rerail's schema stamps it.
+    const newer = new Database(path);
+    newer.pragma(`user_version = ${Number(newer.pragma("user_version", { simple: true })) + 1}`);
+    newer.close();
+  }
+
+  /** What `rerail packs <args>` threw, run in a folder Rerail does not know, or what it printed when it did not throw. */
+  async function packsOutcome(args: readonly string[], store: PackStore): Promise<unknown> {
+    const elsewhere = realpathSync(mkdtempSync(join(tmpdir(), "rerail-packs-cli-elsewhere-")));
+    homes.push(elsewhere);
+    vi.spyOn(process, "cwd").mockReturnValue(elsewhere);
+    return await packsOutput(args, store).catch((error: unknown) => error);
+  }
+
+  const refusals = [
+    ["stamped by a newer Rerail", "newer", /was written by a newer Rerail \(schema v\d+\).* Nothing was changed\.$/u],
+    ["that is no database", "not a database", /is not a database this build can open \(not an SQLite database; .* Nothing was changed\.$/u],
+  ] as const;
+
+  it.each(refusals)("adds nothing, the pack's install included, with a database %s, and says so", async (_case, kind, refusal) => {
+    const home = temporaryHome();
+    refusedDatabase(home, kind);
+    const folder = thirdPartyPack(join(home, "copies"), "rerail-pack-conventions", "conventions");
+    const store = linkingPackStore(home, {});
+
+    const failure = await packsOutcome(["add", folder], store);
+
+    expect(installedPackagesOf("conventions", home)).toEqual([]);
+    expect(store.installs).toEqual([]);
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toMatch(refusal);
+  });
+
+  it("installs a pack as before with a database Rerail opens", async () => {
+    const home = temporaryHome();
+    openRerailDatabase(join(home, "rerail.sqlite")).$client.close();
+    const folder = thirdPartyPack(join(home, "copies"), "rerail-pack-conventions", "conventions");
+    const store = linkingPackStore(home, {});
+
+    const text = await packsOutcome(["add", folder], store);
+
+    expect(installedPackagesOf("conventions", home)).toEqual(["rerail-pack-conventions"]);
+    expect(text).toMatch(new RegExp(`^ {2}rerail-pack-conventions@1\\.0\\.0 {2}.*\\(from the folder ${literal(folder)}\\)$`, "mu"));
+  });
+
+  it.each(refusals)("removes nothing with a database %s, and says so", async (_case, kind, refusal) => {
+    const home = temporaryHome();
+    installPackDirectory(thirdPartyPack(join(home, "copies"), "rerail-pack-conventions", "conventions"), "rerail-pack-conventions", home);
+    refusedDatabase(home, kind);
+    const store = linkingPackStore(home, {});
+
+    const failure = await packsOutcome(["remove", "conventions"], store);
+
+    expect(installedPackagesOf("conventions", home)).toEqual(["rerail-pack-conventions"]);
+    expect(store.removes).toEqual([]);
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toMatch(refusal);
+  });
+});
+
 describe("a third party's pack", () => {
   it("is added under its package name, listed by it, and warned about once: Rerail has not reviewed it", async () => {
     const home = temporaryHome();
