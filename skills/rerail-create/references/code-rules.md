@@ -454,8 +454,10 @@ home, name it instead and report creation anywhere else: that needs no count.
 
 A `.rerail` rule cannot yet carry a `fix`, run in Block, read the agent's tool calls (a command rule:
 [conversation-rules.md](conversation-rules.md)) or take options; `rules add` refuses each. It also cannot use a relation
-`rules test` says is not lowered yet for its language. For those, write a `rerail.policy/v1` JSON draft, and say in the
-read-back why the rule is JSON. `rerail rules test --help` prints the draft format, with an example. In a JSON draft:
+`rules test` says is not lowered yet for its language, or check files of two languages in one rule: its one `.language`
+parses only that language's files (`vue` no `.ts` file, `php` no `.blade.php` template). For those, write a
+`rerail.policy/v1` JSON draft, and say in the read-back why the rule is JSON. `rerail rules test --help` prints the
+draft format, with an example. In a JSON draft:
 
 - **`scope.exclude` is required**, even when empty: `"exclude": []`.
 - **Clause kinds.** `forbid` reports a match in one file. `require_each` reports each subject row that has no matching
@@ -474,5 +476,5 @@ read-back why the rule is JSON. `rerail rules test --help` prints the draft form
 Core's library is in the Rerail package, under `docs/rule-syntax/lib/`: `core.rerail` declares every relation a rule can
 read, each with an example, and the folders beside it hold each language's library (`python/ast.rerail`,
 `tsx/jsx.rerail`). The package is the folder above `dist/cli/cli.js` in the command your launcher runs: for Rerail's
-managed install, `~/.rerail/current`. `rerail rules show <id>` prints any rule Rerail ships; the Django pack's are
-written in `.rerail`, with `#include "lib/django.rerail"` beside them.
+managed install, `~/.rerail/current`. `rerail rules show <id>` prints any rule Rerail ships; every pack's rules are
+written in `.rerail`, with the files they include beside them (the Django pack's `#include "lib/django.rerail"`).

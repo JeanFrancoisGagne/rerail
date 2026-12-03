@@ -172,9 +172,10 @@ const typedWords = (agent: CommandFileAgent, name: RerailCommandName): string =>
 function createBody(agent: CommandFileAgent, { cli, packageRoot, shell }: AgentCommandContext): CommandBody {
   return {
     text: createRuleInstructions({ cli, packageRoot, request: typedWords(agent, "rerail-create"), shell }),
-    // `rules export --output` writes any path, so Claude Code asks before it runs; the others only read or propose a
-    // rule (`rules show` prints one). `rules approve` and `rules import` (whose `--approve` approves a whole dump) are
-    // never pre-approved: the host asks the person, whose approval it is, before it runs.
+    // `rules export --output` writes any path, so Claude Code asks before it runs. `rules evidence`, `rules show` and
+    // `rules test` only read; `rules add` adds or changes a rule that runs at once (a copy turns its original off), and
+    // is pre-approved as the risk the threat model accepts (T1). `rules import` replaces the person's rules and is
+    // refused in a coding agent's session, so it is not listed.
     allowed: [`${cli} rules evidence *`, `${cli} rules show *`, `${cli} rules test *`, `${cli} rules add *`],
   };
 }
@@ -198,7 +199,7 @@ const COMMAND_BODIES: Record<RerailCommandName, BodyBuilder> = {
   }),
   // The demo file's write and fix still go through the coding agent's own edit permission.
   "rerail-show-me": (agent, { cli, shell }) => ({
-    text: showMeInstructions({ cli, sigil: ADAPTER_CAPABILITIES[agent].commandSigil, write: ADAPTER_CAPABILITIES[agent].observedFileWrite, shell }),
+    text: showMeInstructions({ cli, sigil: ADAPTER_CAPABILITIES[agent].commandSigil, shell }),
     allowed: [`${cli} show-me --json`, `${cli} show-me --cleanup`],
   }),
   // `--output` writes any path and `rules add` changes a rule, so both are left out; reading and editing the bundle, and

@@ -47,7 +47,7 @@ beforeEach(async () => {
     databasePath: database, kernelSocketPath, ui: "bundled", startedAt: 1, packageRoot: home };
   await writeFile(join(home, "daemon.json"), JSON.stringify(state));
   requested = [];
-  sessionContext = { session: { sessionId, host: "claude-code", cwd, repositoryId: "repository-under-test", startedAt: 1, endedAt: null, eventCount: 0 },
+  sessionContext = { session: { sessionId, host: "claude-code", cwd, repositoryId: "repository-under-test", startedAt: 1, endedAt: null, eventCount: 0, dispatchedBy: null },
     hud: { activeRuleCount: 3, steeringCount: 2 }, audit: null };
   response = { presence: "compact", repositoryState: "started", context: {
     daemon: { pid: process.pid, database: { path: database, exists: true }, native: { ok: true } },
@@ -137,17 +137,6 @@ describe("installed session presentation", () => {
     expect(pack.hash).toBe("#pack/worktree");
     // A daemon from before overlays sends none, and the footer reads as it did.
     delete response.context!.session!.hud.overlays;
-    expect((await read()).text).toBe("R E R A I L ● 3 rules · steered 2×");
-  });
-
-  it("counts what waits for a person's approval after the overlays, linked to the repository's rules", async () => {
-    response.context!.session!.hud.awaitingApproval = 2;
-    response.scope = { repositoryKey: "remote:github.com/acme/app", checkoutPath: cwd };
-    const result = await read();
-
-    expect(result.text).toBe("R E R A I L ● 3 rules · 2 to approve · steered 2×");
-    expect(result.parts[2]!.url).toBe(result.parts[1]!.url);
-    response.context!.session!.hud.awaitingApproval = 0;
     expect((await read()).text).toBe("R E R A I L ● 3 rules · steered 2×");
   });
 

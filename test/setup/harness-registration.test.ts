@@ -276,6 +276,8 @@ describe("Claude Code settings.json", () => {
         "SessionStart",
         "Stop",
         "StopFailure",
+        "SubagentStart",
+        "SubagentStop",
         "UserPromptSubmit",
       ].sort(),
     );
@@ -898,7 +900,7 @@ describe("Claude Code settings.json", () => {
   /** `foreign`'s hooks, then one group per Claude Code event that runs `entry`, laid out as 0.1.3 and later write them. */
   function hooksWith(entry: unknown): Record<string, unknown[]> {
     const tools = ["PreToolUse", "PostToolUse", "PostToolUseFailure"];
-    const events = ["SessionStart", "SessionEnd", "UserPromptSubmit", "MessageDisplay", ...tools, "Stop", "StopFailure"];
+    const events = ["SessionStart", "SessionEnd", "UserPromptSubmit", "MessageDisplay", ...tools, "Stop", "StopFailure", "SubagentStart", "SubagentStop"];
     const theirs: Record<string, unknown[]> = foreign.hooks;
     const ours = (event: string) => (tools.includes(event) ? { matcher: "", hooks: [entry] } : { hooks: [entry] });
     return Object.fromEntries(events.map(event => [event, [...(theirs[event] ?? []), ours(event)]]));
@@ -1605,9 +1607,9 @@ describe("Claude Code commands", () => {
       const text = await readFile(join(directory, file), "utf8");
       // Enumerated per invocation: no command may run `daemon`, `mcp-bridge` or anything else the launcher offers.
       expect(text).not.toContain(`Bash(${command} *)`);
-      // `rules import --approve` approves every rule of a dump, and approving is the person's: no grant reaches it.
+      // `rules import` replaces the person's rules, and is theirs: no grant reaches it.
       const allowed = [...(text.match(/^allowed-tools: (.*)$/mu)?.[1] ?? "").matchAll(/Bash\((.*?)\)(?:, |$)/gu)].map(match => match[1]!);
-      for (const line of [`${command} rules import rules.json`, `${command} rules import rules.json --approve`]) {
+      for (const line of [`${command} rules import rules.json`]) {
         expect(allowed.filter(pattern => pattern.endsWith(" *") ? line.startsWith(pattern.slice(0, -1)) : line === pattern)).toEqual([]);
       }
     }
@@ -1637,8 +1639,6 @@ describe("Claude Code commands", () => {
     expect(create).toContain(
       `allowed-tools: Bash(${command} rules evidence *), Bash(${command} rules show *), Bash(${command} rules test *), Bash(${command} rules add *)\n`,
     );
-    // Approving a rule is the person's: Claude Code asks them before the agent runs it.
-    expect(create).not.toMatch(/allowed-tools:.*rules approve/u);
     expect(create).toContain("\"$ARGUMENTS\"");
     expect(create).toContain(`Read ${root}/skills/rerail-create/SKILL.md and follow it.`);
     // The removal is never pre-approved: Claude Code asks the person before it runs.
@@ -1753,8 +1753,7 @@ describe("Claude Code commands", () => {
     expect(claudeStart).toContain(`'${nodePath}' '${cli}' start --relay\n`);
     expect(claudeStart).not.toContain("--powershell");
     const codexShowMe = await readFile(join(home, ".codex", "skills", "rerail-show-me", "SKILL.md"), "utf8");
-    expect(codexShowMe).not.toContain("<<'EOF'");
-    expect(codexShowMe).toContain("Set-Content -NoNewline -LiteralPath '<file>' -Value @'");
+    expect(codexShowMe).toContain(`${powershell} show-me --json`);
   });
 
   it("writes Claude Code's Windows commands with words Git Bash reads as they are: a `$`, a backtick, a UNC path", async () => {
@@ -2158,8 +2157,8 @@ describe("Codex Rerail skills", () => {
       expect(text).toContain(`---\nname: ${name}\ndescription: ${description}.\n---\n`);
       expect(text).toContain("require_escalated");
     }
-    // Codex's hooks see a shell write, not apply_patch, so its demo writes the file with one shell command.
-    expect(await readFile(skillPath(options.home, "rerail-show-me"), "utf8")).toContain("with one shell command");
+    // Codex's hooks show its apply_patch, so its demo writes the file with it.
+    expect(await readFile(skillPath(options.home, "rerail-show-me"), "utf8")).toContain("with your file edit or write tool");
     expect(await readFile(path, "utf8")).toContain(`\n${options.nodePath} ${join(options.root, "dist", "cli", "cli.js")} session\n`);
     await registerHarnesses({ ...options, harnesses: ["codex"] });
     expect(await backups(path)).toEqual([]);

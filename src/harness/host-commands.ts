@@ -184,7 +184,7 @@ export function registerHostCommands(pi: HostCommandHost, options: HostCommandOp
     const read = await readRerailSummary({
       host: options.host ?? "omp", sessionId: options.sessionId?.(), cwd, startState: () => launcherStartState(options),
     });
-    ctx.ui.notify(renderRerailSummary({ ...read, ruleCount: null, awaitingApproval: null, repositoryName: repositoryName(cwd), sigil: "/" }), "info");
+    ctx.ui.notify(renderRerailSummary({ ...read, ruleCount: null, repositoryName: repositoryName(cwd), sigil: "/" }), "info");
   };
   register("rerail", summary);
   register("rerail-help", summary);
@@ -205,7 +205,7 @@ export function registerHostCommands(pi: HostCommandHost, options: HostCommandOp
   }, true);
 
   register("rerail-show-me", async () => {
-    pi.sendUserMessage(showMeInstructions({ cli, sigil: "/", write: "edit-tool" }));
+    pi.sendUserMessage(showMeInstructions({ cli, sigil: "/" }));
   });
 
   register("rerail-bug-report", async (_ctx, request) => {

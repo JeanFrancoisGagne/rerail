@@ -12,8 +12,11 @@ export {
   type AdapterEvent,
   type AdapterSample,
   type AdapterSession,
+  type AgentRef,
+  type CallEffect,
   type EventAnswerFacts,
   type HeldSession,
+  type ProvenanceCapabilities,
   type RerailEventLoop,
   type RerailHost,
   RULE_MESSAGE_TYPE,
@@ -22,15 +25,19 @@ export {
   STEER_STRATEGIES,
   type SteerRule,
   type SteerStrategy,
+  UNKNOWN_EFFECT,
+  writtenFiles,
 } from "./adapter-contract.js";
 export { auditRequestSchema } from "./audit/audit-control-schema.js";
 export { SqliteAuditControlStore } from "./audit/audit-control.js";
 export { SqliteAuditReader, SqliteAuditStore } from "./audit/audit-store.js";
-export { type AuditInput, type AuditRecord, type AuditRecorder, type AuditResult, isUnreadFailure, UNREAD_FAILURE_HEAD } from "./audit/audit.js";
+export {
+  AUDIT_ATTRIBUTIONS, type AuditAttribution, type AuditInput, type AuditRecord, type AuditRecorder, type AuditResult, isUnreadFailure,
+  LOG_REASONS, type LogReason, UNREAD_FAILURE_HEAD,
+} from "./audit/audit.js";
 export { loadPackRuleDocuments } from "./catalog/rule-documents.js";
 export { INSTALLED_PACKS_DIR, installedPackDirectories, installedPacksPrefix, loadRuleCatalog, notRunReason, readRuleCatalog } from "./catalog/rule-catalog.js";
 export { WORKTREE_PACK_ID, WORKTREE_PUBLISHER, WORKTREE_RULES_FOLDER, worktreeRuleCatalog } from "./catalog/worktree-pack.js";
-export { approve, currentSubject, isApproved, packSubject, ruleSubject } from "./catalog/rule-approval.js";
 export { RULE_PACK_LIST } from "./catalog/pack-list.generated.js";
 export { ConversationRuleRegistry } from "./catalog/registry.js";
 export { repositoryIdentityLocation, resolveCloneId } from "./catalog/repository-identity.js";
@@ -62,7 +69,9 @@ export { getLibraryRule, listLibraryRules, storeLibraryRule, upsertLibraryRule, 
 export { createdRulesDirectory, readCreatedRerailRule } from "./catalog/rerail-rules/created-rerail-rule.js";
 export { BLOCK_STEERS_NOTE, RULE_MODES, type RuleMode } from "./catalog/rule-mode.js";
 export {
+  listedDocumentPaths,
   loadRulePacks,
+  readRulePack,
   RULE_PACK_RULE_ID,
   type RulePack,
   type RulePackFile,
@@ -72,17 +81,23 @@ export {
   rulePackPackageSchema,
   RULE_RISKS,
 } from "./catalog/rule-packs.js";
+export { portsOf } from "./catalog/lint-config/linter-config.js";
+export { readRepositoryLintConfig } from "./catalog/lint-config/repository-lint-config.js";
 export { type ConversationRule, parseConversationRule } from "./catalog/rule-schema.js";
 export { engineRegexIssues, type RegexIssue } from "./catalog/rule-regexes.js";
-export { type JsonRuleDocument, type RuleDocument, type StoredLibraryDocument, SqliteRuleStore } from "./catalog/rule-store.js";
+export { type JsonRuleDocument, type RuleDocument, ruleKindOf, type StoredLibraryDocument, SqliteRuleStore } from "./catalog/rule-store.js";
 export {
   describeRerailRules,
   RERAIL_DOCUMENT_EXTENSION,
+  RERAIL_SUPPRESS_KEYS,
+  rerailCallsOf,
+  rerailPartMismatch,
   unsupportedRerailRule,
   type RerailDescription,
   type RerailRule,
 } from "./catalog/rerail-rules/rerail-rule.js";
-export { runRerailPolicies, type RrDescription, type RrFinding, type RrRunOutcome } from "./rr/rr-runner.js";
+export { runRerailPolicies, type RrDescription, type RrFinding, type RrRunOutcome, type RrToolCall } from "./rr/rr-runner.js";
+export { rerailToolCallFindings, type RerailToolCallRule } from "./rr/rr-tool-calls.js";
 export { CodeRuleBridge } from "./code-rule/code-rule-bridge.js";
 export { RepositoryWorktreeWalks } from "./code-rule/worktree-walks.js";
 export {
@@ -155,6 +170,7 @@ export {
   auditRuleSetUses,
   auditUnlistedFailures,
   audits,
+  auditClaimants,
   auditViolations,
   auditViolationsStaging,
   auditSettings,
@@ -162,6 +178,7 @@ export {
   events,
   libraryRules,
   mergeAssistState,
+  provenanceClaims,
   policySessionOwners,
   presentationPreferences,
   repositories,

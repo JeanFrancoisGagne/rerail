@@ -22,7 +22,7 @@ import {
 } from "./activation-cli.js";
 import { CustomerActivationManager, CustomerProfileStore } from "../activation/customer-profile.js";
 import {
-  checkoutRuleCounts, idRefusedStatus, readOnlyStartState, stopRerail, workspaceSetUp, workspaceStartState, type RepositoryStopOptions,
+  idRefusedStatus, onRuleCount, readOnlyStartState, stopRerail, workspaceSetUp, workspaceStartState, type RepositoryStopOptions,
 } from "../runtime/repository-start.js";
 import { repositoryFolderName, repositoryIdentityLocation, repositoryName } from "../engine/catalog/repository-identity.js";
 import { gitExecutable, GitUnavailableError } from "../engine/git.js";
@@ -78,12 +78,12 @@ import { listRepositoryRules, setUpRepository } from "../engine/catalog/rule-con
 import { installedPackDirectories, loadRuleCatalog } from "../engine/catalog/rule-catalog.js";
 import { MOCK_CONVERSATION_RULES, MOCK_CODE_RULES, seedRerailDatabase } from "./seed.js";
 import { runAuditCommand } from "./audit-cli.js";
+import { runProvenanceCommand } from "./provenance/provenance-cli.js";
 import { describeRemoteStatus, runRemoteCommand } from "./remote-cli.js";
 import { RemoteOutbox } from "../runtime/remote-outbox.js";
 import { runRuleDraftCommand } from "./rule-draft.js";
 import { runRuleEvidenceCommand } from "./rule-evidence.js";
 import { ENGINE_USAGE, runEngineCommand } from "./engine-cli.js";
-import { runRuleApproveCommand } from "./rule-approval-cli.js";
 import { runShowMeCommand } from "./show-me.js";
 import { endOnceWritten, runMergeAssistCommand } from "./merge-assist-cli.js";
 import { runSupportBundleCommand } from "./support-bundle.js";
@@ -231,17 +231,18 @@ function usage(): string {
     "  rerail packs recommend [--repo <dir>]",
     "  rerail packs calibrate [--repo <dir>] [--dry-run] [--json]",
     "  rerail rules export [--output <rules.json>]",
-    "  rerail rules import <rules.json> [--approve]",
+    "  rerail rules import <rules.json>",
     "  rerail rules show <rule id> [--repo <dir>]",
     "  rerail rules test <draft.json | rule.json | rule.rerail> [--repo <dir>] [--json]",
     "  rerail rules add <draft.json | rule.rerail> [--repo <dir>]",
     "  rerail rules evidence [--repo <dir>] [--days <n>] [--limit <n>] [--json]",
-    "  rerail rules approve [<rule id | pack> …] [--repo <dir>]",
     "  rerail show-me [--cleanup] [--repo <dir>] [--json]",
     "  rerail feedback <rule-id> <reason>",
     "  rerail feedback list [--rule <rule-id>]",
     "  rerail support-bundle [--session <id>] [--repo <dir>] [--output <file>] [--json]",
     "  rerail settings --session <id> [--scope repository|touched-files|ai-output] [--mode log|steer] [--json]",
+    "  rerail provenance claim [--session <id>] [--agent <id>] [--until <epoch-ms>] <path>...",
+    "  rerail provenance dispatch --session <id> [--by <session-id>] [--by-agent <id>]",
     "  rerail update",
     "  rerail update check [--channel <tag>]",
     "  rerail update status",
@@ -249,7 +250,7 @@ function usage(): string {
     "",
     internalTesting(`Not part of the ${packageManifest(packageRoot).version} release:`),
     "  rerail scan --session <id> [--scope repository|git-diff] [--wait] [--json]   experimental: the daemon needs RERAIL_EXPERIMENTAL_REPOSITORY_SCAN=1",
-    "  rerail scan [--repo <dir>] [--scope repository|git-diff] [--base <ref>] [--rules-ref <ref>] [--pack <id>]... [--path <p>]... [--paths-from <file>] [--json] [--fail-on-violations] [--no-send]   experimental: needs RERAIL_EXPERIMENTAL_HEADLESS_SCAN=1",
+    "  rerail scan [--repo <dir>] [--scope repository|git-diff] [--base <ref>] [--rules-ref <ref>] [--pack <id>]... [--path <p>]... [--paths-from <file>] [--json] [--fail-on-violations] [--no-send]",
     "  rerail remote add <url> [--name <name>] [--label <machine label>] (--token-stdin | --token-file <file>) [--no-content]   experimental: add and push need RERAIL_EXPERIMENTAL_REMOTE_SINK=1",
     "  rerail remote list|status [--json]",
     "  rerail remote remove <name|url>",
@@ -653,12 +654,11 @@ async function runUpdateCommand(
 }
 
 /**
- * Rules on in `workspace`'s checkout, and how many of them run in Log waiting for a person's approval, from its
- * repository's configuration, for `/rerail` where the coding agent cannot name its session. A status read: it never
+ * Rules on in `workspace`'s checkout, from its repository's configuration, for `/rerail` where the coding agent cannot name its session. A status read: it never
  * writes, and where the configuration cannot be read (busy, or the checkout not recorded) the summary drops the count
  * lines rather than failing.
  */
-function repositoryRuleCounts(workspace: string): { on: number; awaitingApproval: number } | null {
+function repositoryRuleCount(workspace: string): number | null {
   const databasePath = defaultRerailDatabasePath();
   if (!existsSync(databasePath)) return null;
   let database;
@@ -666,7 +666,7 @@ function repositoryRuleCounts(workspace: string): { on: number; awaitingApproval
     database = openRerailDatabase(databasePath, { readonly: true });
     const checkout = lookupCheckout(database, workspace);
     if (checkout === undefined) return null;
-    return checkoutRuleCounts(database, checkout);
+    return onRuleCount(database, checkout);
   } catch (error) {
     process.stderr.write(`rerail: could not count this repo's rules: ${error instanceof Error ? error.message : String(error)}\n`);
     return null;
@@ -690,9 +690,8 @@ function sessionTarget(args: readonly string[]): { host: RerailHost; sessionId: 
 }
 
 /** The rule counts `/rerail` shows where the coding agent cannot name its session, in a started checkout; else none. */
-function summaryCounts({ presentation, repositoryState }: RerailSummaryRead, cwd: string): Pick<RerailSummaryInput, "ruleCount" | "awaitingApproval"> {
-  const counts = presentation === null && repositoryState === "started" ? repositoryRuleCounts(cwd) : null;
-  return { ruleCount: counts?.on ?? null, awaitingApproval: counts?.awaitingApproval ?? null };
+function summaryCounts({ presentation, repositoryState }: RerailSummaryRead, cwd: string): Pick<RerailSummaryInput, "ruleCount"> {
+  return { ruleCount: presentation === null && repositoryState === "started" ? repositoryRuleCount(cwd) : null };
 }
 
 /**
@@ -1030,7 +1029,6 @@ async function runRulesFamilyCommand(args: readonly string[]): Promise<number> {
   const [subcommand] = args;
   if (subcommand === "show" || subcommand === "test" || subcommand === "add") return await runRuleDraftCommand(subcommand, args.slice(1), usage);
   if (subcommand === "evidence") return await runRuleEvidenceCommand(args.slice(1), usage);
-  if (subcommand === "approve") return runRuleApproveCommand(args.slice(1), usage);
   return runRulesCommand(args, usage);
 }
 
@@ -1057,6 +1055,7 @@ async function runProjectCommand(command: string, args: readonly string[], { hom
     case "scan":
     case "settings":
       return await runAuditCommand(command, args, { home, version: packageVersion });
+    case "provenance": return await runProvenanceCommand(args, { home });
     // Internal testing: Merge Assist. It answers once, and its process ends once that answer, or its failure, is out.
     case "merge-assist": return await endOnceWritten(await runMergeAssistCommand(args, usage).catch(failed));
     // Internal testing: the remote sink.

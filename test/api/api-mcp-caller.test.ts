@@ -26,7 +26,7 @@ import {
   listLibraryRules,
 } from "../../src/engine/index.js";
 import { MOCK_CODE_RULES, MOCK_CONVERSATION_RULES } from "../../src/cli/index.js";
-import { installPack } from "../support/installed-packs.js";
+import { installJsonPack } from "../support/installed-packs.js";
 import { shortSpelling } from "../engine/support/short-path.js";
 import { linkFolder } from "../support/platform/links.js";
 import { removeFolder } from "../support/platform/remove-folder.js";
@@ -34,8 +34,9 @@ import { withExperiments } from "../support/environment/experiments.js";
 
 withExperiments("REPOSITORY_SCAN");
 
-// Core ships no packs; these tests add, configure and copy the complexity pack's rules.
-installPack("complexity");
+// Core ships no packs; these tests add, configure and copy the complexity pack's rules. A rule created by you cannot be
+// a copy of a `.rerail` rule, so its Python rule is the JSON rule the pack shipped before it was written in `.rerail`.
+installJsonPack("complexity", ["complexity-cyclomatic-python"]);
 
 function git(cwd: string, ...args: string[]): void {
   execFileSync("git", args, { cwd, stdio: "ignore" });
@@ -260,15 +261,15 @@ describe("MCP callers and the agent guard", () => {
       .toMatch(/^agent-not-permitted/u);
     expect((await call("library_rules_remove", { id: created.id }, caller)).result).toMatch(/^agent-not-permitted/u);
 
-    // Editing a By Rerail rule stores a copy, added where the original is. The copy runs in Log until a person approves
-    // it, and only that approval switches the original off: an agent's copy weakens nothing.
+    // Editing a By Rerail rule stores a copy, added where the original is, and switches the original off there.
     const ruleCatalog = loadRuleCatalog();
     const [ruleId, packId] = [...ruleCatalog.packOf].find(([id]) => ruleCatalog.documents.get(id)?.kind === "code")!;
     addAttachment(stores.database(), { repositoryKey: parentKey, folder: "web", sourceKind: "pack", sourceId: packId });
     const original = ruleCatalog.documents.get(ruleId)!.rule as CodeRule;
     const copied = await call("library_rules_upsert", { id: ruleId, kind: "code", rule: { ...original, title: "Our copy", revision: original.revision + 1 } }, caller);
     expect(copied.result).toMatchObject({ copiedFromRuleId: ruleId, attached: { repositoryKey: parentKey, folders: ["web"] } });
-    expect(stores.database().select().from(ruleSettings).where(eq(ruleSettings.targetId, ruleId)).all()).toEqual([]);
+    expect(stores.database().select({ ownerId: ruleSettings.ownerId, folder: ruleSettings.folder, on: ruleSettings.on }).from(ruleSettings)
+      .where(eq(ruleSettings.targetId, ruleId)).all()).toEqual([{ ownerId: parentKey, folder: "web", on: false }]);
     // Editing its own copy later is allowed, as making it was.
     const copy = (copied.result as { rule: { rule: CodeRule } }).rule.rule;
     expect((await call("library_rules_upsert", { id: copy.id, kind: "code", rule: { ...copy, revision: copy.revision + 1 } }, caller)).result)
@@ -510,6 +511,20 @@ describe("MCP callers and the agent guard", () => {
       expect((await call(name, { sessionId: "missing" }, caller)).result).toBe("session-not-found: session missing does not exist");
     }
     expect((await call("work_links_add", { sessionId: "in-lib", kind: "branch", reference: "main" }, caller)).result).toMatch(/^session-not-found: /u);
+    // Provenance names only sessions of the agent's own repository, as the claimed session and as the dispatcher.
+    const generated = join(parent, "web", "src", "generated.ts");
+    expect((await call("provenance_claims_add", { sessionId: "in-lib", paths: [generated] }, caller)).result).toMatch(/^session-not-found: /u);
+    expect((await call("provenance_dispatch", { sessionId: "in-app", by: { sessionId: "in-lib" } }, caller)).result).toMatch(/^session-not-found: /u);
+    expect((await call("provenance_dispatch", { sessionId: "in-lib", by: { sessionId: "in-app" } }, caller)).result).toMatch(/^session-not-found: /u);
+    expect((await call("provenance_claims_add", { sessionId: "in-app", paths: [generated, generated] }, caller)).result).toEqual({ claims: 1 });
+    // And only files of its own repository: not one of the repository inside it, nor one reached through a link into
+    // that repository, nor one outside every checkout.
+    const linked = join(parent, "web", "lib-link");
+    linkFolder(nested, linked);
+    for (const elsewhere of [join(nested, "src", "lib.ts"), join(linked, "lib.ts"), join(root, "outside.ts")]) {
+      expect((await call("provenance_claims_add", { sessionId: "in-app", paths: [generated, elsewhere] }, caller)).result)
+        .toMatch(/^agent-not-permitted: a coding agent claims only files of the repository it works in/u);
+    }
     expect((await call("repository_audit_entries_list", { auditId: repositoryAuditIds.get("in-lib") }, caller)).result)
       .toBe(`repository-audit-not-found: repository audit ${repositoryAuditIds.get("in-lib")} does not exist`);
 
