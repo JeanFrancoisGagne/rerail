@@ -1227,7 +1227,7 @@ export interface NodeTooOldInput {
   /** The command that upgrades Node the way it was installed here (`brew upgrade node`); undefined when that is unclear. */
   readonly upgradeCommand?: string;
   /**
-   * The step past the `rerail` launcher where it started this older Node (`recordedNodeStep`): it runs the node set-up
+   * The step past the `rerail` launcher where it started this older Node (`runsRecordedNode`): it runs the node set-up
    * recorded while that file is there, whatever PATH holds, so the same command alone would start it again. Undefined
    * where the same command run again takes the Node first on PATH.
    */

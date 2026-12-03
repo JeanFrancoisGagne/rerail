@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { spawn } from "../engine/child-process.js";
 import { requireExperiment } from "../engine/experimental-features.js";
 import { ADAPTER_CAPABILITIES, type RerailHost } from "../engine/adapter-contract.js";
-import { ENTRY_POINTS, PACKAGE_ROOT as packageRoot, RERAIL_PACKAGE_NAME, REQUIRED_NODE_MAJOR } from "../engine/package-root.js";
+import { ENTRY_POINTS, PACKAGE_ROOT as packageRoot, RERAIL_PACKAGE_NAME } from "../engine/package-root.js";
 import { internalTesting } from "../engine/internal-testing.js";
 import { claudeWorkspace } from "../hosts/claude/claude-event-adapter.js";
 import { readRerailSummary, readRulesDashboard, type RerailSummaryRead } from "../presentation/session-presentation.js";
@@ -915,8 +915,7 @@ function refuseUnsupportedNode(args: readonly string[]): number | undefined {
   if (takeOption(args, "--profile").args[0] === "setup") return undefined;
   const json = args.includes(JSON_FLAG);
   const terminal = !args.includes(SETUP_FLAGS.relay) && process.stdin.isTTY && process.stdout.isTTY;
-  const origin = { execPath: process.execPath, env: process.env, launcherHome: defaultRerailHome() };
-  const node = checkNodeVersion(process.versions.node, json ? "json" : terminal ? "terminal" : "agent", REQUIRED_NODE_MAJOR, origin);
+  const node = checkNodeVersion(process.versions.node, json ? "json" : terminal ? "terminal" : "agent");
   if (node.ok) return undefined;
   if (json) process.stdout.write(`${JSON.stringify(errorStep(node.message.replace(/\n$/u, "")))}\n`);
   else process.stderr.write(node.message);

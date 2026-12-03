@@ -1,6 +1,8 @@
-import { recordedNodeStep } from "../harness/launcher-node.js";
+import { olderNodeStep } from "../harness/hook-adapter.js";
+import { runsRecordedNode } from "../harness/launcher-node.js";
 import { renderNodeTooOld, type NodeTooOldInput, type SetupLane } from "../harness/setup-screens.js";
 import { REQUIRED_NODE_MAJOR } from "../engine/package-root.js";
+import { defaultRerailHome } from "../engine/storage/rerail-home.js";
 
 export type NodeVersionCheck =
   | { readonly ok: true; readonly major: number }
@@ -14,9 +16,9 @@ export interface NodeOrigin {
   readonly execPath: string;
   readonly env: NodeJS.ProcessEnv;
   /**
-   * The Rerail home whose `rerail` launcher may have started this Node, given by every command, set-up included, and by
-   * the daemon. The message names the step past that launcher only where this Node is the one it records, so set-up run
-   * by npx with another Node keeps its words.
+   * The Rerail home whose `rerail` launcher may have started this Node: `defaultRerailHome()` for this process
+   * ({@link checkNodeVersion}). The message names the step past that launcher only where this Node is the one it
+   * records, so set-up run by npx with another Node keeps its words; left out, the message names no such step.
    */
   readonly launcherHome?: string;
 }
@@ -55,12 +57,20 @@ export function nodeUpgradeCommand(origin: NodeOrigin, major: number): string | 
  * The explicit check npm's `engines` only warns about. Pass
  * `process.versions.node` (or `process.version`). A version that cannot be
  * read fails the check: set-up stops rather than guessing.
+ *
+ * Every place that refuses an older Node calls it with `origin` left out, so all say the same words: every `rerail`
+ * command (text and `--json`), set-up (its own output and its `--json` step) and the daemon's start. Left out, `origin`
+ * is this process: its Node, its environment, and the Rerail home whose `rerail` launcher may have started it. That
+ * launcher runs the node set-up recorded while that file is there, whatever PATH holds, so where this Node is that file
+ * (`runsRecordedNode`) the refusal names the step past the launcher in the hooks' own sentence (`olderNodeStep`); run
+ * by npx or by hand with another Node, the same command run again takes the Node first on PATH, and the refusal keeps
+ * its words.
  */
 export function checkNodeVersion(
   found: string,
   lane: SetupLane,
   requiredMajor: number = REQUIRED_NODE_MAJOR,
-  origin: NodeOrigin = { execPath: process.execPath, env: process.env },
+  origin: NodeOrigin = { execPath: process.execPath, env: process.env, launcherHome: defaultRerailHome() },
 ): NodeVersionCheck {
   const version = found.trim();
   const majorText = NODE_VERSION.exec(version)?.[1];
@@ -82,7 +92,8 @@ export function checkNodeVersion(
  */
 function remedies(origin: NodeOrigin, requiredMajor: number): Pick<NodeTooOldInput, "upgradeCommand" | "launcherStep"> {
   const upgradeCommand = nodeUpgradeCommand(origin, requiredMajor);
-  const launcherStep = origin.launcherHome === undefined ? undefined : recordedNodeStep(origin.launcherHome, origin.execPath);
+  const home = origin.launcherHome;
+  const launcherStep = home !== undefined && runsRecordedNode(home, origin.execPath) ? olderNodeStep(home) : undefined;
   return {
     ...(upgradeCommand === undefined ? {} : { upgradeCommand }),
     ...(launcherStep === undefined ? {} : { launcherStep }),
