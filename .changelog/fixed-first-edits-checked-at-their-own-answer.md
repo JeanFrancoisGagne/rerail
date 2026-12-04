@@ -1,0 +1,1 @@
+A session's first edits are checked at their own answer again, as in 0.2.1: when a session starts, its JSON rules no longer wait for the first run of the checkout's `.rerail` rules, which takes seconds. Steers from `.rerail` rules for edits made before that run ends still arrive at a later step.

@@ -868,12 +868,16 @@ own that each checkout keeps while a session works in it.
   behind a cold run: a hook's stop, and the end of an OMP or Pi agent's run, up to 15 seconds for the turn's checks
   together. A check that ends later steers at the session's next boundary, as a late steer does. Findings of a rule
   in `log` mode are recorded only.
-- **The first run.** A checkout's rules wait to open for the session's first run, and the check that measures it, for
-  at most 5 seconds; on a larger checkout it goes on after they open, and edits made meanwhile are checked once it
-  ends, their steers late. After a change to the checkout's `.rerail` rules (a rule turned on or off, a pack updated)
-  the session runs the new rules in the background, and the user prompt that read them waits for that run and its
-  measuring check for at most 5 seconds, so the next edit is checked warm; the first check of them reports no finding
-  in another file as the edit's. One run at a time per checkout: writes made while one goes on share the next.
+- **The first run.** At a session's first start the checkout's rules open without waiting for the first run: it goes
+  on behind them, so the session's first edits are checked by its JSON rules at their own answer, and by its `.rerail`
+  rules once the run and the check that measures it end, their steers late. Where Rerail waits for the rules to open
+  (a Claude Code, Codex or Cursor session that opens again, or a first edit in another checkout), they wait for the
+  first run and its measuring check too, for at most 5 seconds, so that edit is checked warm; on a larger checkout the
+  run goes on after they open, and edits made meanwhile are checked once it ends, their steers late. After a change
+  to the checkout's `.rerail` rules (a rule turned on or off, a pack updated) the session runs the new rules in the
+  background, and the user prompt that read them waits for that run and its measuring check for at most 5 seconds, so
+  the next edit is checked warm; the first check of them reports no finding in another file as the edit's. One run at
+  a time per checkout: writes made while one goes on share the next.
 - **Where a check is not made.** A file whose text on disk is not what the session wrote (another writer changed
   it) waits for a run over the whole checkout, once it has had no write for 10 seconds or the agent's turn ends; so
   do every write's files when the checkout's session is lost (stopped at a budget, its process ended, a run of it

@@ -34,6 +34,7 @@ import {
   type RepositoryAuditHooks,
   type AuditorCloseOptions,
   type SteerSourceOf,
+  type FirstRunWait,
 } from "./code-rule.js";
 import type { SteerShell, SteerTrigger } from "./rerail-steer.js";
 import {
@@ -1002,7 +1003,7 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
     }
   }
 
-  async openWorkspace(sessionId: string): Promise<void> {
+  async openWorkspace(sessionId: string, firstRun: FirstRunWait = "waited"): Promise<void> {
     if (this.#sessionId !== undefined || this.#closing)
       throw new Error("Executable policy enforcer cannot be reopened");
     this.#sessionId = sessionId;
@@ -1025,9 +1026,10 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
         [failure("catalog", "adapter-error", errorMessage(error), undefined, "evaluate")],
       );
     }
-    // The checkout's `.rerail` session makes its first run of the rules now; the rules open once it has ended, or after
-    // a few seconds, the run going on in the background (decision 0727).
-    await this.#rerailRuns()?.open();
+    // The checkout's `.rerail` session makes its first run of the rules now. Where a boundary waits for the opening,
+    // the rules open once that run has ended, or after a few seconds, the run going on in the background (decision
+    // 0727); where none does, they open now, and the run goes on behind them (`FirstRunWait`).
+    await this.#rerailRuns()?.open(firstRun);
   }
 
   updateSettings(settings: Required<AuditSettings>): void {

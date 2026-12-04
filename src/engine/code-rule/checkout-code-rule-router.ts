@@ -29,6 +29,7 @@ import type {
   RepositoryAuditHooks,
   IgnoredEditMatch,
   WalkView,
+  FirstRunWait,
 } from "./code-rule.js";
 import { appendToGroup } from "./code-rule.js";
 import type { CheckoutCatalogs, CheckoutCodeRuleCatalog, CheckoutEligibility } from "./code-rule-dsl-catalog.js";
@@ -123,6 +124,11 @@ export class CheckoutCodeRuleRouter implements CodeRuleAuditor {
   #closing = false;
   /** The build of the rules `openWorkspace` builds ahead. */
   #builtAhead: Promise<void> = Promise.resolve();
+  /**
+   * Whether the starting checkout's lane waits to open for its first `.rerail` run (`openWorkspace`'s `firstRun`). A
+   * lane an edit opens in another checkout always does: that edit waits for the lane's opening (`FirstRunWait`).
+   */
+  #startingFirstRun: FirstRunWait = "waited";
 
   constructor(options: CheckoutCodeRuleRouterOptions) {
     this.#options = options;
@@ -136,11 +142,12 @@ export class CheckoutCodeRuleRouter implements CodeRuleAuditor {
    * Interrupts the session's earlier runs once, then opens the starting checkout's lane, its rules compiled off the
    * daemon's thread. Beside it, without holding the open, builds ahead the rules of the checkouts the session most
    * likely edits next (`#aheadRoots`; `rulesBuiltAhead` settles once they are built), so its first edit there finds
-   * them compiled.
+   * them compiled. `firstRun` says whether the starting lane waits to open for its first `.rerail` run.
    */
-  async openWorkspace(sessionId: string): Promise<void> {
+  async openWorkspace(sessionId: string, firstRun: FirstRunWait = "waited"): Promise<void> {
     if (this.#sessionId !== undefined || this.#closing) throw new Error("Checkout code-rule router cannot be reopened");
     this.#sessionId = sessionId;
+    this.#startingFirstRun = firstRun;
     try {
       this.#options.audits.interrupt(sessionId);
     } catch (error) {
@@ -651,8 +658,9 @@ export class CheckoutCodeRuleRouter implements CodeRuleAuditor {
 
   /**
    * Settles once every lane's run of the `.rerail` rules their last change started has ended: the boundary that read
-   * the rules waits for it within its own wait. A lane still opening waits for its first run itself, at most
-   * `OPEN_WAIT_MS`, and its edits wait for its opening.
+   * the rules waits for it within its own wait. A lane an edit opened waits for its first run itself, at most
+   * `OPEN_WAIT_MS`, and its edits wait for its opening; the starting lane of a session no boundary waits for runs it
+   * behind its opening (`FirstRunWait`).
    */
   async settleRulesWarming(): Promise<void> {
     await Promise.all([...this.#lanes.values()].map(lane => lane.enforcer.takeRulesWarming()));
@@ -862,7 +870,9 @@ export class CheckoutCodeRuleRouter implements CodeRuleAuditor {
       nestedCheckouts: () => this.#nestedCheckoutsOf(root),
     });
     // The enforcer registers its code rules synchronously, so the new lane answers `acceptsPath` at once.
-    const lane: Lane = { root, enforcer, opening: enforcer.openWorkspace(sessionId), refreshed: this.#refreshes };
+    const firstRun = root === this.#options.startingCheckout ? this.#startingFirstRun : "waited";
+    const opening = enforcer.openWorkspace(sessionId, firstRun);
+    const lane: Lane = { root, enforcer, opening, refreshed: this.#refreshes };
     lane.opening.catch(() => undefined);
     this.#lanes.set(root, lane);
     return lane;

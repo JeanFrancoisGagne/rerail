@@ -170,11 +170,11 @@ const RUN_END_WAIT_MS = 15_000;
 
 /**
  * The longest a user prompt waits for the run of the checkout's `.rerail` rules that the rules it read again started,
- * where they changed (`settleRulesWarming`): 5 s, as opening waits for the first run (`OPEN_WAIT_MS`). The next edit
- * then finds them warm, and its check is waited for at its own answer, within the edit's own wait (a hook's 1 s); one
- * that waited for that run itself would wait for nothing. A prompt is answered well inside a hook's 30 s, and only
- * the prompt after a change waits: on a small checkout the run takes a second or two, on a larger one the prompt goes
- * on and the first edits after it steer late, as at open.
+ * where they changed (`settleRulesWarming`): 5 s, as an opening a boundary waits for waits for the first run
+ * (`OPEN_WAIT_MS`). The next edit then finds them warm, and its check is waited for at its own answer, within the
+ * edit's own wait (a hook's 1 s); one that waited for that run itself would wait for nothing. A prompt is answered
+ * well inside a hook's 30 s, and only the prompt after a change waits: on a small checkout the run takes a second or
+ * two, on a larger one the prompt goes on and the first edits after it steer late, as at open.
  */
 const RULES_CHANGED_WAIT_MS = 5_000;
 
@@ -2339,12 +2339,14 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
   /**
    * The session's evaluator for a code-rule boundary. One still opening (indexing the repository, compiling its rules)
    * is not waited for at a session's first start, so the agent is never held up by a first index: such a boundary is
-   * answered without code rules and recorded in the session's history. The boundary's own check is skipped, but the file
-   * stays checked: the first pass once the evaluator is open finds the edit and checks it, so its steer can arrive a
-   * turn later. A reopened session waits for its rules instead at a boundary that needs them (`whileRulesOpen`), within
-   * `REOPENED_RULES_WAIT_MS`, so its first edit is checked at its own result as every later one is. Once a tool call or
-   * result has waited that out, later ones go on without code rules as at a first start, and only turn ends still wait.
-   * A reopened session's boundary that needs no rules goes on at once and is not recorded: it skipped no check.
+   * answered without code rules and recorded in the session's history. That opening runs the checkout's first `.rerail`
+   * run behind it (`FirstRunWait`), so the stretch lasts the compile and the index, not a run of every rule. The
+   * boundary's own check is skipped, but the file stays checked: the first pass once the evaluator is open finds the
+   * edit and checks it, so its steer can arrive a turn later. A reopened session waits for its rules instead at a
+   * boundary that needs them (`whileRulesOpen`), within `REOPENED_RULES_WAIT_MS`, so its first edit is checked at its
+   * own result as every later one is. Once a tool call or result has waited that out, later ones go on without code
+   * rules as at a first start, and only turn ends still wait. A reopened session's boundary that needs no rules goes on
+   * at once and is not recorded: it skipped no check.
    */
   async #codeRuleWorkspaceNow(state: RuntimeSessionState, event: AdapterEvent): Promise<CodeRuleBridge | undefined> {
     if (!state.codeRuleOpening) return await state.codeRuleWorkspace;
@@ -3444,7 +3446,9 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     let opened = false;
     try {
       const openStartedAt = performance.now();
-      await bridge.openWorkspace(sessionId);
+      // Only a session whose boundaries wait for its rules (`RulesWait`) has its rules wait to open for the checkout's
+      // first `.rerail` run: in any other, every boundary that run spans would answer without code rules.
+      await bridge.openWorkspace(sessionId, state.rulesWait === "none" ? "behind" : "waited");
       this.#timingLog?.(`rerail: code-rule evaluator of session ${sessionId} opened in ${Math.round(performance.now() - openStartedAt)} ms\n`);
       opened = true;
       for (const call of unresolvedCodeRuleCalls(ledger, state.checkout)) {

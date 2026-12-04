@@ -1609,8 +1609,18 @@ export function appendToGroup<K, V>(groups: Map<K, V[]>, key: K, item: V): void 
   else group.push(item);
 }
 
+/**
+ * Whether a checkout's opening waits for the first run of its `.rerail` rules (`CheckoutRerailRuns.open`). `waited`:
+ * a boundary waits for the opening (a reopened session's in a hook host, an edit in a checkout new to the session), so
+ * the opening waits for that run too, at most 5 s, and the edit it holds is checked warm. `behind`: no boundary waits
+ * for the opening (a session's first start), so the run goes on behind it, and every code rule the daemon runs checks
+ * an edit made meanwhile at its own answer.
+ */
+export type FirstRunWait = "waited" | "behind";
+
 export interface CodeRuleAuditor {
-  openWorkspace(sessionId: string): Promise<void>;
+  /** Opens the session's evaluator; `firstRun` says whether it waits for the first `.rerail` run (absent: `waited`). */
+  openWorkspace(sessionId: string, firstRun?: FirstRunWait): Promise<void>;
   /** Refresh live rules before filtering paths for a tool's preimages; `acceptsPath` reflects them on return. */
   refreshCodeRules?(): void;
   /**
