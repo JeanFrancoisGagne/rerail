@@ -1,1 +1,0 @@
-A turn's end, a subagent's end and the end of an OMP or Pi run no longer wait their whole 15 seconds for `.rerail` checks that cannot end in time (one queued behind another checkout's first run): they answer at once, and those steers arrive at the next step. Opening a checkout's rules no longer waits behind such a queue.

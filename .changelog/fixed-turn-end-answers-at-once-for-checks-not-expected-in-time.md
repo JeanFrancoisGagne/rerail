@@ -1,0 +1,1 @@
+Turn ends, subagent ends and OMP or Pi run ends no longer wait their whole 15 seconds for `.rerail` checks Rerail does not expect to end in time, such as one behind another checkout's first run: they answer at once and those steers come at the next step. Opening a checkout's rules no longer waits behind such a queue.
