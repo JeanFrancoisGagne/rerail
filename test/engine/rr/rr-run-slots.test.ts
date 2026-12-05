@@ -116,6 +116,7 @@ describe("the .rerail pool's queue", () => {
     await settle();
     void take(undefined, like);
     expect(slots.msToEnd()).toBe(8_000);
+    await settle();
     ends[3]!(LEFT_RUN);
     await settle();
     // A run in a child of its own (after edits, an audit's): unknown before one like it completed, then what it took,
