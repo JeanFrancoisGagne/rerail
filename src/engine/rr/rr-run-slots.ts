@@ -32,6 +32,18 @@ export function leftRun(end: RrRunEnd): end is { status: "left" } | Extract<RrRu
   return end.status === "left" || (end.status === "killed" && end.reason === "aborted");
 }
 
+/**
+ * A kind of run whose time the pool learns from the last completed one of the same kind and rules (`runLike`): a
+ * checkout session's first run of a rule set (`first`), a session's run after an earlier one (`check`), and a run in a
+ * child started for it alone (`alone`: a run after edits, an audit's), which reads the whole checkout cold.
+ */
+export type RunKind = "first" | "check" | "alone";
+
+/** What a run is like: its kind and the rules it carries (their files, their option values, the files it reads alone). */
+export function runLike(kind: RunKind, rules: { readonly policies: readonly string[]; readonly options?: RrRun["options"]; readonly inputFiles?: readonly string[] }): string {
+  return JSON.stringify([kind, rules.policies, rules.options ?? {}, rules.inputFiles ?? null]);
+}
+
 /** A run waiting for its turn: what stops it, and how to make it once its turn comes (undefined: nothing to run). */
 export interface RrTurn {
   readonly signal?: AbortSignal | undefined;
@@ -104,9 +116,13 @@ export class PoolMemory {
   }
 }
 
-/** What a turn that goes on or waits is expected to take, in ms (`take`), and when it started (`now`), once it has. */
+/**
+ * What a turn that goes on or waits is expected to take, in ms (`take`), what its run is like (`runLike`), once that is
+ * known, and when it started (`now`), once it has.
+ */
 interface Expected {
   readonly ms: number;
+  like: string | undefined;
   startedAt: number | undefined;
 }
 
@@ -124,6 +140,8 @@ export class RrRunSlots {
   #tail: Promise<unknown> = Promise.resolve();
   /** Each turn that goes on or waits, by what `take` gave for it, in the order asked: the first goes on. */
   readonly #turns = new Map<Promise<unknown>, Expected>();
+  /** What the last completed run like each (`runLike`) took in this pool, its `wallMs`. */
+  readonly #took = new Map<string, number>();
 
   constructor(
     run: (run: RrRun) => Promise<RrRunOutcome> = runRerailPolicies,
@@ -144,18 +162,26 @@ export class RrRunSlots {
    * How long, in ms, until the turn `turn` (one `take` gave) and every turn asked for before it are expected to have
    * ended; with no `turn`, every turn that goes on or waits now, which a turn asked for now waits for. A turn waiting
    * counts what it is expected to take, the one going on what is left of it (none once it ran longer); `turnMs`
-   * replaces what `turn` itself is expected to take. Infinite where one of them has no expected time: a checkout's
-   * first run of its rules, a run after edits, an audit's, any of which may hold the pool for minutes.
+   * replaces what `turn` itself is expected to take. A turn with no time of its own (a checkout's first run of its
+   * rules, a check its session has not measured, a run after edits, an audit's) counts what the last completed run
+   * like it took in this pool. Infinite where one of them has neither: no such run has completed yet, or a run after
+   * edits or an audit's still waits and its rules are not decided, and it may hold the pool for minutes.
    */
   msToEnd(turn?: Promise<unknown>, turnMs?: number): number {
     const now = this.#now();
     let total = 0;
     for (const [taken, expected] of this.#turns) {
       const own = taken === turn;
-      total += msLeft(own ? (turnMs ?? expected.ms) : expected.ms, expected.startedAt, now);
+      total += msLeft(own && turnMs !== undefined ? turnMs : this.#expectedMs(expected), expected.startedAt, now);
       if (own) break;
     }
     return total;
+  }
+
+  /** What `expected`'s turn is expected to take: its own time, else what the last completed run like it took, else unknown. */
+  #expectedMs(expected: Expected): number {
+    if (Number.isFinite(expected.ms) || expected.like === undefined) return expected.ms;
+    return this.#took.get(expected.like) ?? expected.ms;
   }
 
   /**
@@ -166,19 +192,28 @@ export class RrRunSlots {
     if (turn.signal?.aborted === true) return LEFT_RUN;
     const { promise: aborted, resolve: abort } = Promise.withResolvers<RrRunEnd>();
     turn.signal?.addEventListener("abort", () => abort(LEFT_RUN), { once: true });
-    return await Promise.race([this.take(() => this.#runTurn(turn)), aborted]);
+    // Its rules are decided as its turn comes (`#runTurn`): until then nothing tells what it is like.
+    const expected: Expected = { ms: Number.POSITIVE_INFINITY, like: undefined, startedAt: undefined };
+    return await Promise.race([this.#take(() => this.#runTurn(turn, expected), expected), aborted]);
   }
 
   /**
    * `job` once every turn asked for before it has ended: the turns asked for after it wait for its end. `expectedMs` is
-   * what it is expected to take (`msToEnd`); unknown by default.
+   * what it is expected to take (`msToEnd`); unknown by default, and then what the last completed run `like` it took.
+   * Its run completed, it is what the next run like it is expected to take.
    */
-  take<T>(job: () => Promise<T>, expectedMs = Number.POSITIVE_INFINITY): Promise<T> {
-    const expected: Expected = { ms: expectedMs, startedAt: undefined };
+  take<T extends RrRunEnd>(job: () => Promise<T>, expectedMs = Number.POSITIVE_INFINITY, like?: string): Promise<T> {
+    return this.#take(job, { ms: expectedMs, like, startedAt: undefined });
+  }
+
+  /** `job` in its turn, `expected` what the queue counts for it meanwhile. */
+  #take<T extends RrRunEnd>(job: () => Promise<T>, expected: Expected): Promise<T> {
     const taken = this.#tail
-      .then(() => {
+      .then(async () => {
         expected.startedAt = this.#now();
-        return job();
+        const end = await job();
+        if (end.status === "completed" && expected.like !== undefined) this.#took.set(expected.like, end.wallMs);
+        return end;
       })
       .finally(() => this.#turns.delete(taken));
     this.#turns.set(taken, expected);
@@ -186,11 +221,15 @@ export class RrRunSlots {
     return taken;
   }
 
-  /** `turn`'s run, its turn come, its child counted in the pool's memory: none when it was aborted meanwhile or has nothing left to run. */
-  async #runTurn(turn: RrTurn): Promise<RrRunEnd> {
+  /**
+   * `turn`'s run, its turn come, its child counted in the pool's memory: none when it was aborted meanwhile or has
+   * nothing left to run. The run made, `expected` says what it is like.
+   */
+  async #runTurn(turn: RrTurn, expected: Expected): Promise<RrRunEnd> {
     if (turn.signal?.aborted === true) return LEFT_RUN;
     const run = turn.start();
     if (run === undefined) return NOTHING_RUN;
+    expected.like = runLike("alone", run);
     const child: PoolMember = { live: true, busy: true, evict: () => undefined };
     try {
       return await this.#run({ ...run, reported: bytes => this.memory.measured(child, bytes) });

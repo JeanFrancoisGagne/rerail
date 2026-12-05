@@ -136,9 +136,11 @@ nothing kept for the others: their checks steer late, as every `.rerail` steer d
    never overdue): the end of every agent's run, a hook's stop as the end of an OMP or Pi agent's run, within one
    budget of 15 s for the edit checks and these together (`RUN_END_WAIT_MS`, half the 30 s a hook's answer is waited
    for), and only where the session's runs are expected to end within what is left of it (`CheckoutRrSession.endsWithin`:
-   each turn of the pool's queue ahead of them at what its checkout's last check took, one with no measured time, a
-   first run, a run after edits or an audit's, as longer than any wait): one queued behind another checkout's first
-   run would cost the whole budget and still miss it, so the boundary answers at once; its findings ride that answer,
+   each turn of the pool's queue ahead of them at what its checkout's last check took, and one with no measured time,
+   a first run, a check no run of its session measured, a run after edits or an audit's, at what the last completed
+   run of its kind and rules took in the pool, a measured fact, or with none yet as longer than any wait): one queued
+   behind another checkout's first run that is not expected to end in time would cost the whole budget and still miss
+   it, so the boundary answers at once; its findings ride that answer,
    as a JSON check's do, or, past it, steer at the next boundary. A check made
    during a cold run waits behind it, and no boundary, turn ends included, waits for it. Nor is a check waited for
    while another run holds or waits for the pool's turn: it would wait behind that run, which may take minutes. A

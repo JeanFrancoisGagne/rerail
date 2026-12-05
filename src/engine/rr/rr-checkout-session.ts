@@ -17,7 +17,7 @@ import { statSync } from "node:fs";
 import { resolve } from "node:path";
 import type { RrFinding } from "../native/native.js";
 import { rrBudgets } from "./rr-budgets.js";
-import { type PoolMember, type PoolMemory, PROCESS_SLOTS, type RrRunSlots } from "./rr-run-slots.js";
+import { type PoolMember, type PoolMemory, PROCESS_SLOTS, type RrRunSlots, runLike } from "./rr-run-slots.js";
 import { RrSession, type RrSessionRun } from "./rr-session.js";
 import type { RrRunOutcome } from "./rr-runner.js";
 
@@ -206,11 +206,12 @@ export class CheckoutRrSession implements PoolMember {
    * a boundary that waits for checks already asked (a turn's end, a subagent's end, the end of an OMP or Pi run, an
    * open) asks with what is left of its wait. They end once every turn of the pool's queue ahead of them has
    * (`RrRunSlots.msToEnd`: a check of another checkout takes what its last check took; a first run, a run after edits
-   * or an audit's has no expected time, and may hold the pool for minutes), then the run going on or waiting for its
-   * turn, then the run asked behind it. A run is expected to take what the last run after an earlier one of the same
-   * rules took; one with no measured run before it (a cold run, the first or the first of rules just changed, and the
-   * check after it, `#measure`) is unmeasured, and counts `unmeasuredMs`: unknown (infinite) unless the caller says.
-   * A boundary that waited for runs that cannot end within its wait would spend the whole of it and answer without
+   * or an audit's what the last completed run of its kind and rules took in this pool, and with none yet has no
+   * expected time, as it may hold the pool for minutes), then the run going on or waiting for its turn, then the run
+   * asked behind it. A run is expected to take what the last run after an earlier one of the same rules took; one with
+   * no measured run before it (a cold run, the first or the first of rules just changed, and the check after it,
+   * `#measure`) is unmeasured, and counts `unmeasuredMs`: unknown (infinite) unless the caller says.
+   * A boundary that waited for runs not expected to end within its wait would spend the whole of it and answer without
    * them, holding the session's later events meanwhile: it answers at once instead, and their steers ride a later one.
    */
   endsWithin(waitMs: number, unmeasuredMs = Number.POSITIVE_INFINITY): boolean {
@@ -334,8 +335,10 @@ export class CheckoutRrSession implements PoolMember {
    * deadline; a run after one an edit's.
    */
   #run(rules: RrRuleSet, before: LastRun | undefined): Promise<RrRunOutcome> {
-    // A run after a measured one of the same rules is expected to take what the last one took (`endsWithin`).
+    // A run after a measured one of the same rules is expected to take what the last one took (`endsWithin`); any
+    // other, what the last completed run like it took in the pool, a first run another checkout's first run of them.
     const expectedMs = before === undefined ? Number.POSITIVE_INFINITY : this.#lastWallMs;
+    const like = runLike(before === undefined ? "first" : "check", rules);
     const turn = this.#slots.take<RrRunOutcome>(async () => {
       const session = this.#opened();
       if (session === undefined) return { status: "failed", message: this.#lost! };
@@ -347,7 +350,7 @@ export class CheckoutRrSession implements PoolMember {
       } finally {
         this.#running = false;
       }
-    }, expectedMs);
+    }, expectedMs, like);
     this.#queued = { turn, unmeasured: !Number.isFinite(expectedMs) };
     const left = (): void => {
       if (this.#queued?.turn === turn) this.#queued = undefined;

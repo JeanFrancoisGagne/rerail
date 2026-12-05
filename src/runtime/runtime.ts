@@ -166,7 +166,8 @@ function editCheckWaitMs(host: RerailHost): number {
  * their hook holds it for (`HOOK_BUDGET_MS`). A check that outlasts this (one behind a checkout's cold run, or the
  * Python pack's, about 15 s a check) steers at the session's next event. The `.rerail` checks are waited for only where
  * they are expected to end within what is left of it (`CheckoutRrSession.endsWithin`): one queued behind another
- * checkout's first run would cost the whole wait and still miss it, holding every later event of the session meanwhile.
+ * checkout's first run that runs longer would cost the whole wait and still miss it, holding every later event of the
+ * session meanwhile.
  */
 const RUN_END_WAIT_MS = 15_000;
 

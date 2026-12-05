@@ -491,7 +491,7 @@ describe("a checkout's resident .rerail session", () => {
 
   // A turn's end waits 15 s for the checks no edit's answer waited for. One queued behind a worktree's first run, which
   // a second session opened, took 16 to 18 s, and the stop waited its whole 15 s to answer with no steer.
-  it("does not expect a check queued behind another checkout's first run to end within any wait, and does once that run has ended", async () => {
+  it("does not expect a check queued behind another checkout's first run to end within a wait shorter than the last first run of its rules, and does once that run has ended", async () => {
     const slots = new RrRunSlots(undefined, undefined, () => 0);
     const [a, b] = [fakeSession(), fakeSession()];
     const [first, second] = [checkout(a, slots, "/a"), checkout(b, slots, "/b")];
@@ -511,6 +511,31 @@ describe("a checkout's resident .rerail session", () => {
     await settle();
     await settle();
     expect([a.runs.length, first.shared.endsWithin(15_000), first.shared.endsWithin(5_000)]).toEqual([3, true, false]);
+  });
+
+  // On a 32-core machine the checkout's first run took 10.8 s and its check 2.4 s; a check queued behind a second
+  // worktree's first run, asked 1.5 s into it, ended inside the turn end's 15 s, and its steer came in that wait.
+  it("expects a check queued behind another checkout's first run to end where the last first run of the same rules ends in time, and not where it does not", async () => {
+    let now = 0;
+    const slots = new RrRunSlots(undefined, undefined, () => now);
+    const [a, b] = [fakeSession(), fakeSession()];
+    const [first, second] = [checkout(a, slots, "/a"), checkout(b, slots, "/b")];
+    first.shared.warm(RULES);
+    await settle();
+    a.runs[0]!.end(completed([], 10_800));
+    await settle();
+    a.runs[1]!.end(completed([], 2_400));
+    await settle();
+    second.shared.warm(RULES);
+    await settle();
+    now = 1_500;
+    void first.shared.check(RULES);
+    await settle();
+    // 9.3 s left of the second checkout's first run, then 2.4 s of the check: 11.7 s, 150 ms to spare.
+    expect([b.runs.length, first.shared.endsWithin(15_000), first.shared.endsWithin(11_800), first.shared.endsWithin(11_900)]).toEqual([1, true, false, true]);
+    // 9 s into it, 1.8 s are left of it: a check that took 2.4 s ends 4.2 s from now.
+    now = 9_000;
+    expect([first.shared.endsWithin(4_300), first.shared.endsWithin(4_400)]).toEqual([false, true]);
   });
 
   // The 900-line file's checks take 7.5 s: two of them fill a turn's end, but not once the first has run a second.

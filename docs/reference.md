@@ -868,12 +868,13 @@ own that each checkout keeps while a session works in it.
   behind a cold run: a hook's stop, and the end of an OMP or Pi agent's run, up to 15 seconds for the turn's checks
   together, and only where they are expected to end within what is left of those 15 seconds: each check queued ahead
   of them in the daemon's queue counts what its checkout's last check took, and another checkout's first run, a run
-  over the whole checkout after edits or an audit's run counts as longer than any wait, so a turn's end behind one
-  answers at once. A check that ends later steers at the session's next boundary, as a late steer does. Findings of a
+  over the whole checkout after edits or an audit's run counts what the daemon's last one of the same kind and rules
+  took, or, with none yet, as longer than any wait, so a turn's end behind one not expected to end in time answers at
+  once. A check that ends later steers at the session's next boundary, as a late steer does. Findings of a
   rule in `log` mode are recorded only.
 - **The first run.** A checkout's rules wait to open for the session's first run, and the check that measures it, for
-  at most 5 seconds, and not at all where the daemon's queue holds work ahead of that run that cannot end within them
-  (another checkout's first run, an audit's run); on a larger checkout it goes on after they open, and edits made
+  at most 5 seconds, and not at all where the daemon's queue holds work ahead of that run not expected to end within
+  them (another checkout's first run or an audit's run, counted as above); on a larger checkout it goes on after they open, and edits made
   meanwhile are checked once it ends, their steers late. After a change to the checkout's `.rerail` rules (a rule turned on or off, a pack updated)
   the session runs the new rules in the background, and the user prompt that read them waits for that run and its
   measuring check for at most 5 seconds, so the next edit is checked warm; the first check of them reports no finding

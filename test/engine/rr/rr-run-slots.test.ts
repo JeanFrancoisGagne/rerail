@@ -1,20 +1,27 @@
 import { setImmediate as settle } from "node:timers/promises";
 import { describe, expect, it } from "vitest";
-import { NOTHING_RUN, PoolMemory, RrRunSlots } from "../../../src/engine/rr/rr-run-slots.js";
+import { LEFT_RUN, NOTHING_RUN, PoolMemory, type RrRunEnd, RrRunSlots, runLike } from "../../../src/engine/rr/rr-run-slots.js";
+import type { RrRunOutcome } from "../../../src/engine/rr/rr-runner.js";
 
-/** A pool whose clock the test moves (`at`), and jobs that end when the test says. */
-function heldPool() {
+const RULES = { policies: ["/packs/a.rerail"], options: {} };
+const OTHER_RULES = { policies: ["/packs/a.rerail", "/packs/b.rerail"], options: {} };
+
+/** A run that completed in `wallMs`. */
+const ran = (wallMs: number): RrRunOutcome => ({ status: "completed", findings: [], failures: [], files: 1, wallMs, peakRssBytes: 1 });
+
+/** A pool whose clock the test moves (`at`), and jobs that end when the test says, with the end it gives. */
+function heldPool(run: () => Promise<RrRunOutcome> = async () => NOTHING_RUN) {
   let now = 0;
-  const slots = new RrRunSlots(async () => NOTHING_RUN, new PoolMemory(() => 1024 ** 3), () => now);
-  const ends: (() => void)[] = [];
-  /** A turn expected to take `expectedMs` (unknown when absent); it ends at the test's word. */
-  const take = (expectedMs?: number): Promise<void> => {
-    const job = (): Promise<void> => {
-      const { promise, resolve } = Promise.withResolvers<void>();
+  const slots = new RrRunSlots(run, new PoolMemory(() => 1024 ** 3), () => now);
+  const ends: ((end: RrRunEnd) => void)[] = [];
+  /** A turn expected to take `expectedMs` (unknown when absent), its run like `like`; it ends at the test's word. */
+  const take = (expectedMs?: number, like?: string): Promise<RrRunEnd> => {
+    const job = (): Promise<RrRunEnd> => {
+      const { promise, resolve } = Promise.withResolvers<RrRunEnd>();
       ends.push(resolve);
       return promise;
     };
-    return expectedMs === undefined ? slots.take(job) : slots.take(job, expectedMs);
+    return slots.take(job, expectedMs, like);
   };
   return { slots, take, ends, at: (ms: number) => { now = ms; } };
 }
@@ -33,7 +40,7 @@ describe("the .rerail pool's queue", () => {
     // A check that runs longer than the last one took is expected to end at once, not to have ended.
     at(7_000);
     expect(slots.msToEnd()).toBe(5_000);
-    ends[0]!();
+    ends[0]!(NOTHING_RUN);
     await first;
     await settle();
     expect(slots.msToEnd()).toBe(5_000);
@@ -55,12 +62,74 @@ describe("the .rerail pool's queue", () => {
     await settle();
     expect([slots.msToEnd(quick), slots.msToEnd(unknown), slots.msToEnd()]).toEqual([300, Infinity, Infinity]);
     // A run after edits or an audit's turn (`run`) gives no expected time either.
-    ends[0]!();
+    ends[0]!(NOTHING_RUN);
     await quick;
     await settle();
-    ends[1]!();
+    ends[1]!(NOTHING_RUN);
     await unknown;
     void slots.run({ start: () => ({ root: "/other", policies: ["/packs/a.rerail"] }) });
+    expect(slots.msToEnd()).toBe(Infinity);
+  });
+
+  // A turn's end waited 13.3 to 14.6 s for a check queued behind another worktree's first run, and its steer came in
+  // that wait: the checkout's own first run of the same rules had taken 10.8 s in the same daemon.
+  it("counts a first run at what the last completed first run of the same rules took in the pool, and as unknown before one has", async () => {
+    const { slots, take, ends, at } = heldPool();
+    const first = take(undefined, runLike("first", RULES));
+    await settle();
+    expect(slots.msToEnd()).toBe(Infinity);
+    ends[0]!(ran(10_800));
+    await first;
+    // A second checkout's first run of the same rules goes on: 10.8 s, 9.3 s of it left 1.5 s in; a turn behind it
+    // that takes 2.4 s by a time of its own, whatever a run like it took, ends 11.7 s from now.
+    void take(undefined, runLike("first", RULES));
+    const check = take(2_400, runLike("first", RULES));
+    await settle();
+    at(1_500);
+    expect([slots.msToEnd(check), slots.msToEnd(check, 500)]).toEqual([11_700, 9_800]);
+    // A first run of other rules, and a check no session has measured, are like no run that completed.
+    void take(undefined, runLike("first", OTHER_RULES));
+    void take(undefined, runLike("check", RULES));
+    expect([slots.msToEnd(check), slots.msToEnd()]).toEqual([11_700, Infinity]);
+  });
+
+  it("learns a run's time from completed runs only, the last one like it, and a run after edits or an audit's once its rules are decided", async () => {
+    const alone: ((outcome: RrRunOutcome) => void)[] = [];
+    const { slots, take, ends } = heldPool(() => {
+      const { promise, resolve } = Promise.withResolvers<RrRunOutcome>();
+      alone.push(resolve);
+      return promise;
+    });
+    const like = runLike("first", RULES);
+    const runs = [take(undefined, like), take(undefined, like), take(undefined, like)];
+    await settle();
+    ends[0]!(ran(10_000));
+    await runs[0];
+    await settle();
+    // Stopped at its deadline: no completed run, and the last completed one still counts.
+    ends[1]!({ status: "killed", reason: "deadline", wallMs: 300_000, peakRssBytes: 1, budgets: { deadlineMs: 300_000, threads: 2, memoryBytes: 1, store: false } });
+    await runs[1];
+    await settle();
+    expect(slots.msToEnd()).toBe(10_000);
+    ends[2]!(ran(8_000));
+    await runs[2];
+    await settle();
+    void take(undefined, like);
+    expect(slots.msToEnd()).toBe(8_000);
+    ends[3]!(LEFT_RUN);
+    await settle();
+    // A run in a child of its own (after edits, an audit's): unknown before one like it completed, then what it took,
+    // once its turn has come; one still waiting has no rules decided yet.
+    const start = () => ({ root: "/other", policies: [...RULES.policies], options: RULES.options });
+    const first = slots.run({ start });
+    await settle();
+    expect(slots.msToEnd()).toBe(Infinity);
+    alone[0]!(ran(20_000));
+    await first;
+    void slots.run({ start });
+    await settle();
+    expect(slots.msToEnd()).toBe(20_000);
+    void slots.run({ start });
     expect(slots.msToEnd()).toBe(Infinity);
   });
 });
