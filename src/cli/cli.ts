@@ -72,6 +72,7 @@ import {
   type CommandOpening,
   type RunningDaemon,
 } from "../runtime/daemon-control.js";
+import { databaseDamageLine, DATABASE_RECOVERY_ADVICE } from "../runtime/database-damage.js";
 import { deviceSecretStore } from "../activation/device-keystore.js";
 import { runRerailMcpBridge } from "../api/mcp-bridge.js";
 import { runResetCommand, runRulesCommand, updateWithSnapshot } from "./project-cli.js";
@@ -544,6 +545,10 @@ function startingWords(home: string, pid: number): string {
 function printDaemonStatus(lookup: DaemonLookup): number {
   if (lookup.status !== "running") return printDaemonWithoutHealth(lookup);
   printDaemon({ state: lookup.state, health: lookup.health });
+  if (lookup.health.database.damageObserved === true) {
+    process.stdout.write(`${databaseDamageLine(lookup.health.database.path)}. Some hook events could not finish. ${DATABASE_RECOVERY_ADVICE}\n`);
+    return 5;
+  }
   return lookup.health.healthy === false ? 5 : 0;
 }
 

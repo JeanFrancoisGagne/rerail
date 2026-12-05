@@ -913,6 +913,16 @@ needs the upgrade, such as `rerail stop`, waits 5 s and then says this; run it a
 checked once the daemon answers. Without an upgrade record, the line reads `The database is locked by another process`:
 another program, such as `rerail scrub`, held the file.
 
+### `SQLite reported damage in …`
+
+When a hook event meets a page SQLite cannot read, `rerail status` names the daemon's database and exits 5 even if the
+latest hook recorded in another checkout. An affected session's start says what happened too. The daemon records the
+damage in `daemon.log` once per file and keeps taking events whose reads still work. It does not repair the file.
+
+Pause coding agents so their hooks do not restart the daemon, then run `rerail daemon stop`. Keep the named database and
+any accompanying `-wal` and `-shm` files together. Work on a copy if you try to recover history, or restore a known-good
+backup after preserving the original. Starting with an empty database does not recover the history or settings it held.
+
 ### `Engine: unavailable: no code rule can run: …`
 
 `rerail status` says this, and exits 5, when the daemon's kernel loads but its code rules can open no

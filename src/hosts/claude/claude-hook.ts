@@ -4,7 +4,7 @@ import { claudeWorkspace } from "./claude-event-adapter.js";
 import { handleClaudeEvent, supportsClaudeHook } from "./claude-hook-adapter.js";
 import { endsOnceWritten, serveHook, serveHookEntry, type HookInput, type HookOutput } from "../../harness/hook-adapter.js";
 import { recordHookFailure } from "../../harness/hook-failures.js";
-import { answerAutostartOff, hookRerailStarted, runHostHook, withDaemonDeadline, type HookOptions } from "../../harness/hook-host.js";
+import { answerSessionStartFailure, hookRerailStarted, runHostHook, withDaemonDeadline, type HookOptions } from "../../harness/hook-host.js";
 
 export { claudeHookOutput, handleClaudeEvent } from "./claude-hook-adapter.js";
 export { serveHook };
@@ -45,7 +45,7 @@ function handingOver(eventLoop: RerailEventLoop, handed: { left: boolean }): Rer
 
 /**
  * A session that starts while no daemon it may use runs, because `RERAIL_AUTOSTART` kept the hook from starting or
- * replacing one, says so in the line Claude Code shows the person under the session's start (`answerAutostartOff`). A
+ * replacing one, says so in the line Claude Code shows the person under the session's start (`answerSessionStartFailure`). A
  * session's end is handed to the daemon (`handingOver`): a hook that stopped waiting for its answer ends once its own
  * is written (`endsOnceWritten`). A hook that runs its own runtime (`HookOptions.embedder`) waits for it.
  */
@@ -60,7 +60,7 @@ export async function runClaudeHook(input: HookInput, options: HookOptions = {})
   const handsOver = event === "SessionEnd" && options.embedder === undefined;
   const output = await runHostHook("claude-code", workspace, requiredText(input, "session_id"), startsSession, waiting, (runtime, storageRoot) =>
     handleClaudeEvent(input, handsOver ? handingOver(runtime, handed) : runtime, storageRoot), event)
-    .catch((error: unknown) => answerAutostartOff(error, startsSession, line => ({ systemMessage: line })));
+    .catch((error: unknown) => answerSessionStartFailure(error, startsSession, ({ line }) => ({ systemMessage: line })));
   return handed.left ? endsOnceWritten(output) : output;
 }
 

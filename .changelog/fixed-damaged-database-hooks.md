@@ -1,0 +1,1 @@
+When SQLite reports damage during a hook event, `rerail status` names the daemon's database, gives steps to preserve it, and exits 5. An affected session's start gives the same advice. Rerail still accepts events it can record and does not try to repair the file.

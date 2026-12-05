@@ -6,7 +6,8 @@ import { readRepositoryState } from "../presentation/session-presentation.js";
 import { isRerailStarted } from "../runtime/repository-start.js";
 import { RerailRuntime } from "../runtime/runtime.js";
 import { engineLink, engineRequestBody, type EngineLink, type EngineRuntimeConfiguration } from "../runtime/engine-service.js";
-import { RERAIL_EVENT_MAX_FRAME_BYTES } from "../runtime/event-protocol.js";
+import { DATABASE_CORRUPT, eventErrorCode, RERAIL_EVENT_MAX_FRAME_BYTES } from "../runtime/event-protocol.js";
+import { DATABASE_RECOVERY_ADVICE } from "../runtime/database-damage.js";
 import { leaveUntaken, UntakenFolderFullError } from "../engine/storage/untaken-events.js";
 import { scrubValue } from "../engine/secret-scrub.js";
 import { WITHHELD_OUTPUT, type Withheld } from "../engine/transcript-boundary.js";
@@ -121,7 +122,7 @@ export interface HookOptions {
    * The hook waits for a daemon as a session's start does, starting one where none runs, instead of answering at once
    * and losing its event: set by a hook on a machine where its coding agent sends no session start, a Cursor cloud
    * agent's VM (`isCursorCloud`), so the first hooks there do not lose their events while the daemon boots. It says
-   * nothing of the session: what keys on `startsSession` (the line `answerAutostartOff` tells the person) keeps to the
+   * nothing of the session: what keys on `startsSession` (the line `answerSessionStartFailure` tells the person) keeps to the
    * hook that starts one.
    */
   waitsForDaemon?: boolean;
@@ -157,32 +158,36 @@ export function unreachable(error: unknown): unknown {
 /**
  * The hook, or an event of the event stream, found no daemon because `RERAIL_AUTOSTART=0` kept it from starting one.
  * That is what the person asked for, so it is not a failure; `rerail status` says the daemon is not running and why
- * (`daemonNotRunningMessage`), and so does the session's start (`answerAutostartOff`).
+ * (`daemonNotRunningMessage`), and so does the session's start (`answerSessionStartFailure`).
  */
 export function autostartTurnedOff(error: unknown): boolean {
   return error instanceof DaemonUnreachableError && error.cause instanceof AutostartOffError;
 }
 
-/**
- * The session-start hook's answer when `RERAIL_AUTOSTART` kept it from reaching a daemon it may use: `answer` given the
- * line that says why (`autostartLine`), so the person learns as the session starts that nothing is recorded or checked
- * until such a daemon runs, and what to run. The answer rests on one lookup, and a daemon can come up later in the same
- * session (a start in flight, a restart at the heap ceiling, the person following the line) and record its later
- * events, so it says nothing of the rest of the session. A later hook can meet the same errors; that hook
- * (`startsSession` false), and any other failure, is rethrown, so it answers as any failed hook does.
- */
-export function answerAutostartOff<Output>(error: unknown, startsSession: boolean, answer: (line: string) => Output): Output {
-  const line = startsSession ? autostartLine(error) : undefined;
-  if (line === undefined) throw error;
-  return answer(line);
+export interface SessionStartFailure {
+  kind: "autostart-off" | typeof DATABASE_CORRUPT;
+  line: string;
 }
 
 /**
- * What a session's start tells the person when `RERAIL_AUTOSTART` kept its hook from reaching a daemon it may use
- * (`autostartOffLine`: none runs, or one runs that the hook may neither use nor replace); undefined for any other failure.
+ * Shows recovery advice at session start if the hook could not reach a daemon it may use with autostart off, or the
+ * daemon refused the event because SQLite reported database damage. Other failures and later events still throw.
  */
-function autostartLine(error: unknown): string | undefined {
-  return error instanceof DaemonUnreachableError ? autostartOffLine(error.cause) : undefined;
+export function answerSessionStartFailure<Output>(error: unknown, startsSession: boolean, answer: (failure: SessionStartFailure) => Output): Output {
+  const failure = startsSession ? sessionStartFailure(error) : undefined;
+  if (failure === undefined) throw error;
+  return answer(failure);
+}
+
+function sessionStartFailure(error: unknown): SessionStartFailure | undefined {
+  if (error instanceof DaemonUnreachableError) {
+    const line = autostartOffLine(error.cause);
+    return line === undefined ? undefined : { kind: "autostart-off", line };
+  }
+  if (error instanceof Error && eventErrorCode(error) === DATABASE_CORRUPT) {
+    return { kind: DATABASE_CORRUPT, line: `${error.message}. ${DATABASE_RECOVERY_ADVICE}` };
+  }
+  return undefined;
 }
 
 /**
@@ -196,7 +201,7 @@ function autostartLine(error: unknown): string | undefined {
  * `DaemonUnreachableError`, so a coding agent without a footer can say so. Every failure, `event` named as the coding
  * agent names it, goes to the hook failure log (`hook-failures.ts`), which `rerail status` reads. Under
  * `RERAIL_AUTOSTART=0` a hook that finds no daemon logs nothing and starts none, since the person runs it themselves;
- * the session-start hook then throws, and its host answers with the line that says so (`answerAutostartOff`). A hook
+ * the session-start hook then throws, and its host answers with the line that says so (`answerSessionStartFailure`). A hook
  * that finds a daemon it may neither use nor replace logs the event it lost, and a session's start says so too.
  */
 export async function runHostHook(

@@ -505,7 +505,8 @@ export type NativeStatus = { ok: true; kernelVersion: string } | { ok: false; er
 export interface DaemonHealth extends Pick<DaemonState, "version" | "pid" | "ui"> {
   status: "ok";
   uptimeMs: number;
-  database: { path: string; exists: boolean };
+  /** `damageObserved` is set once a hook event meets SQLite corruption in this daemon's database. */
+  database: { path: string; exists: boolean; damageObserved?: boolean };
   native: NativeStatus;
   /** The bundled model against `model/manifest.json` (`engine/native/model-status.ts`). */
   model: ModelStatus;
@@ -1740,7 +1741,7 @@ export class AutostartOffError extends Error {
  * A daemon runs that the caller may not send events to (another package's, or a release before the engine's proof:
  * {@link daemonServesPackage}), and `RERAIL_AUTOSTART` (`0` or `false`) kept the caller from replacing it. Unlike a
  * daemon that is not running, this is no choice of the person's: hooks log each event it costs, and a session's start
- * says so (`answerAutostartOff`).
+ * says so (`answerSessionStartFailure`).
  */
 export class OtherDaemonKeptError extends Error {
   override readonly name = "OtherDaemonKeptError";
@@ -1750,7 +1751,7 @@ export class OtherDaemonKeptError extends Error {
 export const NOT_HOME_DAEMON_NOTE = "The process daemon.json named is not a Rerail daemon of this home, so Rerail ended nothing and removed that record.";
 
 /**
- * What `rerail status`, and a session's start (`answerAutostartOff`), say when no daemon runs. Under `RERAIL_AUTOSTART=0`
+ * What `rerail status`, and a session's start (`answerSessionStartFailure`), say when no daemon runs. Under `RERAIL_AUTOSTART=0`
  * it also says that nothing is recorded until the daemon runs, since hooks then start no daemon and log nothing about
  * the missing one: that is what the person asked for. It says nothing of later: the one lookup behind it cannot tell
  * whether a daemon comes up a moment after (a `rerail daemon start` in flight, the daemon's restart at its heap ceiling).
@@ -1762,7 +1763,7 @@ export function daemonNotRunningMessage(env: NodeJS.ProcessEnv = process.env): s
 }
 
 /**
- * What a session's start says (`answerAutostartOff`) when `RERAIL_AUTOSTART` kept its hook from replacing a daemon the
+ * What a session's start says (`answerSessionStartFailure`) when `RERAIL_AUTOSTART` kept its hook from replacing a daemon the
  * hook may not use ({@link OtherDaemonKeptError}): nothing is recorded until a daemon of the active package runs, and
  * the stop comes before the start, since a start beside a running daemon answers that one already runs.
  */

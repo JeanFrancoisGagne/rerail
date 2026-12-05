@@ -7,14 +7,14 @@ import {
   type CursorHookOutput,
 } from "./cursor-hook-adapter.js";
 import { serveHookEntry } from "../../harness/hook-adapter.js";
-import { answerAutostartOff, hookRerailStarted, runHostHook, withDaemonDeadline, type HookOptions } from "../../harness/hook-host.js";
+import { answerSessionStartFailure, hookRerailStarted, runHostHook, withDaemonDeadline, type HookOptions } from "../../harness/hook-host.js";
 import { isCursorCloud } from "./cursor-cloud.js";
 
 export { CURSOR_FOLLOWUP_LOOP_LIMIT, cursorHookEvent, cursorHookOutput, handleCursorEvent } from "./cursor-hook-adapter.js";
 
 /**
  * A session that starts while no daemon it may use runs, because `RERAIL_AUTOSTART` kept the hook from starting or
- * replacing one, says so through the model, which Cursor asks to relay the line (`answerAutostartOff`,
+ * replacing one, says so through the model, which Cursor asks to relay the line (`answerSessionStartFailure`,
  * `cursorRelayedLine`).
  *
  * On a Cursor cloud agent's VM (`isCursorCloud`, the marker `rerail start --cursor-cloud` leaves beside the database),
@@ -35,7 +35,7 @@ export async function runCursorHook(
   const cloud = isCursorCloud(options.databasePath);
   return await runHostHook("cursor", workspace, cursorSession(input).sessionId, startsSession, { ...waiting, waitsForDaemon: cloud }, (runtime, storageRoot, lock) =>
     handleCursorEvent(input, runtime, storageRoot, lock, cloud), String(input.hook_event_name))
-    .catch((error: unknown) => answerAutostartOff(error, startsSession, cursorRelayedLine));
+    .catch((error: unknown) => answerSessionStartFailure(error, startsSession, cursorRelayedLine));
 }
 
 // `serveHook` answers `{}` and exits 0 whatever fails, as Rerail does where it is not started, so Cursor carries on: a

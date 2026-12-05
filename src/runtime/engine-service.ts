@@ -29,6 +29,7 @@ import { isBusy } from "../engine/storage/sqlite-wal.js";
 import { waitForWriteLock } from "../engine/storage/write-lock-wait.js";
 import { openRecordWriter, type RecordWriter } from "../engine/storage/record-writes.js";
 import { DAEMON_ACCESS_HEADER, ENGINE_ANSWER_WAIT_MS, sameSecret, type EngineEndpoint } from "./daemon-control.js";
+import { EventDatabaseCorruption, sqliteCorruption } from "./database-damage.js";
 import { ENGINE_CHALLENGE_HEADER, ENGINE_PROOF_PATH, engineHoldsCapability, engineProof, isEngineChallenge } from "./daemon/engine-proof.js";
 import { isNamedPipe } from "./daemon/engine-pipe.js";
 import { KeptRuntimes } from "./memory/kept-runtimes.js";
@@ -66,6 +67,8 @@ export interface EngineService {
    * sent later.
    */
   readonly untaken: UntakenEventTaker;
+  /** Whether an event met SQLite corruption in this service's own database since it started. */
+  databaseDamageObserved(): boolean;
   /** How many runtimes are open: one per checkout some live session uses, and those kept for their checkout's next session. */
   openRuntimes(): number;
   /**
@@ -377,6 +380,8 @@ interface EngineRoutingState {
   ownerLockId: string | undefined;
   /** The service's own database: the one its start and its idle sweeps end a dead daemon's sessions in. */
   databasePath: string;
+  /** Databases whose corruption already stopped at least one event and was reported to daemon.log. */
+  damagedDatabases?: Set<string>;
   /**
    * The walk of each repository's other worktrees, shared by the sessions of every runtime: hooks name the session's
    * folder, so sessions in different worktrees of one repository run in different runtimes, and each walking every
@@ -546,7 +551,8 @@ async function routeEngineEvent(
 ): Promise<RoutedEvent> {
   const session = eventSession(event);
   const { sessionId } = session;
-  const { runtimeKey, runtimeOptions } = resolveRuntimeRoute(session, configuration, options, state);
+  const route = resolveRuntimeRoute(session, configuration, options, state);
+  const { runtimeKey, runtimeOptions } = route;
   const lane = laneOf(runtimeKey, sessionId);
   try {
     // Made and held for the session when its route is chosen, not when its lane runs: the session's next event routed
@@ -571,9 +577,26 @@ async function routeEngineEvent(
     void execution.then(release, release);
     track(state, execution);
     return await execution;
+  } catch (error) {
+    throw eventRefusal(error, state, route);
   } finally {
     if (event.kind === "session-end") afterSessionEnd(state, sessionId, runtimeKey);
   }
+}
+
+/** Report a failed event without changing which requests its runtime takes. */
+function eventRefusal(error: unknown, state: EngineRoutingState, route: RuntimeRoute): unknown {
+  const corruption = sqliteCorruption(error);
+  if (corruption === undefined) return error;
+  const path = (route.runtimeOptions ?? state.runtimeOptions.get(route.runtimeKey))?.databasePath;
+  if (path === undefined) return error;
+  const refusal = new EventDatabaseCorruption(path, corruption);
+  const reported = state.damagedDatabases ??= new Set();
+  if (!reported.has(path)) {
+    reported.add(path);
+    process.stderr.write(`rerail: ${refusal.message}\n`);
+  }
+  return refusal;
 }
 
 /**
@@ -1529,6 +1552,7 @@ export async function startEngineService(options: EngineServiceOptions): Promise
       return (await routeEngineEvent({ event, configuration }, options, routing)).deliveries;
     },
     untaken,
+    databaseDamageObserved: () => routing.damagedDatabases?.has(databasePath) === true,
     openRuntimes: () => routing.runtimes.size,
     closeUnusedRuntimes: () => routing.kept.closeAll(),
     closeIdleSessions: sweepIdleSessions,

@@ -5,6 +5,7 @@ import {
   answeredFacts, hookText, type AdapterDelivery, type AdapterEvent, type AdapterSession, type CallEffect, type EventAnswerFacts, type RerailEventLoop,
   type SteerRule,
 } from "../../engine/adapter-contract.js";
+import type { SessionStartFailure } from "../../harness/hook-host.js";
 import { commandEffect, editEffect, hostShell, namedPaths } from "../../harness/tool-inputs.js";
 import { missedSteerDigestEnabled } from "../../engine/experimental-features.js";
 import { ingestCursorTranscript, transcriptCarriesText } from "./cursor-transcript.js";
@@ -232,15 +233,12 @@ function relayedSteer(content: string, rules: readonly SteerRule[]): string {
   return `${content}\n\nCursor shows the user none of this. Begin your next reply with these lines, exactly as written:\n${lines.join("\n")}`;
 }
 
-/**
- * A session-start answer that tells the person `line` (`answerAutostartOff`'s, that Rerail records nothing until its
- * daemon runs): Cursor shows the person nothing from a hook, so the model is asked to relay it, as it relays a steer.
- * The model is told no more than the line: a daemon that comes up later in the session checks what follows.
- */
-export function cursorRelayedLine(line: string): CursorHookOutput {
-  return {
-    additional_context: `Rerail checks nothing until its daemon runs, and Cursor shows the user nothing from Rerail. Begin your first reply with this line, exactly as written:\n${line}`,
-  };
+/** Cursor shows no hook output, so ask its model to relay the session-start advice. */
+export function cursorRelayedLine({ kind, line }: SessionStartFailure): CursorHookOutput {
+  const whatCursorShows = kind === "autostart-off"
+    ? "Rerail checks nothing until its daemon runs, and Cursor shows the user nothing from Rerail."
+    : "Cursor shows the user nothing from this hook.";
+  return { additional_context: `${whatCursorShows} Begin your first reply with this line, exactly as written:\n${line}` };
 }
 
 /** `note` is the session-start note, which only the model sees. */
