@@ -564,22 +564,22 @@ describe("a checkout's resident .rerail session", () => {
 
   // Only a run tells how long a cold run takes. An open waits for its own first run: it counts that run as none, and
   // still cannot wait for it behind another checkout's turn whose time is unknown.
-  it("counts a run with no measured run before it as unknown, unless the caller says what it counts", async () => {
+  it("can wait at opening for its unmeasured runs, but not behind an audit of unknown duration", async () => {
     const { promise: audit, resolve: endAudit } = Promise.withResolvers<RrRunOutcome>();
     const slots = new RrRunSlots(() => audit, undefined, () => 0);
     const fake = fakeSession();
     const { shared } = checkout(fake, slots);
     const audited = slots.run({ start: () => ({ root: "/other", policies: ["/packs/a.rerail"] }) });
     shared.warm(RULES);
-    expect([shared.endsWithin(5_000), shared.endsWithin(5_000, 0)]).toEqual([false, false]);
+    expect(shared.endsWithin(5_000, 0)).toBe(false);
     endAudit(NOTHING_RUN);
     await audited;
     await settle();
-    expect([fake.runs.length, shared.endsWithin(5_000), shared.endsWithin(5_000, 0)]).toEqual([1, false, true]);
-    // The check that measures the cold run is unmeasured too.
+    expect([fake.runs.length, shared.endsWithin(5_000, 0)]).toEqual([1, true]);
+    // Opening can also wait for the measuring check.
     fake.runs[0]!.end(completed([], 600));
     await settle();
-    expect([fake.runs.length, shared.endsWithin(15_000), shared.endsWithin(15_000, 0)]).toEqual([2, false, true]);
+    expect([fake.runs.length, shared.endsWithin(5_000, 0)]).toEqual([2, true]);
   });
 
   it("closes its process when the last session working in the checkout lets it go", async () => {

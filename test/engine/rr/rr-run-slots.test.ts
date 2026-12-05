@@ -1,6 +1,6 @@
 import { setImmediate as settle } from "node:timers/promises";
 import { describe, expect, it } from "vitest";
-import { LEFT_RUN, NOTHING_RUN, PoolMemory, type RrRunEnd, RrRunSlots, runLike } from "../../../src/engine/rr/rr-run-slots.js";
+import { LEFT_RUN, leftRun, NOTHING_RUN, PoolMemory, type RrRunEnd, RrRunSlots, runLike } from "../../../src/engine/rr/rr-run-slots.js";
 import type { RrRunOutcome } from "../../../src/engine/rr/rr-runner.js";
 
 const RULES = { policies: ["/packs/a.rerail"], options: {} };
@@ -105,7 +105,7 @@ describe("the .rerail pool's queue", () => {
   it("counts an aborted turn that already started until its child leaves the queue", async () => {
     const running = Promise.withResolvers<RrRunOutcome>();
     const work = { root: "/other", ...RULES, policies: [...RULES.policies] };
-    const { slots, take } = heldPool(() => running.promise);
+    const { slots, take, ends } = heldPool(() => running.promise);
     await slots.take(async () => ran(800), 800, runLike("alone", work));
     const controller = new AbortController();
     const finished = slots.run({ signal: controller.signal, start: () => work });
@@ -113,13 +113,17 @@ describe("the .rerail pool's queue", () => {
     await settle();
     controller.abort();
     try {
-      expect(await finished).toBe(LEFT_RUN);
+      expect(leftRun(await finished)).toBe(true);
       expect(slots.msToEnd(check)).toBe(1_000);
+      await settle();
+      expect(ends).toHaveLength(0);
     } finally {
       running.resolve(NOTHING_RUN);
     }
     await settle();
     expect(slots.msToEnd(check)).toBe(200);
+    ends[0]!(NOTHING_RUN);
+    await check;
   });
 
   it("learns a run's time from completed runs only, the last one like it, and a run after edits or an audit's once its rules are decided", async () => {

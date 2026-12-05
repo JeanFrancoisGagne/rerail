@@ -116,14 +116,15 @@ export class PoolMemory {
   }
 }
 
-/**
- * What a turn that goes on or waits is expected to take, in ms (`take`), what its run is like (`runLike`), once that is
- * known, and when it started (`now`), once it has.
- */
-interface Expected {
+/** A turn's measured cost (`Infinity` if unknown) and the runs whose timing it can use. */
+export interface RunEstimate {
   readonly ms: number;
-  readonly signal?: AbortSignal | undefined;
   like: string | undefined;
+}
+
+interface Expected {
+  readonly estimate: () => RunEstimate;
+  readonly signal?: AbortSignal | undefined;
   startedAt: number | undefined;
 }
 
@@ -184,11 +185,11 @@ export class RrRunSlots {
   /** An aborted turn takes no time if it never started. A child already running can still hold the queue. */
   #remainingMs(expected: Expected, now: number, overrideMs: number | undefined): number {
     if (expected.startedAt === undefined && expected.signal?.aborted === true) return 0;
-    return msLeft(overrideMs ?? this.#expectedMs(expected), expected.startedAt, now);
+    return msLeft(overrideMs ?? this.expectedMs(expected.estimate()), expected.startedAt, now);
   }
 
-  /** What `expected`'s turn is expected to take: its own time, else what the last completed run like it took, else unknown. */
-  #expectedMs(expected: Expected): number {
+  /** The run's own time, else what the last completed run like it took, else unknown. */
+  expectedMs(expected: RunEstimate): number {
     if (Number.isFinite(expected.ms) || expected.like === undefined) return expected.ms;
     return this.#took.get(expected.like) ?? expected.ms;
   }
@@ -202,17 +203,20 @@ export class RrRunSlots {
     const { promise: aborted, resolve: abort } = Promise.withResolvers<RrRunEnd>();
     turn.signal?.addEventListener("abort", () => abort(LEFT_RUN), { once: true });
     // Its rules are decided as its turn comes (`#runTurn`): until then nothing tells what it is like.
-    const expected: Expected = { ms: Number.POSITIVE_INFINITY, signal: turn.signal, like: undefined, startedAt: undefined };
-    return await Promise.race([this.#take(() => this.#runTurn(turn, expected), expected), aborted]);
+    const estimate: RunEstimate = { ms: Number.POSITIVE_INFINITY, like: undefined };
+    const expected: Expected = { estimate: () => estimate, signal: turn.signal, startedAt: undefined };
+    return await Promise.race([this.#take(() => this.#runTurn(turn, estimate), expected), aborted]);
   }
 
   /**
    * `job` once every turn asked for before it has ended: the turns asked for after it wait for its end. `expectedMs` is
    * what it is expected to take (`msToEnd`); unknown by default, and then what the last completed run `like` it took.
-   * Its run completed, it is what the next run like it is expected to take.
+   * A function can update the estimate until the job prepares its rules. On completion its time is kept for the
+   * next run like it.
    */
-  take<T extends RrRunEnd>(job: () => Promise<T>, expectedMs = Number.POSITIVE_INFINITY, like?: string): Promise<T> {
-    return this.#take(job, { ms: expectedMs, like, startedAt: undefined });
+  take<T extends RrRunEnd>(job: () => Promise<T>, expectedMs: number | (() => RunEstimate) = Number.POSITIVE_INFINITY, like?: string): Promise<T> {
+    const estimate = typeof expectedMs === "function" ? expectedMs : () => ({ ms: expectedMs, like });
+    return this.#take(job, { estimate, startedAt: undefined });
   }
 
   /** `job` in its turn, `expected` what the queue counts for it meanwhile. */
@@ -221,7 +225,7 @@ export class RrRunSlots {
       .then(async () => {
         expected.startedAt = this.#now();
         const end = await job();
-        if (end.status === "completed" && expected.like !== undefined) this.#took.set(expected.like, end.wallMs);
+        if (end.status === "completed") this.#remember(expected.estimate(), end.wallMs);
         return end;
       })
       .finally(() => this.#turns.delete(taken));
@@ -230,15 +234,19 @@ export class RrRunSlots {
     return taken;
   }
 
+  #remember(estimate: RunEstimate, wallMs: number): void {
+    if (estimate.like !== undefined) this.#took.set(estimate.like, wallMs);
+  }
+
   /**
    * `turn`'s run, its turn come, its child counted in the pool's memory: none when it was aborted meanwhile or has
-   * nothing left to run. The run made, `expected` says what it is like.
+   * nothing left to run. The run made, `estimate` says what it is like.
    */
-  async #runTurn(turn: RrTurn, expected: Expected): Promise<RrRunEnd> {
+  async #runTurn(turn: RrTurn, estimate: RunEstimate): Promise<RrRunEnd> {
     if (turn.signal?.aborted === true) return LEFT_RUN;
     const run = turn.start();
     if (run === undefined) return NOTHING_RUN;
-    expected.like = runLike("alone", run);
+    estimate.like = runLike("alone", run);
     const child: PoolMember = { live: true, busy: true, evict: () => undefined };
     try {
       return await this.#run({ ...run, reported: bytes => this.memory.measured(child, bytes) });

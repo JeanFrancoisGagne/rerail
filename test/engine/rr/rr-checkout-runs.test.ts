@@ -118,6 +118,18 @@ async function settledNow(work: Promise<unknown>): Promise<boolean> {
   return await Promise.race([work.then(() => true), settle().then(() => false)]);
 }
 
+/** Open without waiting for the cold run, then leave its measuring check held. */
+async function openWithoutSample(runs: CheckoutRerailRuns, coldMs: number): Promise<void> {
+  const before = Promise.withResolvers<RrRunOutcome>();
+  try {
+    void PROCESS_SLOTS.take(() => before.promise, 20_000);
+    expect(await settledNow(runs.open())).toBe(true);
+  } finally {
+    before.resolve(ran(20_000));
+  }
+  await finishResident(coldMs);
+}
+
 describe("a session's .rerail runs of one checkout", () => {
   it("opens a second cold checkout without waiting for the first one's long run", async () => {
     vi.spyOn(performance, "now").mockReturnValue(0);
@@ -149,13 +161,9 @@ describe("a session's .rerail runs of one checkout", () => {
     vi.spyOn(performance, "now").mockReturnValue(0);
     const seed = sharedCheckout();
     const fresh = sharedCheckout(undefined, seed.rule);
-    const before = Promise.withResolvers<RrRunOutcome>();
     try {
       await seed.warm(2_000);
-      void PROCESS_SLOTS.take(() => before.promise, 20_000);
-      expect(await settledNow(fresh.a.open())).toBe(true);
-      before.resolve(ran(20_000));
-      await finishResident(30_000);
+      await openWithoutSample(fresh.a, 30_000);
       fresh.edit(fresh.a, "fresh.py");
       const stop = fresh.a.settleUnwaited(15_000);
       expect(await settledNow(stop)).toBe(false);
@@ -166,9 +174,53 @@ describe("a session's .rerail runs of one checkout", () => {
       await stop;
       expect(fresh.steers).toEqual(["a"]);
     } finally {
-      before.resolve(NOTHING_RUN);
       await fresh.close();
       await seed.close();
+    }
+  });
+
+  it("ends the turn without an unmeasured check when only other rules or a cold run have a sample", async () => {
+    vi.spyOn(performance, "now").mockReturnValue(0);
+    const seed = sharedCheckout();
+    const fresh = sharedCheckout();
+    try {
+      await seed.warm(2_000);
+      await openWithoutSample(fresh.a, 2_000);
+      fresh.edit(fresh.a, "fresh.py");
+      expect(await settledNow(fresh.a.settleUnwaited(15_000))).toBe(true);
+      expect(fresh.steers).toEqual([]);
+      await finishResident(2_000);
+      await finishResident(2_000, "fresh.py");
+      expect(fresh.steers).toEqual(["a"]);
+    } finally {
+      await fresh.close();
+      await seed.close();
+    }
+  });
+
+  it("waits at open when an earlier checkout's successor cannot join the pool ahead of it", async () => {
+    vi.spyOn(performance, "now").mockReturnValue(0);
+    const first = sharedCheckout();
+    const second = sharedCheckout(undefined, first.rule);
+    try {
+      await first.warm(3_000);
+      first.edit(first.a, "first.py");
+      await settle();
+      first.edit(first.b, "later.py");
+      const opening = second.a.open();
+      expect(await settledNow(opening)).toBe(false);
+      await finishResident(3_000, "first.py");
+      expect(first.steers).toEqual(["a"]);
+      // The second checkout's first run gets the turn before the first checkout's successor.
+      await finishResident(1);
+      expect(first.steers).toEqual(["a"]);
+      await finishResident(3_000, "later.py");
+      expect(first.steers).toEqual(["a", "b"]);
+      await finishResident(1);
+      await opening;
+    } finally {
+      await first.close();
+      await second.close();
     }
   });
 
@@ -234,6 +286,7 @@ describe("a session's .rerail runs of one checkout", () => {
   });
 
   it("counts the running check ahead of its own and waits only if both fit the stop's remaining wait", async () => {
+    const clock = vi.spyOn(performance, "now").mockReturnValue(0);
     const { a, b, steers, edit, warm, close } = sharedCheckout();
     try {
       await warm(7_000);
@@ -242,7 +295,8 @@ describe("a session's .rerail runs of one checkout", () => {
       edit(b, "b.py");
       expect(await settledNow(b.settleUnwaited(12_000))).toBe(true);
       expect(steers).toEqual([]);
-      const stop = b.settleUnwaited(15_000);
+      clock.mockReturnValue(2_500);
+      const stop = b.settleUnwaited(12_000);
       expect(await settledNow(stop)).toBe(false);
       await finishResident(7_000, "a.py");
       expect(await settledNow(stop)).toBe(false);
@@ -276,13 +330,17 @@ describe("a session's .rerail runs of one checkout", () => {
     }
   });
 
-  it("opens a checkout without .rerail policies without asking for a turn", async () => {
+  it("opens a checkout without .rerail policies without waiting for or joining the queue", async () => {
     const runs = checkoutRuns();
+    const held = Promise.withResolvers<RrRunOutcome>();
+    const predecessor = PROCESS_SLOTS.take(() => held.promise, 300);
     try {
       expect(await settledNow(runs.open())).toBe(true);
-      expect(PROCESS_SLOTS.pending).toBe(0);
+      expect(PROCESS_SLOTS.pending).toBe(1);
       expect(residentRuns).toHaveLength(0);
     } finally {
+      held.resolve(NOTHING_RUN);
+      await predecessor;
       await runs.close();
     }
   });
