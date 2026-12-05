@@ -88,9 +88,9 @@ describe("the .rerail pool's queue", () => {
     at(1_500);
     expect([slots.msToEnd(check), slots.msToEnd(check, 500)]).toEqual([11_700, 9_800]);
     // A first run of other rules, and a check no session has measured, are like no run that completed.
-    void take(undefined, runLike("first", OTHER_RULES));
+    const other = take(undefined, runLike("first", OTHER_RULES));
     void take(undefined, runLike("check", RULES));
-    expect([slots.msToEnd(check), slots.msToEnd()]).toEqual([11_700, Infinity]);
+    expect([slots.msToEnd(check), slots.msToEnd(other), slots.msToEnd()]).toEqual([11_700, Infinity, Infinity]);
   });
 
   it("learns a run's time from completed runs only, the last one like it, and a run after edits or an audit's once its rules are decided", async () => {
