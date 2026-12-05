@@ -122,6 +122,7 @@ export class PoolMemory {
  */
 interface Expected {
   readonly ms: number;
+  readonly signal?: AbortSignal | undefined;
   like: string | undefined;
   startedAt: number | undefined;
 }
@@ -165,17 +166,25 @@ export class RrRunSlots {
    * replaces what `turn` itself is expected to take. A turn with no time of its own (a checkout's first run of its
    * rules, a check its session has not measured, a run after edits, an audit's) counts what the last completed run
    * like it took in this pool. Infinite where one of them has neither: no such run has completed yet, or a run after
-   * edits or an audit's still waits and its rules are not decided, and it may hold the pool for minutes.
+   * edits or an audit's still waits and its rules are not decided, and it may hold the pool for minutes. An ended
+   * target counts zero, as does a turn cancelled before it started.
    */
   msToEnd(turn?: Promise<unknown>, turnMs?: number): number {
+    if (turn !== undefined && !this.#turns.has(turn)) return 0;
     const now = this.#now();
     let total = 0;
     for (const [taken, expected] of this.#turns) {
       const own = taken === turn;
-      total += msLeft(own && turnMs !== undefined ? turnMs : this.#expectedMs(expected), expected.startedAt, now);
+      total += this.#remainingMs(expected, now, own ? turnMs : undefined);
       if (own) break;
     }
     return total;
+  }
+
+  /** An aborted turn takes no time if it never started. A child already running can still hold the queue. */
+  #remainingMs(expected: Expected, now: number, overrideMs: number | undefined): number {
+    if (expected.startedAt === undefined && expected.signal?.aborted === true) return 0;
+    return msLeft(overrideMs ?? this.#expectedMs(expected), expected.startedAt, now);
   }
 
   /** What `expected`'s turn is expected to take: its own time, else what the last completed run like it took, else unknown. */
@@ -193,7 +202,7 @@ export class RrRunSlots {
     const { promise: aborted, resolve: abort } = Promise.withResolvers<RrRunEnd>();
     turn.signal?.addEventListener("abort", () => abort(LEFT_RUN), { once: true });
     // Its rules are decided as its turn comes (`#runTurn`): until then nothing tells what it is like.
-    const expected: Expected = { ms: Number.POSITIVE_INFINITY, like: undefined, startedAt: undefined };
+    const expected: Expected = { ms: Number.POSITIVE_INFINITY, signal: turn.signal, like: undefined, startedAt: undefined };
     return await Promise.race([this.#take(() => this.#runTurn(turn, expected), expected), aborted]);
   }
 

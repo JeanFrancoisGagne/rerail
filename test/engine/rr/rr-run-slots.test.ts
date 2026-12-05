@@ -87,10 +87,39 @@ describe("the .rerail pool's queue", () => {
     await settle();
     at(1_500);
     expect([slots.msToEnd(check), slots.msToEnd(check, 500)]).toEqual([11_700, 9_800]);
-    // A first run of other rules, and a check no session has measured, are like no run that completed.
+    // Other rules have no history; a check of these rules must not borrow a first run's time either.
     const other = take(undefined, runLike("first", OTHER_RULES));
-    void take(undefined, runLike("check", RULES));
-    expect([slots.msToEnd(check), slots.msToEnd(other), slots.msToEnd()]).toEqual([11_700, Infinity, Infinity]);
+    expect([slots.msToEnd(check), slots.msToEnd(other)]).toEqual([11_700, Infinity]);
+    await settle();
+    ends[1]!(ran(10_800));
+    await settle();
+    ends[2]!(ran(2_400));
+    await settle();
+    ends[3]!(LEFT_RUN);
+    await other;
+    const unmeasured = take(undefined, runLike("check", RULES));
+    expect(slots.msToEnd(unmeasured)).toBe(Infinity);
+    expect(slots.msToEnd(other)).toBe(0);
+  });
+
+  it("counts an aborted turn that already started until its child leaves the queue", async () => {
+    const running = Promise.withResolvers<RrRunOutcome>();
+    const work = { root: "/other", ...RULES, policies: [...RULES.policies] };
+    const { slots, take } = heldPool(() => running.promise);
+    await slots.take(async () => ran(800), 800, runLike("alone", work));
+    const controller = new AbortController();
+    const finished = slots.run({ signal: controller.signal, start: () => work });
+    const check = take(200);
+    await settle();
+    controller.abort();
+    try {
+      expect(await finished).toBe(LEFT_RUN);
+      expect(slots.msToEnd(check)).toBe(1_000);
+    } finally {
+      running.resolve(NOTHING_RUN);
+    }
+    await settle();
+    expect(slots.msToEnd(check)).toBe(200);
   });
 
   it("learns a run's time from completed runs only, the last one like it, and a run after edits or an audit's once its rules are decided", async () => {
