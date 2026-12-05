@@ -11,6 +11,7 @@ import { nativeTreeWatch } from "../../../src/engine/code-rule/tree-watch.js";
 import { CheckoutCodeRuleRouter } from "../../../src/engine/code-rule/checkout-code-rule-router.js";
 import { CodeRuleBridge } from "../../../src/engine/code-rule/code-rule-bridge.js";
 import { NativeCodeRuleEnforcer } from "../../../src/engine/code-rule/code-rule-enforcer.js";
+import { CheckoutRerailRuns } from "../../../src/engine/rr/rr-checkout-runs.js";
 import { openRerailDatabase } from "../../../src/engine/storage/database.js";
 import { CheckoutCatalogs, CheckoutCodeRuleCatalog, startingCheckout } from "../../../src/engine/code-rule/code-rule-dsl-catalog.js";
 import { SqliteAuditReader } from "../../../src/engine/audit/audit-store.js";
@@ -477,6 +478,42 @@ describe("CheckoutCodeRuleRouter", () => {
     await edit(auditor, "stopped-sibling", 1, absolute);
 
     expect(violations(audits)).toEqual([]);
+  });
+
+  // A lane an edit opens holds that edit until it has opened, so it waits for its checkout's first `.rerail` run; only
+  // the starting lane `openWorkspace` opens takes the session's choice, and not when an edit opens it again after a stop.
+  it("opens the starting lane as the session asks, and every lane an edit opens waiting for its first run, the starting one again after a stop", async () => {
+    const root = await temporaryRoot();
+    const databasePath = join(root, "rerail.sqlite");
+    const session = await repository(join(root, "session"));
+    const sibling = await repository(join(root, "sibling"));
+    setUpTestRepository(session, { library: [file(needle("test:session", "SESSION"))] }, databasePath);
+    setUpTestRepository(sibling, { library: [file(needle("test:sibling", "SIBLING"))] }, databasePath);
+    const open = vi.spyOn(CheckoutRerailRuns.prototype, "open");
+    const { recorder, audits } = recordingAudits();
+    const owners = new CheckoutOwners();
+    const catalogs = new CheckoutCatalogs(databasePath);
+    const auditor = new CheckoutCodeRuleRouter({
+      sessionRoot: session, startingCheckout: startingCheckout(owners, session).checkoutRoot, owners, catalogs,
+      steerDelivery: { requestSteer: async () => undefined }, audits: recorder, firstRun: () => "behind",
+    });
+    cleanups.push(async () => {
+      await auditor.close();
+      catalogs.close();
+    });
+    try {
+      await auditor.openWorkspace("first-start");
+      await edit(auditor, "first-start", 1, join(sibling, "api", "x.py"));
+      stopTestRepository(session, databasePath);
+      auditor.refreshCodeRules();
+      startTestRepository(session, databasePath);
+      auditor.refreshCodeRules();
+      await edit(auditor, "first-start", 2, "api/x.py");
+      expect(open.mock.calls.map(([firstRun]) => firstRun ?? "waited")).toEqual(["behind", "waited", "waited"]);
+      expect(violations(audits).map(violation => violation.code).toSorted()).toEqual(["SESSION", "SIBLING"]);
+    } finally {
+      open.mockRestore();
+    }
   });
 
   it("rejects a symlink whose target leaves its checkout", async context => {

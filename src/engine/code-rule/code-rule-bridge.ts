@@ -16,7 +16,6 @@ import type {
   IgnoredEditMatch,
   SteerMetadata,
   WalkView,
-  FirstRunWait,
 } from "./code-rule.js";
 import { type AgentRef, type CallEffect, UNKNOWN_EFFECT, writtenFiles } from "../adapter-contract.js";
 import { appendToGroup } from "./code-rule.js";
@@ -2793,10 +2792,9 @@ export class CodeRuleBridge {
   /**
    * Resolves once the evaluator is open. The session reads its folder through the reader the sessions there share
    * (`CheckoutReader`): the first makes it, and its baseline walk runs behind the open, delaying only the next checkpoint
-   * or command result; one that joins takes the folder as the reader last read it, and lists nothing. `firstRun` says
-   * whether the opening waits for the checkout's first `.rerail` run (`FirstRunWait`).
+   * or command result; one that joins takes the folder as the reader last read it, and lists nothing.
    */
-  async openWorkspace(sessionId: string, firstRun: FirstRunWait = "waited"): Promise<void> {
+  async openWorkspace(sessionId: string): Promise<void> {
     await this.#enqueue(async () => {
       const startedAt = await filesystemClock();
       const left = this.#leaveReader(startedAt);
@@ -2815,7 +2813,7 @@ export class CodeRuleBridge {
       const held = this.#resume?.held;
       // Before the evaluator opens, which takes seconds: a shell write the agent makes meanwhile finds the text it left.
       const from = await this.#takeResume(root, startedAt);
-      await this.#auditor.openWorkspace(sessionId, firstRun);
+      await this.#auditor.openWorkspace(sessionId);
       this.#sessionId = sessionId;
       // The session works where it started: its calls in that checkout outrank those of agents that reached in.
       this.#sharedClaims().home({ sessionId }, folder);

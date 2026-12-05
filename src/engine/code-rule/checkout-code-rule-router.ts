@@ -64,6 +64,11 @@ export interface CheckoutCodeRuleRouterOptions {
    * checkouts' `.rerail` rules open no resident session.
    */
   readonly editCheckWaitMs?: number | undefined;
+  /**
+   * Whether the session's starting lane waits to open for its checkout's first `.rerail` run (`FirstRunWait`), asked
+   * as the session opens; it waits where this is left out. Every lane an edit opens waits (`#startingLane`).
+   */
+  readonly firstRun?: ((sessionId: string) => FirstRunWait) | undefined;
 }
 
 interface Lane {
@@ -124,11 +129,6 @@ export class CheckoutCodeRuleRouter implements CodeRuleAuditor {
   #closing = false;
   /** The build of the rules `openWorkspace` builds ahead. */
   #builtAhead: Promise<void> = Promise.resolve();
-  /**
-   * Whether the starting checkout's lane waits to open for its first `.rerail` run (`openWorkspace`'s `firstRun`). A
-   * lane an edit opens in another checkout always does: that edit waits for the lane's opening (`FirstRunWait`).
-   */
-  #startingFirstRun: FirstRunWait = "waited";
 
   constructor(options: CheckoutCodeRuleRouterOptions) {
     this.#options = options;
@@ -142,12 +142,11 @@ export class CheckoutCodeRuleRouter implements CodeRuleAuditor {
    * Interrupts the session's earlier runs once, then opens the starting checkout's lane, its rules compiled off the
    * daemon's thread. Beside it, without holding the open, builds ahead the rules of the checkouts the session most
    * likely edits next (`#aheadRoots`; `rulesBuiltAhead` settles once they are built), so its first edit there finds
-   * them compiled. `firstRun` says whether the starting lane waits to open for its first `.rerail` run.
+   * them compiled.
    */
-  async openWorkspace(sessionId: string, firstRun: FirstRunWait = "waited"): Promise<void> {
+  async openWorkspace(sessionId: string): Promise<void> {
     if (this.#sessionId !== undefined || this.#closing) throw new Error("Checkout code-rule router cannot be reopened");
     this.#sessionId = sessionId;
-    this.#startingFirstRun = firstRun;
     try {
       this.#options.audits.interrupt(sessionId);
     } catch (error) {
@@ -156,7 +155,18 @@ export class CheckoutCodeRuleRouter implements CodeRuleAuditor {
     // Started first: its compiles take a line of their own, so they run beside the starting checkout's.
     this.#builtAhead = this.#buildAhead(sessionId);
     await this.#prepare(this.#options.startingCheckout);
-    await this.#lane(this.#options.startingCheckout)?.opening;
+    await this.#startingLane(sessionId)?.opening;
+  }
+
+  /**
+   * The starting checkout's lane, as `openWorkspace` opens it: waiting for its first `.rerail` run or not as the session
+   * asks (`firstRun`). Every other opening of a lane, this one's again after a stop closed it among them, comes from a
+   * use (`#lane`): an edit there waits for that opening, so the opening waits for the checkout's first run too.
+   */
+  #startingLane(sessionId: string): Lane | undefined {
+    const root = this.#options.startingCheckout;
+    if (this.#closing || !this.#mayRun(root)) return undefined;
+    return this.#lanes.get(root) ?? this.#openLane(root, sessionId, this.#options.firstRun?.(sessionId));
   }
 
   /**
@@ -659,8 +669,8 @@ export class CheckoutCodeRuleRouter implements CodeRuleAuditor {
   /**
    * Settles once every lane's run of the `.rerail` rules their last change started has ended: the boundary that read
    * the rules waits for it within its own wait. A lane an edit opened waits for its first run itself, at most
-   * `OPEN_WAIT_MS`, and its edits wait for its opening; the starting lane of a session no boundary waits for runs it
-   * behind its opening (`FirstRunWait`).
+   * `OPEN_WAIT_MS`, and its edits wait for its opening; the starting lane of a session's first start runs it behind
+   * its opening (`FirstRunWait`).
    */
   async settleRulesWarming(): Promise<void> {
     await Promise.all([...this.#lanes.values()].map(lane => lane.enforcer.takeRulesWarming()));
@@ -842,17 +852,20 @@ export class CheckoutCodeRuleRouter implements CodeRuleAuditor {
     return lane;
   }
 
-  /** The lane of `root`, opened now with its checkout's rules read first. */
-  #openLane(root: string, sessionId: string): Lane {
+  /** The lane of `root`, opened now with its checkout's rules read first; `firstRun` as in `#addLane`. */
+  #openLane(root: string, sessionId: string, firstRun?: FirstRunWait): Lane {
     // Every lane in this checkout, this session's earlier ones and other sessions', shares the catalog, and each reads
     // it again only at its own next use: it may hold rules from before the last event.
     const catalog = this.#options.catalogs.catalog(root);
     catalog.refresh();
-    return this.#addLane(root, sessionId, catalog);
+    return this.#addLane(root, sessionId, catalog, firstRun);
   }
 
-  /** The lane of `root` over `catalog`, opened now with the rules the catalog holds. */
-  #addLane(root: string, sessionId: string, catalog: CheckoutCodeRuleCatalog): Lane {
+  /**
+   * The lane of `root` over `catalog`, opened now with the rules the catalog holds; it waits to open for the checkout's
+   * first `.rerail` run unless `firstRun` says otherwise (`#startingLane`).
+   */
+  #addLane(root: string, sessionId: string, catalog: CheckoutCodeRuleCatalog, firstRun?: FirstRunWait): Lane {
     const enforcer = new NativeCodeRuleEnforcer(catalog, {
       workspaceRoot: root,
       steerDelivery: this.#options.steerDelivery,
@@ -870,9 +883,7 @@ export class CheckoutCodeRuleRouter implements CodeRuleAuditor {
       nestedCheckouts: () => this.#nestedCheckoutsOf(root),
     });
     // The enforcer registers its code rules synchronously, so the new lane answers `acceptsPath` at once.
-    const firstRun = root === this.#options.startingCheckout ? this.#startingFirstRun : "waited";
-    const opening = enforcer.openWorkspace(sessionId, firstRun);
-    const lane: Lane = { root, enforcer, opening, refreshed: this.#refreshes };
+    const lane: Lane = { root, enforcer, opening: enforcer.openWorkspace(sessionId, firstRun), refreshed: this.#refreshes };
     lane.opening.catch(() => undefined);
     this.#lanes.set(root, lane);
     return lane;

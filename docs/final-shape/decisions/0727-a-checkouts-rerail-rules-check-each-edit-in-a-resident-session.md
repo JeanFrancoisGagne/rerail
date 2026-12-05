@@ -89,17 +89,17 @@ nothing kept for the others: their checks steer late, as every `.rerail` steer d
 2. **The first run when the checkout's rules load.** The enforcer's `openWorkspace` starts it (`CheckoutRerailRuns.open`)
    and waits for it at most 5 s (`OPEN_WAIT_MS`), with the check with nothing changed that it starts as it ends (5): on
    a small checkout the rules open warm and measured, so the first edit after they open is checked warm, in its own
-   answer; on a larger one opening goes on, the first run in the background. A reopened session's boundary already
-   waits up to 20 s for its rules to open (`REOPENED_RULES_WAIT_MS`), inside a hook's 30 s. A session whose edits no
-   boundary waits for (a headless `rerail scan`, which makes none: no `editCheckWaitMs`) opens none. The opening waits
-   only where a boundary waits for it (`FirstRunWait`): a reopened session's in a hook host, and an edit's in a
-   checkout new to the session. At a first start no boundary waits for the opening, so it answers without code rules
-   until the rules open, and the wait made every boundary in the first run's stretch answer without them, the rules
-   the daemon runs (JSON) included: with the complexity, javascript and typescript packs over a five-file checkout on
+   answer; on a larger one opening goes on, the first run in the background. A hook host's boundary waits up to 20 s
+   for its session's rules to open (`RULES_OPEN_WAIT_MS`), inside a hook's 30 s. A session whose edits no boundary
+   waits for (a headless `rerail scan`, which makes none: no `editCheckWaitMs`) opens none. The opening waits for the
+   first run only where a session opens again in a hook host, and in a checkout an edit of the session reaches, whose
+   edit waits for that opening (`FirstRunWait`). At a first start that wait held the session's rules, the rules the
+   daemon runs (JSON) included: with the complexity, javascript and typescript packs over a five-file checkout on
    Linux, the rules opened 1.7 to 3.5 s after the session started, of which the first run took 1.2 to 2.9 s and its
-   measuring check 0.2 to 0.4 s, after a Claude Code session's first write at 0.6 s. There the first run goes on behind
-   the opening, and the session's first edits are checked by the JSON rules at their own answer, by the `.rerail`
-   rules once the run ends (#623).
+   measuring check 0.2 to 0.4 s, after a Claude Code session's first write at 0.6 s, which went unchecked. There the
+   first run goes on behind the opening, and so does the checkout's store attach everywhere; a first start's boundary
+   in a hook host waits for the opening as a reopened one's does. The session's first edits are checked by the JSON
+   rules at their own answer, by the `.rerail` rules once the run ends (#623).
 3. **An edit reaches the session inside its hook.** `auditGeneratedEdits` hands the batch's files that some `.rerail`
    rule takes to `RerailEditChecks.check`, whose promise the enforcer tracks as a generated edit's audit: the
    boundary's wait for the edit's checks (`settleGeneratedEdits`) waits for it, as for a JSON check. The check asks the

@@ -61,7 +61,7 @@ function editQueue(root: string): RrRunQueue {
  * threads, then 0.2 s), so the edit the boundary holds is checked warm and steered at its own answer. On a larger one
  * (a TypeScript pack over the same checkout: about 40 s) the opening waits no longer than this, and the edits made
  * before the run ends are checked once it has, their steers late. A reopened session's boundary already waits up to
- * 20 s for its rules to open, inside the hook's 30 s (`REOPENED_RULES_WAIT_MS`).
+ * 20 s for its rules to open, inside the hook's 30 s (`RULES_OPEN_WAIT_MS`).
  */
 const OPEN_WAIT_MS = 5_000;
 
@@ -95,12 +95,12 @@ export class CheckoutRerailRuns {
   /**
    * The checkout's rules have loaded: the checkout's session makes its first run of them now, in the background, and
    * then a check with nothing changed that measures what a check costs, so an edit's check once both have ended finds
-   * it warm and is waited for where it is quick (`CheckoutRrSession.quickWithin`). `waited` (a boundary waits for the
-   * opening): resolves once both have ended, or after `OPEN_WAIT_MS`, whichever comes first. `behind` (no boundary
-   * waits for it, as at a session's first start): resolves at once, since every code rule the daemon runs would
-   * otherwise wait out the first run, which reads the whole checkout and compiles every rule (1.2 to 2.9 s for the
-   * complexity, javascript and typescript packs over five files), while the boundaries it spans answer without code
-   * rules. The runs go on either way. A session whose edits no boundary waits for opens none.
+   * it warm and is waited for where it is quick (`CheckoutRrSession.quickWithin`). `waited` (a reopened session's or an
+   * edit's boundary waits for the opening): resolves once both have ended, or after `OPEN_WAIT_MS`, whichever comes
+   * first. `behind` (a session's first start): resolves at once, since every code rule the daemon runs would otherwise
+   * wait out the first run, which reads the whole checkout and compiles every rule (1.2 to 2.9 s for the complexity,
+   * javascript and typescript packs over five files), and the session's first edit with it. The runs go on either way.
+   * A session whose edits no boundary waits for opens none.
    */
   async open(firstRun: FirstRunWait = "waited"): Promise<void> {
     const warming = this.#warm();

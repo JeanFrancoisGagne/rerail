@@ -870,8 +870,8 @@ own that each checkout keeps while a session works in it.
   in `log` mode are recorded only.
 - **The first run.** At a session's first start the checkout's rules open without waiting for the first run: it goes
   on behind them, so the session's first edits are checked by its JSON rules at their own answer, and by its `.rerail`
-  rules once the run and the check that measures it end, their steers late. Where Rerail waits for the rules to open
-  (a Claude Code, Codex or Cursor session that opens again, or a first edit in another checkout), they wait for the
+  rules once the run and the check that measures it end, their steers late. Where a Claude Code, Codex or Cursor
+  session opens again, and for a first edit in another checkout, the rules that edit waits for wait to open for the
   first run and its measuring check too, for at most 5 seconds, so that edit is checked warm; on a larger checkout the
   run goes on after they open, and edits made meanwhile are checked once it ends, their steers late. After a change
   to the checkout's `.rerail` rules (a rule turned on or off, a pack updated) the session runs the new rules in the

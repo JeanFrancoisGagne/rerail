@@ -22,6 +22,7 @@ import { testCodeRuleCatalog } from "../../support/repository-rules.js";
 import { startTestRepository, stopTestRepository } from "../../support/started-repository.js";
 import { effectOf } from "../../support/engine/tool-effects.js";
 import { gateStorageAttachments } from "../support/storage-attach-gate.js";
+import { gateOpenings } from "../support/opening-gate.js";
 
 vi.mock("node:fs/promises", async importOriginal => {
   const actual = await importOriginal<typeof FsPromises>();
@@ -357,7 +358,7 @@ describe("source-scoped steers", () => {
     vi.stubEnv("RERAIL_EXPERIMENTAL_FIRST_REPOSITORY_AUDIT", "1");
     const root = await realpath(await temporaryDirectory());
     const databasePath = join(root, "rerail.sqlite");
-    // The session's evaluator attaches at once; the repository audit's own workspace waits for the gate.
+    // The session's evaluator, the first workspace, attaches at once; the repository audit's own workspace waits for the gate.
     const attachments = gateStorageAttachments();
     const runtime = new RerailRuntime({
       storageRoot: join(root, "sessions"), databasePath, workspaceRoot: root, autostart: false, embedder: testEmbedder,
@@ -367,7 +368,7 @@ describe("source-scoped steers", () => {
     const session = { host: "omp" as const, sessionId: "turn", cwd: root };
     try {
       const start = runtime.ingest({ kind: "session-start", eventId: "start", session });
-      await vi.waitFor(() => expect(attachments.workspaces).toHaveLength(1));
+      await vi.waitFor(() => expect(attachments.workspaces.length).toBeGreaterThan(0));
       attachments.workspaces[0]!.release();
       await start;
       await vi.waitFor(() => expect(attachments.workspaces).toHaveLength(2));
@@ -410,7 +411,7 @@ describe("source-scoped steers", () => {
     const session = { host: "omp" as const, sessionId: "closing", cwd: root };
     try {
       await runtime.ingest({ kind: "session-start", eventId: "start", session });
-      await vi.waitFor(() => expect(attachments.workspaces).toHaveLength(1));
+      await vi.waitFor(() => expect(attachments.workspaces.length).toBeGreaterThan(0));
       attachments.workspaces[0]!.release();
       await vi.waitFor(() => expect(attachments.workspaces).toHaveLength(2));
       let closed = false;
@@ -1000,7 +1001,7 @@ describe("source-scoped steers", () => {
     }
   });
 
-  it("starts a session before its evaluator opens, and answers a tool call at once without code rules", async () => {
+  it("starts a session before its evaluator opens, and answers an OMP tool call at once without code rules", async () => {
     const root = await realpath(await temporaryDirectory());
     const databasePath = join(root, "rerail.sqlite");
     // The evaluator's first walk lists the folder only once the result has answered. Run before it, the walk could find
@@ -1011,7 +1012,7 @@ describe("source-scoped steers", () => {
       if (args[0] === root) await walk.promise;
       return actual.opendir(...args);
     });
-    const attachments = gateStorageAttachments();
+    const attachments = gateOpenings();
     const runtime = new RerailRuntime({
       storageRoot: join(root, "sessions"), databasePath, workspaceRoot: root, autostart: false, embedder: testEmbedder,
       createAuditor: options => new NativeCodeRuleEnforcer(needleCatalog(), options),
@@ -1019,15 +1020,15 @@ describe("source-scoped steers", () => {
     const session = { host: "omp" as const, sessionId: "early", cwd: root };
     try {
       await runtime.ingest({ kind: "session-start", eventId: "start", session });
-      // The session has started; its evaluator is still waiting to attach storage.
-      await vi.waitFor(() => expect(attachments.workspaces).toHaveLength(1));
+      // The session has started; its evaluator is still opening.
+      await vi.waitFor(() => expect(attachments.openings).toHaveLength(1));
       expect(await runtime.ingest({ kind: "user-prompt", eventId: "prompt", sessionId: session.sessionId, text: "edit it" })).toEqual([]);
-      // The call does not wait for the evaluator, so its edit is not checked when its result arrives either.
+      // OMP's call does not wait for the evaluator, so its edit is not checked when its result arrives either.
       expect(await runtime.ingest({
         kind: "call", eventId: "call", sessionId: session.sessionId,
         toolCallId: "write", toolName: "write", input: { path: "edited.py" }, effect: { kind: "edit", files: ["edited.py"] },
       })).toEqual([]);
-      attachments.workspaces[0]!.release();
+      attachments.openings[0]!.release();
       await runtime.codeRulesOpened(session.sessionId);
       await writeFile(join(root, "edited.py"), "NEEDLE\n");
       expect(await runtime.ingest({
@@ -1036,7 +1037,7 @@ describe("source-scoped steers", () => {
       })).toEqual([]);
     } finally {
       walk.resolve();
-      for (const workspace of attachments.workspaces) workspace.release();
+      for (const opening of attachments.openings) opening.release();
       attachments.restore();
       await runtime.dispose();
       vi.mocked(opendir).mockRestore();
@@ -1083,6 +1084,7 @@ describe("source-scoped steers", () => {
     vi.stubEnv("RERAIL_EXPERIMENTAL_FIRST_REPOSITORY_AUDIT", "1");
     const root = await realpath(await temporaryDirectory());
     const databasePath = join(root, "rerail.sqlite");
+    const openings = gateOpenings();
     const attachments = gateStorageAttachments();
     const evaluators: NativeCodeRuleEnforcer[] = [];
     const firstClosed = Promise.withResolvers<void>();
@@ -1102,19 +1104,25 @@ describe("source-scoped steers", () => {
     const session = { host: "omp" as const, sessionId: "reopened", cwd: root };
     try {
       await runtime.ingest({ kind: "session-start", eventId: "start-1", session });
-      await vi.waitFor(() => expect(attachments.workspaces).toHaveLength(1));
-      // The first evaluator is still held in its storage attach: the session closes and its id starts again.
+      await vi.waitFor(() => expect(openings.openings).toHaveLength(1));
+      // The first evaluator is still opening: the session closes and its id starts again.
       await runtime.closeSession(session.sessionId);
       await runtime.ingest({ kind: "session-start", eventId: "start-2", session });
-      await vi.waitFor(() => expect(attachments.workspaces).toHaveLength(2));
-      attachments.workspaces[1]!.release();
-      // The second session's evaluator has opened and its repository audit waits for the gate.
-      await vi.waitFor(() => expect(attachments.workspaces).toHaveLength(3));
-      expect(audits.list({ sessionId: session.sessionId }).audits).toEqual([expect.objectContaining({ scope: "repository", status: "running" })]);
+      await vi.waitFor(() => expect(openings.openings).toHaveLength(2));
+      openings.openings[1]!.release();
+      // The second session's evaluator opens, its store let attach, and its repository audit's store waits for the gate.
+      await vi.waitFor(() => expect(attachments.workspaces.length).toBeGreaterThan(0));
       attachments.workspaces[0]!.release();
+      await vi.waitFor(() => expect(attachments.workspaces).toHaveLength(2));
+      expect(audits.list({ sessionId: session.sessionId }).audits).toEqual([expect.objectContaining({ scope: "repository", status: "running" })]);
+      // The first evaluator opens late, its store let attach too, and is released unobserved.
+      openings.openings[0]!.release();
+      await vi.waitFor(() => expect(attachments.workspaces).toHaveLength(3));
+      attachments.workspaces[2]!.release();
       await firstClosed.promise;
       expect(audits.list({ sessionId: session.sessionId }).audits).toEqual([expect.objectContaining({ scope: "repository", status: "running" })]);
-      attachments.workspaces[2]!.release();
+      attachments.gated = false;
+      for (const workspace of attachments.workspaces) workspace.release();
       await vi.waitFor(() => expect(audits.list({ sessionId: session.sessionId }).audits).toEqual([
         expect.objectContaining({ scope: "repository", status: "completed" }),
       ]));
@@ -1132,7 +1140,9 @@ describe("source-scoped steers", () => {
       ]));
       expect(audits.list({ sessionId: session.sessionId }).audits.filter(audit => audit.status === "interrupted")).toEqual([]);
     } finally {
+      for (const opening of openings.openings) opening.release();
       for (const workspace of attachments.workspaces) workspace.release();
+      openings.restore();
       attachments.restore();
       await runtime.dispose();
       audits.close();
@@ -1143,6 +1153,7 @@ describe("source-scoped steers", () => {
     vi.stubEnv("RERAIL_EXPERIMENTAL_FIRST_REPOSITORY_AUDIT", "1");
     const root = await realpath(await temporaryDirectory());
     const databasePath = join(root, "rerail.sqlite");
+    const openings = gateOpenings();
     const attachments = gateStorageAttachments();
     const firstClosed = Promise.withResolvers<void>();
     let created = 0;
@@ -1164,24 +1175,32 @@ describe("source-scoped steers", () => {
     const session = { host: "omp" as const, sessionId: "reopened-elsewhere", cwd: root };
     try {
       await first.ingest({ kind: "session-start", eventId: "start-1", session });
-      await vi.waitFor(() => expect(attachments.workspaces).toHaveLength(1));
-      // The first evaluator is still held in its storage attach; its runtime closes the session without waiting for it.
+      await vi.waitFor(() => expect(openings.openings).toHaveLength(1));
+      // The first evaluator is still opening; its runtime closes the session without waiting for it.
       await first.closeSession(session.sessionId);
       await second.ingest({ kind: "session-start", eventId: "start-2", session });
-      await vi.waitFor(() => expect(attachments.workspaces).toHaveLength(2));
-      attachments.workspaces[1]!.release();
-      // The second runtime's evaluator has opened and its repository audit waits for the gate.
-      await vi.waitFor(() => expect(attachments.workspaces).toHaveLength(3));
-      expect(audits.list({ sessionId: session.sessionId }).audits).toEqual([expect.objectContaining({ scope: "repository", status: "running" })]);
+      await vi.waitFor(() => expect(openings.openings).toHaveLength(2));
+      openings.openings[1]!.release();
+      // The second runtime's evaluator opens, its store let attach, and its repository audit's store waits for the gate.
+      await vi.waitFor(() => expect(attachments.workspaces.length).toBeGreaterThan(0));
       attachments.workspaces[0]!.release();
+      await vi.waitFor(() => expect(attachments.workspaces).toHaveLength(2));
+      expect(audits.list({ sessionId: session.sessionId }).audits).toEqual([expect.objectContaining({ scope: "repository", status: "running" })]);
+      // The first evaluator opens late, its store let attach too, and is released unobserved.
+      openings.openings[0]!.release();
+      await vi.waitFor(() => expect(attachments.workspaces).toHaveLength(3));
+      attachments.workspaces[2]!.release();
       await firstClosed.promise;
       expect(audits.list({ sessionId: session.sessionId }).audits).toEqual([expect.objectContaining({ scope: "repository", status: "running" })]);
-      attachments.workspaces[2]!.release();
+      attachments.gated = false;
+      for (const workspace of attachments.workspaces) workspace.release();
       await vi.waitFor(() => expect(audits.list({ sessionId: session.sessionId }).audits).toEqual([
         expect.objectContaining({ scope: "repository", status: "completed" }),
       ]));
     } finally {
+      for (const opening of openings.openings) opening.release();
       for (const workspace of attachments.workspaces) workspace.release();
+      openings.restore();
       attachments.restore();
       await first.dispose();
       await second.dispose();
@@ -1189,12 +1208,12 @@ describe("source-scoped steers", () => {
     }
   });
 
-  describe("a code-rule boundary reached while the evaluator is still opening (indexing)", () => {
-    /** A runtime whose first evaluator is held in its storage attach. */
+  describe("a code-rule boundary reached while the evaluator is still opening (compiling its rules)", () => {
+    /** A runtime whose first evaluator is held as it opens. */
     async function openingFixture() {
       const root = await realpath(await temporaryDirectory());
       const databasePath = join(root, "rerail.sqlite");
-      const attachments = gateStorageAttachments();
+      const attachments = gateOpenings();
       const runtime = new RerailRuntime({
         storageRoot: join(root, "sessions"), databasePath, workspaceRoot: root, autostart: false, embedder: testEmbedder,
         createAuditor: options => new NativeCodeRuleEnforcer(needleCatalog(), options),
@@ -1203,7 +1222,7 @@ describe("source-scoped steers", () => {
       const reader = new SqliteSessionReader(databasePath);
       const session = { host: "omp" as const, sessionId: "slow-open", cwd: root };
       await runtime.ingest({ kind: "session-start", eventId: "start", session });
-      await vi.waitFor(() => expect(attachments.workspaces).toHaveLength(1));
+      await vi.waitFor(() => expect(attachments.openings).toHaveLength(1));
       const call = (toolCallId: string) => runtime.ingest({
         kind: "call", eventId: `call-${toolCallId}`, sessionId: session.sessionId, toolCallId, toolName: "write", input: { path: "edited.py" },
         effect: { kind: "edit", files: ["edited.py"] },
@@ -1221,7 +1240,7 @@ describe("source-scoped steers", () => {
         return delivered;
       };
       const close = async () => {
-        for (const workspace of attachments.workspaces) workspace.release();
+        for (const opening of attachments.openings) opening.release();
         attachments.restore();
         await runtime.dispose();
         audits.close();
@@ -1241,7 +1260,7 @@ describe("source-scoped steers", () => {
         expect(test.reader.events(test.session.sessionId).filter(event => event.kind === "code-rules-pending").map(event => event.payload))
           .toEqual([{ boundary: "call" }, { boundary: "result" }, { boundary: "turn-end" }]);
         expect(test.audits.list({ sessionId: test.session.sessionId }).audits).toEqual([]);
-        test.attachments.workspaces[0]!.release();
+        test.attachments.openings[0]!.release();
         // Opened: the call it answered is not begun or finished late. The evaluator's first walk still sees the file
         // changed while it ran, and the call's window, opened as it was answered, makes the change the session's own.
         expect(await test.steers()).toEqual([expect.objectContaining({ content: expect.stringContaining("- `edited.py:1:1` — No needle [") })]);
@@ -1251,7 +1270,7 @@ describe("source-scoped steers", () => {
 
     // The evaluator's window of such a call names the files its tool names: a later call's capture of one of them is
     // then no earlier state the walk could take the call's edit as (`CodeRuleBridge.unwatchedCall`).
-    it("opens the window of a call it answered while indexing with the tool's input", async () => {
+    it("opens the window of a call it answered while its rules open with the tool's input", async () => {
       const test = await openingFixture();
       const windows = vi.spyOn(CodeRuleBridge.prototype, "unwatchedCall");
       try {
@@ -1263,7 +1282,7 @@ describe("source-scoped steers", () => {
       }
     });
 
-    it("does not check at its result the edit of a call it answered while indexing, even once the evaluator has opened", async () => {
+    it("does not check at its result the edit of a call it answered while its rules open, even once the evaluator has opened", async () => {
       const test = await openingFixture();
       // The evaluator's first walk lists the folder only once the result has answered: run before it, the walk could
       // find the write inside the call's window and check it as the session's own, and the result would carry that steer.
@@ -1275,7 +1294,7 @@ describe("source-scoped steers", () => {
       });
       try {
         expect(await test.call("write")).toEqual([]);
-        test.attachments.workspaces[0]!.release();
+        test.attachments.openings[0]!.release();
         await test.runtime.codeRulesOpened(test.session.sessionId);
         await writeFile(join(test.root, "edited.py"), "NEEDLE\n");
         expect(await test.result("write")).toEqual([]);
@@ -1304,13 +1323,13 @@ describe("source-scoped steers", () => {
     /**
      * A Claude Code session whose rules opened, then a runtime of its own: `restart` gives the session to a second one,
      * as a daemon restart does. `reopen` sends the person's prompt to `runtime` after the idle close, which opens the
-     * session again; either way its rules then stay held in their storage attach until the test releases them. It is
+     * session again; either way its rules then stay held as they open until the test releases them. It is
      * closed once the case ends (`fixture`).
      */
     async function reopenedFixture() {
       const root = await realpath(await temporaryDirectory());
       const databasePath = join(root, "rerail.sqlite");
-      const attachments = gateStorageAttachments();
+      const attachments = gateOpenings();
       attachments.gated = false;
       // The engine service's store of suspended sessions: the idle close keeps the session's owner claim there, and its
       // reopen takes it back.
@@ -1333,7 +1352,7 @@ describe("source-scoped steers", () => {
       const session = { host: "claude-code" as const, sessionId: "reopened", cwd: root };
       // A session a restarted runtime opens builds that runtime's rules first, which takes seconds on a busy machine.
       const reopened = async () => {
-        await vi.waitFor(() => expect(attachments.workspaces).toHaveLength(2), { timeout: 20_000 });
+        await vi.waitFor(() => expect(attachments.openings).toHaveLength(2), { timeout: 20_000 });
       };
       const ids = { sessionId: session.sessionId, session };
       const test = {
@@ -1384,7 +1403,7 @@ describe("source-scoped steers", () => {
           return await boundary;
         },
         close: async () => {
-          for (const workspace of attachments.workspaces) workspace.release();
+          for (const opening of attachments.openings) opening.release();
           // A boundary a regression left waiting on a faked bound answers before its runtime is disposed.
           if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(60_000);
           vi.useRealTimers();
@@ -1405,8 +1424,8 @@ describe("source-scoped steers", () => {
       // The daemon's idle close: the next event, the person's prompt, opens the session again, and its rules with it.
       await test.reopen();
       const call = test.write("write", "edited.py");
-      // The call waits for the rules; their storage attaches once the test lets it.
-      test.attachments.workspaces[1]!.release();
+      // The call waits for the rules; they open once the test lets them.
+      test.attachments.openings[1]!.release();
       expect(await call).toEqual([]);
       await writeFile(join(test.root, "edited.py"), "NEEDLE\n");
       expect(await test.result("write", "Write")).toEqual([needle("edited.py")]);
@@ -1421,7 +1440,7 @@ describe("source-scoped steers", () => {
       vi.useRealTimers();
       // The read spent nothing: the edit's call still waits, and its steer rides its own result.
       const call = test.write("write", "edited.py");
-      test.attachments.workspaces[1]!.release();
+      test.attachments.openings[1]!.release();
       expect(await call).toEqual([]);
       await writeFile(join(test.root, "edited.py"), "NEEDLE\n");
       expect(await test.result("write", "Write")).toEqual([needle("edited.py")]);
@@ -1433,7 +1452,7 @@ describe("source-scoped steers", () => {
       const test = await reopenedFixture();
       await test.reopen();
       const call = test.call("command", "Bash", { command: "printf 'NEEDLE\\n' > ran.py" });
-      test.attachments.workspaces[1]!.release();
+      test.attachments.openings[1]!.release();
       expect(await call).toEqual([]);
       // The command runs once its call is answered.
       await writeFile(join(test.root, "ran.py"), "NEEDLE\n");
@@ -1463,7 +1482,7 @@ describe("source-scoped steers", () => {
         { boundary: "call" }, { boundary: "result" }, { boundary: "call" }, { boundary: "result" },
         { boundary: "call" }, { boundary: "result" },
       ]);
-      test.attachments.workspaces[1]!.release();
+      test.attachments.openings[1]!.release();
       await test.runtime.codeRulesOpened("reopened");
       // The first pass once they are open checks both edits, and the turn's end carries their steers.
       expect(await test.turnEnd("turn")).toEqual(expect.arrayContaining([needle("first.py"), needle("second.py")]));
@@ -1479,7 +1498,7 @@ describe("source-scoped steers", () => {
       vi.useRealTimers();
       // The rules open while the turn's end waits for them, and its answer carries the skipped edit's steer.
       const stop = test.turnEnd("turn");
-      test.attachments.workspaces[1]!.release();
+      test.attachments.openings[1]!.release();
       expect(await stop).toEqual([needle("first.py")]);
     }, 30_000);
 
@@ -1489,7 +1508,7 @@ describe("source-scoped steers", () => {
       await writeFile(join(test.root, "edited.py"), "NEEDLE\n");
       // The person allows the write after the daemon restarted: its result opens the session again.
       const { answer } = await test.restart(() => test.result("write", "Write"));
-      test.attachments.workspaces[1]!.release();
+      test.attachments.openings[1]!.release();
       expect(await answer).toEqual([needle("edited.py")]);
     }, 30_000);
 
@@ -1503,7 +1522,7 @@ describe("source-scoped steers", () => {
       expect(await test.result("mcp", "mcp__files__save")).toEqual([]);
       vi.useRealTimers();
       const stop = test.turnEnd("turn");
-      test.attachments.workspaces[1]!.release();
+      test.attachments.openings[1]!.release();
       expect(await stop).toEqual([needle("edited.py")]);
     }, 30_000);
   });

@@ -257,7 +257,7 @@ describe("what a session owes its agent while it is closed", () => {
     }
   });
 
-  // Claude Code's result waits for the reopened session's rules (`REOPENED_RULES_WAIT_MS`), and the steer rides it. OMP's
+  // Claude Code's result waits for the reopened session's rules (`RULES_OPEN_WAIT_MS`), and the steer rides it. OMP's
   // does not wait: it comes while the rules open, and the edit is checked once they are, its steer with the next event.
   it.each(WAITS_FOR_RULES)("checks the edit of a call that waited across a close once the session's rules are open, its result in $host", async ({ host, atResult, atNext }) => {
     const owing = await owingSession({ host });

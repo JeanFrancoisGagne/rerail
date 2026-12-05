@@ -640,7 +640,7 @@ describe("the Claude Code hook against a daemon of this build", () => {
     await stopDaemon();
     await startDaemon();
     // The edit's own PreToolUse reopens the session on the new daemon. Its call waits for the session's rules to open
-    // (`REOPENED_RULES_WAIT_MS`), so the edit is checked at its own result, as before the restart: the session's record
+    // (`RULES_OPEN_WAIT_MS`), so the edit is checked at its own result, as before the restart: the session's record
     // counts none of its boundaries as answered before the rules ran.
     const pending = await codeRulesPending(session);
     const after = await writeTooComplex(session, files[1]!, "agent-1");

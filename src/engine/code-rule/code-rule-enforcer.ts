@@ -1003,33 +1003,44 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
     }
   }
 
+  /**
+   * Opens the session's evaluator with its rules compiled; the checkout's store attaches behind the opening. No
+   * boundary needs the store, and an edit's check waits for it before its first apply (`#nextRevision`), so a boundary
+   * that waits for the opening waits for the compile, not for Git's discovery and the checkout's snapshot (0.5 to 2.2 s
+   * for 1,200 files on Windows). `firstRun` says whether it waits for the checkout's first `.rerail` run too.
+   */
   async openWorkspace(sessionId: string, firstRun: FirstRunWait = "waited"): Promise<void> {
     if (this.#sessionId !== undefined || this.#closing)
       throw new Error("Executable policy enforcer cannot be reopened");
     this.#sessionId = sessionId;
     this.#reportQuarantined();
-    let prepared: PreparedWorkspace | undefined;
     try {
-      prepared = this.#prepareWorkspace();
+      const prepared = this.#prepareWorkspace();
       this.#workspace = prepared;
-      await prepared.storage;
+      void prepared.storage.catch((error: unknown) => this.#notAttached(prepared, error));
     } catch (error) {
-      if (prepared !== undefined && this.#workspace === prepared) {
-        this.#disposeWorkspace(prepared.workspace);
-        this.#workspace = undefined;
-      }
-      this.#recordImmediate(
-        this.#scope,
-        this.#mode,
-        0,
-        [],
-        [failure("catalog", "adapter-error", errorMessage(error), undefined, "evaluate")],
-      );
+      this.#recordOpenFailure(error);
     }
     // The checkout's `.rerail` session makes its first run of the rules now. Where a boundary waits for the opening,
     // the rules open once that run has ended, or after a few seconds, the run going on in the background (decision
     // 0727); where none does, they open now, and the run goes on behind them (`FirstRunWait`).
     await this.#rerailRuns()?.open(firstRun);
+  }
+
+  /**
+   * The session's workspace `prepared`, whose store could not attach, is closed and the failure recorded, as when the
+   * opening cannot prepare one. Registered as the workspace opens, so it runs before a check that waits for the attach
+   * goes on.
+   */
+  #notAttached(prepared: PreparedWorkspace, error: unknown): void {
+    if (this.#closing || this.#workspace !== prepared) return;
+    this.#disposeWorkspace(prepared.workspace);
+    this.#workspace = undefined;
+    this.#recordOpenFailure(error);
+  }
+
+  #recordOpenFailure(error: unknown): void {
+    this.#recordImmediate(this.#scope, this.#mode, 0, [], [failure("catalog", "adapter-error", errorMessage(error), undefined, "evaluate")]);
   }
 
   updateSettings(settings: Required<AuditSettings>): void {

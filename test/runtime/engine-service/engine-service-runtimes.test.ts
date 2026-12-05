@@ -1651,7 +1651,7 @@ describe("the engine service's idle close", () => {
 
   // The agent's first command after the quiet can run while the session's rules compile again, before the reopened
   // session's first walk has looked at the file it writes: in OMP and Pi, whose tool calls do not wait for a reopened
-  // session's rules as Claude Code's, Codex's and Cursor's do (`REOPENED_RULES_WAIT_MS`), and in any of them once that
+  // session's rules as Claude Code's, Codex's and Cursor's do (`RULES_OPEN_WAIT_MS`), and in any of them once that
   // wait has run out.
   it("measures it so too when the write lands while the reopened session's rules compile", async () => {
     const reopening = Promise.withResolvers<void>();

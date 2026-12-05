@@ -36,7 +36,7 @@ import { RepositoryWorktreeWalks } from "../engine/code-rule/worktree-walks.js";
 import { GitIgnoreMatchers } from "../engine/native/git-ignore-matchers.js";
 import {
   buildSteer, type AuditorCloseOptions, type CodeRuleAuditor, type AuditSettings, type CodeRuleViolation, type RuleSteerDelivery,
-  type RepositoryAuditHooks, type SteerMetadata, type SteerSourceOf,
+  type RepositoryAuditHooks, type SteerMetadata, type SteerSourceOf, type FirstRunWait,
 } from "../engine/code-rule/code-rule.js";
 import type { AuditSettings as CheckoutAuditSettings } from "../engine/audit/audit-control-schema.js";
 import { conversationRulesEnabled, firstRepositoryAuditEnabled, missedSteerDigestEnabled, requireExperiment, steerStrategiesEnabled } from "../engine/experimental-features.js";
@@ -118,18 +118,30 @@ function noteCallsAwaitingResult(calls: Set<string>, event: AdapterEvent): void 
 }
 
 /**
- * Which code-rule boundaries of a session whose rules are still opening wait for them, within
- * `REOPENED_RULES_WAIT_MS` (`whileRulesOpen`). `none`: a first start, or a host that does not wait. `needed`: a
- * reopened session in a hook host, whose boundaries that need the rules wait (`needsRules`). `turn-end`: such a session
- * after one of them waited the bound out: only its turn ends still wait, since a turn's end is the last boundary whose
- * answer reaches the agent in that turn, and holding every tool call for rules that take longer would cost each one the
- * bound.
+ * Which code-rule boundaries of a session whose rules are still opening wait for them, within `RULES_OPEN_WAIT_MS`
+ * (`whileRulesOpen`). `none`: a host that does not wait (OMP, Pi). `first-start` and `needed`: a session in a hook
+ * host, at its first start or when it opens again, whose boundaries that need the rules wait (`needsRules`); only a
+ * session that opens again has its rules wait to open for the checkout's first `.rerail` run (`FirstRunWait`), so its
+ * first edit is checked warm. At a first start that run (1.2 to 2.9 s for the complexity, javascript and typescript
+ * packs over five files) would hold the session's first edit: it goes on behind the opening, and a `.rerail` steer for
+ * an edit made meanwhile comes at a later step. `turn-end`: such a session after one of them waited the bound out: only
+ * its turn ends still wait, since a turn's end is the last boundary whose answer reaches the agent in that turn, and
+ * holding every tool call for rules that take longer would cost each one the bound.
  */
-type RulesWait = "none" | "needed" | "turn-end";
+type RulesWait = "none" | "first-start" | "needed" | "turn-end";
 
-/** How a session `recorded` before, opening again in `host`, waits for its rules at its boundaries (`RulesWait`). */
+/** How a session opening in `host` waits for its rules at its boundaries (`RulesWait`), `recorded` before or not. */
 function rulesWaitOnReopen(recorded: boolean, host: RerailHost): RulesWait {
-  return recorded && ADAPTER_CAPABILITIES[host].toolSurface !== "native" ? "needed" : "none";
+  if (ADAPTER_CAPABILITIES[host].toolSurface === "native") return "none";
+  return recorded ? "needed" : "first-start";
+}
+
+/**
+ * Whether a session's rules wait to open for its checkout's first `.rerail` run: only where it opens again in a hook
+ * host (`wait`, undefined for a session the runtime does not hold).
+ */
+function firstRunOf(wait: RulesWait | undefined): FirstRunWait {
+  return wait === "needed" ? "waited" : "behind";
 }
 
 /**
@@ -179,22 +191,23 @@ const RUN_END_WAIT_MS = 15_000;
 const RULES_CHANGED_WAIT_MS = 5_000;
 
 /**
- * How long a code-rule boundary of a reopened session waits for its rules to open. A session opens again on its next
- * event after an idle close (`IDLE_SESSION_MS`), a daemon restart or a resume, and its rules may compile again (about
- * 12 s of CPU for a TypeScript repository's five packs on a Windows laptop). Its first edit went unchecked at its own
- * result while they did, and its steer arrived a turn later. The prompt that reopens the session starts the opening, so
- * the first tool call usually finds it nearly done. Inside the 30 s the hook gives the daemon to answer
+ * How long a code-rule boundary of a session in a hook host waits for its rules to open. They open behind the session's
+ * start, and again on its next event after an idle close (`IDLE_SESSION_MS`), a daemon restart or a resume: the opening
+ * compiles them (about 12 s of CPU for a TypeScript repository's five packs on a Windows laptop), and holds neither
+ * the checkout's store nor, at a first start, its first `.rerail` run. A first edit made while they opened went
+ * unchecked at its own result, and its steer arrived a turn later. The session's first event starts the opening, so the
+ * first tool call usually finds it nearly done. Inside the 30 s the hook gives the daemon to answer
  * (`ingestEngineEvent`). Only a boundary whose check needs the rules waits (`needsRules`), and once a tool call or
  * result has waited this out only turn ends wait again (`RulesWait`): rules that take longer would hold every tool call
  * for it.
  */
-const REOPENED_RULES_WAIT_MS = 20_000;
+const RULES_OPEN_WAIT_MS = 20_000;
 
 /**
- * Whether a code-rule boundary of a reopened session needs its rules, so a steer from it rides its own answer: a call
- * the evaluator checks at its result (`checkAtResult`) and that call's result do, and so does a turn's end, whose
+ * Whether a code-rule boundary of a session whose rules open needs them, so a steer from it rides its own answer: a
+ * call the evaluator checks at its result (`checkAtResult`) and that call's result do, and so does a turn's end, whose
  * walk checks what the turn's shell and other tools wrote. A call that writes nothing the evaluator checks, and its
- * result, go on at once, as every boundary does while a session's first index runs.
+ * result, go on at once.
  */
 function needsRules(event: AdapterEvent, pending: readonly PendingCodeRuleCall[]): boolean {
   if (event.kind === "call") return checkAtResult(event.effect ?? UNKNOWN_EFFECT) !== undefined;
@@ -204,15 +217,15 @@ function needsRules(event: AdapterEvent, pending: readonly PendingCodeRuleCall[]
 
 /**
  * What the code-rule boundary `event` of a session whose rules are still opening does (`RulesWait`): `wait` for them
- * within `REOPENED_RULES_WAIT_MS`; go on without them, counted in the session's history among the boundaries they were
- * not yet running at (`skip`); or go on with nothing to count (`pass`): a reopened session's call that writes nothing
- * the evaluator checks at its result, and that call's result, which the rules would not have checked. A first start
- * skips every boundary, since its first index is never waited for.
+ * within `RULES_OPEN_WAIT_MS`; go on without them, counted in the session's history among the boundaries they were
+ * not yet running at (`skip`); or go on with nothing to count (`pass`): a call that writes nothing the evaluator checks
+ * at its result, and that call's result, which the rules would not have checked. A session in OMP or Pi skips every
+ * boundary.
  */
 function whileRulesOpen(wait: RulesWait, event: AdapterEvent, pending: readonly PendingCodeRuleCall[]): "wait" | "skip" | "pass" {
   if (wait === "none") return "skip";
   if (!needsRules(event, pending)) return "pass";
-  return wait === "needed" || event.kind === "turn-end" ? "wait" : "skip";
+  return wait !== "turn-end" || event.kind === "turn-end" ? "wait" : "skip";
 }
 
 /**
@@ -979,9 +992,9 @@ interface RuntimeSessionState {
   /** The evaluator is still opening and owns its own release: closing the session does not wait for it. */
   codeRuleOpening: boolean;
   /**
-   * Which of its code-rule boundaries wait for its rules while they open (`RulesWait`): `needed` once it opened again
-   * (after an idle close, a daemon restart or a resume) in a hook host, `turn-end` once a tool call or result waited
-   * `REOPENED_RULES_WAIT_MS` out, so the opening holds no later tool call.
+   * Which of its code-rule boundaries wait for its rules while they open (`RulesWait`): `needed` in a hook host, at its
+   * first start and once it opened again (after an idle close, a daemon restart or a resume), `turn-end` once a tool
+   * call or result waited `RULES_OPEN_WAIT_MS` out, so the opening holds no later tool call.
    */
   rulesWait: RulesWait;
   ownerClaim: PolicyOwnerClaim | undefined;
@@ -1762,6 +1775,8 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
       places: this.#worktreeWalks.places,
       catalogs: this.#catalogs,
       gitIgnoreMatchers: this.#gitIgnoreMatchers,
+      // Read as the session's starting lane opens, once `openSession` has set how its boundaries wait (`RulesWait`).
+      firstRun: sessionId => firstRunOf(this.#sessions.get(sessionId)?.rulesWait),
     }));
     if (options.embedder !== undefined) this.#embedder = options.embedder;
     else if (options.modelPath !== undefined) this.#embedder = new NativeSemanticEmbedder(options.modelPath);
@@ -1962,7 +1977,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     this.#scheduleAuditRequests(state.descriptor.sessionId);
     // Its conversation rules, the `.rerail` ones that read tool calls among them, wait for their files' readings too.
     await withRuleFilesRead(() => state.ruleSync?.refresh());
-    // A code-rule boundary reached while the session's evaluator is still opening (indexing) goes on without code rules.
+    // A code-rule boundary met while the evaluator is still opening waits for it or goes on without it (`whileRulesOpen`).
     const bridge = CODE_RULE_BOUNDARIES[event.kind] === true ? await this.#codeRuleWorkspaceNow(state, event) : state.codeRuleBridge;
     // A rule file the daemon reads off its thread (`withRuleFilesRead`): this event waits for the readings its own
     // checkout's rules asked for, and no other session waits with it.
@@ -2337,22 +2352,21 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
   }
 
   /**
-   * The session's evaluator for a code-rule boundary. One still opening (indexing the repository, compiling its rules)
-   * is not waited for at a session's first start, so the agent is never held up by a first index: such a boundary is
-   * answered without code rules and recorded in the session's history. That opening runs the checkout's first `.rerail`
-   * run behind it (`FirstRunWait`), so the stretch lasts the compile and the index, not a run of every rule. The
-   * boundary's own check is skipped, but the file stays checked: the first pass once the evaluator is open finds the
-   * edit and checks it, so its steer can arrive a turn later. A reopened session waits for its rules instead at a
-   * boundary that needs them (`whileRulesOpen`), within `REOPENED_RULES_WAIT_MS`, so its first edit is checked at its
-   * own result as every later one is. Once a tool call or result has waited that out, later ones go on without code
-   * rules as at a first start, and only turn ends still wait. A reopened session's boundary that needs no rules goes on
-   * at once and is not recorded: it skipped no check.
+   * The session's evaluator for a code-rule boundary. One still opening compiles its rules; the checkout's store and,
+   * at a first start, its first `.rerail` run go on behind the opening. A session in a hook host waits for it at a
+   * boundary that needs its rules (`whileRulesOpen`), within `RULES_OPEN_WAIT_MS`, at its first start and when it opens
+   * again, so its first edit is checked at its own result as every later one is. Once a tool call or result has waited
+   * that out, later ones go on without code rules, and only turn ends still wait. A boundary that needs no rules goes on
+   * at once and is not recorded: it skipped no check. In OMP and Pi no boundary waits: one reached while the rules open
+   * is answered without code rules and recorded in the session's history. Its own check is skipped, but the file stays
+   * checked: the first pass once the evaluator is open finds the edit and checks it, so its steer can arrive a turn
+   * later.
    */
   async #codeRuleWorkspaceNow(state: RuntimeSessionState, event: AdapterEvent): Promise<CodeRuleBridge | undefined> {
     if (!state.codeRuleOpening) return await state.codeRuleWorkspace;
     const step = whileRulesOpen(state.rulesWait, event, state.pendingCodeRuleCalls);
     if (step === "wait") {
-      if (await settledWithin(state.codeRuleWorkspace, REOPENED_RULES_WAIT_MS)) return await state.codeRuleWorkspace;
+      if (await settledWithin(state.codeRuleWorkspace, RULES_OPEN_WAIT_MS)) return await state.codeRuleWorkspace;
       state.rulesWait = "turn-end";
     }
     if (step !== "pass") this.#recordRulesPending(state, event);
@@ -3446,9 +3460,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     let opened = false;
     try {
       const openStartedAt = performance.now();
-      // Only a session whose boundaries wait for its rules (`RulesWait`) has its rules wait to open for the checkout's
-      // first `.rerail` run: in any other, every boundary that run spans would answer without code rules.
-      await bridge.openWorkspace(sessionId, state.rulesWait === "none" ? "behind" : "waited");
+      await bridge.openWorkspace(sessionId);
       this.#timingLog?.(`rerail: code-rule evaluator of session ${sessionId} opened in ${Math.round(performance.now() - openStartedAt)} ms\n`);
       opened = true;
       for (const call of unresolvedCodeRuleCalls(ledger, state.checkout)) {
@@ -3634,7 +3646,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
    * not yet delivered (`ownSteers`) or a finding held for the yield's digest, among them those its ledger gave back as
    * it opened again (`owedNow`: a scan opens a suspended session with no event to take them), or a scan (`#owesScan`).
    * A steer would reach the agent with the next event all the same, but the session that event opened again would hold
-   * the agent's next edit or command while its rules compile again (`REOPENED_RULES_WAIT_MS`), or check its edit only
+   * the agent's next edit or command while its rules compile again (`RULES_OPEN_WAIT_MS`), or check its edit only
    * at the turn end in a host that does not wait: a session left in memory checks it at once. A subagent's steer keeps
    * no session open: one that stopped may never call again, and the ledger keeps the steer for it.
    */

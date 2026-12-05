@@ -52,7 +52,7 @@ export function folderAuditor(auditor: CodeRuleAuditor, paths: FolderPaths): Cod
   const optional = <K extends keyof CodeRuleAuditor>(key: K, method: NonNullable<CodeRuleAuditor[K]>): Partial<CodeRuleAuditor> =>
     auditor[key] === undefined ? {} : { [key]: method };
   return {
-    openWorkspace: async (sessionId, firstRun) => await auditor.openWorkspace(sessionId, firstRun),
+    openWorkspace: async sessionId => await auditor.openWorkspace(sessionId),
     acceptsPath: path => auditor.acceptsPath(toSession(path)),
     auditGeneratedEdits: async (sessionId, batch) => await auditor.auditGeneratedEdits(sessionId, { ...batch, edits: edits(batch.edits) }),
     close: async options => await auditor.close(options),
