@@ -1,3 +1,6 @@
+import { mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { setImmediate as settle } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AuditRecorder } from "../../../src/engine/audit/audit.js";
@@ -5,6 +8,42 @@ import type { RuleSteerDelivery } from "../../../src/engine/code-rule/code-rule.
 import type { CodeRuleDslCatalog, RerailRuleEntry } from "../../../src/engine/code-rule/code-rule-dsl-catalog.js";
 import { CheckoutRerailRuns } from "../../../src/engine/rr/rr-checkout-runs.js";
 import { CheckoutRrSession, type RrSessionCheck } from "../../../src/engine/rr/rr-checkout-session.js";
+import { RrAuditRun } from "../../../src/engine/rr/rr-audit-run.js";
+import { NOTHING_RUN, PROCESS_SLOTS } from "../../../src/engine/rr/rr-run-slots.js";
+import type { RrRunOutcome } from "../../../src/engine/rr/rr-runner.js";
+import { removeFolder } from "../../support/platform/remove-folder.js";
+
+const residentRuns: Array<(outcome: RrRunOutcome) => void> = [];
+let draining = false;
+
+vi.mock("../../../src/engine/rr/rr-session.js", () => ({
+  RrSession: class {
+    readonly lost = undefined;
+    run(): Promise<RrRunOutcome> {
+      if (draining) return Promise.resolve(NOTHING_RUN);
+      const { promise, resolve } = Promise.withResolvers<RrRunOutcome>();
+      residentRuns.push(resolve);
+      return promise;
+    }
+    async close(): Promise<void> {}
+  },
+}));
+
+function ran(wallMs: number, path?: string): RrRunOutcome {
+  const findings = path === undefined ? [] : [{
+    policy: RULE.documents[0]!.path, clause: "Found", code: "F001", message: "Do not write this line.", path,
+    line: 1, tag: null, parameters: {}, fix: null,
+    span: { startByte: 0, endByte: 5, startLine: 0, startColumn: 0, endLine: 0, endColumn: 5 },
+  }];
+  return { ...NOTHING_RUN, status: "completed", failures: [], peakRssBytes: 1, files: 1, findings, wallMs };
+}
+
+async function finishResident(wallMs: number, path?: string): Promise<void> {
+  await settle();
+  expect(residentRuns).toHaveLength(1);
+  residentRuns.shift()!(ran(wallMs, path));
+  await settle();
+}
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -24,15 +63,45 @@ const RULE: RerailRuleEntry = {
 };
 
 /** A session's `.rerail` runs of a checkout whose catalog's version stays `v1` and holds `rules`, its edits waited for 1 s. */
-function checkoutRuns(rules: readonly RerailRuleEntry[] = []): CheckoutRerailRuns {
+function checkoutRuns(rules: readonly RerailRuleEntry[] = [], root = "/rr-checkout-runs", sessionId = "session", steers: string[] = []): CheckoutRerailRuns {
   const catalog = { status: { version: "v1" }, snapshot: () => ({ rerailRules: rules }) } as unknown as CodeRuleDslCatalog;
   const audits: AuditRecorder = { start: () => "audit", finish: () => undefined, progress: () => undefined, interrupt: () => undefined };
-  const delivery: RuleSteerDelivery = { requestSteer: async () => undefined };
-  const root = "/rr-checkout-runs";
+  const delivery: RuleSteerDelivery = { requestSteer: async id => { steers.push(id); } };
   return new CheckoutRerailRuns({
-    sessionId: "session", workspaceRoot: root, catalog, audits, nestedCheckouts: () => [], editCheckWaitMs: 1_000,
-    steerTarget: { sessionId: "session", delivery, workspaceRoot: root, presentPath: path => path, steerShell: undefined },
+    sessionId, workspaceRoot: root, catalog, audits, nestedCheckouts: () => [], editCheckWaitMs: 1_000,
+    steerTarget: { sessionId, delivery, workspaceRoot: root, presentPath: path => path, steerShell: undefined },
   });
+}
+
+function sharedCheckout() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "rr-checkout-runs-")));
+  const steers: string[] = [];
+  const a = checkoutRuns([RULE], root, "a", steers);
+  const b = checkoutRuns([RULE], root, "b", steers);
+  const edit = (runs: CheckoutRerailRuns, path: string): void => {
+    const text = "x = 1\n";
+    writeFileSync(join(root, path), text);
+    expect(runs.gather([{ path, language: "python", generatedText: text }], 1, "touched-files", "steer", "session")).toBeUndefined();
+  };
+  const warm = async (checkMs: number): Promise<void> => {
+    const opening = a.open();
+    await finishResident(1);
+    await finishResident(checkMs);
+    await opening;
+  };
+  const close = async (): Promise<void> => {
+    draining = true;
+    try {
+      for (const resolve of residentRuns.splice(0)) resolve(NOTHING_RUN);
+      await PROCESS_SLOTS.take(async () => NOTHING_RUN, 0);
+      await a.close();
+      await b.close();
+      await removeFolder(root);
+    } finally {
+      draining = false;
+    }
+  };
+  return { root, a, b, steers, edit, warm, close };
 }
 
 /** Whether `work` has settled once the work queued now has run. */
@@ -41,6 +110,49 @@ async function settledNow(work: Promise<unknown>): Promise<boolean> {
 }
 
 describe("a session's .rerail runs of one checkout", () => {
+  it("waits at A's stop for A's check, not the later check B asked for in the same checkout", async () => {
+    const { a, b, steers, edit, warm, close } = sharedCheckout();
+    try {
+      await warm(9_000);
+      edit(a, "a.py");
+      await settle();
+      edit(b, "b.py");
+      const stop = a.settleUnwaited(15_000);
+      expect(await settledNow(stop)).toBe(false);
+      await finishResident(9_000, "a.py");
+      expect(await settledNow(stop)).toBe(true);
+      expect(steers).toEqual(["a"]);
+      await finishResident(9_000, "b.py");
+      expect(steers).toEqual(["a", "b"]);
+    } finally {
+      await close();
+    }
+  });
+
+  it("waits at a stop for a short check behind a cancelled audit that never started", async () => {
+    const { root, a, steers, edit, warm, close } = sharedCheckout();
+    const first = Promise.withResolvers<RrRunOutcome>();
+    try {
+      await warm(2_000);
+      void PROCESS_SLOTS.take(() => first.promise, 300);
+      const audit = new RrAuditRun({ root, rules: [RULE], paths: undefined, nestedCheckouts: [] });
+      audit.start();
+      const results = audit.results();
+      audit.abort();
+      await expect(results).rejects.toThrow("its session closed");
+      edit(a, "a.py");
+      await settle();
+      const stop = a.settleUnwaited(15_000);
+      expect(await settledNow(stop)).toBe(false);
+      first.resolve(ran(300));
+      await finishResident(2_000, "a.py");
+      await stop;
+      expect(steers).toEqual(["a"]);
+    } finally {
+      first.resolve(NOTHING_RUN);
+      await close();
+    }
+  });
   it("starts the checkout's session again at the next rules load where it is to, though the rules did not change", async () => {
     const warm = vi.spyOn(CheckoutRrSession.prototype, "warm").mockResolvedValue(undefined);
     const startsAgain = vi.spyOn(CheckoutRrSession.prototype, "startsAgain", "get").mockReturnValue(false);
