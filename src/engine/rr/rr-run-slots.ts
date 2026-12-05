@@ -104,22 +104,58 @@ export class PoolMemory {
   }
 }
 
+/** What a turn that goes on or waits is expected to take, in ms (`take`), and when it started (`now`), once it has. */
+interface Expected {
+  readonly ms: number;
+  startedAt: number | undefined;
+}
+
+/** What is left of a turn expected to take `ms` that started at `startedAt` (still waiting when undefined): none once it ran longer. */
+function msLeft(ms: number, startedAt: number | undefined, now: number): number {
+  return startedAt === undefined ? ms : Math.max(0, ms - (now - startedAt));
+}
+
 /** The pool's queue and memory: runs with `run`, one turn at a time, in the order they are asked for. */
 export class RrRunSlots {
   readonly memory: PoolMemory;
   readonly #run: (run: RrRun) => Promise<RrRunOutcome>;
+  readonly #now: () => number;
   /** The last turn asked for, settled once it has ended: the next waits for it. */
   #tail: Promise<unknown> = Promise.resolve();
-  #pending = 0;
+  /** Each turn that goes on or waits, by what `take` gave for it, in the order asked: the first goes on. */
+  readonly #turns = new Map<Promise<unknown>, Expected>();
 
-  constructor(run: (run: RrRun) => Promise<RrRunOutcome> = runRerailPolicies, memory: PoolMemory = new PoolMemory()) {
+  constructor(
+    run: (run: RrRun) => Promise<RrRunOutcome> = runRerailPolicies,
+    memory: PoolMemory = new PoolMemory(),
+    now: () => number = () => performance.now(),
+  ) {
     this.#run = run;
     this.memory = memory;
+    this.#now = now;
   }
 
   /** How many turns go on or wait: none, and a turn asked for now starts at once. */
   get pending(): number {
-    return this.#pending;
+    return this.#turns.size;
+  }
+
+  /**
+   * How long, in ms, until the turn `turn` (one `take` gave) and every turn asked for before it are expected to have
+   * ended; with no `turn`, every turn that goes on or waits now, which a turn asked for now waits for. A turn waiting
+   * counts what it is expected to take, the one going on what is left of it (none once it ran longer); `turnMs`
+   * replaces what `turn` itself is expected to take. Infinite where one of them has no expected time: a checkout's
+   * first run of its rules, a run after edits, an audit's, any of which may hold the pool for minutes.
+   */
+  msToEnd(turn?: Promise<unknown>, turnMs?: number): number {
+    const now = this.#now();
+    let total = 0;
+    for (const [taken, expected] of this.#turns) {
+      const own = taken === turn;
+      total += msLeft(own ? (turnMs ?? expected.ms) : expected.ms, expected.startedAt, now);
+      if (own) break;
+    }
+    return total;
   }
 
   /**
@@ -133,12 +169,19 @@ export class RrRunSlots {
     return await Promise.race([this.take(() => this.#runTurn(turn)), aborted]);
   }
 
-  /** `job` once every turn asked for before it has ended: the turns asked for after it wait for its end. */
-  take<T>(job: () => Promise<T>): Promise<T> {
-    this.#pending += 1;
-    const taken = this.#tail.then(job).finally(() => {
-      this.#pending -= 1;
-    });
+  /**
+   * `job` once every turn asked for before it has ended: the turns asked for after it wait for its end. `expectedMs` is
+   * what it is expected to take (`msToEnd`); unknown by default.
+   */
+  take<T>(job: () => Promise<T>, expectedMs = Number.POSITIVE_INFINITY): Promise<T> {
+    const expected: Expected = { ms: expectedMs, startedAt: undefined };
+    const taken = this.#tail
+      .then(() => {
+        expected.startedAt = this.#now();
+        return job();
+      })
+      .finally(() => this.#turns.delete(taken));
+    this.#turns.set(taken, expected);
     this.#tail = taken.catch(() => undefined);
     return taken;
   }

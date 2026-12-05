@@ -489,6 +489,74 @@ describe("a checkout's resident .rerail session", () => {
     expect(shared.startsAgain).toBe(true);
   });
 
+  // A turn's end waits 15 s for the checks no edit's answer waited for. One queued behind a worktree's first run, which
+  // a second session opened, took 16 to 18 s, and the stop waited its whole 15 s to answer with no steer.
+  it("does not expect a check queued behind another checkout's first run to end within any wait, and does once that run has ended", async () => {
+    const slots = new RrRunSlots(undefined, undefined, () => 0);
+    const [a, b] = [fakeSession(), fakeSession()];
+    const [first, second] = [checkout(a, slots, "/a"), checkout(b, slots, "/b")];
+    first.shared.warm(RULES);
+    await settle();
+    a.runs[0]!.end(completed([], 40_000));
+    await settle();
+    a.runs[1]!.end(completed([], 5_300));
+    await settle();
+    second.shared.warm(RULES);
+    await settle();
+    void first.shared.check(RULES);
+    await settle();
+    expect([a.runs.length, first.shared.endsWithin(15_000)]).toEqual([2, false]);
+    // The first run ended: the check goes on, and the measuring check queued behind it is no turn ahead of it.
+    b.runs[0]!.end(completed([], 40_000));
+    await settle();
+    await settle();
+    expect([a.runs.length, first.shared.endsWithin(15_000), first.shared.endsWithin(5_000)]).toEqual([3, true, false]);
+  });
+
+  // The 900-line file's checks take 7.5 s: two of them fill a turn's end, but not once the first has run a second.
+  it("expects its runs to end after the turns ahead of them, each what its last check took, the one going on what is left of it", async () => {
+    let now = 0;
+    const slots = new RrRunSlots(undefined, undefined, () => now);
+    const fake = fakeSession();
+    const { shared } = checkout(fake, slots);
+    expect(shared.endsWithin(0)).toBe(false);
+    expect(shared.endsWithin(150)).toBe(true);
+    shared.warm(RULES);
+    await settle();
+    fake.runs[0]!.end(completed([], 40_000));
+    await settle();
+    fake.runs[1]!.end(completed([], 7_500));
+    await settle();
+    void shared.check(RULES);
+    await settle();
+    expect([shared.endsWithin(7_600), shared.endsWithin(7_700)]).toEqual([false, true]);
+    // A second edit's check is asked behind the one going on.
+    void shared.check(RULES);
+    expect([shared.endsWithin(15_000), shared.endsWithin(15_200)]).toEqual([false, true]);
+    now = 1_000;
+    expect(shared.endsWithin(15_000)).toBe(true);
+  });
+
+  // Only a run tells how long a cold run takes. An open waits for its own first run: it counts that run as none, and
+  // still cannot wait for it behind another checkout's turn whose time is unknown.
+  it("counts a run with no measured run before it as unknown, unless the caller says what it counts", async () => {
+    const { promise: audit, resolve: endAudit } = Promise.withResolvers<RrRunOutcome>();
+    const slots = new RrRunSlots(() => audit, undefined, () => 0);
+    const fake = fakeSession();
+    const { shared } = checkout(fake, slots);
+    const audited = slots.run({ start: () => ({ root: "/other", policies: ["/packs/a.rerail"] }) });
+    shared.warm(RULES);
+    expect([shared.endsWithin(5_000), shared.endsWithin(5_000, 0)]).toEqual([false, false]);
+    endAudit(NOTHING_RUN);
+    await audited;
+    await settle();
+    expect([fake.runs.length, shared.endsWithin(5_000), shared.endsWithin(5_000, 0)]).toEqual([1, false, true]);
+    // The check that measures the cold run is unmeasured too.
+    fake.runs[0]!.end(completed([], 600));
+    await settle();
+    expect([fake.runs.length, shared.endsWithin(15_000), shared.endsWithin(15_000, 0)]).toEqual([2, false, true]);
+  });
+
   it("closes its process when the last session working in the checkout lets it go", async () => {
     const fake = fakeSession();
     const { shared } = checkout(fake);

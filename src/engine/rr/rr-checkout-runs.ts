@@ -96,14 +96,19 @@ export class CheckoutRerailRuns {
    * The checkout's rules have loaded: the checkout's session makes its first run of them now, in the background, and
    * then a check with nothing changed that measures what a check costs, so the first edit's check finds it warm and is
    * waited for where it is quick (`CheckoutRrSession.quickWithin`). Resolves once both have ended, or after
-   * `OPEN_WAIT_MS`, whichever comes first: the runs go on either way. A session whose edits no boundary waits for opens
-   * none.
+   * `OPEN_WAIT_MS`, whichever comes first: the runs go on either way. Where the pool's turns ahead of them cannot end
+   * within that wait (another checkout's first run, an audit's, a run after edits, or checks that take longer), the
+   * first run could not even start in it, and the open resolves at once. Its own first run's time is unknown until it
+   * ends, and the open counts it as none: on a small checkout it ends well inside the wait, and the first edit is then
+   * checked warm at its own answer. A session whose edits no boundary waits for opens none.
    */
   async open(): Promise<void> {
+    const warming = this.#warm();
+    if (warming === undefined || !this.#session.endsWithin(OPEN_WAIT_MS, 0)) return;
     const { promise: waited, resolve } = Promise.withResolvers<void>();
     const timer = setTimeout(resolve, OPEN_WAIT_MS);
     timer.unref();
-    await Promise.race([this.#warm() ?? Promise.resolve(), waited]);
+    await Promise.race([warming, waited]);
     clearTimeout(timer);
   }
 
@@ -143,9 +148,13 @@ export class CheckoutRerailRuns {
 
   /**
    * Settles once the checks of this session's edits that may steer and that no boundary waited for, going on now, have
-   * ended (never fails): a turn's end waits for them within its budget, so their steers ride its answer.
+   * ended (never fails): a turn's end waits for them within what is left of its wait, `withinMs`, so their steers ride
+   * its answer. Where the checkout's session is not expected to end them within it (`CheckoutRrSession.endsWithin`:
+   * one queued behind another checkout's first run, or checks that take longer), it settles at once: the boundary
+   * would spend its whole wait and answer without them, and their steers ride the session's next boundary, led late.
    */
-  async settleUnwaited(): Promise<void> {
+  async settleUnwaited(withinMs: number): Promise<void> {
+    if (this.#unwaited.size === 0 || !this.#session.endsWithin(withinMs)) return;
     await Promise.all(this.#unwaited);
   }
 

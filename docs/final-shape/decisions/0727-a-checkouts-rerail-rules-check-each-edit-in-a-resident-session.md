@@ -89,7 +89,10 @@ nothing kept for the others: their checks steer late, as every `.rerail` steer d
 2. **The first run when the checkout's rules load.** The enforcer's `openWorkspace` starts it (`CheckoutRerailRuns.open`)
    and waits for it at most 5 s (`OPEN_WAIT_MS`), with the check with nothing changed that it starts as it ends (5): on
    a small checkout the rules open warm and measured, so the first edit after they open is checked warm, in its own
-   answer; on a larger one opening goes on, the first run in the background. A reopened session's boundary already
+   answer; on a larger one opening goes on, the first run in the background. Where the pool's turns ahead of the
+   first run are not expected to end within those 5 s (another checkout's first run, an audit's, a run after edits,
+   or checks that take longer: `CheckoutRrSession.endsWithin`, the first run itself counted as none), opening does not
+   wait at all. A reopened session's boundary already
    waits up to 20 s for its rules to open (`REOPENED_RULES_WAIT_MS`), inside a hook's 30 s. A session whose edits no
    boundary waits for (a headless `rerail scan`, which makes none: no `editCheckWaitMs`) opens none.
 3. **An edit reaches the session inside its hook.** `auditGeneratedEdits` hands the batch's files that some `.rerail`
@@ -132,7 +135,11 @@ nothing kept for the others: their checks steer late, as every `.rerail` steer d
    turn's end waits for such a check of the session's edits, made once the session was ready (`settleUnwaitedChecks`,
    never overdue): the end of every agent's run, a hook's stop as the end of an OMP or Pi agent's run, within one
    budget of 15 s for the edit checks and these together (`RUN_END_WAIT_MS`, half the 30 s a hook's answer is waited
-   for); its findings ride that answer, as a JSON check's do, or, past it, steer at the next boundary. A check made
+   for), and only where the session's runs are expected to end within what is left of it (`CheckoutRrSession.endsWithin`:
+   each turn of the pool's queue ahead of them at what its checkout's last check took, one with no measured time, a
+   first run, a run after edits or an audit's, as longer than any wait): one queued behind another checkout's first
+   run would cost the whole budget and still miss it, so the boundary answers at once; its findings ride that answer,
+   as a JSON check's do, or, past it, steer at the next boundary. A check made
    during a cold run waits behind it, and no boundary, turn ends included, waits for it. Nor is a check waited for
    while another run holds or waits for the pool's turn: it would wait behind that run, which may take minutes. A
    check is waited for at an edit only where the last one ended 150 ms inside the host's wait (`QUICK_MARGIN_MS`);

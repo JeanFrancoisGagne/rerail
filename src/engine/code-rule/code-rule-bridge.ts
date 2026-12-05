@@ -3783,11 +3783,11 @@ export class CodeRuleBridge {
     }
   }
 
-  /** The auditor's `settleUnwaitedChecks` once the bridge's queued work is done. */
-  async settleUnwaitedChecks(): Promise<void> {
+  /** The auditor's `settleUnwaitedChecks` once the bridge's queued work is done, given `withinMs`. */
+  async settleUnwaitedChecks(withinMs: number): Promise<void> {
     this.#requireSession();
     await this.#queue;
-    await this.#auditor.settleUnwaitedChecks?.();
+    await this.#auditor.settleUnwaitedChecks?.(withinMs);
   }
 
   /** The auditor's `settleRulesWarming`: the run of the rules this boundary's refresh started (`refreshCodeRules`). */

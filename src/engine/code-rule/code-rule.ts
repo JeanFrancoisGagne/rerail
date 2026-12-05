@@ -1683,9 +1683,10 @@ export interface CodeRuleAuditor {
   /**
    * Wait until the checks of the session's edits that may steer and that `settleGeneratedEdits` does not wait for (a
    * `.rerail` check that cannot end within the host's wait, `CheckoutRerailRuns.gather`) have ended; never fails. A
-   * turn's end waits for them within its budget, so their steers ride its answer. Nothing to wait for when absent.
+   * turn's end waits for them within what is left of its budget, `withinMs`, so their steers ride its answer; where
+   * they are not expected to end within it, it settles at once. Nothing to wait for when absent.
    */
-  settleUnwaitedChecks?(): Promise<void>;
+  settleUnwaitedChecks?(withinMs: number): Promise<void>;
   /**
    * Wait until the run of the `.rerail` rules their last change started (`refreshCodeRules`) has ended; never fails. The
    * boundary that read the changed rules (a user prompt) waits for it within its own wait, as opening waits for the

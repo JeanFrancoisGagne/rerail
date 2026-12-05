@@ -164,7 +164,9 @@ function editCheckWaitMs(host: RerailHost): number {
  * steers of the checks it did wait for included; half the answer's wait leaves the source walk before it the rest. OMP
  * and Pi end their run after their last turn end (`yieldDeliveries`), whose walk has already answered, inside the 25 s
  * their hook holds it for (`HOOK_BUDGET_MS`). A check that outlasts this (one behind a checkout's cold run, or the
- * Python pack's, about 15 s a check) steers at the session's next event.
+ * Python pack's, about 15 s a check) steers at the session's next event. The `.rerail` checks are waited for only where
+ * they are expected to end within what is left of it (`CheckoutRrSession.endsWithin`): one queued behind another
+ * checkout's first run would cost the whole wait and still miss it, holding every later event of the session meanwhile.
  */
 const RUN_END_WAIT_MS = 15_000;
 
@@ -2184,8 +2186,9 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
 
   /**
    * A hook host's stop waits for every edit check of the session, so the turn's steers ride its answer, then for the
-   * `.rerail` checks no boundary waited for (`settleUnwaitedChecks`), the two within one budget
-   * (`RUN_END_WAIT_MS`) and while its answer is waited for (`signal`): past either, the stop answers with what
+   * `.rerail` checks no boundary waited for (`settleUnwaitedChecks`, given what is left of the budget: where they are
+   * not expected to end within it, the stop answers at once), the two within one budget (`RUN_END_WAIT_MS`) and while
+   * its answer is waited for (`signal`): past either, the stop answers with what
    * has come, and the session's next event runs at once. The edit checks carry on, overdue as past a cap
    * (`#awaitEditChecks`); the `.rerail` checks are never overdue, so no later boundary stops waiting for any check
    * behind them. Their steers wait for that next event.
@@ -2193,6 +2196,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
   async #settleWhileAnswerWaited(state: RuntimeSessionState, bridge: CodeRuleBridge | undefined, signal: AbortSignal | undefined): Promise<void> {
     if (bridge === undefined) return;
     const spent = Promise.withResolvers<false>();
+    const startedAt = performance.now();
     const budget = setTimeout(() => spent.resolve(false), RUN_END_WAIT_MS);
     const inBudget = async (work: Promise<unknown>): Promise<boolean> => {
       const ended = Promise.race([work.then(() => true, () => true), spent.promise]);
@@ -2200,7 +2204,8 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     };
     try {
       const settled = bridge.settleGeneratedEdits();
-      if (await inBudget(settled)) await inBudget(bridge.settleUnwaitedChecks());
+      // The `.rerail` checks are waited for only where they are expected to end within what is left of the budget.
+      if (await inBudget(settled)) await inBudget(bridge.settleUnwaitedChecks(RUN_END_WAIT_MS - (performance.now() - startedAt)));
       else this.#leaveOverdue(state, settled, overdueKinds(undefined, bridge.steeringWaitsForLog()));
     } finally {
       clearTimeout(budget);
@@ -2390,7 +2395,8 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
    * The end of an OMP or Pi agent's run, which their turn end is not (they end a turn at every model call). Finishes
    * the calls still waiting for their result, as a hook host's stop does; waits within a stop's budget
    * (`RUN_END_WAIT_MS`) for the session's edit checks, and for what is left of it for the `.rerail` checks no boundary
-   * waited for (`settleUnwaitedChecks`, never overdue), then answers with the steers still pending and the digest of
+   * waited for (`settleUnwaitedChecks`, never overdue; none where they are not expected to end within it), then answers
+   * with the steers still pending and the digest of
    * the findings no earlier boundary waited for. Unlike a stop, it does not wait again for edit checks its last turn
    * end stopped waiting for (`waitsBehind`). Findings that arrive later wait for the session's next yield.
    */
@@ -2405,7 +2411,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
         const startedAt = performance.now();
         await this.#awaitEditChecks(state, bridge, RUN_END_WAIT_MS);
         const leftMs = RUN_END_WAIT_MS - (performance.now() - startedAt);
-        if (bridge !== undefined && leftMs > 0) await settledWithin(bridge.settleUnwaitedChecks(), leftMs);
+        if (bridge !== undefined && leftMs > 0) await settledWithin(bridge.settleUnwaitedChecks(leftMs), leftMs);
       });
       const deliveries = await this.#collectPendingSteers(state);
       const digest = await this.#takeMissedDigest(state);
