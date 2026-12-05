@@ -78,14 +78,15 @@ function checkoutRuns(
   });
 }
 
-function sharedCheckout(holdASteer: Promise<void> = Promise.resolve()) {
+function sharedCheckout(holdASteer: Promise<void> = Promise.resolve(), sameRule?: RerailRuleEntry) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "rr-checkout-runs-")));
+  const rule = sameRule ?? { ...RULE, documents: RULE.documents.map(document => ({ ...document, path: join(root, "sample.rerail") })) };
   const steers: string[] = [];
-  const a = checkoutRuns([RULE], root, "a", async id => {
+  const a = checkoutRuns([rule], root, "a", async id => {
     steers.push(id);
     await holdASteer;
   });
-  const b = checkoutRuns([RULE], root, "b", async id => { steers.push(id); });
+  const b = checkoutRuns([rule], root, "b", async id => { steers.push(id); });
   const edit = (runs: CheckoutRerailRuns, path: string): void => {
     const text = "x = 1\n";
     writeFileSync(join(root, path), text);
@@ -109,7 +110,7 @@ function sharedCheckout(holdASteer: Promise<void> = Promise.resolve()) {
       draining = false;
     }
   };
-  return { root, a, b, steers, edit, warm, close };
+  return { root, rule, a, b, steers, edit, warm, close };
 }
 
 /** Whether `work` has settled once the work queued now has run. */
@@ -118,6 +119,59 @@ async function settledNow(work: Promise<unknown>): Promise<boolean> {
 }
 
 describe("a session's .rerail runs of one checkout", () => {
+  it("opens a second cold checkout without waiting for the first one's long run", async () => {
+    vi.spyOn(performance, "now").mockReturnValue(0);
+    const seed = sharedCheckout();
+    const first = sharedCheckout(undefined, seed.rule);
+    const second = sharedCheckout(undefined, seed.rule);
+    try {
+      const measured = seed.a.open();
+      await finishResident(20_000);
+      await finishResident(2_000);
+      await measured;
+      const firstOpen = first.a.open();
+      const secondOpen = second.a.open();
+      expect(await settledNow(secondOpen)).toBe(true);
+      expect(await settledNow(firstOpen)).toBe(false);
+      await finishResident(20_000);
+      await finishResident(20_000);
+      await finishResident(2_000);
+      await firstOpen;
+      await finishResident(2_000);
+    } finally {
+      await first.close();
+      await second.close();
+      await seed.close();
+    }
+  });
+
+  it("waits at stop for its first unmeasured edit check when another checkout measured the same check", async () => {
+    vi.spyOn(performance, "now").mockReturnValue(0);
+    const seed = sharedCheckout();
+    const fresh = sharedCheckout(undefined, seed.rule);
+    const before = Promise.withResolvers<RrRunOutcome>();
+    try {
+      await seed.warm(2_000);
+      void PROCESS_SLOTS.take(() => before.promise, 20_000);
+      expect(await settledNow(fresh.a.open())).toBe(true);
+      before.resolve(ran(20_000));
+      await finishResident(30_000);
+      fresh.edit(fresh.a, "fresh.py");
+      const stop = fresh.a.settleUnwaited(15_000);
+      expect(await settledNow(stop)).toBe(false);
+      await finishResident(2_000);
+      expect(await settledNow(stop)).toBe(false);
+      expect(fresh.steers).toEqual([]);
+      await finishResident(2_000, "fresh.py");
+      await stop;
+      expect(fresh.steers).toEqual(["a"]);
+    } finally {
+      before.resolve(NOTHING_RUN);
+      await fresh.close();
+      await seed.close();
+    }
+  });
+
   it("waits at A's stop for A's check, not the later check B asked for in the same checkout", async () => {
     const { a, b, steers, edit, warm, close } = sharedCheckout();
     try {
