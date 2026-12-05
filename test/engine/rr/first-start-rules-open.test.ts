@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AdapterDelivery, AdapterEvent, RerailHost } from "../../../src/engine/index.js";
 import * as native from "../../../src/engine/native/native.js";
 import type { NativeBinding } from "../../../src/engine/native/native.js";
+import { SqliteAuditStore } from "../../../src/engine/audit/audit-store.js";
 import { CheckoutRerailRuns } from "../../../src/engine/rr/rr-checkout-runs.js";
 import { CheckoutRrSession } from "../../../src/engine/rr/rr-checkout-session.js";
 import { RerailRuntime, SqliteSessionReader } from "../../../src/runtime/index.js";
@@ -138,8 +139,17 @@ async function firstStart(host: RerailHost = "claude-code") {
       reader.close();
     }
   };
+  /** The session's audit failures of the evaluator's own rules (`catalog`): the ones its opening records. */
+  const catalogFailures = () => {
+    const audits = new SqliteAuditStore(databasePath);
+    try {
+      return audits.list().audits.flatMap(audit => audit.failures).filter(failure => failure.clauseId === "catalog").map(failure => failure.message);
+    } finally {
+      audits.close();
+    }
+  };
   return {
-    runtime, session, folder, rulesPending,
+    runtime, session, folder, rulesPending, catalogFailures,
     start: () => runtime.ingest({ kind: "session-start", eventId: "start", session } satisfies AdapterEvent),
     read: async (toolCallId: string, path: string) => [
       ...await call(toolCallId, "Read", { file_path: join(folder, path) }, "read"), ...await result(toolCallId, "Read"),
@@ -209,6 +219,37 @@ describe("a session's first start, while its rules open", () => {
       expect(test.rulesPending()).toEqual([]);
     } finally {
       for (const opening of openings.openings) opening.release();
+      await test.runtime.dispose();
+    }
+  }, 60_000);
+});
+
+describe("a session's first start whose store cannot attach", () => {
+  // The attach goes on behind the opening, so its failure comes after the rules opened: the workspace is closed and the
+  // failure recorded once, as when the opening awaited it.
+  it("records the attach's failure once, as the evaluator's own, and checks nothing with the workspace it closed", async () => {
+    const binding = native.loadNativeBinding();
+    class Workspace {
+      constructor() {
+        return new Proxy(new binding.CodeRuleDslWorkspace(), {
+          get(target, key) {
+            if (key === "enableStorageAsync") return async () => { throw new Error("the store refused"); };
+            const value: unknown = Reflect.get(target, key, target);
+            return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+          },
+        });
+      }
+    }
+    vi.spyOn(native, "loadNativeBinding").mockReturnValue(Object.assign(Object.create(binding) as NativeBinding, { CodeRuleDslWorkspace: Workspace }));
+    const test = await firstStart();
+    try {
+      await test.start();
+      await test.runtime.codeRulesOpened(test.session.sessionId);
+      const write = test.writeCall("w1", join("api", "edited.py"), "NEEDLE = 1\n");
+      expect(await write.answer).toEqual([]);
+      expect(named(await write.done())).toEqual([]);
+      expect(test.catalogFailures()).toEqual(["the store refused"]);
+    } finally {
       await test.runtime.dispose();
     }
   }, 60_000);
