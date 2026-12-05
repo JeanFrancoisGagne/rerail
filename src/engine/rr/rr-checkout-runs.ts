@@ -10,7 +10,7 @@ import type { CodeRuleDslCatalog, RerailRuleEntry } from "../code-rule/code-rule
 import type { SteerTarget } from "../code-rule/edit-findings/steer-publication.js";
 import { RrAuditRun, type RrAuditResults } from "./rr-audit-run.js";
 import { type CheckoutRrSession, holdCheckoutRrSession, type RrSessionCheck } from "./rr-checkout-session.js";
-import { type RequestedEditCheck, RerailEditChecks } from "./rr-edit-checks.js";
+import { RerailEditChecks } from "./rr-edit-checks.js";
 import { editRunTiming, RerailEditRuns } from "./rr-edit-runs.js";
 import { type RrRunTiming, RrRunQueue, rrRunQueue } from "./rr-run-queue.js";
 import { RrRunSlots } from "./rr-run-slots.js";
@@ -131,18 +131,18 @@ export class CheckoutRerailRuns {
     const waited = waitMs !== undefined && this.#session.quickWithin(waitMs);
     const settled = this.#session.ready && owner === "session" && mode !== "log";
     const check = this.#checks.check(taken, revision, scope, mode, owner);
-    if (waited) return check.done;
+    if (waited) return check;
     this.#leaveUnwaited(check, settled);
     return undefined;
   }
 
   /** `check`, which no boundary waits for, left to end; one a turn's end waits for (`settled`) is kept until it does. */
-  #leaveUnwaited(check: RequestedEditCheck, settled: boolean): void {
-    const ended = check.done.catch((error: unknown) => {
+  #leaveUnwaited(check: Promise<void>, settled: boolean): void {
+    const ended = check.catch((error: unknown) => {
       process.stderr.write(`rerail: a .rerail check failed: ${error instanceof Error ? error.message : String(error)}\n`);
     });
     if (!settled) return;
-    this.#unwaited.set(ended, check.run);
+    this.#unwaited.set(ended, this.#checks.runFor(check));
     void ended.then(() => this.#unwaited.delete(ended));
   }
 
@@ -155,7 +155,7 @@ export class CheckoutRerailRuns {
    */
   async settleUnwaited(withinMs: number): Promise<void> {
     if (this.#unwaited.size === 0) return;
-    const runs = new Set(this.#unwaited.values());
+    const runs = new Set([...this.#unwaited.values()].filter(run => run !== undefined));
     if (!this.#session.checksEndWithin(withinMs, runs)) return;
     await Promise.all(this.#unwaited.keys());
   }

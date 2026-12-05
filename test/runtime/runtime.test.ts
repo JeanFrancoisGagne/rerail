@@ -709,7 +709,8 @@ describe("Rerail tool results waiting for their edit's check", () => {
   });
 
   // Every agent's run ends within one wait for the checks still running, 15 s: a hook host's stop, and the end of an OMP
-  // or Pi run, which their turn end at each model call is not. A check that ends 12 s in steers before the run ends.
+  // or Pi run, which their turn end at each model call is not. The stop waits for a check that takes 12 s. A
+  // subagent's stop leaves a steer for a parent edit with the parent.
   it.each([
     ["claude-code", "stop"], ["codex", "stop"], ["cursor", "stop"], ["claude-code", "subagent stop"], ["omp", "run end"], ["pi", "run end"],
   ] as const)("waits at a %s %s for an unwaited check that fits the remaining wait", async (host, end) => {
@@ -732,7 +733,13 @@ describe("Rerail tool results waiting for their edit's check", () => {
       expect(answered).toBe(false);
       setTimeout(() => check.resolve(), unwaitedMs);
       await vi.advanceTimersByTimeAsync(15_000);
-      expect((await ending).map(delivery => delivery.content)).toContain(STEER);
+      const delivered = await ending;
+      if (end === "subagent stop") {
+        expect(delivered).toEqual([]);
+        expect((await turnEnd("parent-stop")).map(delivery => delivery.content)).toContain(STEER);
+      } else {
+        expect(delivered.map(delivery => delivery.content)).toContain(STEER);
+      }
     } finally {
       vi.useRealTimers();
       check.resolve();

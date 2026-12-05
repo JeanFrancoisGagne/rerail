@@ -143,8 +143,10 @@ export class CheckoutRrSession implements PoolMember {
   /** The rule set the newest run asked for carries. */
   #asked: string | undefined;
   #waiting: Waiting | undefined;
-  /** The check that took a turn, the turn itself, and whether its time is unmeasured. */
-  #queued: { readonly done: Promise<RrSessionCheck>; readonly turn: Promise<RrRunOutcome>; readonly unmeasured: boolean } | undefined;
+  /** The run that has left `#waiting` to take a turn, as the callers of `check` know it. */
+  #started: Promise<RrSessionCheck> | undefined;
+  /** The session's turn in the pool's queue and whether its time is unmeasured. */
+  #queued: { readonly turn: Promise<RrRunOutcome>; readonly unmeasured: boolean } | undefined;
   /** The last run asked for, settled once it has ended. */
   #tail: Promise<unknown> = Promise.resolve();
 
@@ -218,12 +220,12 @@ export class CheckoutRrSession implements PoolMember {
   }
 
   /** Whether the runs needed by this caller fit its remaining wait. Later requests from other callers do not count. */
-  checksEndWithin(waitMs: number, checks: ReadonlySet<Promise<RrSessionCheck> | undefined>): boolean {
+  checksEndWithin(waitMs: number, checks: ReadonlySet<Promise<RrSessionCheck>>): boolean {
     return this.#msToEnd(Number.POSITIVE_INFINITY, checks) + QUICK_MARGIN_MS <= waitMs;
   }
 
   /** Estimate through the last required run, or through all runs of this checkout when opening. */
-  #msToEnd(unmeasuredMs: number, checks?: ReadonlySet<Promise<RrSessionCheck> | undefined>): number {
+  #msToEnd(unmeasuredMs: number, checks?: ReadonlySet<Promise<RrSessionCheck>>): number {
     const waiting = this.#waiting;
     if (waiting !== undefined && (checks === undefined || checks.has(waiting.done))) {
       return this.#slots.msToEnd() + this.#expectedMs(waiting.rules, unmeasuredMs);
@@ -231,9 +233,10 @@ export class CheckoutRrSession implements PoolMember {
     return this.#queuedMs(unmeasuredMs, checks);
   }
 
-  #queuedMs(unmeasuredMs: number, checks: ReadonlySet<Promise<RrSessionCheck> | undefined> | undefined): number {
+  #queuedMs(unmeasuredMs: number, checks: ReadonlySet<Promise<RrSessionCheck>> | undefined): number {
     const queued = this.#queued;
-    if (queued === undefined || (checks !== undefined && !checks.has(queued.done))) return 0;
+    const started = this.#started;
+    if (queued === undefined || (checks !== undefined && (started === undefined || !checks.has(started)))) return 0;
     return this.#slots.msToEnd(queued.turn, queued.unmeasured ? unmeasuredMs : undefined);
   }
 
@@ -305,10 +308,19 @@ export class CheckoutRrSession implements PoolMember {
       this.#waiting.rules = rules;
       return this.#waiting.done;
     }
-    const waiting: Waiting = { rules, done: this.#tail.then(() => this.#start(waiting)) };
+    const waiting: Waiting = { rules, done: this.#tail.then(() => this.#startRequested(waiting)) };
     this.#waiting = waiting;
     this.#tail = waiting.done.catch(() => undefined);
     return waiting.done;
+  }
+
+  async #startRequested(waiting: Waiting): Promise<RrSessionCheck> {
+    this.#started = waiting.done;
+    try {
+      return await this.#start(waiting);
+    } finally {
+      this.#started = undefined;
+    }
   }
 
   /** `waiting`'s run, its turn come: no later check joins it. */
@@ -320,7 +332,7 @@ export class CheckoutRrSession implements PoolMember {
     // an edit made.
     const before = this.#last?.rules === rules ? this.#last : undefined;
     const startedAt = Date.now();
-    const outcome = await this.#run(waiting, before);
+    const outcome = await this.#run(waiting.rules, before);
     if (outcome.status === "failed") this.#runFailed(outcome.message, rules);
     if (outcome.status !== "completed") return { outcome, before };
     this.#last = { findings: outcome.findings, failures: outcome.failures, paths: new Set(outcome.paths ?? []), startedAt, rules };
@@ -345,7 +357,7 @@ export class CheckoutRrSession implements PoolMember {
    * can start. A run with no run of its rules `before` it reads the whole checkout cold for them: it takes a scan's
    * deadline; a run after one an edit's.
    */
-  #run({ rules, done }: Waiting, before: LastRun | undefined): Promise<RrRunOutcome> {
+  #run(rules: RrRuleSet, before: LastRun | undefined): Promise<RrRunOutcome> {
     // A run after a measured one of the same rules is expected to take what the last one took (`endsWithin`); any
     // other, what the last completed run like it took in the pool, a first run another checkout's first run of them.
     const expectedMs = before === undefined ? Number.POSITIVE_INFINITY : this.#lastWallMs;
@@ -362,7 +374,7 @@ export class CheckoutRrSession implements PoolMember {
         this.#running = false;
       }
     }, expectedMs, like);
-    this.#queued = { done, turn, unmeasured: !Number.isFinite(expectedMs) };
+    this.#queued = { turn, unmeasured: !Number.isFinite(expectedMs) };
     const left = (): void => {
       if (this.#queued?.turn === turn) this.#queued = undefined;
     };

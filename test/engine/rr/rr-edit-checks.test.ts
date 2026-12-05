@@ -106,7 +106,7 @@ function checks(rules: RerailRuleEntry[], scope: AuditScope = "touched-files") {
     session,
     fallBack: files => void handedOver.push(...files),
   });
-  const check = (revision: number, ...edited: CodeRuleEdit[]) => edits.check(edited, revision, scope, "steer").done;
+  const check = (revision: number, ...edited: CodeRuleEdit[]) => edits.check(edited, revision, scope, "steer");
   const lose = (why: string) => {
     lost = why;
   };
@@ -291,7 +291,7 @@ describe("a session's edits checked by its .rerail rules in the checkout's sessi
     await warmed(fake);
     onDisk("shell.py", "assert x\n");
     onDisk("moved.py", "written by someone else\n");
-    const checked = fake.edits.check([written("shell.py", "assert x\n"), written("moved.py", "y = 1\n", "")], 1, "ai-output", "log", "repository").done;
+    const checked = fake.edits.check([written("shell.py", "assert x\n"), written("moved.py", "y = 1\n", "")], 1, "ai-output", "log", "repository");
     await vi.waitFor(() => expect(fake.runs).toHaveLength(2));
     fake.runs[1]!(completed([finding("assert", "shell.py", 0, 0, 8)]));
     await checked;

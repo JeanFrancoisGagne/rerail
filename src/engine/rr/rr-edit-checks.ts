@@ -47,13 +47,7 @@ export interface RerailEditChecksHost {
   readonly fallBack: (files: readonly Gathered[]) => void;
 }
 
-/** The work an edit check requested, separately from its audit and steer. Some edits need no run. */
-export interface RequestedEditCheck {
-  readonly run: Promise<RrSessionCheck> | undefined;
-  readonly done: Promise<void>;
-}
-
-const NO_RUN: RequestedEditCheck = { run: undefined, done: Promise.resolve() };
+const NO_RUN = Promise.resolve();
 
 /** One check: its files, whose change it is, the rules its run carries, and its audit. */
 interface Check {
@@ -92,6 +86,8 @@ function ranRules(failures: RrSessionFindings["failures"], rules: readonly Rerai
 
 export class RerailEditChecks {
   readonly #host: RerailEditChecksHost;
+  /** The resident run each check needs, keyed by the check's completion rather than the run's. */
+  readonly #runs = new WeakMap<Promise<void>, Promise<RrSessionCheck>>();
   /** Per file, the preimage of its oldest edit whose generated lines no check has reported yet. */
   readonly #bases = new Map<string, ReportBase>();
   /** Per file, the revision of its newest check: an older check of it reports nothing for it. */
@@ -103,20 +99,25 @@ export class RerailEditChecks {
   }
 
   /**
-   * Checks the files of `edits` (each taken by some rule) in the session; `done` resolves once the check is recorded
-   * and its steer, if any, delivered. Files whose text on disk is not their edit's go to the runs after edits at
+   * Checks the files of `edits` (each taken by some rule) in the session; resolves once the check is recorded and
+   * its steer, if any, delivered. Files whose text on disk is not their edit's go to the runs after edits at
    * once. A change no session made (`owner` `repository`) is recorded as the repository's and steers no one, and
    * only the session's own files go to the runs after edits, as they run only for a session.
    */
-  check(edits: readonly CodeRuleEdit[], revision: number, scope: AuditScope, mode: AuditMode, owner: AuditOwner = "session"): RequestedEditCheck {
+  check(edits: readonly CodeRuleEdit[], revision: number, scope: AuditScope, mode: AuditMode, owner: AuditOwner = "session"): Promise<void> {
     try {
       return this.#request(edits, { revision, scope, mode }, owner);
     } catch (error) {
-      return { run: undefined, done: Promise.reject(error) };
+      return Promise.reject(error);
     }
   }
 
-  #request(edits: readonly CodeRuleEdit[], at: Pick<Gathered, "revision" | "scope" | "mode">, owner: AuditOwner): RequestedEditCheck {
+  /** The resident run this check needs, if it asked for one. The check itself can still be delivering its steer. */
+  runFor(check: Promise<void>): Promise<RrSessionCheck> | undefined {
+    return this.#runs.get(check);
+  }
+
+  #request(edits: readonly CodeRuleEdit[], at: Pick<Gathered, "revision" | "scope" | "mode">, owner: AuditOwner): Promise<void> {
     if (this.#closed) return NO_RUN;
     this.#recordUnread(edits.filter(edit => edit.readError !== undefined), at, owner);
     const files = edits.filter(edit => edit.readError === undefined).map(edit => this.#gathered(edit, at.revision, at.scope, at.mode));
@@ -129,7 +130,9 @@ export class RerailEditChecks {
       return NO_RUN;
     }
     const run = this.#host.session.check({ policies: rrRunPolicies(check.rules), options: rrRunOptions(check.rules) });
-    return { run, done: run.then(result => this.#settle(check, result)) };
+    const done = run.then(result => this.#settle(check, result));
+    this.#runs.set(done, run);
+    return done;
   }
 
   /** The files of `edits` the session could not read, each recorded as a failure to read it, none run. */
