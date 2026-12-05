@@ -485,8 +485,19 @@ describe("an engine service beside the events hooks left while its daemon did no
         effect: { kind: "command", command: "ls", shell: "posix", background: false },
       } as const;
       await held.leave(call, 1_000);
-      await held.service.untaken.taken();
-      await vi.waitFor(() => expect(held.passes).toHaveLength(1));
+      // A Claude Code session's first command waits for its rules within a bound (`RULES_OPEN_WAIT_MS`); held here,
+      // they never open, so the faked bound runs out and the call goes on without them, recorded.
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const taking = held.service.untaken.taken();
+        await vi.waitFor(async () => {
+          await vi.advanceTimersByTimeAsync(20_000);
+          expect(held.passes).toHaveLength(1);
+        });
+        await taking;
+      } finally {
+        vi.useRealTimers();
+      }
       // Before, the boundary's row took the time the daemon checked the call.
       const reader = new SqliteSessionReader(held.databasePath);
       try {
