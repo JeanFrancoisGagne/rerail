@@ -28,7 +28,6 @@ import { ENTRY_POINTS, PACKAGE_ROOT } from "../engine/package-root.js";
 import { ensureSqlite, type SqliteRepairResult } from "./sqlite-repair.js";
 import { BUSY_DAEMON_WAIT_MS, HOOK_DAEMON_WAIT_MS, PROBE_TIMEOUT_MS, START_TIMEOUT_MS } from "./daemon/daemon-waits.js";
 import { engineCapabilityProof, type EngineProofAnswer, type EngineProofOptions } from "./daemon/engine-proof.js";
-import { probeOpenedSqlite } from "../engine/storage/sqlite/binding.js";
 import { untakenFor } from "../engine/storage/untaken-events.js";
 import { schemaUpgradeUnderway, type SchemaUpgrade } from "../engine/storage/schema-upgrade.js";
 import { formatDuration } from "../engine/storage/duration.js";
@@ -1356,7 +1355,6 @@ export interface DaemonControl {
 async function repairSqlite(control: DaemonControl, machine: DaemonMachine): Promise<void> {
   const repair = control.ensureSqlite ?? (async (packageRoot: string) => await ensureSqlite(packageRoot, {
     executable: machine.nodeExecutable(),
-    probeOpenedBinding: probeOpenedSqlite,
     log: line => process.stderr.write(`${line}\n`),
   }));
   const result = await repair(control.packageRoot);

@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, realpath, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type Database from "better-sqlite3";
 import type { NpmOptions, NpmRunner } from "../../src/runtime/npm.js";
 import { ensureSqlite, sqliteInstallPrefix } from "../../src/runtime/sqlite-repair.js";
@@ -89,21 +89,6 @@ describe("SQLite binding repair", () => {
     expect(lines).toEqual([]);
   });
 
-  it("uses a separate probe if the launcher cannot prove the cached binding works", async () => {
-    const { prefix, packageRoot } = await managedInstall(root, WORKING_BINDING);
-    const binding: unknown = createRequire(join(prefix, "package.json"))("better-sqlite3");
-    const probeOpenedBinding = vi.fn(() => false);
-    const file = join(prefix, "node_modules", "better-sqlite3", "index.js");
-    // Only a fresh process sees the unloadable binding on disk. The launcher still holds the old constructor.
-    await writeFile(file, BROKEN_BINDING);
-    const calls: NpmCall[] = [];
-    const npm = recordingNpm(calls, async () => await writeFile(file, WORKING_BINDING));
-
-    await expect(ensureSqlite(packageRoot, { probeOpenedBinding, npm })).resolves.toEqual({ prefix, rebuilt: true });
-    expect(probeOpenedBinding).toHaveBeenCalledExactlyOnceWith(binding);
-    expect(calls).toHaveLength(1);
-  });
-
   it("repairs a broken binding on disk even when the launcher can still open SQLite", async () => {
     const installedBinding = createRequire(import.meta.url).resolve("better-sqlite3");
     const working = `module.exports = require(${JSON.stringify(installedBinding)});`;
@@ -118,20 +103,8 @@ describe("SQLite binding repair", () => {
     const calls: NpmCall[] = [];
     const npm = recordingNpm(calls, async () => await writeFile(file, working));
 
-    const probeOpenedBinding = (binding: unknown): boolean => binding === CachedDatabase;
-    await expect(ensureSqlite(packageRoot, { npm, probeOpenedBinding })).resolves.toEqual({ prefix, rebuilt: true });
+    await expect(ensureSqlite(packageRoot, { npm })).resolves.toEqual({ prefix, rebuilt: true });
     expect(calls).toEqual([{ args: ["rebuild", "better-sqlite3"], cwd: prefix, node: process.execPath }]);
-  });
-
-  it("uses a separate probe for another executable even if the launcher opened the binding", async () => {
-    const { prefix, packageRoot } = await managedInstall(root, WORKING_BINDING);
-    createRequire(join(prefix, "package.json"))("better-sqlite3");
-    const probeOpenedBinding = vi.fn(() => true);
-    const executable = join(root, "other-node", "node");
-    const npm = recordingNpm([], async () => {});
-
-    await expect(ensureSqlite(packageRoot, { executable, probeOpenedBinding, npm })).rejects.toThrow("npm rebuild did not fix it");
-    expect(probeOpenedBinding).not.toHaveBeenCalled();
   });
 
   it("rebuilds in the prefix when the binding was built for another Node ABI, then passes the re-probe", async () => {

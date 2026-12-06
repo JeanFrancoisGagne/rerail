@@ -56,7 +56,7 @@ function sessionStart(repo: string, env: NodeJS.ProcessEnv): string {
   return hook.stdout;
 }
 
-test("a cold Claude Code hook gets session context without a SQLite probe child or separate daemon modules", { timeout: 60_000 }, async () => {
+test("a cold Claude Code hook gets session context with one SQLite probe and a bundled daemon", { timeout: 60_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), "rerail-first-hook-"));
   const home = join(root, ".rerail");
   const repo = join(root, "repo");
@@ -70,7 +70,7 @@ test("a cold Claude Code hook gets session context without a SQLite probe child 
     expect(JSON.parse(sessionStart(repo, { ...env, NODE_OPTIONS: nodeOptions }))).toMatchObject({
       hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: expect.stringContaining("Rerail") },
     });
-    expect((await readFile(trace, "utf8")).trim().split("\n")).toEqual(["daemon entry"]);
+    expect((await readFile(trace, "utf8")).trim().split("\n")).toEqual(["SQLite probe child", "daemon entry"]);
   } finally {
     try {
       await run(process.execPath, [cli, "daemon", "stop"], { env, timeout: 15_000 });

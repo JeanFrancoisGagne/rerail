@@ -7,7 +7,6 @@ import * as schema from "./schema.js";
 import { RERAIL_BASELINE_SCHEMA_VERSION, RERAIL_MIGRATIONS, migrate, pendingMigrations, schemaVersionOf, type Migration } from "./migrations.js";
 import { RERAIL_BASELINE_SCHEMA_STATEMENTS } from "./baseline-schema.js";
 import { RERAIL_SCHEMA_STATEMENTS } from "./schema-sql.generated.js";
-import { noteOpenedSqlite } from "./sqlite/binding.js";
 import { enableWal, isBusy } from "./sqlite-wal.js";
 import { recordSchemaUpgrade, schemaUpgradeUnderway, type SchemaUpgrade } from "./schema-upgrade.js";
 import { formatDuration } from "./duration.js";
@@ -53,7 +52,6 @@ function connectSqlite(path: string, readonly: boolean): RerailDatabase {
     for (const target of existsSync(path) ? [path, dirname(path)] : []) accessSync(target, constants.W_OK);
   }
   const client = new Database(path, { readonly });
-  noteOpenedSqlite(Database);
   try {
     const database = drizzle(client, { schema });
     client.pragma(`busy_timeout = ${String(BUSY_TIMEOUT_MS)}`);
