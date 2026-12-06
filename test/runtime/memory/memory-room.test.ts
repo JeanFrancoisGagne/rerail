@@ -25,6 +25,11 @@ describe("whether the daemon needs the room what no session uses takes", () => {
     expect(needsRoom({ ...roomy, resident: 4.01 * GB })).toBe(true);
   });
 
+  it("needs the room once the daemon holds more than 1 GiB even with machine memory to spare", () => {
+    expect(needsRoom({ ...roomy, resident: GB })).toBe(false);
+    expect(needsRoom({ ...roomy, resident: GB + 1 })).toBe(true);
+  });
+
   it("needs the room once the machine has less than a tenth of its memory left for other programs", () => {
     expect(needsRoom({ ...roomy, available: 1.6 * GB })).toBe(false);
     expect(needsRoom({ ...roomy, available: 1.59 * GB })).toBe(true);
