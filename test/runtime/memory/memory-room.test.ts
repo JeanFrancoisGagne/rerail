@@ -21,8 +21,9 @@ describe("whether the daemon needs the room what no session uses takes", () => {
 
   // A compiled rule's program is native memory the heap does not count: 512 MB for the Node pack's builtins rule.
   it("needs the room once the daemon holds more than a quarter of the machine's memory", () => {
-    expect(needsRoom({ ...roomy, resident: 4 * GB })).toBe(false);
-    expect(needsRoom({ ...roomy, resident: 4.01 * GB })).toBe(true);
+    const smallMachine = { ...roomy, total: 2 * GB, available: GB };
+    expect(needsRoom({ ...smallMachine, resident: 0.5 * GB })).toBe(false);
+    expect(needsRoom({ ...smallMachine, resident: 0.5 * GB + 1 })).toBe(true);
   });
 
   it("needs the room once the daemon holds more than 1 GiB even with machine memory to spare", () => {

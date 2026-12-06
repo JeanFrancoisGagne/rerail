@@ -235,10 +235,12 @@ In a large repository, Rerail indexes at session start before code rules can run
 The daemon frees what a session that sends nothing for 30 minutes holds in memory. The session stays open, since its
 agent may be too: the dashboard shows it live, a scan asked for it runs, and its next event opens it again. A checkout's
 compiled rules and file walk stay in memory after no session there holds them, so a later session there does not wait
-for them again: for 15 minutes, then until the daemon is short of memory (its heap past 60% of its limit after a full
-collection, the daemon holding over a quarter of the machine's memory, or under a tenth of it left to other programs;
-always on macOS, whose free memory the daemon does not read) or the checkout's folder is removed. All of them are freed
-before the daemon restarts at its heap limit. A session that opens after its checkout's rules were freed compiles them
+for them again. Each minute, the daemon closes checkouts that no session has used for at least 15 minutes if it is short
+of memory or their folders have been removed. The daemon is short of memory if its resident size exceeds 1 GiB or a
+quarter of the machine's memory, its heap exceeds 60% of its limit after a full collection, or less than a tenth of the
+machine's memory is left to other programs. On macOS the daemon always counts as short of memory because it does not
+read free memory. The daemon also frees all unused runtimes before it restarts at its heap limit. A session that opens
+after its checkout's rules were freed compiles them
 again (about 12 s of CPU for a TypeScript repository's five packs on a Windows laptop). In Claude Code, Codex and
 Cursor, a reopened session's edits, shell commands and turn end wait up to 20 seconds for its rules, so its first edit
 is checked and steered at its own result as every later one is; a tool call that writes nothing Rerail checks at its

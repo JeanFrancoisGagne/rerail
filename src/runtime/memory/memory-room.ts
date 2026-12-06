@@ -33,6 +33,8 @@ const HEAP_ROOM_RATIO = HEAP_CEILING_RATIO * 0.75;
  * builtins rule.
  */
 const RESIDENT_SHARE = 0.25;
+/** Past this resident size the daemon lets go of what no session uses, even on a machine with memory to spare. */
+const RESIDENT_LIMIT_BYTES = 1024 ** 3;
 /** Below this share of the machine's memory left to other programs, the daemon lets go of what no session uses. */
 const AVAILABLE_FLOOR = 0.1;
 
@@ -71,16 +73,16 @@ export function readMemory(platform: NodeJS.Platform = process.platform): Memory
 
 /**
  * Whether the daemon needs the room that what no session uses takes (a checkout's runtime with its compiled rules and
- * source walk): its heap is past `HEAP_ROOM_RATIO` of its limit, it holds more than `RESIDENT_SHARE` of the machine's
- * memory, or the machine has less than `AVAILABLE_FLOOR` of it left. Otherwise keeping it costs nobody memory they need,
- * and a session that comes back to its checkout finds its rules compiled. Where the machine's free memory is not read
+ * source walk): its heap is past `HEAP_ROOM_RATIO` of its limit, its resident size exceeds `RESIDENT_LIMIT_BYTES` or
+ * `RESIDENT_SHARE` of the machine's memory, or the machine has less than `AVAILABLE_FLOOR` of it left. With room to
+ * keep it, a session that comes back to its checkout finds its rules compiled. Where the machine's free memory is not read
  * (`available` undefined: macOS), nothing shows that other programs have room, so it always does: what no session uses
  * goes there 15 minutes after its last session left, as it always did.
  */
 export function needsRoom(reading: MemoryReading): boolean {
   if (reading.available === undefined) return true;
   if (reading.heapUsed > reading.heapLimit * HEAP_ROOM_RATIO) return true;
-  if (reading.resident > reading.total * RESIDENT_SHARE) return true;
+  if (reading.resident > RESIDENT_LIMIT_BYTES || reading.resident > reading.total * RESIDENT_SHARE) return true;
   return reading.available < reading.total * AVAILABLE_FLOOR;
 }
 
