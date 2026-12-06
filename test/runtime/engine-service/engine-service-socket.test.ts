@@ -38,6 +38,15 @@ afterAll(() => {
   if (longTmpdir !== undefined) removeFolderSync(longTmpdir);
 });
 
+it.each([["linux", 107], ["darwin", 103]] as const)("names %s's byte limit first when both engine socket paths are too long", async (platform, limit) => {
+  // Inject the Unix platform so the diagnostic can be checked on Windows without creating a Unix socket there.
+  const candidates = [join("t".repeat(97), "engine.sock"), join("h".repeat(97), "engine.sock")];
+  await expect(chooseEngineSocketPath(candidates, undefined, platform)).rejects.toThrow(
+    `Rerail found nowhere to put its engine socket. Use a path of at most ${limit} bytes:\n`
+      + candidates.map(candidate => `- ${candidate} is 109 bytes, longer than the ${limit} a socket path may be here. Pointing RERAIL_HOME (or TMPDIR) at a shorter folder shortens it.`).join("\n"),
+  );
+});
+
 describe.runIf(process.platform !== "win32")("engine service socket directory", () => {
   const roots: string[] = [];
 
@@ -191,7 +200,15 @@ describe.runIf(process.platform !== "win32")("engine service socket directory", 
     expect(existsSync(join(root, "x".repeat(120)))).toBe(false);
 
     // Seen as another user's directory: only they or an administrator can remove it from a shared temp directory.
-    const refusal = chooseEngineSocketPath([join(owned, "engine.sock"), tooLong], process.getuid!() + 1);
+    const candidate = join(owned, "engine.sock");
+    const otherUid = process.getuid!() + 1;
+    await expect(chooseEngineSocketPath([candidate], otherUid, "linux")).rejects.toThrow(
+      /^Rerail found nowhere to put its engine socket, which needs a directory only this user can open \(mode 700\):\n/u,
+    );
+    const refusal = chooseEngineSocketPath([candidate, tooLong], otherUid, "linux");
+    await expect(refusal).rejects.toThrow(
+      /^Rerail found nowhere to put its engine socket\. Use a path of at most 107 bytes and a directory only this user can open \(mode 700\):\n/u,
+    );
     await expect(refusal).rejects.toThrow(new RegExp(`${owned}: it is owned by uid \\d+, not \\d+\\. Another user .*administrator must remove ${owned}`, "u"));
     await expect(refusal).rejects.toThrow(new RegExp(`${tooLong} is \\d+ bytes.*RERAIL_HOME`, "u"));
   });

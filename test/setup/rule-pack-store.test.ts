@@ -352,7 +352,7 @@ describe("installPackVersions", { timeout: COMPILING_TIMEOUT_MS }, () => {
     const store: PackStore = {
       ...copies,
       async install(specs) {
-        if (specs.some(spec => spec.includes("@file:"))) throw new Error("npm error code ENOSPC\nnpm error nospc no space left on device");
+        if (specs.some(spec => spec.includes("@file:"))) throw new Error("npm error code ENOSPC\nnpm error nospc no space left on device.");
         await copies.install(specs);
       },
     };
@@ -392,6 +392,34 @@ describe("installPackVersions", { timeout: COMPILING_TIMEOUT_MS }, () => {
 });
 
 describe("addPackSpecs", { timeout: COMPILING_TIMEOUT_MS }, () => {
+  it("refuses a duplicate clause ID with one period and removes the rejected pack", async () => {
+    const home = temporaryHome();
+    const name = "rerail-pack-demo";
+    const folder = thirdPartyPack(join(home, "copies"), name, "demo");
+    const clause = {
+      id: "pass-statement",
+      forbid: { ast: { language: "python", rule: { kind: "pass_statement" } } },
+      violation: { anchor: "witness.span", code: "PASS", message: "Remove this pass statement." },
+    };
+    writeFileSync(join(folder, "rules", "demo-pass-statement.json"), JSON.stringify({
+      format: "rerail.policy/v1", id: "demo-pass-statement", revision: 1, mode: "steer", description: "Every pass statement.",
+      scope: { include: ["**/*"], exclude: [] }, clauses: [clause, clause],
+    }));
+    expect(await addPackSpecs([folder], linkingPackStore(home, {}))).toEqual({
+      problem: "rerail-pack-demo@1.0.0 cannot be used: Rule pack demo: rules/demo-pass-statement.json clauses.1.id Duplicate clause id: pass-statement. Nothing was changed.",
+    });
+    expect(installedPackVersion(name, home)).toBeNull();
+  });
+
+  it("keeps npm's period before confirming that nothing was changed", async () => {
+    const home = temporaryHome();
+    const spec = "rerail-pack-demo@99.0.0";
+    const { npm } = fakeNpm(() => `npm error code ETARGET\nnpm error notarget No matching version found for ${spec}.`);
+    expect(await addPackSpecs([spec], npmPackStore(home, npm))).toEqual({
+      problem: "notarget No matching version found for rerail-pack-demo@99.0.0. Nothing was changed.",
+    });
+  });
+
   it("puts back a loaded pack that the install replaced with one its core range leaves out, and says why", async () => {
     const home = temporaryHome();
     // What `rerail packs add typescript` installs once `latest` moves past this core.
