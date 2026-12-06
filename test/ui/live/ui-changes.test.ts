@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { changeScope, refreshNow, setNeeds, startPolling } from "../../../ui/poll.js";
 import { data, setScope, ui } from "../../../ui/state.js";
+import { packSwitch, pageRules } from "../../../ui/pack-model.js";
 import { currentNeeds } from "../../../ui/views/index.js";
 import type { MergeAssistStatus } from "../../../src/engine/index.js";
 import { sampleStatus } from "../../support/merge-assist/status.js";
@@ -164,6 +165,45 @@ afterEach(() => {
   setHidden(true);
   vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+
+describe("a pack page after a failed read", () => {
+  it("draws its switch when the rules answer, before an unrelated read or the next stream beat", async () => {
+    ui.view = "pack";
+    const rules = Promise.withResolvers<Response>();
+    const activity = Promise.withResolvers<Response>();
+    const pack = { id: "typescript", name: "TypeScript", rules: [] };
+    const drawn = vi.fn(() => {
+      const all = pageRules("pack:typescript");
+      return all?.length ? packSwitch(all).state : "Loading";
+    });
+    renders.push = () => { drawn(); return 0; };
+    vi.stubGlobal("fetch", async (input: URL) => {
+      const url = new URL(input);
+      if (url.pathname === "/api/repositories") throw new TypeError("fetch failed");
+      if (url.pathname === "/api/repository/rules") return rules.promise;
+      if (url.pathname === "/api/rule-packs") return json({ packs: [pack] });
+      if (url.pathname === "/api/rules/activity") return activity.promise;
+      return answer(url);
+    });
+
+    stream().send("t1");
+    await settle();
+    const disconnectedAtFailure = data.disconnected;
+    const drawnAtFailure = drawn.mock.results.at(-1)?.value;
+
+    rules.resolve(json({ rules: [true, false].map(on => ({
+      rule: { id: on ? "rule-on" : "rule-off" }, folder: "", on, mode: "steer", source: { kind: "pack", id: pack.id },
+    })), unavailable: [] }));
+    await settle();
+    const drawnWhileActivityWasOut = drawn.mock.results.at(-1)?.value;
+    activity.resolve(json({ since: 0, rules: {}, sessions: { started: 0, withViolations: 0 } }));
+    await settle();
+
+    expect(disconnectedAtFailure).toBe(true);
+    expect(drawnAtFailure).toBe("Loading");
+    expect(drawnWhileActivityWasOut).toBe("mixed");
+  });
 });
 
 describe("the dashboard following the daemon's change stream", () => {
