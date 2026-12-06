@@ -274,7 +274,9 @@ describe("a pack page after a failed read", () => {
     const disconnectedAtFailure = data.disconnected;
     const textAtFailure = content.textContent;
     rules.resolve(json({ rules: [true, false].map(on => ({
-      rule: { id: on ? "rule-on" : "rule-off" }, folder: "", on, mode: "steer", source: { kind: "pack", id: pack.id },
+      kind: "file",
+      rule: { id: on ? "rule-on" : "rule-off", clauses: [] },
+      folder: "", on, mode: "steer", source: { kind: "pack", id: pack.id },
     })), unavailable: [] }));
 
     try {
