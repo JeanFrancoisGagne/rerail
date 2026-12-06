@@ -1,8 +1,7 @@
 import { mkdir, mkdtemp, realpath, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { NpmOptions, NpmRunner } from "../../src/runtime/npm.js";
 import { ensureSqlite, sqliteInstallPrefix } from "../../src/runtime/sqlite-repair.js";
@@ -23,17 +22,21 @@ interface NpmCall {
   node: string | undefined;
 }
 
+async function installBinding(prefix: string, binding: string): Promise<void> {
+  const bindingRoot = join(prefix, "node_modules", "better-sqlite3");
+  await mkdir(bindingRoot, { recursive: true });
+  await writeFile(join(bindingRoot, "package.json"), JSON.stringify({ name: "better-sqlite3", main: "index.js" }));
+  await writeFile(join(bindingRoot, "index.js"), binding);
+}
+
 /** A managed-install layout: the binding is hoisted to the prefix, the package sits two directories below it. */
 async function managedInstall(root: string, binding: string): Promise<{ prefix: string; packageRoot: string }> {
   const prefix = join(root, "versions", "0.1.0");
   const packageRoot = join(prefix, "node_modules", "@neralabs", "rerail");
-  const bindingRoot = join(prefix, "node_modules", "better-sqlite3");
   await mkdir(packageRoot, { recursive: true });
-  await mkdir(bindingRoot, { recursive: true });
   await writeFile(join(prefix, "package.json"), JSON.stringify({ dependencies: { "@neralabs/rerail": "^0.1.0" } }));
   await writeFile(join(packageRoot, "package.json"), JSON.stringify({ name: "@neralabs/rerail", version: "0.1.0" }));
-  await writeFile(join(bindingRoot, "package.json"), JSON.stringify({ name: "better-sqlite3", main: "index.js" }));
-  await writeFile(join(bindingRoot, "index.js"), binding);
+  await installBinding(prefix, binding);
   return { prefix, packageRoot };
 }
 
@@ -57,7 +60,9 @@ describe("SQLite binding repair", () => {
   });
 
   it("resolves the npm prefix that hoists the binding, for a checkout and for a managed install", async () => {
-    const checkout = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+    // The runner's own checkout may share node_modules with other checkouts. Give this one its own installation.
+    const checkout = join(root, "checkout");
+    await installBinding(checkout, WORKING_BINDING);
     expect(sqliteInstallPrefix(checkout)).toBe(checkout);
     const { prefix, packageRoot } = await managedInstall(root, WORKING_BINDING);
     expect(sqliteInstallPrefix(packageRoot)).toBe(prefix);
