@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type Database from "better-sqlite3";
 import type { NpmOptions, NpmRunner } from "../../src/runtime/npm.js";
 import { ensureSqlite, sqliteInstallPrefix } from "../../src/runtime/sqlite-repair.js";
 import { linkFolder } from "../support/platform/links.js";
@@ -101,6 +102,25 @@ describe("SQLite binding repair", () => {
     await expect(ensureSqlite(packageRoot, { probeOpenedBinding, npm })).resolves.toEqual({ prefix, rebuilt: true });
     expect(probeOpenedBinding).toHaveBeenCalledExactlyOnceWith(binding);
     expect(calls).toHaveLength(1);
+  });
+
+  it("repairs a broken binding on disk even when the launcher can still open SQLite", async () => {
+    const installedBinding = createRequire(import.meta.url).resolve("better-sqlite3");
+    const working = `module.exports = require(${JSON.stringify(installedBinding)});`;
+    const { prefix, packageRoot } = await managedInstall(root, working);
+    const load = createRequire(join(prefix, "package.json"));
+    const CachedDatabase: typeof Database = load("better-sqlite3");
+    new CachedDatabase(":memory:").close();
+    const file = join(prefix, "node_modules", "better-sqlite3", "index.js");
+    // Replace the entry on disk without trying to overwrite a DLL that Windows has mapped.
+    await writeFile(file, BROKEN_BINDING);
+    new CachedDatabase(":memory:").close();
+    const calls: NpmCall[] = [];
+    const npm = recordingNpm(calls, async () => await writeFile(file, working));
+
+    const probeOpenedBinding = (binding: unknown): boolean => binding === CachedDatabase;
+    await expect(ensureSqlite(packageRoot, { npm, probeOpenedBinding })).resolves.toEqual({ prefix, rebuilt: true });
+    expect(calls).toEqual([{ args: ["rebuild", "better-sqlite3"], cwd: prefix, node: process.execPath }]);
   });
 
   it("uses a separate probe for another executable even if the launcher opened the binding", async () => {
