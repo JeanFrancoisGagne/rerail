@@ -916,8 +916,11 @@ another program, such as `rerail scrub`, held the file.
 ### `SQLite reported damage in …`
 
 When a hook event meets a page SQLite cannot read, `rerail status` names the daemon's database and exits 5 even if the
-latest hook recorded in another checkout. An affected session's start says what happened too. The daemon records the
-damage in `daemon.log` once per file and keeps taking events whose reads still work. It does not repair the file.
+latest hook recorded in another checkout. The same holds for a record that waited while another program held the
+database and failed once written. An affected session's start says what happened too. The daemon records the damage in
+`daemon.log` once per file and keeps taking events whose reads still work. It does not repair the file. When
+`rerail status` cannot read this checkout's state for the same reason, it says `Rerail in <checkout>: unknown`, names
+the file and goes on to the daemon's lines.
 
 Pause coding agents so their hooks do not restart the daemon, then run `rerail daemon stop`. Keep the named database and
 any accompanying `-wal` and `-shm` files together. Work on a copy if you try to recover history, or restore a known-good

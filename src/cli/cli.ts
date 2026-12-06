@@ -72,7 +72,7 @@ import {
   type CommandOpening,
   type RunningDaemon,
 } from "../runtime/daemon-control.js";
-import { databaseDamageLine, DATABASE_RECOVERY_ADVICE } from "../runtime/database-damage.js";
+import { databaseDamageLine, DATABASE_RECOVERY_ADVICE, sqliteCorruption } from "../runtime/database-damage.js";
 import { deviceSecretStore } from "../activation/device-keystore.js";
 import { runRerailMcpBridge } from "../api/mcp-bridge.js";
 import { runResetCommand, runRulesCommand, updateWithSnapshot } from "./project-cli.js";
@@ -394,8 +394,9 @@ async function runStatusCommand(home: string): Promise<number> {
   const agents = await connectedCodingAgents(home, install);
   // First, since every other step a line below names runs through the launcher, which needs the install back.
   if (install === "gone") process.stdout.write(`${goneInstallLine(home, agents)}\n`);
-  process.stdout.write(workspaceStatusBesideUpgrade(process.cwd()));
-  const code = printStartingDaemon(home, lookup) ?? printDaemonStatus(lookup);
+  const checkout = workspaceStatusBesideDamage(process.cwd());
+  process.stdout.write(checkout.line);
+  const code = printDatabaseDamage(printStartingDaemon(home, lookup) ?? printDaemonStatus(lookup), lookup, checkout.damage);
   for (const line of hookHealthLines(home, lookup, install, agents)) process.stdout.write(`${line}\n`);
   printRemoteStatus(home);
   printCodingAgentDataAccess(agents);
@@ -427,6 +428,42 @@ function goneInstallLine(home: string, agents: readonly CodingAgentState[]): str
  */
 function neverSetUp(home: string, lookup: DaemonLookup, install: ManagedInstall): boolean {
   return lookup.status === "absent" && install === "absent" && !existsSync(join(home, RERAIL_DATABASE_FILE));
+}
+
+/** SQLite reported damage in the database at `path`; `effect` says what it cost. */
+interface DatabaseDamage {
+  path: string;
+  effect: string;
+}
+
+/**
+ * {@link workspaceStatusBesideUpgrade}, or, when SQLite reports damage in the database this line reads, that Rerail cannot
+ * tell whether it is on here, and the damage for the line that names the file (`printDatabaseDamage`): the daemon's
+ * lines and its own report of the damage still print.
+ */
+function workspaceStatusBesideDamage(workspace: string): { line: string; damage?: DatabaseDamage } {
+  try {
+    return { line: workspaceStatusBesideUpgrade(workspace) };
+  } catch (error) {
+    if (sqliteCorruption(error) === undefined) throw error;
+    const name = repositoryFolderName(repositoryIdentityLocation(workspace));
+    const effect = "Rerail could not read whether it is on in this checkout.";
+    return { line: `Rerail in ${name}: unknown, since its database is damaged.\n`, damage: { path: defaultRerailDatabasePath(), effect } };
+  }
+}
+
+/** The daemon's damage report, else `local`'s, with the steps that keep the file: the exit code then is 5 in place of 0. */
+function printDatabaseDamage(code: number, lookup: DaemonLookup, local: DatabaseDamage | undefined): number {
+  const damage = observedDamage(lookup) ?? local;
+  if (damage === undefined) return code;
+  process.stdout.write(`${databaseDamageLine(damage.path)}. ${damage.effect} ${DATABASE_RECOVERY_ADVICE}\n`);
+  return code === 0 ? 5 : code;
+}
+
+/** The daemon's database, when its health says a hook event or a record write met SQLite damage there. */
+function observedDamage(lookup: DaemonLookup): DatabaseDamage | undefined {
+  if (lookup.status !== "running" || lookup.health.database.damageObserved !== true) return undefined;
+  return { path: lookup.health.database.path, effect: "Some hook events could not finish." };
 }
 
 /**
@@ -545,10 +582,6 @@ function startingWords(home: string, pid: number): string {
 function printDaemonStatus(lookup: DaemonLookup): number {
   if (lookup.status !== "running") return printDaemonWithoutHealth(lookup);
   printDaemon({ state: lookup.state, health: lookup.health });
-  if (lookup.health.database.damageObserved === true) {
-    process.stdout.write(`${databaseDamageLine(lookup.health.database.path)}. Some hook events could not finish. ${DATABASE_RECOVERY_ADVICE}\n`);
-    return 5;
-  }
   return lookup.health.healthy === false ? 5 : 0;
 }
 

@@ -27,7 +27,7 @@ import {
 import { defaultRerailDatabasePath, failWhileWriteLocked, openRerailDatabase, type RerailDatabase } from "../engine/storage/database.js";
 import { isBusy } from "../engine/storage/sqlite-wal.js";
 import { waitForWriteLock } from "../engine/storage/write-lock-wait.js";
-import { openRecordWriter, type RecordWriter } from "../engine/storage/record-writes.js";
+import { onRecordWriteFailed, openRecordWriter, type RecordWriter } from "../engine/storage/record-writes.js";
 import { DAEMON_ACCESS_HEADER, ENGINE_ANSWER_WAIT_MS, sameSecret, type EngineEndpoint } from "./daemon-control.js";
 import { EventDatabaseCorruption, sqliteCorruption } from "./database-damage.js";
 import { ENGINE_CHALLENGE_HEADER, ENGINE_PROOF_PATH, engineHoldsCapability, engineProof, isEngineChallenge } from "./daemon/engine-proof.js";
@@ -67,7 +67,7 @@ export interface EngineService {
    * sent later.
    */
   readonly untaken: UntakenEventTaker;
-  /** Whether an event met SQLite corruption in this service's own database since it started. */
+  /** Whether an event or a waiting record write met SQLite corruption in this service's own database since it started. */
   databaseDamageObserved(): boolean;
   /** How many runtimes are open: one per checkout some live session uses, and those kept for their checkout's next session. */
   openRuntimes(): number;
@@ -380,7 +380,7 @@ interface EngineRoutingState {
   ownerLockId: string | undefined;
   /** The service's own database: the one its start and its idle sweeps end a dead daemon's sessions in. */
   databasePath: string;
-  /** Databases whose corruption already stopped at least one event and was reported to daemon.log. */
+  /** Databases whose corruption stopped an event or a waiting record write, each reported once to daemon.log. */
   damagedDatabases?: Set<string>;
   /**
    * The walk of each repository's other worktrees, shared by the sessions of every runtime: hooks name the session's
@@ -590,6 +590,14 @@ function eventRefusal(error: unknown, state: EngineRoutingState, route: RuntimeR
   if (corruption === undefined) return error;
   const path = (route.runtimeOptions ?? state.runtimeOptions.get(route.runtimeKey))?.databasePath;
   if (path === undefined) return error;
+  return noteDatabaseDamage(state, path, corruption);
+}
+
+/**
+ * Remembers that SQLite reported damage in `path`, for the daemon's health, and logs the first report of each file. An
+ * event's refusal carries it; so does a record write that failed after waiting for the lock (`onRecordWriteFailed`).
+ */
+function noteDatabaseDamage(state: EngineRoutingState, path: string, corruption: Error): EventDatabaseCorruption {
   const refusal = new EventDatabaseCorruption(path, corruption);
   const reported = state.damagedDatabases ??= new Set();
   if (!reported.has(path)) {
@@ -597,6 +605,14 @@ function eventRefusal(error: unknown, state: EngineRoutingState, route: RuntimeR
     process.stderr.write(`rerail: ${refusal.message}\n`);
   }
   return refusal;
+}
+
+/** Hears the service's own database's waiting record writes fail, and notes the ones SQLite failed for damage. */
+function hearDamagedWrites(state: EngineRoutingState): () => void {
+  return onRecordWriteFailed(state.databasePath, (error) => {
+    const corruption = sqliteCorruption(error);
+    if (corruption !== undefined) noteDatabaseDamage(state, state.databasePath, corruption);
+  });
 }
 
 /**
@@ -1524,6 +1540,8 @@ export async function startEngineService(options: EngineServiceOptions): Promise
   };
   // Walks a caller gave are the caller's to close.
   const closeWalks = options.worktreeWalks === undefined ? () => routing.worktreeWalks.close() : () => undefined;
+  // Damage a waiting record write meets reaches the service's health, as an event's refusal does.
+  const stopHearingDamage = hearDamagedWrites(routing);
   const untaken = untakenTaker(options, async (request, caller) => await routeEngineEvent(request, options, routing, caller));
   // Hooks skip a daemon an event still waits for, so a change notice of the folder lost on its way (the system dropped
   // it, or it came while the watch followed the folder again) would leave every later event waiting with no pass.
@@ -1584,6 +1602,8 @@ export async function startEngineService(options: EngineServiceOptions): Promise
         // No reader is left to take an answer, also when the server's or a runtime's close failed: ending the asks waits
         // for their Git to exit, never for Git to answer, and never fails.
         await endGitAsks();
+        // After the last writer's close, which makes the writes still waiting: a failure of theirs is heard.
+        stopHearingDamage();
         // Also when the server's or a runtime's close failed: a suspended session left open would read as live with no
         // daemon. Its lock goes once its sessions have ended, and its file stays, so a later sweep ends any session a
         // failed close left open (`OwnerLock.release`). The engine's watch thread and its handles go however the sessions'
@@ -1612,8 +1632,9 @@ export async function startEngineService(options: EngineServiceOptions): Promise
     try {
       await Promise.all([...routing.runtimes.values()].map(runtime => runtime.dispose()));
     } finally {
-      // First, as it never fails: what follows may.
+      // First, as they never fail: what follows may.
       await endGitAsks();
+      stopHearingDamage();
       closeWalks();
       ownerLock.release();
     }
