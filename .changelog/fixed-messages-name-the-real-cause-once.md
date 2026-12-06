@@ -1,0 +1,1 @@
+When overlong Unix socket paths stop the daemon, `rerail daemon start` names the byte limit on the first error line. It gives directory advice only when a directory was refused. `rerail status` and `rerail packs add` no longer add a second period after a reason that already ends with one.

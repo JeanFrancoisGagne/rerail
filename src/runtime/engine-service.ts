@@ -205,6 +205,16 @@ export async function preparePrivateDirectory(directory: string, uid: number | u
   }
 }
 
+type SocketRefusal = { cause: "length" | "directory"; text: string };
+
+function socketRefusalHeading(refused: readonly SocketRefusal[], limit: number): string {
+  const lead = "Rerail found nowhere to put its engine socket";
+  const directoryAdvice = "a directory only this user can open (mode 700)";
+  if (!refused.some(({ cause }) => cause === "length")) return `${lead}, which needs ${directoryAdvice}:`;
+  const lengthAdvice = `${lead}. Use a path of at most ${limit} bytes`;
+  return refused.some(({ cause }) => cause === "directory") ? `${lengthAdvice} and ${directoryAdvice}:` : `${lengthAdvice}:`;
+}
+
 /**
  * The first of `candidates` that can carry the engine socket: a Windows named pipe as it is, a Unix socket path that
  * fits `sun_path` and whose directory `preparePrivateDirectory` accepts (and has made). Anyone can make a directory at a
@@ -216,7 +226,7 @@ export async function chooseEngineSocketPath(
   uid: number | undefined = process.getuid?.(),
   platform: NodeJS.Platform = process.platform,
 ): Promise<string> {
-  const refused: string[] = [];
+  const refused: SocketRefusal[] = [];
   // The longest Unix socket path in bytes, the terminating NUL aside: `sun_path` holds 108 on Linux, 104 on macOS and
   // the BSDs. A longer path fails to bind, or on some systems binds a truncated name no client finds.
   const limit = platform === "linux" || platform === "android" ? 107 : 103;
@@ -224,15 +234,15 @@ export async function chooseEngineSocketPath(
     if (isNamedPipe(candidate)) return candidate;
     const bytes = Buffer.byteLength(candidate);
     if (bytes > limit) {
-      refused.push(`${candidate} is ${bytes} bytes, longer than the ${limit} a socket path may be here. Pointing RERAIL_HOME (or TMPDIR) at a shorter folder shortens it.`);
+      refused.push({ cause: "length", text: `${candidate} is ${bytes} bytes, longer than the ${limit} a socket path may be here. Pointing RERAIL_HOME (or TMPDIR) at a shorter folder shortens it.` });
       continue;
     }
     const directory = dirname(candidate);
     const refusal = await privateDirectoryRefusal(directory, uid);
     if (refusal === undefined) return candidate;
-    refused.push(`${directory}: it ${refusal.problem}. ${refusal.remedy}`);
+    refused.push({ cause: "directory", text: `${directory}: it ${refusal.problem}. ${refusal.remedy}` });
   }
-  throw new Error(`Rerail found nowhere to put its engine socket, which needs a directory only this user can open (mode 700):\n${refused.map(line => `- ${line}`).join("\n")}`);
+  throw new Error(`${socketRefusalHeading(refused, limit)}\n${refused.map(({ text }) => `- ${text}`).join("\n")}`);
 }
 
 type EngineServiceOptions = Omit<RerailRuntimeOptions, "workspaceRoot"> & {

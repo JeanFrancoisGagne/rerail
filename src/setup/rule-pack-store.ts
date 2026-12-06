@@ -35,6 +35,7 @@ import {
   type NoFitExplanation,
   type RulePack,
 } from "../engine/catalog/rule-packs.js";
+import { sentence } from "../engine/code-rule/rerail-steer.js";
 import { RERAIL_PACKAGE_NAME } from "../engine/package-root.js";
 import { defaultRerailHome, UPDATE_STATE_FILE } from "../engine/storage/rerail-home.js";
 import { CommandTimeoutError, outsideAnyProject, prefixInstallNpm, runNpm, unreachableRegistryReason, type NpmRunner } from "../runtime/npm.js";
@@ -666,7 +667,7 @@ async function restorePrefix(store: PackStore, before: ReadonlyMap<string, Prefi
     const names = remove.join(", ");
     undone.push(`removing ${names} failed: ${fetchProblemReason(names, error)}`);
   }
-  return undone.length === 0 ? "Nothing was changed." : `Then ${undone.join("; ")}. \`rerail packs list\` shows what is installed now.`;
+  return undone.length === 0 ? "Nothing was changed." : `${sentence(`Then ${undone.join("; ")}`)} \`rerail packs list\` shows what is installed now.`;
 }
 
 /**
@@ -699,7 +700,7 @@ async function installChecked(
         await store.install(specs, options);
       } catch (error) {
         // npm usually undoes a failed install itself; one that stopped partway (a full disk) may not have.
-        return { problem: `${fetchProblemReason(specs.join(", "), error)}. ${await restorePrefix(store, before)}` };
+        return { problem: `${sentence(fetchProblemReason(specs.join(", "), error))} ${await restorePrefix(store, before)}` };
       }
     }
     const expected = expectedOf(changedPacks(before, prefixState(home)));
@@ -717,7 +718,7 @@ async function installChecked(
         .map(pack => `${pack.packageName ?? pack.id} would stop loading: ${whyLeftOut(pack.packageName)}`),
     ];
     if (problems.length === 0) return { installed: expected };
-    return { problem: `${problems.join("; ")}. ${await restorePrefix(store, before)}` };
+    return { problem: `${sentence(problems.join("; "))} ${await restorePrefix(store, before)}` };
   });
 }
 

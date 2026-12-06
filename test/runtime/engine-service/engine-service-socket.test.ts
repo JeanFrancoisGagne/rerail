@@ -47,6 +47,13 @@ it.each([["linux", 107], ["darwin", 103]] as const)("names %s's byte limit first
   );
 });
 
+it("keeps directory advice for a directory-only socket refusal", async () => {
+  // A regular file cannot hold the socket. Supply a uid so Windows also checks what holds the name.
+  await expect(chooseEngineSocketPath([join("package.json", "engine.sock")], 0, "linux")).rejects.toThrow(
+    "Rerail found nowhere to put its engine socket, which needs a directory only this user can open (mode 700):\n- package.json:",
+  );
+});
+
 describe.runIf(process.platform !== "win32")("engine service socket directory", () => {
   const roots: string[] = [];
 

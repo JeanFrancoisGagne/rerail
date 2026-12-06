@@ -1,5 +1,6 @@
 import { appendFileSync, closeSync, fstatSync, mkdirSync, openSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { sentence } from "../engine/code-rule/rerail-steer.js";
 import { renameWithRetrySync } from "../engine/file-replace.js";
 import { LOCKS_DIR } from "../engine/native/file-lock.js";
 import { loadNativeBinding, type NativeExclusiveFileLock } from "../engine/native/native.js";
@@ -212,12 +213,12 @@ export function hookFailureLines({ failures, keptSince }: Pick<HookFailureLog, "
   if (last === undefined) return [];
   const unrecorded = lastRecordedAt === null ? failures : failures.filter(failure => failure.at > lastRecordedAt);
   const from = last.agent ?? last.host;
-  const detail = `the last, ${last.event} from ${from} with Rerail ${last.rerail} at ${iso(last.at)}: ${last.reason}`;
+  const detail = sentence(`the last, ${last.event} from ${from} with Rerail ${last.rerail} at ${iso(last.at)}: ${last.reason}`);
   const first = unrecorded[0];
   if (first === undefined) {
-    return [`Hooks: ${plural(failures.length, "hook event", "hook events")} could not be recorded ${periodOf(keptSince)}; ${detail}.`];
+    return [`Hooks: ${plural(failures.length, "hook event", "hook events")} could not be recorded ${periodOf(keptSince)}; ${detail}`];
   }
-  return [`${unrecordedSince(first, unrecorded.length, { total: failures.length, keptSince })}; ${detail}.`];
+  return [`${unrecordedSince(first, unrecorded.length, { total: failures.length, keptSince })}; ${detail}`];
 }
 
 /**

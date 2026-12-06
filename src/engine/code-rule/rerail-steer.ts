@@ -337,6 +337,12 @@ export const plainLine = (text: string): string => oneLine(text).replace(/\s+/gu
 /** Someone's text fit to show on one line ({@link plainLine}), cut to at most `max` characters, `…` marking the cut. */
 export const cappedLine = (text: string, max: number = STEER_NAME_CHARS): string => capped(plainLine(text), max);
 
+/** End a quoted reason with a period only if it has no final punctuation of its own. */
+export function sentence(text: string): string {
+  const trimmed = text.trimEnd();
+  return /[.!?]$/u.test(trimmed) ? trimmed : `${trimmed}.`;
+}
+
 /**
  * A steer the coding agent reads as a message of its own, not in a tool result, from a host that hands that message to
  * the model as the user's (Pi): a first line says it is Rerail's, not the user's, and that the agent's task stands, so
