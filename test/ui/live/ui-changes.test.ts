@@ -205,6 +205,59 @@ describe("a pack page after a failed read", () => {
     expect(drawnWhileActivityWasOut).toBe("mixed");
   });
 
+  it("draws a successful poll once, after its reads have answered", async () => {
+    const rules = Promise.withResolvers<Response>();
+    vi.stubGlobal("fetch", (input: URL) => {
+      const url = new URL(input);
+      return url.pathname === "/api/repository/rules" ? rules.promise : Promise.resolve(answer(url));
+    });
+
+    const done = refreshNow();
+    await settle();
+    const beforeRules = [...renders];
+    rules.resolve(json({ rules: [], unavailable: [] }));
+    await done;
+
+    expect(beforeRules).toEqual([]);
+    expect(renders).toEqual([true]);
+  });
+
+  it("does not redraw a failed poll after the listener switches scope", async () => {
+    const repositories = Promise.withResolvers<Response>();
+    const healthBody = Promise.withResolvers<{ version: string; pid: number }>();
+    const health = json({});
+    health.json = () => healthBody.promise;
+    let oldScope = true;
+    vi.stubGlobal("fetch", (input: URL, init: { signal?: AbortSignal }) => {
+      const url = new URL(input);
+      if (url.pathname === "/api/changes") return Promise.resolve(openStream(init.signal!));
+      if (oldScope && url.pathname === "/healthz") return Promise.resolve(health);
+      if (oldScope && url.pathname === "/api/repositories") return repositories.promise;
+      return Promise.resolve(answer(url));
+    });
+    const notices: boolean[] = [];
+    renders.push = changed => {
+      notices.push(changed);
+      if (data.disconnected && oldScope) {
+        oldScope = false;
+        changeScope(null);
+      }
+      return notices.length;
+    };
+
+    const done = refreshNow();
+    await settle();
+    repositories.reject(new TypeError("fetch failed"));
+    // Finish body parsing in the same turn, so the failure listener switches scope before the queued health redraw.
+    await Promise.resolve();
+    await Promise.resolve();
+    healthBody.resolve({ version: "2", pid: 2 });
+    await done;
+
+    expect(oldScope).toBe(false);
+    expect(notices).toEqual([false, true]);
+  });
+
   it("does not redraw when a late answer reports no change", async () => {
     const packs = Promise.withResolvers<Response>();
     vi.stubGlobal("fetch", async (input: URL) => {
