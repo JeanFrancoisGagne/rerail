@@ -92,9 +92,15 @@ describe("SQLite binding repair", () => {
     const { prefix, packageRoot } = await managedInstall(root, WORKING_BINDING);
     const binding: unknown = createRequire(join(prefix, "package.json"))("better-sqlite3");
     const probeOpenedBinding = vi.fn(() => false);
+    const file = join(prefix, "node_modules", "better-sqlite3", "index.js");
+    // Only a fresh process sees the unloadable binding on disk. The launcher still holds the old constructor.
+    await writeFile(file, BROKEN_BINDING);
+    const calls: NpmCall[] = [];
+    const npm = recordingNpm(calls, async () => await writeFile(file, WORKING_BINDING));
 
-    await expect(ensureSqlite(packageRoot, { probeOpenedBinding })).resolves.toEqual({ prefix, rebuilt: false });
+    await expect(ensureSqlite(packageRoot, { probeOpenedBinding, npm })).resolves.toEqual({ prefix, rebuilt: true });
     expect(probeOpenedBinding).toHaveBeenCalledExactlyOnceWith(binding);
+    expect(calls).toHaveLength(1);
   });
 
   it("uses a separate probe for another executable even if the launcher opened the binding", async () => {
