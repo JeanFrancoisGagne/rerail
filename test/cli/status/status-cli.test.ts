@@ -1,6 +1,8 @@
 /** What `rerail status` says of the folder it runs in. */
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync, closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync, writeSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -30,6 +32,29 @@ function status(cwd: string, env: NodeJS.ProcessEnv): SpawnSyncReturns<string> {
     // The test's own timeout cannot end a synchronous spawn, so a hung child is ended here, before it.
     timeout: 50_000,
   });
+}
+
+/**
+ * Gives the root page of `table` and of each of its indexes a page type SQLite does not have, with no connection open:
+ * every read of the table then fails for damage, whichever index SQLite starts it from.
+ */
+function damageTable(databasePath: string, table: string): void {
+  const database = new Database(databasePath);
+  let offsets: number[];
+  try {
+    database.pragma("wal_checkpoint(TRUNCATE)");
+    const size = database.pragma("page_size", { simple: true }) as number;
+    const roots = database.prepare("SELECT rootpage FROM sqlite_master WHERE tbl_name = ? AND rootpage > 0").pluck().all(table) as number[];
+    offsets = roots.map(root => (root - 1) * size);
+  } finally {
+    database.close();
+  }
+  const fd = openSync(databasePath, "r+");
+  try {
+    for (const offset of offsets) writeSync(fd, Buffer.from([7]), 0, 1, offset);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 describe("rerail status", () => {
@@ -138,6 +163,32 @@ describe("rerail status", () => {
       holder?.exec("ROLLBACK");
       holder?.close();
       releaseHome();
+      for (const directory of [own, clone]) removeFolderSync(directory);
+    }
+  });
+
+  // Status used to stop at SQLite's error where it reads this checkout's state, so a person never saw the damage line, the
+  // daemon's included, nor the steps that keep the file.
+  it("with the database damaged where it reads this checkout, names the file and the steps, and still says what the daemon does", { timeout: 60_000 }, () => {
+    const own = mkdtempSync(join(tmpdir(), "rerail-status-damaged-home-"));
+    const clone = realpathSync(mkdtempSync(join(tmpdir(), "rerail-status-damaged-clone-")));
+    const databasePath = join(own, RERAIL_DATABASE_FILE);
+    try {
+      spawnSync("git", ["init", "-q", "-b", "main"], { cwd: clone });
+      startTestRepository(clone, databasePath);
+      damageTable(databasePath, "checkouts");
+
+      const run = status(clone, { RERAIL_HOME: own, HOME: own });
+
+      const lines = run.stdout.split("\n");
+      expect(lines[0], run.stderr).toBe(`Rerail in ${basename(clone)}: unknown, since its database is damaged.`);
+      const damage = lines.find(line => line.startsWith("SQLite reported damage"));
+      expect(damage).toContain(`SQLite reported damage in ${databasePath}. `);
+      expect(damage).toContain("rerail daemon stop");
+      expect(damage).toContain("-wal and -shm");
+      expect(run.stdout).toContain("The Rerail daemon is not running");
+      expect(run.status).toBe(3);
+    } finally {
       for (const directory of [own, clone]) removeFolderSync(directory);
     }
   });
