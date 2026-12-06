@@ -818,24 +818,45 @@ function neededJobs(since, health) {
 }
 
 /** The scoped repository's context (first, when its key is not known yet), then what the page needs. */
-async function scopedJobs(since, health) {
-  const context = data.repository === null ? [await loadContext()] : [loadContext()];
-  return [...context, ...neededJobs(since, health)];
+async function scopedJobs(since, health, watch) {
+  const context = watch(loadContext());
+  return [data.repository === null ? await context : context, ...neededJobs(since, health).map(watch)];
+}
+
+let latestWatch = null;
+
+/** Draw changed answers that arrive after a failure, without holding the failure or retry behind other reads. */
+function watchPoll(started) {
+  let failed = false;
+  const redraw = changed => {
+    if (changed && failed && latestWatch === watch && started === generation) onChange(true);
+  };
+  const watch = read => {
+    // The poll still waits on the original promises, so the first rejection decides its outcome as before.
+    void Promise.resolve(read).then(redraw, () => {}).catch(error => console.warn("late poll redraw failed", error));
+    return read;
+  };
+  latestWatch = watch;
+  return { watch, markFailed: () => { failed = true; } };
 }
 
 async function poll() {
   const since = sinceFor();
   const started = generation;
+  const { watch, markFailed } = watchPoll(started);
   try {
     // Every read is under the one `Promise.all` from the start: a context read that fails while the shared reads are
     // still out must not leave their failures unhandled.
-    const health = loadHealth();
-    const scoped = ui.scope === null ? [] : scopedJobs(since, health).then(jobs => Promise.all(jobs));
-    const results = (await Promise.all([loadRepositories(), health, scoped])).flat();
+    const health = watch(loadHealth());
+    const scoped = ui.scope === null ? [] : scopedJobs(since, health, watch).then(jobs => Promise.all(jobs));
+    const results = (await Promise.all([watch(loadRepositories()), health, scoped])).flat();
     if (started !== generation) return;
     pollAnswered(results, since);
   } catch (error) {
-    if (started === generation) pollFailed(error);
+    if (started === generation) {
+      markFailed();
+      pollFailed(error);
+    }
   }
 }
 

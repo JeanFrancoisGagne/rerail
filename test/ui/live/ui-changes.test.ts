@@ -204,6 +204,45 @@ describe("a pack page after a failed read", () => {
     expect(drawnAtFailure).toBe("Loading");
     expect(drawnWhileActivityWasOut).toBe("mixed");
   });
+
+  it("does not redraw when a late answer reports no change", async () => {
+    const packs = Promise.withResolvers<Response>();
+    vi.stubGlobal("fetch", async (input: URL) => {
+      const url = new URL(input);
+      if (url.pathname === "/api/repositories") throw new TypeError("fetch failed");
+      return url.pathname === "/api/rule-packs" ? packs.promise : answer(url);
+    });
+
+    await refreshNow();
+    await settle();
+    const before = renders.length;
+    packs.resolve(new Response(null, { status: 304 }));
+    await settle();
+
+    expect(renders).toHaveLength(before);
+  });
+
+  it("does not redraw for a late answer once a new poll has answered", async () => {
+    const oldRepositories = Promise.withResolvers<Response>();
+    let first = true;
+    vi.stubGlobal("fetch", async (input: URL) => {
+      const url = new URL(input);
+      if (first && url.pathname === "/api/repositories") return oldRepositories.promise;
+      if (first && url.pathname === "/api/repository/rules") throw new TypeError("fetch failed");
+      return answer(url);
+    });
+
+    await refreshNow();
+    first = false;
+    await refreshNow();
+    await settle();
+    const before = renders.length;
+    oldRepositories.resolve(json({ repositories: [] }));
+    await settle();
+
+    expect(data.disconnected).toBe(false);
+    expect(renders).toHaveLength(before);
+  });
 });
 
 describe("the dashboard following the daemon's change stream", () => {
