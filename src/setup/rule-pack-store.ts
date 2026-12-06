@@ -796,8 +796,8 @@ export async function updatePacks(store: PackStore, progress: Progress = NO_PROG
       // Not a failure of this pack's own, which installChecked returns: the packs lock stayed held past its wait, or the
       // catalog could not be read, possibly after npm installed it. Every pack after it would meet the same, so none is
       // tried, and the packs already moved are still reported.
-      const why = (error instanceof Error ? error.message : String(error)).replace(/\.+$/u, "");
-      failed.push({ update, problem: `${why}. \`rerail packs list\` shows what is installed now.` });
+      const why = sentence(error instanceof Error ? error.message : String(error));
+      failed.push({ update, problem: `${why} \`rerail packs list\` shows what is installed now.` });
       failed.push(...check.updates.slice(index + 1).map(next => ({ update: next, problem: `not tried, since updating ${update.packageName} stopped` })));
       break;
     }

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { PACKAGE_ROOT } from "../engine/package-root.js";
 import superjson from "superjson";
 import type { AdapterDelivery, AdapterEvent, AdapterSession } from "../engine/adapter-contract.js";
+import { sentence } from "../engine/code-rule/rerail-steer.js";
 import type { NativeSemanticToolRuntime } from "./native-semantic-tools.js";
 import type { ProjectionSpec, RelationSpec, SelectionSpec, WatermarkChange } from "../engine/native/semantic-types.js";
 import {
@@ -72,6 +73,14 @@ interface Outage {
   failures: number;
   rebuilds: number;
   open: boolean;
+}
+
+function outageProbeKind(outage: Outage, canReattach: boolean): "poll" | "rebuild" | "stop" | "report" {
+  const terminal = unrecoverable(outage.error);
+  if (canReattach && (terminal || outage.failures >= REATTACH_AFTER_FAILURES)) {
+    return outage.rebuilds >= REBUILD_ATTEMPT_LIMIT ? "report" : "rebuild";
+  }
+  return terminal ? "stop" : "poll";
 }
 
 export interface NativeSessionReply {
@@ -451,16 +460,18 @@ export class NativeSessionClient implements NativeSemanticToolRuntime {
     clearTimeout(this.#timer);
     if (this.#closing) return;
     const { reattach } = this.#options;
-    const rebuild = reattach !== undefined && (unrecoverable(outage.error) || outage.failures >= REATTACH_AFTER_FAILURES);
-    if (rebuild && outage.rebuilds >= REBUILD_ATTEMPT_LIMIT) {
+    const probeKind = outageProbeKind(outage, reattach !== undefined);
+    if (probeKind === "stop") return;
+    if (probeKind === "report") {
       // Terminal, and said out loud so it is not the silent twin of the return below: the host has
       // rebuilt as often as spawning a daemon is worth, so the breaker stops rather than respawning
       // one every few seconds for the life of the session. The stream stays shut, so events keep
       // being dropped and counted; only an explicit operation reaching the daemon re-opens it.
-      process.stderr.write(`Rerail could not restart its daemon after ${outage.rebuilds} attempts; session events are dropped until it recovers: ${errorText(outage.rebuildError ?? outage.error)}. Run rerail status, or /rerail-start to retry.\n`);
+      const why = sentence(errorText(outage.rebuildError ?? outage.error));
+      process.stderr.write(`Rerail could not restart its daemon after ${outage.rebuilds} attempts; session events are dropped until it recovers: ${why} Run rerail status, or /rerail-start to retry.\n`);
       return;
     }
-    if (!rebuild && unrecoverable(outage.error)) return;
+    const rebuild = probeKind === "rebuild" && reattach !== undefined;
     this.#timer = setTimeout(() => {
       // A poll probe must pass the shut breaker, and it reports through the breaker itself. The
       // other probes are explicit operations: the stream stays shut around them, and their
