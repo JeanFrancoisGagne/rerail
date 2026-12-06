@@ -72,7 +72,10 @@ test("a cold Claude Code hook gets session context without a SQLite probe child 
     });
     expect((await readFile(trace, "utf8")).trim().split("\n")).toEqual(["daemon entry"]);
   } finally {
-    await run(process.execPath, [cli, "daemon", "stop"], { env, timeout: 15_000 });
-    await removeFolder(root);
+    try {
+      await run(process.execPath, [cli, "daemon", "stop"], { env, timeout: 15_000 });
+    } finally {
+      await removeFolder(root);
+    }
   }
 });

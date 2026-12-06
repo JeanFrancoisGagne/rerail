@@ -1,8 +1,9 @@
 import { mkdir, mkdtemp, realpath, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { NpmOptions, NpmRunner } from "../../src/runtime/npm.js";
 import { ensureSqlite, sqliteInstallPrefix } from "../../src/runtime/sqlite-repair.js";
 import { linkFolder } from "../support/platform/links.js";
@@ -80,6 +81,26 @@ describe("SQLite binding repair", () => {
     expect(result).toEqual({ prefix, rebuilt: false });
     expect(calls).toEqual([]);
     expect(lines).toEqual([]);
+  });
+
+  it("uses a separate probe if the launcher cannot prove the cached binding works", async () => {
+    const { prefix, packageRoot } = await managedInstall(root, WORKING_BINDING);
+    const binding: unknown = createRequire(join(prefix, "package.json"))("better-sqlite3");
+    const probeOpenedBinding = vi.fn(() => false);
+
+    await expect(ensureSqlite(packageRoot, { probeOpenedBinding })).resolves.toEqual({ prefix, rebuilt: false });
+    expect(probeOpenedBinding).toHaveBeenCalledExactlyOnceWith(binding);
+  });
+
+  it("uses a separate probe for another executable even if the launcher opened the binding", async () => {
+    const { prefix, packageRoot } = await managedInstall(root, WORKING_BINDING);
+    createRequire(join(prefix, "package.json"))("better-sqlite3");
+    const probeOpenedBinding = vi.fn(() => true);
+    const executable = join(root, "other-node", "node");
+    const npm = recordingNpm([], async () => {});
+
+    await expect(ensureSqlite(packageRoot, { executable, probeOpenedBinding, npm })).rejects.toThrow("npm rebuild did not fix it");
+    expect(probeOpenedBinding).not.toHaveBeenCalled();
   });
 
   it("rebuilds in the prefix when the binding was built for another Node ABI, then passes the re-probe", async () => {

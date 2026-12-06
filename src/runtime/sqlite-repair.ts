@@ -12,6 +12,8 @@ export const SQLITE_PROBE_SOURCE = `new(require('${SQLITE_PACKAGE_NAME}'))(':mem
 export interface SqliteRepairOptions {
   /** Node the daemon will run under; the probe and rebuild must see that Node's ABI. Defaults to this process. */
   executable?: string;
+  /** Checks a binding the launcher has already opened, without loading it for the first time. */
+  probeOpenedBinding?: (binding: unknown) => boolean;
   npm?: NpmRunner;
   log?: (line: string) => void;
 }
@@ -63,6 +65,22 @@ export async function probeSqlite(executable: string, prefix: string): Promise<S
   }
 }
 
+/** Hands the probe the cached constructor only. Do not load a binding that the launcher has not used. */
+function probeCachedBinding(prefix: string, probe: NonNullable<SqliteRepairOptions["probeOpenedBinding"]>): boolean {
+  try {
+    const load = createRequire(pathToFileURL(`${prefix}/`));
+    const cached = load.cache[load.resolve(SQLITE_PACKAGE_NAME)];
+    return cached?.loaded === true && probe(cached.exports);
+  } catch {
+    return false;
+  }
+}
+
+async function firstProbe(executable: string, prefix: string, probe?: SqliteRepairOptions["probeOpenedBinding"]): Promise<SqliteProbe> {
+  if (executable === process.execPath && probe !== undefined && probeCachedBinding(prefix, probe)) return { ok: true };
+  return await probeSqlite(executable, prefix);
+}
+
 async function nodeAbi(executable: string): Promise<NodeAbi> {
   if (executable === process.execPath) return { node: process.versions.node, modules: process.versions.modules };
   try {
@@ -99,7 +117,7 @@ export async function ensureSqlite(packageRoot: string, options: SqliteRepairOpt
       `${SQLITE_PACKAGE_NAME} is not installed below ${packageRoot}; reinstall Rerail with npx @neralabs/rerail setup.`,
     );
   }
-  const first = await probeSqlite(executable, prefix);
+  const first = await firstProbe(executable, prefix, options.probeOpenedBinding);
   if (first.ok) return { prefix, rebuilt: false };
   const abi = await nodeAbi(executable);
   log(`Rebuilding ${SQLITE_PACKAGE_NAME} in ${prefix} for Node ${abi.node} (ABI ${abi.modules})`);

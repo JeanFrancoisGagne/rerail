@@ -434,7 +434,7 @@ rerail daemon stop             # shut the daemon down for every checkout and cod
 <details>
 <summary>Native binding check before launch</summary>
 
-Before spawning, `rerail daemon start` probes the `better-sqlite3` binding under the daemon's Node. It rebuilds the binding in place if a Node upgrade changed the ABI. If it still fails, the launch stops with the reason rather than crashing into `~/.rerail/daemon.log`. Autostart runs the same check, and `rerail update` applies it to an installed version that fails validation.
+Before spawning, `rerail daemon start` probes the `better-sqlite3` binding under the daemon's Node. A hook that already opened the same binding under that Node checks it without starting another process. If that check fails, or the launcher has not opened the binding, it probes in a separate process. If the probe fails, Rerail rebuilds the binding in place and probes again. If it still fails, the launch stops with the reason rather than crashing into `~/.rerail/daemon.log`. `rerail update` checks the binding in a separate process.
 
 </details>
 
