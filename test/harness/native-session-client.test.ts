@@ -1186,7 +1186,12 @@ describe("daemon native client polling resilience", () => {
     expect(recorded).toEqual([{ token: "Bearer new-token", input: expect.objectContaining({ count: 1, firstEventId: "lost" }) }]);
   });
 
-  it("stops rebuilding once the budget is spent and names the way back", async () => {
+  it.each([
+    ["daemon still starting", "daemon still starting."],
+    ["A shorter folder shortens it.", "A shorter folder shortens it."],
+    ["Which daemon is running?", "Which daemon is running?"],
+    ["The disk is full!", "The disk is full!"],
+  ])("stops rebuilding once the budget is spent and quotes %s before the way back", async (reason, sentence) => {
     vi.useFakeTimers();
     const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
     const operations: string[] = [];
@@ -1196,7 +1201,7 @@ describe("daemon native client polling resilience", () => {
       if (!healthy) throw new TypeError("fetch failed");
       return Response.json({ deliveries: [], entries: [], result: { ok: true } });
     });
-    const reattach = vi.fn(async () => { throw new Error("daemon still starting"); });
+    const reattach = vi.fn(async () => { throw new Error(reason); });
     const client = new NativeSessionClient({
       instance: { workspaceRoot: "/workspace", url: new URL("http://127.0.0.1:4737") },
       token: "native-token",
@@ -1221,7 +1226,7 @@ describe("daemon native client polling resilience", () => {
     expect(reattach).toHaveBeenCalledTimes(3);
     expect(stderr).toHaveBeenCalledTimes(2);
     expect(stderr).toHaveBeenLastCalledWith(expect.stringContaining("could not restart its daemon after 3 attempts"));
-    expect(stderr).toHaveBeenLastCalledWith(expect.stringContaining("daemon still starting"));
+    expect(stderr).toHaveBeenLastCalledWith(expect.stringContaining(`${sentence} Run rerail status`));
     expect(stderr).toHaveBeenLastCalledWith(expect.stringContaining("/rerail-start"));
 
     // Terminal: minutes pass without another spawn or another word, and the stream stays shut, so
