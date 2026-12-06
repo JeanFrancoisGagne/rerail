@@ -23,6 +23,11 @@ import { checkNodeVersion } from "../setup/node-version.js";
 import { recordLateCheck } from "../harness/hook-failures.js";
 import { stampLines } from "./daemon-log.js";
 
+// The process tests read through this entry's Git functions. Importing the standalone modules would read a different
+// copy of Git's process state when the daemon is bundled.
+export { gitExecutable, gitHead, runGit } from "../engine/git.js";
+export { gitAsksEnded } from "../engine/native/git-access.js";
+
 // The daemon's stdout and stderr are `daemon.log`: what Rerail logs there is scrubbed of secrets, then each line starts
 // with the time it was written. The wrapper set last runs first, so the time is added to text already scrubbed. The two
 // streams write to one file, so they share one count of where a line starts.

@@ -4,7 +4,6 @@ import { closeSync, constants as fsConstants, existsSync, openSync, readdirSync,
 import { copyFile, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { constants, tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../../src/engine/child-process.js", { spy: true });
@@ -28,7 +27,7 @@ import { readGitInstallation } from "../../src/engine/native/git-access.js";
 import { loadNativeBinding } from "../../src/engine/native/native.js";
 import { removeFolder } from "../support/platform/remove-folder.js";
 import { blockingRuns, blockingRunsThroughEngine, lacksPrlimit } from "./support/blocking-git-runs.js";
-import { daemonProcess, packageRoot, until, watchedEnvironment } from "../support/processes/daemon-home.js";
+import { daemonProcess, until, watchedEnvironment } from "../support/processes/daemon-home.js";
 
 const LINUX = process.platform === "linux";
 const WINDOWS = process.platform === "win32";
@@ -558,13 +557,12 @@ async function daemonReads(root: string): Promise<{ head: string | undefined; no
   const home = await folder("home");
   const out = join(home, "reads.json");
   const preload = join(home, "reads.cjs");
-  const gitModule = pathToFileURL(join(packageRoot, "dist", "engine", "git.js")).href;
   await writeFile(preload, `const cp = require("node:child_process");
 const fs = require("node:fs");
 let nodeStarts = 0;
 const spawnOf = cp.ChildProcess.prototype.spawn;
 cp.ChildProcess.prototype.spawn = function (options) { if (/git/u.test(String(options.file))) nodeStarts += 1; return spawnOf.call(this, options); };
-// The daemon's entry turns the engine on before it starts the daemon, which then listens: the reads start once it does.
+// Import the running entry once it listens, so the reads use the Git starter it installed.
 const listen = require("node:net").Server.prototype.listen;
 let reading = false;
 require("node:net").Server.prototype.listen = function (...args) {
@@ -573,7 +571,7 @@ require("node:net").Server.prototype.listen = function (...args) {
   return listen.apply(this, args);
 };
 async function reads() {
-  const { gitHead } = await import(${JSON.stringify(gitModule)});
+  const { gitHead } = await import(require("node:url").pathToFileURL(process.argv[1]).href);
   nodeStarts = 0;
   let head;
   const before = process.threadCpuUsage().system;
@@ -613,8 +611,6 @@ async function daemonReadsAfterMoves(root: string, copies: readonly string[]): P
   const home = await folder("home");
   const out = join(home, "moved.json");
   const preload = join(home, "moved.cjs");
-  const gitModule = pathToFileURL(join(packageRoot, "dist", "engine", "git.js")).href;
-  const gitAccessModule = pathToFileURL(join(packageRoot, "dist", "engine", "native", "git-access.js")).href;
   await writeFile(preload, `const cp = require("node:child_process");
 const fs = require("node:fs");
 const nodeStarts = [];
@@ -632,13 +628,10 @@ require("node:net").Server.prototype.listen = function (...args) {
   return listen.apply(this, args);
 };
 async function reads() {
-  const git = await import(${JSON.stringify(gitModule)});
-  // The daemon's engine asks Git about its config files as it starts (this waits at most 30 s for the asks to begin):
-  // once those asks have ended, every Git start counted below is one of these reads'.
-  const access = await import(${JSON.stringify(gitAccessModule)});
-  const askedBy = Date.now() + 30_000;
-  while (!access.askingGitWithoutBlocking() && Date.now() < askedBy) await new Promise(next => setTimeout(next, 10));
-  await access.gitAsksEnded();
+  const git = await import(require("node:url").pathToFileURL(process.argv[1]).href);
+  // By the time the entry finishes, the engine has started asking about Git's config. Let those asks finish before
+  // moving either copy, so only the reads below encounter missing Git executables.
+  await git.gitAsksEnded();
   const root = ${JSON.stringify(root)};
   const [first, second] = ${JSON.stringify(copies)};
   const before = { head: await git.gitHead(root), kept: git.gitExecutable() };
