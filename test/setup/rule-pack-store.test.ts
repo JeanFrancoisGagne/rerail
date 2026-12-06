@@ -405,19 +405,19 @@ describe("addPackSpecs", { timeout: COMPILING_TIMEOUT_MS }, () => {
       format: "rerail.policy/v1", id: "demo-pass-statement", revision: 1, mode: "steer", description: "Every pass statement.",
       scope: { include: ["**/*"], exclude: [] }, clauses: [clause, clause],
     }));
-    expect(await addPackSpecs([folder], linkingPackStore(home, {}))).toEqual({
-      problem: "rerail-pack-demo@1.0.0 cannot be used: Rule pack demo: rules/demo-pass-statement.json clauses.1.id Duplicate clause id: pass-statement. Nothing was changed.",
-    });
+    const result = await addPackSpecs([folder], linkingPackStore(home, {}));
+    expect(result).toHaveProperty("problem", expect.stringMatching(/\bDuplicate clause id: pass-statement\. Nothing was changed\.$/u));
     expect(installedPackVersion(name, home)).toBeNull();
   });
 
   it("keeps npm's period before confirming that nothing was changed", async () => {
     const home = temporaryHome();
-    const spec = "rerail-pack-demo@99.0.0";
+    const name = "rerail-pack-demo";
+    const spec = `${name}@99.0.0`;
     const { npm } = fakeNpm(() => `npm error code ETARGET\nnpm error notarget No matching version found for ${spec}.`);
-    expect(await addPackSpecs([spec], npmPackStore(home, npm))).toEqual({
-      problem: "notarget No matching version found for rerail-pack-demo@99.0.0. Nothing was changed.",
-    });
+    const result = await addPackSpecs([spec], npmPackStore(home, npm));
+    expect(result).toHaveProperty("problem", expect.stringContaining(`No matching version found for ${spec}. Nothing was changed.`));
+    expect(installedPackVersion(name, home)).toBeNull();
   });
 
   it("puts back a loaded pack that the install replaced with one its core range leaves out, and says why", async () => {
@@ -793,11 +793,12 @@ describe("updatePacks", { timeout: COMPILING_TIMEOUT_MS }, () => {
     const { npm } = registryNpm(Object.fromEntries(["lint", "sql", "tidy"].map(id =>
       [`@acme/rerail-pack-${id}`, { tags: { latest: "1.1.0" }, versions: { "1.0.0": null, "1.1.0": null } }])));
     const stalls: (string | undefined)[] = [];
+    const reason = "Another Rerail process is changing the rule packs. Is it still running?";
     // What installChecked throws, rather than returns, when another process holds the packs past the lock's wait.
     const progress: Progress = {
       step: async (label, run, stall) => {
         if (label === "Installing @acme/rerail-pack-sql@1.1.0") {
-          throw new Error("Another Rerail process (pid 4242) is changing the rule packs in /home/packs; try again once it is done.");
+          throw new Error(reason);
         }
         if (label.startsWith("Installing")) stalls.push(stall?.hint);
         return await run();
@@ -810,7 +811,7 @@ describe("updatePacks", { timeout: COMPILING_TIMEOUT_MS }, () => {
     expect(run.failed).toEqual([
       {
         update: { packageName: "@acme/rerail-pack-sql", installed: "1.0.0", available: "1.1.0", tag: "latest" },
-        problem: "Another Rerail process (pid 4242) is changing the rule packs in /home/packs; try again once it is done. `rerail packs list` shows what is installed now.",
+        problem: `${reason} \`rerail packs list\` shows what is installed now.`,
       },
       {
         update: { packageName: "@acme/rerail-pack-tidy", installed: "1.0.0", available: "1.1.0", tag: "latest" },

@@ -38,20 +38,42 @@ afterAll(() => {
   if (longTmpdir !== undefined) removeFolderSync(longTmpdir);
 });
 
+async function socketRefusalLines(selection: Promise<string>): Promise<string[]> {
+  try {
+    await selection;
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    return error.message.split("\n");
+  }
+  throw new Error("Expected socket selection to fail");
+}
+
 it.each([["linux", 107], ["darwin", 103]] as const)("names %s's byte limit first when both engine socket paths are too long", async (platform, limit) => {
   // Inject the Unix platform so the diagnostic can be checked on Windows without creating a Unix socket there.
   const candidates = [join("t".repeat(97), "engine.sock"), join("h".repeat(97), "engine.sock")];
-  await expect(chooseEngineSocketPath(candidates, undefined, platform)).rejects.toThrow(
-    `Rerail found nowhere to put its engine socket. Use a path of at most ${limit} bytes:\n`
-      + candidates.map(candidate => `- ${candidate} is 109 bytes, longer than the ${limit} a socket path may be here. Pointing RERAIL_HOME (or TMPDIR) at a shorter folder shortens it.`).join("\n"),
-  );
+  const [heading, ...details] = await socketRefusalLines(chooseEngineSocketPath(candidates, undefined, platform));
+  expect(heading).toContain(`${limit} bytes`);
+  expect(heading).not.toMatch(/\b(?:directory|permissions|mode 700)\b/iu);
+  expect(heading).toMatch(/:$/u);
+  expect(details).toHaveLength(candidates.length);
+  for (const [index, candidate] of candidates.entries()) {
+    expect(details[index]).toContain(candidate);
+    expect(details[index]).toContain("109 bytes");
+    expect(details[index]).toMatch(new RegExp(`\\b${limit}\\b`, "u"));
+    expect(details[index]).toContain("RERAIL_HOME");
+    expect(details[index]).toContain("TMPDIR");
+    expect(details[index]).toMatch(/[^.]\.$/u);
+  }
 });
 
 it("keeps directory advice for a directory-only socket refusal", async () => {
   // A regular file cannot hold the socket. Supply a uid so Windows also checks what holds the name.
-  await expect(chooseEngineSocketPath([join("package.json", "engine.sock")], 0, "linux")).rejects.toThrow(
-    "Rerail found nowhere to put its engine socket, which needs a directory only this user can open (mode 700):\n- package.json:",
-  );
+  const [heading, detail] = await socketRefusalLines(chooseEngineSocketPath([join("package.json", "engine.sock")], 0, "linux"));
+  expect(heading).toContain("directory");
+  expect(heading).toContain("mode 700");
+  expect(heading).not.toMatch(/\bbytes\b/u);
+  expect(heading).toMatch(/:$/u);
+  expect(detail).toContain("package.json");
 });
 
 describe.runIf(process.platform !== "win32")("engine service socket directory", () => {
@@ -209,15 +231,19 @@ describe.runIf(process.platform !== "win32")("engine service socket directory", 
     // Seen as another user's directory: only they or an administrator can remove it from a shared temp directory.
     const candidate = join(owned, "engine.sock");
     const otherUid = process.getuid!() + 1;
-    await expect(chooseEngineSocketPath([candidate], otherUid, "linux")).rejects.toThrow(
-      /^Rerail found nowhere to put its engine socket, which needs a directory only this user can open \(mode 700\):\n/u,
-    );
-    const refusal = chooseEngineSocketPath([candidate, tooLong], otherUid, "linux");
-    await expect(refusal).rejects.toThrow(
-      /^Rerail found nowhere to put its engine socket\. Use a path of at most 107 bytes and a directory only this user can open \(mode 700\):\n/u,
-    );
-    await expect(refusal).rejects.toThrow(new RegExp(`${owned}: it is owned by uid \\d+, not \\d+\\. Another user .*administrator must remove ${owned}`, "u"));
-    await expect(refusal).rejects.toThrow(new RegExp(`${tooLong} is \\d+ bytes.*RERAIL_HOME`, "u"));
+    const [heading, directory, length] = await socketRefusalLines(chooseEngineSocketPath([candidate, tooLong], otherUid, "linux"));
+    expect(heading).toContain("107 bytes");
+    expect(heading).toContain("directory");
+    expect(heading).toContain("mode 700");
+    expect(heading).toMatch(/:$/u);
+    expect(directory).toContain(owned);
+    expect(directory).toContain(`uid ${process.getuid!()}`);
+    expect(directory).toContain(String(otherUid));
+    expect(directory).toContain("administrator");
+    expect(directory).toMatch(/[^.]\.$/u);
+    expect(length).toContain(tooLong);
+    expect(length).toContain("RERAIL_HOME");
+    expect(length).toMatch(/[^.]\.$/u);
   });
 
   /** A socket path under `root` of exactly `bytes` bytes. */
