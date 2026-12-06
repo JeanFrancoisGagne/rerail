@@ -207,6 +207,16 @@ export async function preparePrivateDirectory(directory: string, uid: number | u
 
 type SocketRefusal = { cause: "length" | "directory"; text: string };
 
+function unixSocketPathLimit(platform: NodeJS.Platform): number {
+  switch (platform) {
+    case "linux":
+    case "android":
+      return 107;
+    default:
+      return 103;
+  }
+}
+
 function socketRefusalHeading(refused: readonly SocketRefusal[], limit: number): string {
   const lead = "Rerail found nowhere to put its engine socket";
   const directoryAdvice = "a directory only this user can open (mode 700)";
@@ -229,7 +239,7 @@ export async function chooseEngineSocketPath(
   const refused: SocketRefusal[] = [];
   // The longest Unix socket path in bytes, the terminating NUL aside: `sun_path` holds 108 on Linux, 104 on macOS and
   // the BSDs. A longer path fails to bind, or on some systems binds a truncated name no client finds.
-  const limit = platform === "linux" || platform === "android" ? 107 : 103;
+  const limit = unixSocketPathLimit(platform);
   for (const candidate of candidates) {
     if (isNamedPipe(candidate)) return candidate;
     const bytes = Buffer.byteLength(candidate);
