@@ -211,6 +211,7 @@ declare module "*/ui/state.js" {
   export const ui: {
     filter: string; query: string; range: number; actRule: string | null; histOutcome: "all" | "logged" | "steered" | "declined"; histAttribution: "unattributed" | null; view: string;
     selectedSession: string | null; panel: object | null;
+    pack: string | null; scope: Parameters<typeof setScope>[0];
   };
   export function keptPacks(): readonly string[];
   /** Undo put rule `ruleId` back in repository `repositoryKey`; `addedAt` is when it was first added there. */
@@ -342,6 +343,7 @@ declare module "*/ui/views/index.js" {
   export function currentNeeds(): string[];
   /** What `#content` shows: a view's name, or the page in its place ("access", "no-repo", "missing", "not-set-up"). */
   export function pageKey(): string;
+  export function pageModule(): { render(root: HTMLElement): void };
 }
 
 declare module "*/ui/history-model.js" {
