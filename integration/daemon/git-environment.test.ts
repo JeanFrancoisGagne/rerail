@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { text } from "node:stream/consumers";
 import { afterEach, expect, test } from "vitest";
@@ -127,6 +127,11 @@ async function terminalDescriptors(place: Place): Promise<string> {
   return result.stdout;
 }
 
+function chosenExecutable(choice: unknown): string | undefined {
+  if (typeof choice !== "object" || choice === null || !("executable" in choice)) return undefined;
+  return typeof choice.executable === "string" ? realpathSync.native(choice.executable) : undefined;
+}
+
 test("terminal setup records its Git and relayed, agent and piped setup leave it alone", async () => {
   const place = makePlace({ autostart: "0" });
   symlinkSync(PACKAGE_ROOT, join(place.home, "current"), "junction");
@@ -150,7 +155,9 @@ test("terminal setup records its Git and relayed, agent and piped setup leave it
   expect(choice()).toBe(customGit);
   const githubCli = join(place.home, "daemon-github-cli.json");
   const githubChoice = (): unknown => JSON.parse(readFileSync(githubCli, "utf8"));
-  expect(githubChoice()).toEqual({ executable: customGh, configDir });
+  const saved = githubChoice();
+  expect(saved).toEqual({ executable: expect.any(String), configDir });
+  expect(chosenExecutable(saved)).toBe(realpathSync.native(customGh));
 
   const relayed = await terminalSetup(terminal, ["--relay"]);
   expect(relayed.code, relayed.stdout).toBe(0);
@@ -161,7 +168,7 @@ test("terminal setup records its Git and relayed, agent and piped setup leave it
   const piped = await rerail(PACKAGE_ROOT, terminal, ["setup", "--json"]);
   expect(piped.code, piped.stdout).toBe(0);
   expect(choice()).toBe(customGit);
-  expect(githubChoice()).toEqual({ executable: customGh, configDir });
+  expect(githubChoice()).toEqual(saved);
 
   const next = await chooseGit(place.root, terminal.env);
   const later = await terminalSetup({ ...terminal, env: next.env });

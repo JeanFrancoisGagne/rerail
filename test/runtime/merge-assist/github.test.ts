@@ -162,7 +162,7 @@ describe("gh invocation", () => {
 
   it.each([
     { platform: "linux", account: "/home/person", installed: "/usr/bin/gh" },
-    { platform: "win32", account: "C:\\Users\\person", installed: "C:\\Program Files\\GitHub CLI\\gh.exe" },
+    { platform: "win32", account: "C:\\Users\\me", installed: "C:\\Program Files\\GitHub CLI\\gh.exe" },
   ] as const)("finds the normal $platform install without the hook PATH", ({ platform, account, installed }) => {
     expect(installedGithubCli(platform, account, file => file === installed)).toBe(installed);
   });
