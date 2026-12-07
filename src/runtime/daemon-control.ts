@@ -26,6 +26,7 @@ import { forgetMainInstanceHolder, mainInstanceLockHeld } from "../engine/native
 import { withHomeLock } from "../engine/native/file-lock.js";
 import { ENTRY_POINTS, PACKAGE_ROOT } from "../engine/package-root.js";
 import { ensureSqlite, type SqliteRepairResult } from "./sqlite-repair.js";
+import { daemonEnvironment } from "./daemon/environment.js";
 import { BUSY_DAEMON_WAIT_MS, HOOK_DAEMON_WAIT_MS, PROBE_TIMEOUT_MS, START_TIMEOUT_MS } from "./daemon/daemon-waits.js";
 import { engineCapabilityProof, type EngineProofAnswer, type EngineProofOptions } from "./daemon/engine-proof.js";
 import { untakenFor } from "../engine/storage/untaken-events.js";
@@ -2057,8 +2058,7 @@ function detachedExit(launched: NativeProcess, kill: ProcessSignal): LaunchedExi
  * child's handle, which says when it exits and with what code even after Windows gives its pid to another process.
  * The Node binary, both spawns and the pid checks are `machine`'s.
  */
-export function launchDetached(launch: DetachedLaunch, machine: DaemonMachine = THIS_MACHINE): LaunchedDaemon {
-  const program = machine.nodeExecutable();
+export function launchDetached(launch: DetachedLaunch, machine: DaemonMachine = THIS_MACHINE, program = machine.nodeExecutable()): LaunchedDaemon {
   if (machine.platform === "win32") {
     const env = Object.fromEntries(Object.entries(launch.env).filter((entry): entry is [string, string] => entry[1] !== undefined));
     const launched = machine.spawnDetached({ program, args: [...launch.args], cwd: launch.cwd ?? null, env, logFile: launch.logFile });
@@ -2092,7 +2092,9 @@ export function launchDetached(launch: DetachedLaunch, machine: DaemonMachine = 
  * (`searchGitFrom`), so a `PATH` entry inside the repository is still skipped.
  */
 function launchDaemonProcess(control: DaemonControl, launch: Omit<DetachedLaunch, "cwd">, machine: DaemonMachine): LaunchedDaemon {
-  return launchDetached({ ...launch, cwd: control.home }, machine);
+  const program = machine.nodeExecutable();
+  const env = { ...daemonEnvironment(launch.env, program, machine.platform), RERAIL_HOME: control.home };
+  return launchDetached({ ...launch, cwd: control.home, env }, machine, program);
 }
 
 async function spawnDaemon(control: DaemonControl, options: DaemonLaunchOptions, machine: DaemonMachine): Promise<StartDaemonResult | ComingUp> {
@@ -2103,7 +2105,7 @@ async function spawnDaemon(control: DaemonControl, options: DaemonLaunchOptions,
   keepFolderPrivate(control.home, { repair: true });
   const stateFile = join(control.home, DAEMON_STATE_FILE);
   const logFile = join(control.home, DAEMON_LOG_FILE);
-  const env = { ...(options.env ?? machine.env), RERAIL_HOME: control.home };
+  const env = options.env ?? machine.env;
   // The log is appended to across runs; a failure shows only what this launch wrote.
   const logOffset = await stat(logFile).then(info => info.size, () => 0);
   const args = daemonArguments(control, options, stateFile);
