@@ -2,6 +2,12 @@ import { expect, SEED_NOW, test } from "./dashboard-test.js";
 
 test.use({ freezeClock: false });
 
+test.beforeAll(async ({ scenarios }, testInfo) => {
+  // Seeding and starting the daemon have their own budget, separate from the browser checks.
+  testInfo.setTimeout(180_000);
+  await scenarios.scenario("mature");
+});
+
 test("a pack shows its whole-pack switch when the rules arrive during a failed refresh", async ({ page, rerail }) => {
   const url = await rerail.dashboard("mature", { hash: "pack/typescript" });
   const failRepositories = Promise.withResolvers<void>();
@@ -13,7 +19,7 @@ test("a pack shows its whole-pack switch when the rules arrive during a failed r
   // Hold the stream and freeze the retry clock so nothing else draws the late rules.
   await page.clock.install({ time: SEED_NOW });
   await page.clock.pauseAt(SEED_NOW + 60_000);
-  await page.route(/\/api\/(changes|rules\/activity)\?/u, async route => {
+  await page.route(url => url.pathname === "/api/changes" || url.pathname === "/api/rules/activity", async route => {
     await finish.promise;
     await route.abort();
   });
@@ -38,7 +44,11 @@ test("a pack shows its whole-pack switch when the rules arrive during a failed r
     await expect(warning).toHaveText(/Reconnecting|Daemon not responding/u);
     await expect(toggle).toBeHidden();
 
+    const rulesArrived = page.waitForResponse(response => new URL(response.url()).pathname === "/api/repository/rules");
     releaseRules.resolve();
+    const rules = await rulesArrived;
+    expect(rules.ok()).toBe(true);
+    expect(await rules.finished()).toBeNull();
     await expect(toggle).toBeVisible();
     await expect(toggle).toHaveAttribute("aria-checked", "mixed");
     await expect(warning).toHaveText(/Reconnecting|Daemon not responding/u);
