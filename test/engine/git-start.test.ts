@@ -548,6 +548,28 @@ describe("Git started in a thread of its own", () => {
   });
 });
 
+/** The preload records main-thread starts and runs its reads once the configured daemon first listens. */
+const watchDaemonGit = `const cp = require("node:child_process");
+const fs = require("node:fs");
+const { basename } = require("node:path");
+const nodeStarts = [];
+const noteGit = file => { if (/^git(?:\\.exe)?$/iu.test(basename(String(file)))) nodeStarts.push(String(file)); };
+const spawnOf = cp.ChildProcess.prototype.spawn;
+cp.ChildProcess.prototype.spawn = function (options) { noteGit(options.file); return spawnOf.call(this, options); };
+const spawnSyncOf = cp.spawnSync;
+cp.spawnSync = function (file, ...rest) { noteGit(file); return spawnSyncOf.call(this, file, ...rest); };
+require("node:module").syncBuiltinESMExports();
+const server = require("node:net").Server.prototype;
+require("node:diagnostics_channel").subscribe("rerail:daemon:git", git => {
+  const listen = server.listen;
+  server.listen = function (...args) {
+    server.listen = listen;
+    this.once("listening", () => void reads(git));
+    return listen.apply(this, args);
+  };
+});
+`;
+
 /**
  * Has the daemon, started from its built entry as `rerail daemon start` starts it, read HEAD 20 times through its own
  * Git module once it listens: the head it read, how many Git processes Node started meanwhile, and the system time
@@ -557,27 +579,15 @@ async function daemonReads(root: string): Promise<{ head: string | undefined; no
   const home = await folder("home");
   const out = join(home, "reads.json");
   const preload = join(home, "reads.cjs");
-  await writeFile(preload, `const cp = require("node:child_process");
-const fs = require("node:fs");
-let nodeStarts = 0;
-const spawnOf = cp.ChildProcess.prototype.spawn;
-cp.ChildProcess.prototype.spawn = function (options) { if (/git/u.test(String(options.file))) nodeStarts += 1; return spawnOf.call(this, options); };
-// Import the running entry once it listens, so the reads use the Git starter it installed.
-const listen = require("node:net").Server.prototype.listen;
-let reading = false;
-require("node:net").Server.prototype.listen = function (...args) {
-  if (!reading) this.once("listening", reads);
-  reading = true;
-  return listen.apply(this, args);
-};
-async function reads() {
-  const { gitHead } = await import(require("node:url").pathToFileURL(process.argv[1]).href);
-  nodeStarts = 0;
+  await writeFile(preload, `${watchDaemonGit}
+async function reads({ gitHead, gitAsksEnded }) {
+  await gitAsksEnded();
+  nodeStarts.length = 0;
   let head;
   const before = process.threadCpuUsage().system;
   for (let i = 0; i < 20; i += 1) head = await gitHead(${JSON.stringify(root)});
   const mainThreadSystemMs = (process.threadCpuUsage().system - before) / 20000;
-  fs.writeFileSync(${JSON.stringify(out)}, JSON.stringify({ head, nodeStarts, mainThreadSystemMs }));
+  fs.writeFileSync(${JSON.stringify(out)}, JSON.stringify({ head, nodeStarts: nodeStarts.length, mainThreadSystemMs }));
 }
 `);
   const env = watchedEnvironment(home);
@@ -611,26 +621,9 @@ async function daemonReadsAfterMoves(root: string, copies: readonly string[]): P
   const home = await folder("home");
   const out = join(home, "moved.json");
   const preload = join(home, "moved.cjs");
-  await writeFile(preload, `const cp = require("node:child_process");
-const fs = require("node:fs");
-const nodeStarts = [];
-const noteGit = file => { if (String(file).split("/").pop() === "git") nodeStarts.push(String(file)); };
-const spawnOf = cp.ChildProcess.prototype.spawn;
-cp.ChildProcess.prototype.spawn = function (options) { noteGit(options.file); return spawnOf.call(this, options); };
-const spawnSyncOf = cp.spawnSync;
-cp.spawnSync = function (file, ...rest) { noteGit(file); return spawnSyncOf.call(this, file, ...rest); };
-require("node:module").syncBuiltinESMExports();
-const listen = require("node:net").Server.prototype.listen;
-let reading = false;
-require("node:net").Server.prototype.listen = function (...args) {
-  if (!reading) this.once("listening", reads);
-  reading = true;
-  return listen.apply(this, args);
-};
-async function reads() {
-  const git = await import(require("node:url").pathToFileURL(process.argv[1]).href);
-  // By the time the entry finishes, the engine has started asking about Git's config. Let those asks finish before
-  // moving either copy, so only the reads below encounter missing Git executables.
+  await writeFile(preload, `${watchDaemonGit}
+async function reads(git) {
+  // Let the engine's Git config reads finish before moving either copy, so only the reads below find missing Git.
   await git.gitAsksEnded();
   const root = ${JSON.stringify(root)};
   const [first, second] = ${JSON.stringify(copies)};

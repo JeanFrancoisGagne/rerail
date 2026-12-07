@@ -3,11 +3,14 @@
  * layers above it provide, such as set-up's coding agent check and presentation's status lines, which the daemon layer
  * may not import.
  */
+import { channel } from "node:diagnostics_channel";
 import { join } from "node:path";
 import { PACKAGE_ROOT } from "../engine/package-root.js";
 import { defaultRerailHome, STATUS_LINES_FOLDER } from "../engine/storage/rerail-home.js";
 import { startGitWithoutCopying } from "../engine/git-start.js";
 import { startGitInThread } from "../engine/git-starter/git-thread.js";
+import { gitExecutable, gitHead, runGit } from "../engine/git.js";
+import { gitAsksEnded } from "../engine/native/git-access.js";
 import { loadNativeBinding } from "../engine/native/native.js";
 import { scrubWrites } from "../engine/secret-scrub.js";
 import { runHomeDaemon } from "../daemon/daemon.js";
@@ -22,11 +25,6 @@ import { isNewerRelease } from "../setup/updater.js";
 import { checkNodeVersion } from "../setup/node-version.js";
 import { recordLateCheck } from "../harness/hook-failures.js";
 import { stampLines } from "./daemon-log.js";
-
-// The process tests read through this entry's Git functions. Importing the standalone modules would read a different
-// copy of Git's process state when the daemon is bundled.
-export { gitExecutable, gitHead, runGit } from "../engine/git.js";
-export { gitAsksEnded } from "../engine/native/git-access.js";
 
 // The daemon's stdout and stderr are `daemon.log`: what Rerail logs there is scrubbed of secrets, then each line starts
 // with the time it was written. The wrapper set last runs first, so the time is added to text already scrubbed. The two
@@ -48,6 +46,10 @@ if (!node.ok) {
 // threads (`git-thread.ts`), so its own thread goes on answering hooks meanwhile.
 startGitWithoutCopying(loadNativeBinding);
 startGitInThread();
+
+// Process-local diagnostics can exercise the configured Git without importing a second copy or the running entry.
+const configuredGit = channel("rerail:daemon:git");
+if (configuredGit.hasSubscribers) configuredGit.publish({ gitExecutable, gitHead, runGit, gitAsksEnded });
 
 // A home runs one daemon, whatever starts it (`runHomeDaemon`). A TLS key other accounts can read keeps the daemon from
 // other machines only: it then serves this one (`serveRerailDaemon`). Claude Code's status line on Windows still starts
