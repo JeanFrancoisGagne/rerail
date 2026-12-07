@@ -1,12 +1,14 @@
 import { execFile, spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { expect, test } from "vitest";
-import { ENTRY_POINTS, openRerailDatabase, setUpRepository } from "../../src/engine/index.js";
+import { ENTRY_POINTS, openRerailDatabase, RR_CHILDREN_FOLDER, setUpRepository } from "../../src/engine/index.js";
 import { removeFolder } from "../../test/support/platform/remove-folder.js";
+import { DEAD_PID, until } from "../../test/support/processes/daemon-home.js";
 import { startTestRepository } from "../../test/support/started-repository.js";
 
 const run = promisify(execFile);
@@ -56,21 +58,25 @@ function sessionStart(repo: string, env: NodeJS.ProcessEnv): string {
   return hook.stdout;
 }
 
-test("a cold Claude Code hook gets session context with one SQLite probe and a bundled daemon", { timeout: 60_000 }, async () => {
-  const root = await mkdtemp(join(tmpdir(), "rerail-first-hook-"));
+interface ColdRepository {
+  root: string;
+  home: string;
+  repo: string;
+  env: NodeJS.ProcessEnv;
+}
+
+async function coldRepository(check: (fixture: ColdRepository) => Promise<void>): Promise<void> {
+  const root = await mkdtemp(join(tmpdir(), "rr-hook-"));
   const home = join(root, ".rerail");
   const repo = join(root, "repo");
   const env = {
     ...process.env, HOME: root, USERPROFILE: root, RERAIL_HOME: home, CLAUDE_PROJECT_DIR: repo,
+    TMPDIR: root, TEMP: root, TMP: root, CLAUDE_ENV_FILE: join(root, "session.env"),
     RERAIL_AUTOSTART: "1", RERAIL_ENGINE_SOCKET: undefined,
   };
   try {
     await prepareRepository(repo, home);
-    const { nodeOptions, trace } = await traceStartup(root);
-    expect(JSON.parse(sessionStart(repo, { ...env, NODE_OPTIONS: nodeOptions }))).toMatchObject({
-      hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: expect.stringContaining("Rerail") },
-    });
-    expect((await readFile(trace, "utf8")).trim().split("\n")).toEqual(["SQLite probe child", "daemon entry"]);
+    await check({ root, home, repo, env });
   } finally {
     try {
       await run(process.execPath, [cli, "daemon", "stop"], { env, timeout: 15_000 });
@@ -78,4 +84,56 @@ test("a cold Claude Code hook gets session context with one SQLite probe and a b
       await removeFolder(root);
     }
   }
+}
+
+/** Holds the scan on a worker, or records that it still runs on the daemon's own thread. */
+async function watchCleanup(root: string, parent: string) {
+  const preload = join(root, "cleanup.cjs");
+  const report = join(root, "scan.txt");
+  const release = join(root, "release");
+  await writeFile(preload, `
+    const fs = require("node:fs");
+    const { isMainThread } = require("node:worker_threads");
+    const scan = fs.readdirSync;
+    fs.readdirSync = function (path, ...options) {
+      if (path === ${JSON.stringify(parent)}) {
+        fs.writeFileSync(${JSON.stringify(report)}, isMainThread ? "daemon main thread" : "worker thread");
+        if (!isMainThread) {
+          const pause = new Int32Array(new SharedArrayBuffer(4));
+          while (!fs.existsSync(${JSON.stringify(release)})) Atomics.wait(pause, 0, 0, 20);
+        }
+      }
+      return scan.call(this, path, ...options);
+    };
+    require("node:module").syncBuiltinESMExports();
+  `);
+  return { report, release, nodeOptions: `--require=${JSON.stringify(preload.replaceAll("\\", "/"))}` };
+}
+
+test("a cold Claude Code hook answers while abandoned child folders are still being scanned", { timeout: 90_000 }, async () => {
+  await coldRepository(async ({ root, home, repo, env }) => {
+    const parent = join(home, RR_CHILDREN_FOLDER);
+    const abandoned = join(parent, `run-${DEAD_PID}-${Math.round(performance.timeOrigin)}-test`);
+    await mkdir(abandoned, { recursive: true });
+    const { report, release, nodeOptions } = await watchCleanup(root, parent);
+    try {
+      expect(sessionStart(repo, { ...env, NODE_OPTIONS: nodeOptions })).toContain("Rerail is on in this repo");
+      await until(() => existsSync(report), 15_000, "the child folder scan to start");
+      expect(await readFile(report, "utf8")).toBe("worker thread");
+      expect(existsSync(abandoned)).toBe(true);
+    } finally {
+      await writeFile(release, "");
+    }
+    await until(() => !existsSync(abandoned), 15_000, "the abandoned child folder to go away");
+  });
+});
+
+test("a cold Claude Code hook gets session context with one SQLite probe and a bundled daemon", { timeout: 60_000 }, async () => {
+  await coldRepository(async ({ root, repo, env }) => {
+    const { nodeOptions, trace } = await traceStartup(root);
+    expect(JSON.parse(sessionStart(repo, { ...env, NODE_OPTIONS: nodeOptions }))).toMatchObject({
+      hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: expect.stringContaining("Rerail") },
+    });
+    expect((await readFile(trace, "utf8")).trim().split("\n")).toEqual(["SQLite probe child", "daemon entry"]);
+  });
 });
