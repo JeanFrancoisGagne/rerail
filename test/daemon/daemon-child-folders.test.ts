@@ -29,10 +29,11 @@ function childFolder(parent: string, name: string): string {
 
 describe("a daemon's start", () => {
   it("removes the .rerail child folders a killed Rerail process left in the home and the temporary folder, and keeps a running one's", { timeout: 90_000 }, async () => {
-    const home = realpathSync(mkdtempSync(join(tmpdir(), "rerail-child-folders-")));
+    // Both roots must leave room for the daemon's Unix socket name.
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "rr-h-")));
     homes.push(home);
     // The daemon's own temporary folder, where a command with no writable home leaves its children's.
-    const temp = realpathSync(mkdtempSync(join(tmpdir(), "rerail-child-folders-temp-")));
+    const temp = realpathSync(mkdtempSync(join(tmpdir(), "rr-t-")));
     homes.push(temp);
     const started = Math.round(performance.timeOrigin);
     const killed = childFolder(join(home, RR_CHILDREN_FOLDER), `session-${DEAD_PID}-${started}-a1b2c3`);
@@ -41,8 +42,7 @@ describe("a daemon's start", () => {
     const daemon = daemonProcess(home, { ...watchedEnvironment(home), TMPDIR: temp, TEMP: temp, TMP: temp }, ["--port", "0"]);
     try {
       await until(async () => (await readDaemonState(join(home, DAEMON_STATE_FILE))) !== undefined, 60_000, "the daemon's start");
-      expect(existsSync(killed)).toBe(false);
-      expect(existsSync(killedInTemp)).toBe(false);
+      await until(() => !existsSync(killed) && !existsSync(killedInTemp), 15_000, "the abandoned child folders to go away");
       expect(existsSync(running)).toBe(true);
     } finally {
       daemon.kill("SIGKILL");

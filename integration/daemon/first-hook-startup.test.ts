@@ -103,7 +103,11 @@ async function watchCleanup(root: string, parent: string) {
         fs.writeFileSync(${JSON.stringify(report)}, isMainThread ? "daemon main thread" : "worker thread");
         if (!isMainThread) {
           const pause = new Int32Array(new SharedArrayBuffer(4));
-          while (!fs.existsSync(${JSON.stringify(release)})) Atomics.wait(pause, 0, 0, 20);
+          const deadline = Date.now() + 50_000;
+          while (!fs.existsSync(${JSON.stringify(release)})) {
+            if (Date.now() > deadline) throw new Error("the test did not release the cleanup scan");
+            Atomics.wait(pause, 0, 0, 20);
+          }
         }
       }
       return scan.call(this, path, ...options);

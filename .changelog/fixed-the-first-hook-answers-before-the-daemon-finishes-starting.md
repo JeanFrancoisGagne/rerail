@@ -1,1 +1,1 @@
-The first Claude Code hook spends less time starting the Rerail daemon. It still waits for the daemon to record the session start and return its context.
+The first Claude Code hook spends less time starting the Rerail daemon. It still waits for the daemon to record the session start and return its context, but it no longer waits for abandoned child folders to be removed.
