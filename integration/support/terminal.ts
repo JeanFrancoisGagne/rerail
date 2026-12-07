@@ -24,15 +24,23 @@ async function windowsTerminal(scratch: string, options: ExecFileOptions): Promi
   return terminal;
 }
 
-/** Runs a noninteractive command on a real pseudo-terminal: both stdin and stdout are terminal descriptors. */
-export async function atTerminal(argv: [string, ...string[]], { cwd, env, scratch }: TerminalOptions): Promise<void> {
-  const options: ExecFileOptions = { cwd, env, timeout: 40_000, windowsHide: true };
-  if (process.platform === "win32") {
-    await run(await windowsTerminal(scratch, options), argv, options);
-    return;
-  }
+async function terminalCommand(argv: [string, ...string[]], scratch: string, options: ExecFileOptions): Promise<[string, string[]]> {
+  if (process.platform === "win32") return [await windowsTerminal(scratch, options), argv];
   const args = process.platform === "darwin"
     ? ["-q", "/dev/null", ...argv]
     : ["-qec", `exec ${commandLine("posix", argv)}`, "/dev/null"];
-  await run("/usr/bin/script", args, options);
+  return ["/usr/bin/script", args];
+}
+
+/** Runs a noninteractive command on a real pseudo-terminal. The terminal joins its output and error streams. */
+export async function atTerminal(argv: [string, ...string[]], { cwd, env, scratch }: TerminalOptions): Promise<{ code: number; stdout: string }> {
+  const options: ExecFileOptions = { cwd, env, timeout: 40_000, windowsHide: true };
+  const [command, args] = await terminalCommand(argv, scratch, options);
+  try {
+    return { code: 0, stdout: (await run(command, args, { ...options, encoding: "utf8" })).stdout };
+  } catch (error) {
+    if (!(error instanceof Error) || !("code" in error) || typeof error.code !== "number") throw error;
+    if (!("stdout" in error) || typeof error.stdout !== "string") throw error;
+    return { code: error.code, stdout: error.stdout };
+  }
 }

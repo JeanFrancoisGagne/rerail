@@ -114,9 +114,9 @@ test("a hook with a guarded Git can start a daemon that still steers another ses
   expect(answers, existsSync(log) ? readFileSync(log, "utf8") : undefined).toEqual(expect.arrayContaining([expect.stringContaining(STEER)]));
 }, 60_000);
 
-async function terminalSetup(place: Place, extra: string[] = []): Promise<void> {
+function terminalSetup(place: Place, extra: string[] = []): Promise<{ code: number; stdout: string }> {
   const cli = join(PACKAGE_ROOT, "dist", "cli", "cli.js");
-  await atTerminal([process.execPath, cli, "setup", "--json", ...extra], { cwd: place.repo, env: place.env, scratch: place.root });
+  return atTerminal([process.execPath, cli, "setup", "--json", ...extra], { cwd: place.repo, env: place.env, scratch: place.root });
 }
 
 test("terminal setup records its Git and relayed, agent and piped setup leave it alone", async () => {
@@ -128,13 +128,16 @@ test("terminal setup records its Git and relayed, agent and piped setup leave it
   const record = join(place.home, "daemon-git.json");
   const choice = (): unknown => JSON.parse(readFileSync(record, "utf8"));
 
-  await terminalSetup({ ...terminal, env: { ...terminal.env, PATH: customPath } });
-  expect(existsSync(record), "terminal setup did not record Git").toBe(true);
+  const result = await terminalSetup({ ...terminal, env: { ...terminal.env, PATH: customPath } });
+  expect(result.code, result.stdout).toBe(0);
+  expect(existsSync(record), `terminal setup did not record Git\n${result.stdout}`).toBe(true);
   expect(choice()).toBe(customGit);
 
-  await terminalSetup(terminal, ["--relay"]);
+  const relayed = await terminalSetup(terminal, ["--relay"]);
+  expect(relayed.code, relayed.stdout).toBe(0);
   expect(choice()).toBe(customGit);
-  await terminalSetup({ ...terminal, env: { ...terminal.env, CLAUDECODE: "1" } });
+  const agent = await terminalSetup({ ...terminal, env: { ...terminal.env, CLAUDECODE: "1" } });
+  expect(agent.code, agent.stdout).toBe(0);
   expect(choice()).toBe(customGit);
   const piped = await rerail(PACKAGE_ROOT, terminal, ["setup", "--json"]);
   expect(piped.code, piped.stdout).toBe(0);

@@ -121,12 +121,17 @@ internal static class Terminal
                 Marshal.ThrowExceptionForHR(CreatePseudoConsole(new Size { Columns = 120, Rows = 40 }, input, reader, 0, out console));
                 using (var stream = new FileStream(output, FileAccess.Read))
                 {
-                    input.Dispose();
-                    reader.Dispose();
                     var drain = Task.Factory.StartNew(() => stream.CopyTo(Console.OpenStandardOutput()));
-                    try { return Wait(Start(args, console)); }
+                    try
+                    {
+                        var child = Start(args, console);
+                        input.Dispose();
+                        reader.Dispose();
+                        return Wait(child);
+                    }
                     finally
                     {
+                        reader.Dispose();
                         ClosePseudoConsole(console);
                         drain.GetAwaiter().GetResult();
                     }
