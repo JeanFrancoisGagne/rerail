@@ -1,5 +1,5 @@
 import { execFile, spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -54,7 +54,10 @@ function sessionStart(repo: string, env: NodeJS.ProcessEnv): string {
   const args = [resolve(ENTRY_POINTS.hookLauncher), process.execPath, resolve(ENTRY_POINTS.claudeHook)];
   const input = JSON.stringify({ session_id: "cold-start", cwd: repo, hook_event_name: "SessionStart", source: "startup" });
   const hook = spawnSync(process.execPath, args, { cwd: repo, env, input, encoding: "utf8", timeout: 40_000 });
+  const log = join(env.RERAIL_HOME ?? repo, "daemon.log");
+  const startup = existsSync(log) ? readFileSync(log, "utf8").slice(-4_000) : "no daemon log";
   expect(hook.status, hook.error?.message ?? hook.stderr).toBe(0);
+  expect(hook.stdout.trim(), startup).not.toBe("{}");
   return hook.stdout;
 }
 
@@ -71,7 +74,7 @@ async function coldRepository(check: (fixture: ColdRepository) => Promise<void>)
   const repo = join(root, "repo");
   const env = {
     ...process.env, HOME: root, USERPROFILE: root, RERAIL_HOME: home, CLAUDE_PROJECT_DIR: repo,
-    TMPDIR: root, TEMP: root, TMP: root, CLAUDE_ENV_FILE: join(root, "session.env"),
+    CLAUDE_ENV_FILE: join(root, "session.env"),
     RERAIL_AUTOSTART: "1", RERAIL_ENGINE_SOCKET: undefined,
   };
   try {
