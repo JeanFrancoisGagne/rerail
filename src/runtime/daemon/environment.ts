@@ -17,8 +17,15 @@ const COMMON = new Set([
   "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY",
   // Keep Node startup options and the network settings used by Node and npm.
   "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "NODE_USE_ENV_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR",
-  ...PROXIES, ...PROXIES.map(name => name.toLowerCase()),
-  ...NPM_OPTIONS.map(name => `npm_config_${name}`), ...NPM_OPTIONS.map(name => `NPM_CONFIG_${name.toUpperCase()}`),
+  ...PROXIES,
+  ...NPM_OPTIONS.map(name => `NPM_CONFIG_${name.toUpperCase()}`),
+]);
+
+// Unix treats lowercase spellings as separate keys. Windows emits the canonical names above.
+const UNIX = new Set([
+  ...COMMON,
+  ...PROXIES.map(name => name.toLowerCase()),
+  ...NPM_OPTIONS.map(name => `npm_config_${name}`),
 ]);
 
 const WINDOWS = new Map([
@@ -31,7 +38,7 @@ function allowedName(name: string, platform: NodeJS.Platform): string | undefine
   const key = platform === "win32" ? name.toUpperCase() : name;
   if (key.startsWith("RERAIL_") || key.startsWith("LC_")) return key;
   if (platform === "win32") return WINDOWS.get(key);
-  return COMMON.has(key) ? key : undefined;
+  return UNIX.has(key) ? key : undefined;
 }
 
 function systemBin(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): string[] {
