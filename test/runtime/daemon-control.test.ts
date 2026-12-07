@@ -7,7 +7,7 @@ import { connect, createServer, type AddressInfo, type Socket } from "node:net";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, win32 } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from "vitest";
@@ -3960,6 +3960,12 @@ describe("the engine endpoint of a busy daemon", () => {
   });
 });
 
+function windowsSearchFolders(env: NodeJS.ProcessEnv): string[] {
+  const paths = Object.entries(env).filter(([name]) => name.toUpperCase() === "PATH");
+  expect(paths, "Windows should receive one effective PATH").toHaveLength(1);
+  return (paths[0]?.[1] ?? "").split(";").map(folder => win32.normalize(folder.replace(/^"(.*)"$/u, "$1")).toLowerCase());
+}
+
 describe("launching the daemon", () => {
   let home: string;
 
@@ -4063,8 +4069,9 @@ describe("launching the daemon", () => {
     expect(args[args.indexOf("--workspace-root") + 1]).toBe(resolve(repository));
     const env = launches[0]!.env;
     expect(env).toMatchObject({ RERAIL_HOME: home, LC_MESSAGES: "C", HTTPS_PROXY: "http://proxy.example", NODE_EXTRA_CA_CERTS: "/etc/local-ca.pem" });
-    expect(env?.PATH).toBeDefined();
-    expect(env?.PATH).not.toContain("/agent/guarded-bin");
+    const path = platform === "win32" ? windowsSearchFolders(env ?? {}) : (env?.PATH ?? "").split(":");
+    expect(path.filter(Boolean).length).toBeGreaterThan(0);
+    expect(path).not.toContain(platform === "win32" ? String.raw`\agent\guarded-bin` : "/agent/guarded-bin");
     expect(env).not.toHaveProperty("GIT_DIR");
   });
 
@@ -4089,9 +4096,9 @@ describe("launching the daemon", () => {
     expect(launches).toHaveLength(1);
     const env = launches[0]!.env;
     expect(env).toMatchObject({ RERAIL_HOME: home, SystemRoot: String.raw`D:\Windows`, TEMP: home });
-    expect(env.PATH?.split(";")).toContain(String.raw`D:\Windows\System32`);
-    expect(env.PATH).not.toContain(wrapper);
-    expect(env).not.toHaveProperty("Path");
+    const path = windowsSearchFolders(env);
+    expect(path).toContain(String.raw`d:\windows\system32`);
+    expect(path).not.toContain(wrapper.toLowerCase());
     expect(env).not.toHaveProperty("Git_Dir");
     expect(env).not.toHaveProperty("AGENT_STATE");
   });

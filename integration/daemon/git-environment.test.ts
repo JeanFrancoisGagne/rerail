@@ -8,6 +8,7 @@ import { afterEach, expect, test } from "vitest";
 import type { CodeRule } from "../../src/engine/index.js";
 import { setUpTestRepository } from "../../test/support/repository-rules.js";
 import { answerOf, makePlace, PACKAGE_ROOT, recorded, removePlaces, rerail, type Place } from "../support/rerail-place.js";
+import { atTerminal } from "../support/terminal.js";
 
 const HOOK = [join(PACKAGE_ROOT, "dist", "harness", "hook-launcher.js"), process.execPath, join(PACKAGE_ROOT, "dist", "hosts", "claude", "claude-hook.js")];
 const REFUSAL = "guarded git: refused options that point elsewhere or change its settings";
@@ -74,7 +75,16 @@ async function daemonAnswers(place: Place): Promise<boolean> {
   return daemon !== undefined && await answerOf(new URL("/healthz", daemon.url).href) === "answers";
 }
 
-async function writeAndEndTurn(place: Place): Promise<string> {
+function modelContext(stdout: string, event: string): string {
+  const answer: unknown = JSON.parse(stdout);
+  if (typeof answer !== "object" || answer === null || !("hookSpecificOutput" in answer)) return "";
+  const output = answer.hookSpecificOutput;
+  if (typeof output !== "object" || output === null || !("additionalContext" in output)) return "";
+  expect(output).toHaveProperty("hookEventName", event);
+  return typeof output.additionalContext === "string" ? output.additionalContext : "";
+}
+
+async function writeAndEndTurn(place: Place): Promise<string[]> {
   const session = { session_id: "clean-session", prompt_id: "prompt-1" };
   await hook(place, { ...session, hook_event_name: "SessionStart", source: "startup" });
   await hook(place, { ...session, hook_event_name: "UserPromptSubmit", prompt: "Add a greeting." });
@@ -85,7 +95,7 @@ async function writeAndEndTurn(place: Place): Promise<string> {
   writeFileSync(file, content);
   const after = await hook(place, { ...tool, hook_event_name: "PostToolUse", tool_response: { type: "update", filePath: file, content } });
   const stop = await hook(place, { ...session, hook_event_name: "Stop", last_assistant_message: "Done." });
-  return [before, after, stop].join("\n");
+  return [modelContext(before, "PreToolUse"), modelContext(after, "PostToolUse"), modelContext(stop, "Stop")];
 }
 
 afterEach(removePlaces);
@@ -101,40 +111,32 @@ test("a hook with a guarded Git can start a daemon that still steers another ses
   await expect.poll(() => daemonAnswers(place), { timeout: 30_000 }).toBe(true);
   const answers = await writeAndEndTurn(place);
   const log = join(place.home, "hook-failures.jsonl");
-  expect(answers, existsSync(log) ? readFileSync(log, "utf8") : undefined).toContain(STEER);
+  expect(answers, existsSync(log) ? readFileSync(log, "utf8") : undefined).toEqual(expect.arrayContaining([expect.stringContaining(STEER)]));
 }, 60_000);
 
-function setupAtTerminal(place: Place): Place {
-  // The CLI does not ask questions in JSON mode. Only its terminal detection needs a stand-in.
-  const preload = join(place.root, "terminal.cjs");
-  writeFileSync(preload, `for (const stream of [process.stdin, process.stdout]) {
-  Object.defineProperty(stream, "isTTY", { value: true });
-}\n`);
-  const option = `--require ${JSON.stringify(preload.replaceAll("\\", "/"))}`;
-  const env = { ...place.env, NODE_OPTIONS: [place.env.NODE_OPTIONS, option].filter(Boolean).join(" "), RERAIL_AUTOSTART: "0" };
-  return { ...place, repo: place.user, env };
+async function terminalSetup(place: Place, extra: string[] = []): Promise<void> {
+  const cli = join(PACKAGE_ROOT, "dist", "cli", "cli.js");
+  await atTerminal([process.execPath, cli, "setup", "--json", ...extra], { cwd: place.repo, env: place.env, scratch: place.root });
 }
 
 test("terminal setup records its Git and relayed, agent and piped setup leave it alone", async () => {
-  const place = makePlace();
+  const place = makePlace({ autostart: "0" });
   symlinkSync(PACKAGE_ROOT, join(place.home, "current"), "junction");
-  const terminal = setupAtTerminal(place);
+  const terminal = { ...place, repo: place.user };
   const customPath = await wrapperPath(place);
   const customGit = join(place.root, "guarded-bin", process.platform === "win32" ? "git.exe" : "git");
   const record = join(place.home, "daemon-git.json");
-  const setup = async (invocation: Place, extra: string[] = []): Promise<void> => {
-    const result = await rerail(PACKAGE_ROOT, invocation, ["setup", "--json", ...extra]);
-    expect(result.code, result.stdout).toBe(0);
-  };
+  const choice = (): unknown => JSON.parse(readFileSync(record, "utf8"));
 
-  await setup({ ...terminal, env: { ...terminal.env, PATH: customPath } });
+  await terminalSetup({ ...terminal, env: { ...terminal.env, PATH: customPath } });
   expect(existsSync(record), "terminal setup did not record Git").toBe(true);
-  expect(JSON.parse(readFileSync(record, "utf8"))).toBe(customGit);
+  expect(choice()).toBe(customGit);
 
-  await setup(terminal, ["--relay"]);
-  expect(JSON.parse(readFileSync(record, "utf8"))).toBe(customGit);
-  await setup({ ...terminal, env: { ...terminal.env, CLAUDECODE: "1" } });
-  expect(JSON.parse(readFileSync(record, "utf8"))).toBe(customGit);
-  await setup({ ...terminal, env: { ...place.env, RERAIL_AUTOSTART: "0" } });
-  expect(JSON.parse(readFileSync(record, "utf8"))).toBe(customGit);
+  await terminalSetup(terminal, ["--relay"]);
+  expect(choice()).toBe(customGit);
+  await terminalSetup({ ...terminal, env: { ...terminal.env, CLAUDECODE: "1" } });
+  expect(choice()).toBe(customGit);
+  const piped = await rerail(PACKAGE_ROOT, terminal, ["setup", "--json"]);
+  expect(piped.code, piped.stdout).toBe(0);
+  expect(choice()).toBe(customGit);
 }, 60_000);
