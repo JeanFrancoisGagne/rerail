@@ -4035,16 +4035,17 @@ describe("launching the daemon", () => {
 
   // The native spawn on Windows, Node's elsewhere: each platform's launch, on every OS.
   it.each(["linux", "win32"] as const)("starts the daemon in the Rerail home and names the caller's folder as its workspace root (%s)", async platform => {
-    const launches: Array<{ args: readonly string[]; cwd: unknown }> = [];
+    const launches: Array<{ args: readonly string[]; cwd: unknown; env: NodeJS.ProcessEnv | undefined }> = [];
     const machine = fakeMachine(platform, {
+      env: { PATH: "/agent/guarded-bin", GIT_DIR: "/elsewhere", LC_MESSAGES: "C", HTTPS_PROXY: "http://proxy.example", NODE_EXTRA_CA_CERTS: "/etc/local-ca.pem" },
       spawn: (_command, args, options) => {
-        launches.push({ args, cwd: options.cwd });
+        launches.push({ args, cwd: options.cwd, env: options.env });
         const child = Object.assign(new EventEmitter(), { pid: DEAD_PID, unref() {} });
         process.nextTick(() => child.emit("exit", 1, null));
         return child;
       },
-      spawnDetached: ({ args, cwd }) => {
-        launches.push({ args, cwd });
+      spawnDetached: ({ args, cwd, env }) => {
+        launches.push({ args, cwd, env });
         return { pid: DEAD_PID };
       },
     });
@@ -4060,16 +4061,22 @@ describe("launching the daemon", () => {
     expect(launches[0]!.cwd).toBe(home);
     const args = launches[0]!.args;
     expect(args[args.indexOf("--workspace-root") + 1]).toBe(resolve(repository));
+    const env = launches[0]!.env;
+    expect(env).toMatchObject({ RERAIL_HOME: home, LC_MESSAGES: "C", HTTPS_PROXY: "http://proxy.example", NODE_EXTRA_CA_CERTS: "/etc/local-ca.pem" });
+    expect(env?.PATH).toBeDefined();
+    expect(env?.PATH).not.toContain("/agent/guarded-bin");
+    expect(env).not.toHaveProperty("GIT_DIR");
   });
 
   // Every way Rerail starts the daemon but a hook's autostart (under "autostartDaemon"): `rerail daemon start` and
   // set-up's start (startDaemon), a hook's start before it sends its settings (startDaemonForPackage), and the
   // replacement a daemon starts near its heap limit (relaunchDaemon). Each must reach the native spawn, as the console
   // probe above is started. The fake machine's Node spawn fails the test: Node's detached gives the daemon no console.
-  it.each(["startDaemon", "startDaemonForPackage", "relaunchDaemon"] as const)("on Windows starts the daemon through the native spawn, never Node's detached spawn (%s)", async start => {
+  it.each(["startDaemon", "startDaemonForPackage", "relaunchDaemon"] as const)("on Windows starts the daemon through the native spawn with only its own environment (%s)", async start => {
     const launches: NativeLaunch[] = [];
+    const wrapper = String.raw`C:\agent\guarded-bin`;
     const machine = fakeMachine("win32", {
-      env: { RERAIL_HOME: home },
+      env: { RERAIL_HOME: home, Path: wrapper, Git_Dir: "/elsewhere", AGENT_STATE: "active", systemroot: String.raw`D:\Windows`, TEMP: home },
       spawnDetached: launch => {
         launches.push(launch);
         return { pid: DEAD_PID };
@@ -4080,6 +4087,13 @@ describe("launching the daemon", () => {
     if (start === "relaunchDaemon") relaunchDaemon(["daemon.js"], join(home, DAEMON_LOG_FILE), machine);
     else await expect((start === "startDaemon" ? startDaemon : startDaemonForPackage)(control, { dev: true, port: 0 }, machine)).rejects.toThrow(/exited/u);
     expect(launches).toHaveLength(1);
+    const env = launches[0]!.env;
+    expect(env).toMatchObject({ RERAIL_HOME: home, SystemRoot: String.raw`D:\Windows`, TEMP: home });
+    expect(env.PATH?.split(";")).toContain(String.raw`D:\Windows\System32`);
+    expect(env.PATH).not.toContain(wrapper);
+    expect(env).not.toHaveProperty("Path");
+    expect(env).not.toHaveProperty("Git_Dir");
+    expect(env).not.toHaveProperty("AGENT_STATE");
   });
 
   /**

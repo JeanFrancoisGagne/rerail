@@ -1386,6 +1386,23 @@ describe("ProcessGit", () => {
     expect(() => new ProcessGit(() => lookOver("/opt/git/bin", nowhere), nowhere).path()).toThrow(GitUnavailableError);
   });
 
+  it("runs the Git recorded by set-up, then an installed Git, then a Git on PATH as the others disappear", async () => {
+    const recorded = "/home/me/custom/bin/git";
+    const installed = "/usr/bin/git";
+    const onPath = "/opt/tools/bin/git";
+    const files = new Set([recorded, installed, onPath]);
+    const disk = disks(files);
+    const search = { platform: "linux" as const, home: "/home/me", path: "/opt/tools/bin", cwd: undefined, daemon: { recorded } };
+    const git = new ProcessGit(() => gitLook(search, disk.now), disk);
+    git.livesOn();
+    expect(git.path()).toBe(recorded);
+
+    files.delete(recorded);
+    await expect(git.afterMissing(recorded)).resolves.toBe(installed);
+    files.delete(installed);
+    await expect(git.afterMissing(installed)).resolves.toBe(onPath);
+  });
+
   it("looks again once the Git it kept is gone, once for every start that failed on it", async () => {
     // Git for Windows 2.56 removes the mingw64 git.exe that a process started on 2.55 kept, and adds ucrt64's.
     const install = String.raw`C:\Program Files\Git`;
