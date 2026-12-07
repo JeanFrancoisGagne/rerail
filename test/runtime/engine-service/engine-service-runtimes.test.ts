@@ -57,14 +57,20 @@ vi.mock("node:fs/promises", async importOriginal => {
 const lockWaits = vi.hoisted(() => [] as Array<{ signal: AbortSignal | undefined; resume: boolean }>);
 /** While `held` is set, a wait for the write lock begins only once it settles: one that has not seen the lock given back. */
 const lockWaitGate = vi.hoisted(() => ({ held: undefined as Promise<void> | undefined }));
+const idleCloseTraces = vi.hoisted(() => new Map<string, (phase: string) => void>());
 vi.mock("../../../src/engine/storage/write-lock-wait.js", async importOriginal => {
   const actual = await importOriginal<{ waitForWriteLock: (path: string, signal?: AbortSignal, since?: number) => Promise<boolean> }>();
   return {
     ...actual,
     waitForWriteLock: (path: string, signal?: AbortSignal, since?: number) => {
-      lockWaits.push({ signal, resume: new Error().stack?.includes("retryResume") === true });
+      const resume = new Error().stack?.includes("retryResume") === true;
+      lockWaits.push({ signal, resume });
       const held = lockWaitGate.held;
-      return held === undefined ? actual.waitForWriteLock(path, signal, since) : held.then(() => actual.waitForWriteLock(path, signal, since));
+      const mark = resume ? idleCloseTraces.get(path) : undefined;
+      mark?.("worker requested");
+      const waiting = held === undefined ? actual.waitForWriteLock(path, signal, since) : held.then(() => actual.waitForWriteLock(path, signal, since));
+      if (mark !== undefined) void waiting.then(free => mark(`worker free=${free}`), (error: unknown) => mark(`worker rejected ${String(error)}`));
+      return waiting;
     },
   };
 });
@@ -790,12 +796,56 @@ describe("the engine service's idle close", () => {
     }
   });
 
+  function traceIdleClose(databasePath: string, runtime: string) {
+    const start = performance.now();
+    const milestones: Array<[number, string]> = [];
+    const mark = (phase: string) => milestones.push([Math.round(performance.now() - start), phase]);
+    const watch = (phase: string, work: () => Promise<void>) => {
+      mark(`${phase} entered`);
+      const pending = work();
+      void pending.then(() => mark(`${phase} returned`), (error: unknown) => mark(`${phase} rejected ${String(error)}`));
+      return pending;
+    };
+    idleCloseTraces.set(databasePath, mark);
+    const resume = RerailRuntime.prototype.resumeSession;
+    const reopening = vi.spyOn(RerailRuntime.prototype, "resumeSession").mockImplementation(function (this: RerailRuntime, session) {
+      return watch("runtime reopen", () => resume.call(this, session));
+    });
+    const open = CodeRuleBridge.prototype.openWorkspace;
+    const evaluator = vi.spyOn(CodeRuleBridge.prototype, "openWorkspace").mockImplementation(function (this: CodeRuleBridge, sessionId) {
+      return watch("evaluator open", () => open.call(this, sessionId));
+    });
+    const claim = SqliteAuditControlStore.prototype.claim;
+    const claiming = vi.spyOn(SqliteAuditControlStore.prototype, "claim").mockImplementation(function (this: SqliteAuditControlStore, ...args) {
+      if (this.path !== databasePath) return claim.apply(this, args);
+      mark("claim entered");
+      try {
+        const result = claim.apply(this, args);
+        mark(`claim returned ${result?.id ?? "none"}`);
+        return result;
+      } catch (error) {
+        mark(`claim threw ${String(error)}`);
+        throw error;
+      }
+    });
+    return {
+      mark,
+      close: () => {
+        idleCloseTraces.delete(databasePath);
+        reopening.mockRestore();
+        evaluator.mockRestore();
+        claiming.mockRestore();
+        process.stderr.write(`[idle-close-1488] ${JSON.stringify({ runtime, milestones })}\n`);
+      },
+    };
+  }
+
   // Before, each write of the open waited for another process's write lock up to 5 s on the daemon's thread, then the
   // failed open's scans waited 5 s more to fail: health, the dashboard and every hook waited 10 s with them.
   it.each([
     ["closed", true],
     ["still open", false],
-  ])("opens a quiet session for a scan only once another process's write lock is free, its runtime %s, without waiting for it", async (_, short) => {
+  ])("opens a quiet session for a scan only once another process's write lock is free, its runtime %s, without waiting for it", async (runtime, short) => {
     const { create, scans } = recordingAuditor();
     const { clock, service, start, databasePath, ended } = await idleService({ createAuditor: create, needsRoom: () => short });
     await start("a");
@@ -803,21 +853,31 @@ describe("the engine service's idle close", () => {
     await service.closeIdleSessions();
     const controls = new SqliteAuditControlStore(databasePath);
     const writer = new Database(databasePath);
+    const trace = traceIdleClose(databasePath, runtime);
+    let lastStatus: string | undefined;
     try {
       const request = (await controls.requestAudit("a", { scope: "repository" }));
+      trace.mark(`requested ${request.id}`);
       writer.exec("BEGIN IMMEDIATE");
+      trace.mark("resume asked with write lock held");
       const asked = performance.now();
       await service.resumeSession("a");
       expect(performance.now() - asked).toBeLessThan(1_000);
+      trace.mark("resume replied");
       await delay(500);
       expect(controls.listAuditRequests("a").find(item => item.id === request.id)).toMatchObject({ status: "queued" });
       expect(ended("a")).toBeNull();
       writer.exec("ROLLBACK");
+      trace.mark("rollback returned");
       await vi.waitFor(() => {
-        expect(controls.listAuditRequests("a").find(item => item.id === request.id)).toMatchObject({ status: "completed", error: null });
+        const recorded = controls.listAuditRequests("a").find(item => item.id === request.id);
+        lastStatus = recorded?.status ?? "absent";
+        expect(recorded).toMatchObject({ status: "completed", error: null });
       }, { timeout: 10_000, interval: 50 });
       expect(scans).toEqual(["repository"]);
     } finally {
+      trace.mark(`final post-rollback row=${lastStatus ?? "not read"}; scans=${scans.length}`);
+      trace.close();
       if (writer.inTransaction) writer.exec("ROLLBACK");
       writer.close();
       controls.close();
