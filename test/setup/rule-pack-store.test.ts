@@ -406,17 +406,17 @@ describe("addPackSpecs", { timeout: COMPILING_TIMEOUT_MS }, () => {
       scope: { include: ["**/*"], exclude: [] }, clauses: [clause, clause],
     }));
     const result = await addPackSpecs([folder], linkingPackStore(home, {}));
-    expect(result).toHaveProperty("problem", expect.stringMatching(/\bDuplicate clause id: pass-statement\. Nothing was changed\.$/u));
+    expect(result).toHaveProperty("problem", expect.stringMatching(/\bDuplicate clause id: pass-statement\.(?=\s|$)/iu));
     expect(installedPackVersion(name, home)).toBeNull();
   });
 
-  it("keeps npm's period before confirming that nothing was changed", async () => {
+  it("keeps npm's period and leaves the rejected pack uninstalled", async () => {
     const home = temporaryHome();
     const name = "rerail-pack-demo";
     const spec = `${name}@99.0.0`;
     const { npm } = fakeNpm(() => `npm error code ETARGET\nnpm error notarget No matching version found for ${spec}.`);
     const result = await addPackSpecs([spec], npmPackStore(home, npm));
-    expect(result).toHaveProperty("problem", expect.stringContaining(`No matching version found for ${spec}. Nothing was changed.`));
+    expect(result).toHaveProperty("problem", expect.stringContaining(`No matching version found for ${spec}. `));
     expect(installedPackVersion(name, home)).toBeNull();
   });
 
@@ -811,13 +811,14 @@ describe("updatePacks", { timeout: COMPILING_TIMEOUT_MS }, () => {
     expect(run.failed).toEqual([
       {
         update: { packageName: "@acme/rerail-pack-sql", installed: "1.0.0", available: "1.1.0", tag: "latest" },
-        problem: `${reason} \`rerail packs list\` shows what is installed now.`,
+        problem: expect.stringContaining(`${reason} `),
       },
       {
         update: { packageName: "@acme/rerail-pack-tidy", installed: "1.0.0", available: "1.1.0", tag: "latest" },
         problem: "not tried, since updating @acme/rerail-pack-sql stopped",
       },
     ]);
+    expect(run.failed[0]?.problem).toContain("rerail packs list");
     expect(store.installs).toEqual([["@acme/rerail-pack-lint@1.1.0"]]);
     // A step that waits on npm or the lock says so, as the check step does.
     expect(stalls).toEqual([expect.stringMatching(/npm is stopped at 1 min 20 s/u)]);

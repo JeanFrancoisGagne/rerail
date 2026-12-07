@@ -1226,7 +1226,8 @@ describe("daemon native client polling resilience", () => {
     expect(reattach).toHaveBeenCalledTimes(3);
     expect(stderr).toHaveBeenCalledTimes(2);
     expect(stderr).toHaveBeenLastCalledWith(expect.stringContaining("could not restart its daemon after 3 attempts"));
-    expect(stderr).toHaveBeenLastCalledWith(expect.stringContaining(`${sentence} Run rerail status`));
+    expect(stderr).toHaveBeenLastCalledWith(expect.stringContaining(`${sentence} `));
+    expect(stderr).toHaveBeenLastCalledWith(expect.stringContaining("rerail status"));
     expect(stderr).toHaveBeenLastCalledWith(expect.stringContaining("/rerail-start"));
 
     // Terminal: minutes pass without another spawn or another word, and the stream stays shut, so

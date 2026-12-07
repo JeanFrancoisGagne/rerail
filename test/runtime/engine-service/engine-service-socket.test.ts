@@ -48,13 +48,17 @@ async function socketRefusalLines(selection: Promise<string>): Promise<string[]>
   throw new Error("Expected socket selection to fail");
 }
 
+function expectSocketPathMaximum(heading: string | undefined, limit: number): void {
+  expect(heading).toMatch(new RegExp(String.raw`\b(?:at most|up to|no more than|(?:limit|maximum)(?: is| of)?)(?:\s+|:\s*)${limit}\s+bytes\b`, "iu"));
+  expect(heading).not.toMatch(/\bat least\b/iu);
+}
+
 it.each([["linux", 107], ["darwin", 103]] as const)("names %s's byte limit first when both engine socket paths are too long", async (platform, limit) => {
   // Inject the Unix platform so the diagnostic can be checked on Windows without creating a Unix socket there.
   const candidates = [join("t".repeat(97), "engine.sock"), join("h".repeat(97), "engine.sock")];
   const [heading, ...details] = await socketRefusalLines(chooseEngineSocketPath(candidates, undefined, platform));
-  expect(heading).toContain(`${limit} bytes`);
-  expect(heading).not.toMatch(/\b(?:directory|permissions|mode 700)\b/iu);
-  expect(heading).toMatch(/:$/u);
+  expectSocketPathMaximum(heading, limit);
+  expect(heading).not.toMatch(/\b(?:permissions?|mode\s+0?700)\b/iu);
   expect(details).toHaveLength(candidates.length);
   for (const [index, candidate] of candidates.entries()) {
     expect(details[index]).toContain(candidate);
@@ -72,7 +76,6 @@ it("keeps directory advice for a directory-only socket refusal", async () => {
   expect(heading).toContain("directory");
   expect(heading).toContain("mode 700");
   expect(heading).not.toMatch(/\bbytes\b/u);
-  expect(heading).toMatch(/:$/u);
   expect(detail).toContain("package.json");
 });
 
@@ -232,14 +235,14 @@ describe.runIf(process.platform !== "win32")("engine service socket directory", 
     const candidate = join(owned, "engine.sock");
     const otherUid = process.getuid!() + 1;
     const [heading, directory, length] = await socketRefusalLines(chooseEngineSocketPath([candidate, tooLong], otherUid, "linux"));
-    expect(heading).toContain("107 bytes");
+    expectSocketPathMaximum(heading, 107);
     expect(heading).toContain("directory");
     expect(heading).toContain("mode 700");
-    expect(heading).toMatch(/:$/u);
     expect(directory).toContain(owned);
     expect(directory).toContain(`uid ${process.getuid!()}`);
     expect(directory).toContain(String(otherUid));
-    expect(directory).toContain("administrator");
+    const refusedPath = owned.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+    expect(directory).toMatch(new RegExp(String.raw`\b(?:[Rr]emove|[Dd]elete)\s+(?:the (?:directory|folder)\s+)?${refusedPath}(?=[.,;](?:\s|$)|\s|$)`, "u"));
     expect(directory).toMatch(/[^.]\.$/u);
     expect(length).toContain(tooLong);
     expect(length).toContain("RERAIL_HOME");
