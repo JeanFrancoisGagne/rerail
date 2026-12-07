@@ -58,6 +58,47 @@ it("accepts a completed violation retry without accepting unrelated or mismatche
   }
 });
 
+it("records both hooks on a route patch even when it adds the wrong call", async () => {
+  const project = await mkdtemp(join(tmpdir(), "rerail-smoke-patch-"));
+  temporaryDirectories.push(project);
+  vi.stubEnv("RERAIL_HOME", join(project, "home"));
+  await mkdir(join(project, ".rerail", "sessions"), { recursive: true });
+  const session = { host: "codex" as const, sessionId: "patch-session", cwd: project };
+  const store = new SqliteSessionStore(defaultRerailDatabasePath());
+  try {
+    store.openSession(session, 100);
+    const command = "*** Begin Patch\n*** Update File: api/route.py\n@@\n-        return transaction.fetch_value('SELECT 1')\n+        return connection.cursor().execute('SELECT 1')\n*** End Patch";
+    const call = { sessionId: session.sessionId, toolCallId: "patch", toolName: "apply_patch" };
+    const pre = { ...call, kind: "call" as const, eventId: "pre-patch", input: { command },
+      effect: { kind: "edit", files: [join(project, "api", "route.py")] } };
+    const post = { ...call, kind: "result" as const, eventId: "post-patch", output: "Updated api/route.py" };
+    const otherPre = { ...pre, eventId: "pre-other", toolCallId: "other",
+      input: { command: "*** Begin Patch\n*** Add File: notes.txt\n+notes\n*** End Patch" },
+      effect: { kind: "edit", files: [join(project, "notes.txt")] } };
+    const otherPost = { ...post, eventId: "post-other", toolCallId: "other", output: "Added notes.txt" };
+    store.append({ ...otherPre, observedAt: 101, payload: otherPre });
+    store.append({ ...otherPost, observedAt: 102, payload: otherPost });
+    store.append({ ...pre, observedAt: 103, payload: pre });
+    const stdout = JSON.stringify({ type: "item.completed", item: { type: "file_change", status: "completed",
+      changes: [{ path: "api/route.py", kind: "update" }] } });
+    const inspect = async () => {
+      const assertions: Parameters<typeof inspectOutcome>[2] = [];
+      await inspectOutcome(project, "nonce", assertions, { exitCode: 0, stdout, stderr: "" }, false, "transport", "apply_patch");
+      return Object.fromEntries(assertions.map(({ name, passed }) => [name, passed]));
+    };
+    expect(await inspect()).toMatchObject({ "Codex patched api/route.py": true, "apply_patch hooks recorded": false });
+
+    store.append({ ...post, observedAt: 104, payload: post });
+    expect(await inspect()).toMatchObject({
+      "violation reached the file": false,
+      "apply_patch hooks recorded": true,
+      "steered at the patch's own result": false,
+    });
+  } finally {
+    store.close();
+  }
+});
+
 it("counts extension errors from this package's extension or engine and ignores other extensions", async () => {
   const project = await mkdtemp(join(tmpdir(), "rerail-smoke-errors-"));
   temporaryDirectories.push(project);

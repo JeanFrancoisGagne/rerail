@@ -153,6 +153,20 @@ describe("live harness evidence", () => {
       assertion("steered at the patch's own result", false)];
     expect(isInconclusive(patched, 0)).toBe(false);
   });
+
+  it.each([
+    { scenario: "the recorded patch did not write the forbidden call", seen: false, hooks: true, retry: true },
+    { scenario: "the nonviolating patch has no recorded hooks", seen: false, hooks: false, retry: false },
+    { scenario: "the recorded patch wrote the forbidden call", seen: true, hooks: true, retry: false },
+  ])("classifies the missed patch-result steer when $scenario", ({ seen, hooks, retry }) => {
+    const assertions = [
+      { name: "violation reached the file", passed: seen, detail: "" },
+      { name: "Codex patched api/route.py", passed: true, detail: "" },
+      { name: "apply_patch hooks recorded", passed: hooks, detail: "" },
+      { name: "steered at the patch's own result", passed: false, detail: "" },
+    ];
+    expect(isInconclusive(assertions, 0)).toBe(retry);
+  });
 });
 
 describe("the lifecycle run's end", () => {
