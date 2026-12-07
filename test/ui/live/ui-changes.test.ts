@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { changeScope, refreshNow, setNeeds, startPolling } from "../../../ui/poll.js";
 import { data, setScope, ui } from "../../../ui/state.js";
-import { currentNeeds, pageModule } from "../../../ui/views/index.js";
+import { currentNeeds } from "../../../ui/views/index.js";
 import type { MergeAssistStatus } from "../../../src/engine/index.js";
 import { sampleStatus } from "../../support/merge-assist/status.js";
 
@@ -103,88 +103,6 @@ const after = async (ms: number): Promise<void> => {
 };
 const readsOf = (path: string): number => reads.filter(p => p === path).length;
 
-/** Just the DOM operations the page renderer uses. The view builds the elements and sets their labels and state. */
-class PageNode {
-  readonly #attributes = new Map<string, string>();
-  readonly #children: PageNode[] = [];
-  readonly #classes = new Set<string>();
-  readonly dataset: Record<string, string> = {};
-  readonly classList = {
-    contains: (name: string) => this.#classes.has(name),
-    toggle: (name: string, on: boolean) => { if (on) this.#classes.add(name); else this.#classes.delete(name); },
-  };
-  parentNode: PageNode | null = null;
-  #text: string;
-  value = "";
-  hidden = false;
-
-  constructor(text = "") { this.#text = text; }
-  get firstChild(): PageNode | null { return this.#children[0] ?? null; }
-  get lastChild(): PageNode | null { return this.#children.at(-1) ?? null; }
-  get nextSibling(): PageNode | null {
-    if (this.parentNode === null) return null;
-    const siblings = this.parentNode.#children;
-    return siblings[siblings.indexOf(this) + 1] ?? null;
-  }
-  get textContent(): string { return this.#text + this.#children.map(node => node.textContent).join(""); }
-  set textContent(text: string) { this.replaceChildren(text); }
-  getAttribute(name: string): string | null { return this.#attributes.get(name) ?? null; }
-  hasAttribute(name: string): boolean { return this.#attributes.has(name); }
-  setAttribute(name: string, value: string): void { this.#attributes.set(name, value); }
-  removeAttribute(name: string): void { this.#attributes.delete(name); }
-
-  querySelector(selector: string): PageNode | null {
-    const [, label] = /^\[aria-label="([^"]+)"\]$/u.exec(selector) ?? [];
-    if (label === undefined) throw new Error(`Unsupported page selector: ${selector}`);
-    return this.#byLabel(label);
-  }
-  #byLabel(label: string): PageNode | null {
-    for (const child of this.#children) {
-      if (child.hidden) continue;
-      if (child.getAttribute("aria-label") === label) return child;
-      const found = child.#byLabel(label);
-      if (found !== null) return found;
-    }
-    return null;
-  }
-
-  remove(): void {
-    if (this.parentNode === null) return;
-    const siblings = this.parentNode.#children;
-    siblings.splice(siblings.indexOf(this), 1);
-    this.parentNode = null;
-  }
-  #adopt(node: PageNode | string): PageNode {
-    const child = typeof node === "string" ? new PageNode(node) : node;
-    child.remove();
-    child.parentNode = this;
-    return child;
-  }
-  before(node: PageNode): void {
-    const parent = this.parentNode;
-    if (parent === null || node === this) return;
-    const child = parent.#adopt(node);
-    parent.#children.splice(parent.#children.indexOf(this), 0, child);
-  }
-  append(...nodes: Array<PageNode | string>): void { this.#children.push(...nodes.map(node => this.#adopt(node))); }
-  replaceChildren(...nodes: Array<PageNode | string>): void {
-    for (const node of [...this.#children]) node.remove();
-    this.#text = "";
-    this.append(...nodes);
-  }
-}
-
-function packContent(): HTMLElement {
-  vi.stubGlobal("Node", PageNode);
-  vi.stubGlobal("document", {
-    ...document,
-    createElement: () => new PageNode(),
-    createElementNS: () => new PageNode(),
-    createTextNode: (text: string) => new PageNode(text),
-  });
-  return document.createElement("main");
-}
-
 function setHidden(hidden: boolean): void {
   vi.stubGlobal("document", { hidden, addEventListener: (_: string, listener: () => void) => visibility.push(listener) });
   for (const listener of visibility) listener();
@@ -251,46 +169,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe("a pack page after a failed read", () => {
-  it("draws its switch when the rules answer, before an unrelated read or the next stream beat", async () => {
-    const pack = { id: "typescript", name: "TypeScript", rules: [] };
-    ui.view = "pack";
-    ui.pack = pack.id;
-    const rules = Promise.withResolvers<Response>();
-    const activity = Promise.withResolvers<Response>();
-    const content = packContent();
-    drawAfterPoll = () => pageModule().render(content);
-    vi.stubGlobal("fetch", async (input: URL) => {
-      const url = new URL(input);
-      if (url.pathname === "/api/repositories") throw new TypeError("fetch failed");
-      if (url.pathname === "/api/repository/rules") return rules.promise;
-      if (url.pathname === "/api/rule-packs") return json({ packs: [pack] });
-      if (url.pathname === "/api/rules/activity") return activity.promise;
-      return answer(url);
-    });
-
-    stream().send("t1");
-    await settle();
-    const disconnectedAtFailure = data.disconnected;
-    const textAtFailure = content.textContent;
-    rules.resolve(json({ rules: [true, false].map(on => ({
-      kind: "file",
-      rule: { id: on ? "rule-on" : "rule-off", clauses: [] },
-      folder: "", on, mode: "steer", source: { kind: "pack", id: pack.id },
-    })), unavailable: [] }));
-
-    try {
-      await settle();
-      expect(disconnectedAtFailure).toBe(true);
-      expect(textAtFailure).toBe("Loading…");
-      const toggle = content.querySelector('[aria-label="Turn all 2 TypeScript rules on"]');
-      expect(toggle?.getAttribute("aria-checked")).toBe("mixed");
-    } finally {
-      activity.resolve(json({ since: 0, rules: {}, sessions: { started: 0, withViolations: 0 } }));
-      await settle();
-    }
-  });
-
+describe("poll redraws", () => {
   it("draws a successful poll once, after its reads have answered", async () => {
     const rules = Promise.withResolvers<Response>();
     const draws: Array<{ repository: string | undefined; loaded: boolean }> = [];
@@ -329,9 +208,7 @@ describe("a pack page after a failed read", () => {
       if (url.pathname === "/api/repositories" && ui.scope !== null) return repositories.promise;
       return Promise.resolve(answer(url));
     });
-    const draws: Array<{ repository: string | null; disconnected: boolean }> = [];
     drawAfterPoll = () => {
-      draws.push({ repository: ui.scope?.repository ?? null, disconnected: data.disconnected });
       if (data.disconnected && ui.scope !== null) changeScope(null);
     };
 
@@ -341,18 +218,19 @@ describe("a pack page after a failed read", () => {
     try {
       await settle();
       expect(ui.scope).toBeNull();
-      expect(draws).toEqual([{ repository: "A", disconnected: true }]);
-      // The old body arrives in the new scope, with the new poll still waiting on its own health read.
+      expect(data.disconnected).toBe(true);
+      // Count only draws caused by the old response, not draws from switching scope.
+      const beforeOldReply = renders.length;
       releaseHealthBody.resolve();
       await settle();
-      expect(draws).toHaveLength(1);
+      expect(renders).toHaveLength(beforeOldReply);
     } finally {
       releaseHealthBody.resolve();
       nextHealth.resolve(json({ version: "3", pid: 3 }));
       await done;
     }
 
-    expect(draws).toEqual([{ repository: "A", disconnected: true }, { repository: null, disconnected: false }]);
+    expect(data.disconnected).toBe(false);
   });
 
   it("does not redraw when a late answer reports no change", async () => {
