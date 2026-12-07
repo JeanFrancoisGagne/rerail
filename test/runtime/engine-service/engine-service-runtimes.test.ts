@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
+import { addAbortListener } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, realpath, rename, rm, writeFile, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -792,10 +793,10 @@ describe("the engine service's idle close", () => {
 
   // Before, each write of the open waited for another process's write lock up to 5 s on the daemon's thread, then the
   // failed open's scans waited 5 s more to fail: health, the dashboard and every hook waited 10 s with them.
-  it.each([
-    ["closed", true],
-    ["still open", false],
-  ])("opens a quiet session for a scan only once another process's write lock is free, its runtime %s, without waiting for it", async (_, short) => {
+  it.for([
+    { runtime: "closed", short: true },
+    { runtime: "still open", short: false },
+  ])("opens a quiet session for a scan only once another process's write lock is free, its runtime $runtime, without waiting for it", { timeout: 30_000 }, async ({ short }, { signal }) => {
     const { create, scans } = recordingAuditor();
     const { clock, service, start, databasePath, ended } = await idleService({ createAuditor: create, needsRoom: () => short });
     await start("a");
@@ -804,25 +805,28 @@ describe("the engine service's idle close", () => {
     const controls = new SqliteAuditControlStore(databasePath);
     const writer = new Database(databasePath);
     try {
-      const request = (await controls.requestAudit("a", { scope: "repository" }));
+      const request = await controls.requestAudit("a", { scope: "repository" });
+      signal.throwIfAborted();
+      const cancelled = Promise.withResolvers<never>();
+      using listener = addAbortListener(signal, () => cancelled.reject(signal.reason));
+      const finished = requestFinished(request.id);
       writer.exec("BEGIN IMMEDIATE");
-      const asked = performance.now();
-      await service.resumeSession("a");
-      expect(performance.now() - asked).toBeLessThan(1_000);
-      await delay(500);
+      // Only this test can release the lock. It does so after the resume reply, or during cleanup on failure.
+      await Promise.race([service.resumeSession("a"), cancelled.promise]);
+      expect(writer.inTransaction).toBe(true);
       expect(controls.listAuditRequests("a").find(item => item.id === request.id)).toMatchObject({ status: "queued" });
       expect(ended("a")).toBeNull();
       writer.exec("ROLLBACK");
-      await vi.waitFor(() => {
-        expect(controls.listAuditRequests("a").find(item => item.id === request.id)).toMatchObject({ status: "completed", error: null });
-      }, { timeout: 10_000, interval: 50 });
+      await Promise.race([finished, cancelled.promise]);
+      expect(controls.listAuditRequests("a").find(item => item.id === request.id)).toMatchObject({ status: "completed", error: null });
       expect(scans).toEqual(["repository"]);
     } finally {
+      vi.restoreAllMocks();
       if (writer.inTransaction) writer.exec("ROLLBACK");
       writer.close();
       controls.close();
     }
-  }, 30_000);
+  });
 
   // Before, the open was tried again on a 250 ms timer, each try opening a writer, for as long as the lock was held. The
   // open meets the lock before it reads the session's record, which would first wait for this process's waiting writes.
