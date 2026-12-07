@@ -1,6 +1,6 @@
 import type { ChildProcess, spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { chmodSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -14,6 +14,7 @@ import {
   type GithubRepository,
 } from "../../../src/runtime/merge-assist/github.js";
 import { ghConfigDir, ghSignInStamps, type SignInStamp } from "../../../src/runtime/merge-assist/gh-config.js";
+import { daemonEnvironment } from "../../../src/runtime/daemon/environment.js";
 
 const REPOSITORY: GithubRepository = { host: "github.com", owner: "neralabs", name: "rerail" };
 const COMMIT = "ed0e9fcf09b181eb3440042af2cb24e5cc63b722";
@@ -129,6 +130,33 @@ describe("gh invocation", () => {
     expect(call?.options.env?.GH_FORCE_TTY).toBeUndefined();
     expect(call?.options.env?.GH_ENTERPRISE_TOKEN).toBeUndefined();
     expect(call?.options.env?.GITHUB_ENTERPRISE_TOKEN).toBeUndefined();
+  });
+
+  it("uses the GitHub CLI and config chosen in setup even after the daemon starts with another PATH", async () => {
+    const tools = join(home, "chosen tools");
+    mkdirSync(tools);
+    const executable = join(tools, program("gh"));
+    const configDir = join(home, "chosen config");
+    writeFileSync(executable, "", { mode: 0o755 });
+    writeFileSync(join(home, "daemon-github-cli.json"), JSON.stringify({ executable, configDir }));
+    const source = { ...env, PATH: join(home, "hook tools"), GH_CONFIG_DIR: join(home, "hook config") };
+    const resident = daemonEnvironment(source, join(home, program("node")), process.platform);
+    const gh = fakeGh(() => ({ stdout: "[]" }));
+    const options = { env: resident, spawn: gh.spawn, daemonHome: home };
+    const client = createGithubClient(options);
+    await client.openPullRequests(REPOSITORY);
+    expect(gh.calls[0]?.command).toBe(executable);
+    expect(gh.calls[0]?.options.env?.GH_CONFIG_DIR).toBe(configDir);
+    expect(client.signInStamp().environment).toBe(ghSignInStamps({ ...resident, GH_CONFIG_DIR: configDir })().environment);
+  });
+
+  it("passes the daemon's GH_CONFIG_DIR to the CLI when setup has not chosen a directory", async () => {
+    const key = WINDOWS ? "Gh_Config_Dir" : "GH_CONFIG_DIR";
+    const directory = join(home, "custom config");
+    const resident = daemonEnvironment({ ...env, [key]: directory }, join(home, program("node")), process.platform);
+    const gh = fakeGh(() => ({ stdout: "[]" }));
+    await createGithubClient({ env: resident, spawn: gh.spawn }).openPullRequests(REPOSITORY);
+    expect(gh.calls[0]?.options.env?.GH_CONFIG_DIR).toBe(directory);
   });
 
   it("reads the API only with GET, an explicit host and the GitHub media type", async () => {
