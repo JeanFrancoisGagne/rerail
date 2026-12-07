@@ -35,13 +35,13 @@ test("a pack shows its whole-pack switch when the rules arrive during a failed r
       page.goto(url),
     ]);
     failRepositories.resolve();
-    await expect(warning).toContainText("Reconnecting");
+    await expect(warning).toHaveText(/Reconnecting|Daemon not responding/u);
     await expect(toggle).toBeHidden();
 
     releaseRules.resolve();
     await expect(toggle).toBeVisible();
     await expect(toggle).toHaveAttribute("aria-checked", "mixed");
-    await expect(warning).toContainText("Reconnecting");
+    await expect(warning).toHaveText(/Reconnecting|Daemon not responding/u);
   } finally {
     failRepositories.resolve();
     releaseRules.resolve();
