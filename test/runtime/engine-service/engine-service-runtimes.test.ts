@@ -791,6 +791,25 @@ describe("the engine service's idle close", () => {
     }
   });
 
+  async function resumeWithoutBusyWait(databasePath: string, resume: () => Promise<void>) {
+    const exec = Database.prototype.exec;
+    const busyTimeouts: unknown[] = [];
+    // The test owns the write lock throughout resume. A synchronous BEGIN IMMEDIATE on this file must fail fast.
+    // Read SQLite's effective busy policy without changing the query or requiring a probe on this thread.
+    const probe = vi.spyOn(Database.prototype, "exec").mockImplementation(function (this: Database.Database, sql: string) {
+      if (this.name === databasePath && /^\s*BEGIN\s+IMMEDIATE\b/iu.test(sql)) {
+        busyTimeouts.push(this.pragma("busy_timeout", { simple: true }));
+      }
+      return exec.call(this, sql);
+    });
+    try {
+      await resume();
+      expect(busyTimeouts.filter(timeout => timeout !== 0), "SQLite can wait for the writer on the daemon thread").toEqual([]);
+    } finally {
+      probe.mockRestore();
+    }
+  }
+
   // Before, each write of the open waited for another process's write lock up to 5 s on the daemon's thread, then the
   // failed open's scans waited 5 s more to fail: health, the dashboard and every hook waited 10 s with them.
   it.for([
@@ -806,22 +825,26 @@ describe("the engine service's idle close", () => {
     const writer = new Database(databasePath);
     try {
       const request = await controls.requestAudit("a", { scope: "repository" });
+      const readRequest = () => controls.listAuditRequests("a").find(item => item.id === request.id);
       signal.throwIfAborted();
       const cancelled = Promise.withResolvers<never>();
       using listener = addAbortListener(signal, () => cancelled.reject(signal.reason));
-      const finished = requestFinished(request.id);
       writer.exec("BEGIN IMMEDIATE");
       // Only this test can release the lock. It does so after the resume reply, or during cleanup on failure.
-      await Promise.race([service.resumeSession("a"), cancelled.promise]);
+      await resumeWithoutBusyWait(databasePath, () => Promise.race([service.resumeSession("a"), cancelled.promise]));
       expect(writer.inTransaction).toBe(true);
-      expect(controls.listAuditRequests("a").find(item => item.id === request.id)).toMatchObject({ status: "queued" });
+      expect(readRequest()).toMatchObject({ status: "queued" });
       expect(ended("a")).toBeNull();
       writer.exec("ROLLBACK");
-      await Promise.race([finished, cancelled.promise]);
-      expect(controls.listAuditRequests("a").find(item => item.id === request.id)).toMatchObject({ status: "completed", error: null });
+      // Read the stored outcome regardless of which code writes it. The case watchdog bounds a missing outcome.
+      let recorded = readRequest();
+      while (recorded?.status === "queued" || recorded?.status === "running") {
+        await delay(50, undefined, { signal });
+        recorded = readRequest();
+      }
+      expect(recorded).toMatchObject({ status: "completed", error: null });
       expect(scans).toEqual(["repository"]);
     } finally {
-      vi.restoreAllMocks();
       if (writer.inTransaction) writer.exec("ROLLBACK");
       writer.close();
       controls.close();
