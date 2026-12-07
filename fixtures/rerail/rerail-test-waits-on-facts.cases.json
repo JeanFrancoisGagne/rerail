@@ -1,0 +1,30 @@
+{
+  "caught": [
+    {
+      "path": "test/runtime/scan.test.ts",
+      "content": "import { setTimeout as delay } from 'node:timers/promises';\nawait delay(500);\n"
+    },
+    {
+      "path": "scripts/check/cleanup.test.mjs",
+      "content": "await new Promise(resolve => setTimeout(resolve, 10));\n"
+    },
+    {
+      "path": "test/runtime/scan.test.ts",
+      "content": "const before = performance.now();\nawait resume();\nexpect(performance.now() - before).toBeLessThan(1_000);\n"
+    },
+    {
+      "path": "test/runtime/scan.test.ts",
+      "content": "const start = performance.now();\nawait resume();\nconst elapsed = performance.now() - start;\nexpect(elapsed).toBeLessThanOrEqual(1_000);\n"
+    }
+  ],
+  "passed": [
+    {
+      "path": "test/runtime/scan.test.ts",
+      "content": "await resume();\nexpect(writer.inTransaction).toBe(true);\nwriter.exec('ROLLBACK');\nawait finished;\nexpect(status()).toBe('completed');\n"
+    },
+    {
+      "path": "test/runtime/scan.test.ts",
+      "content": "const start = performance.now();\nawait vi.waitFor(() => expect(status()).toBe('completed'), { timeout: 5_000 });\nconsole.log(performance.now() - start);\nexpect(firstReplyAt).toBeLessThan(start);\n"
+    }
+  ]
+}

@@ -17,6 +17,27 @@
   },
   "rules": [
     {
+      "id": "rerail-test-waits-on-facts",
+      "document": "rules/rerail-test-waits-on-facts.rerail",
+      "title": "Wait for facts in tests, not for time to pass",
+      "group": "Layering",
+      "dimensions": {
+        "risk": "test-quality",
+        "layer": "tests",
+        "severity": "medium"
+      },
+      "examples": {
+        "caught": {
+          "path": "test/runtime/scan.test.ts",
+          "text": "await delay(500);\nexpect(status()).toBe(\"completed\");\n"
+        },
+        "passes": {
+          "path": "test/runtime/scan.test.ts",
+          "text": "await finished;\nexpect(status()).toBe(\"completed\");\n"
+        }
+      }
+    },
+    {
       "id": "rerail-conformance-boundary",
       "document": "rules/rerail-conformance-boundary.rerail",
       "parts": [

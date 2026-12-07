@@ -1,0 +1,72 @@
+.policy "rerail-test-waits-on-facts" revision 1
+.description "In tests, wait for an observable result instead of sleeping or bounding elapsed real time."
+.language typescript
+.mode log
+.scope include "**/*.test.{ts,tsx,js,jsx,mts,cts,mjs,cjs}", "**/*.spec.{ts,tsx,js,jsx,mts,cts,mjs,cjs}"
+.scope exclude "**/fixtures/**", "**/node_modules/**"
+
+#include "tsx/names.rerail"
+
+.violation FIXED_TEST_SLEEP(at: node) "Wait for the reply, event or state change the test needs. If the timer is the behavior under test, advance a fake clock."
+// Look for literal waits, not the time limit on an assertion that waits for a fact.
+FIXED_TEST_SLEEP(c) :- child(a, c, _), kind(a, "await_expression"),
+    (c ~ `delay($MS)` ; c ~ `sleep($MS)` ; c ~ `setTimeout($MS)`), kind(MS, "number").
+FIXED_TEST_SLEEP(c) :- child(a, c, _), kind(a, "await_expression"),
+    c ~ `new Promise($WAKE => setTimeout($WAKE, $MS))`, kind(MS, "number").
+
+.decl clock_read(n: node)
+clock_read(n) :- n ~ `performance.now()`.
+clock_read(n) :- n ~ `globalThis.performance.now()`.
+.decl clock_value(n: node)
+clock_value(n) :- clock_read(n).
+clock_value(n) :- ref_site(n, b), binding_value(b, v), clock_read(v).
+.decl elapsed(n: node)
+elapsed(n) :- n ~ `$END - $START`, clock_value(END).
+.decl measured(n: node)
+measured(n) :- elapsed(n).
+measured(n) :- ref_site(n, b), binding_value(b, v), elapsed(v).
+
+.violation ELAPSED_TEST_BOUND(at: node) "Assert which operation finished first, or drive the deadline with a fake clock. A bound on elapsed real time fails under load."
+ELAPSED_TEST_BOUND(c) :- c ~ `expect($TIME).$METHOD($LIMIT)`, measured(TIME),
+    glob("{toBeLessThan,toBeLessThanOrEqual,toBeGreaterThan,toBeGreaterThanOrEqual,toBeCloseTo}", METHOD).
+
+.test real_time_waits_are_reported exactly
+    .fixture "test/runtime/scan.test.ts" ```
+        import { setTimeout as delay } from "node:timers/promises";
+        const start = performance.now();
+        await resume();
+        expect(performance.now() - start).toBeLessThan(1_000);
+        await delay(500);
+        const end = globalThis.performance.now();
+        const elapsed = end - start;
+        expect(elapsed).toBeLessThanOrEqual(2_000);
+        ```
+    .fixture "scripts/check/cleanup.test.mjs" ```
+        await new Promise(resolve => setTimeout(resolve, 10));
+        ```
+    .expect ELAPSED_TEST_BOUND at "test/runtime/scan.test.ts":4
+    .expect FIXED_TEST_SLEEP at "test/runtime/scan.test.ts":5
+    .expect ELAPSED_TEST_BOUND at "test/runtime/scan.test.ts":8
+    .expect FIXED_TEST_SLEEP at "scripts/check/cleanup.test.mjs":1
+.end
+
+.test fact_waits_and_measurements_pass exactly
+    .fixture "test/runtime/scan.test.ts" ```
+        const start = performance.now();
+        await reply;
+        expect(writer.inTransaction).toBe(true);
+        writer.exec("ROLLBACK");
+        await finished;
+        expect(status()).toBe("completed");
+        await vi.waitFor(() => expect(status()).toBe("completed"), { timeout: 5_000 });
+        await vi.advanceTimersByTimeAsync(500);
+        console.log(performance.now() - start);
+        expect(firstReplyAt).toBeLessThan(secondReplyAt);
+        const releasedAt = performance.now();
+        expect(firstReplyAt).toBeLessThan(releasedAt);
+        const example = "await delay(500)";
+        ```
+    .fixture "src/runtime/retry.ts" ```
+        await delay(500);
+        ```
+.end
