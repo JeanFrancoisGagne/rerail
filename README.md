@@ -31,6 +31,8 @@ That needs Node.js 24 or later; `npx` comes with Node. Check with `node --versio
 
 In Windows PowerShell, if that says `npx.ps1 cannot be loaded`, run `npx.cmd @neralabs/rerail setup`; if `rerail` says `rerail.ps1 cannot be loaded` (after `npm install -g @neralabs/rerail`), run `rerail.cmd`, or open a new terminal after set-up ([why](docs/troubleshooting.md#windows-powershell-npxps1-or-rerailps1-cannot-be-loaded)).
 
+Set-up in your terminal also saves its choice of Git for the daemon. See [Which Git and Node Rerail runs](docs/how-setup-works.md#which-git-and-node-rerail-runs).
+
 Then, in a new terminal, which has `rerail` on its `PATH`, open the dashboard with `rerail manage`.
 
 Set-up asks before it reads the repository, shows the rule packs suggested for what it is built with and the reason for each, or why none matches, and installs only the ones you confirm. It connects the coding agents it finds (or only the ones you name with `--agents`), puts `~/.rerail/bin` on your `PATH`, and starts Rerail in this repository only. Everywhere else Rerail stays off until you run `/rerail-start` (or `rerail start`) there. To have a coding agent install it for you, ask it to; it runs `setup --relay` and asks you each question in the session. [Installing Rerail](docs/installation.md) says what set-up changes on your machine and how to update and remove Rerail.

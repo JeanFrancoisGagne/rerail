@@ -117,11 +117,7 @@ function answerFor(record: UpdateCheckRecord | undefined, channel: string | unde
   return { latest: record.latest, checkedAt: record.answeredAt };
 }
 
-/**
- * npm run by the Node running the daemon, which finds the npm installed beside it first on PATH. A daemon autostarted by
- * an agent's hook inherits that agent's PATH, which may not reach npm at all (an app started from the macOS Dock gets
- * `/usr/bin:/bin:/usr/sbin:/sbin`).
- */
+/** Use the daemon's own Node to run npm, including when Node is installed outside the system folders. */
 const npmBesideDaemonNode: NpmRunner = async (args, options) => await runNpm(args, { ...options, node: process.execPath });
 
 /** Whether an ask is due: none yet on this channel, or the last one a day ago (or in the future, after a clock change). */

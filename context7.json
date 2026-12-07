@@ -59,7 +59,7 @@
     "REVIEW-sqlalchemy.md"
   ],
   "rules": [
-    "Install with `npx @neralabs/rerail setup` in the repository. A coding agent runs `npx @neralabs/rerail setup --relay` and asks the person each question it prints, as written.",
+    "Install with `npx @neralabs/rerail setup` in the repository. Set-up in the person's own terminal saves its Git choice for the daemon. A coding agent runs `npx @neralabs/rerail setup --relay` and asks the person each question it prints, as written. It does not change the saved Git.",
     "Rerail is off in a repository until it is started there: `/rerail-start`, or `rerail start` in a terminal.",
     "Codex invokes Rerail commands as `$rerail-…`; every other coding agent as `/rerail-…`. `/rerail` lists them all.",
     "Rules belong to one repository. Create one with `/rerail-create`: test the draft with `rerail rules test`, then `rerail rules add` it; a rule the person asked for is added only after they confirm the read-back.",

@@ -422,14 +422,19 @@ line gives it with your own path. On Windows run the line's command, since `cmd.
 <details>
 <summary>How Git is found</summary>
 
-Rerail reads every repository through the first `git` on `PATH` (`git.exe` on Windows). It skips relative entries,
-and entries inside the repository it runs in (the nearest folder above with a `.git`) or a `node_modules` folder, so a
-repository's own `bin/` cannot put its `git` first. As a shell does, it passes over a folder named `git` or a `git`
-without its execute bit.
+Commands and hooks look for `git` on their own `PATH` first (`git.exe` on Windows). They skip relative entries and
+entries inside the repository they run in (the nearest folder above with a `.git`) or a `node_modules` folder. With
+none there, they look in the usual install locations, including Homebrew, Linuxbrew and Nix on macOS and Linux,
+and Git for Windows and scoop on Windows.
 
-With none on `PATH`, it falls back to the usual install locations: Homebrew, Linuxbrew and Nix on macOS and Linux;
-Git for Windows and scoop on Windows. On macOS the `/usr/bin/git` stub counts only with the Command Line Tools or
-Xcode installed.
+When you run `rerail setup` in your terminal, it saves the absolute path of the Git it finds in the Rerail home.
+Set-up run through a coding agent or a pipe does not replace it. A daemon tries that Git first, then the usual install
+locations, then its own `PATH`. It builds that `PATH` at each start and does not take `GIT_*` or `PATH` from the hook
+or command that started it. To choose a different Git, put it first on `PATH` in your terminal, run `rerail setup`,
+and restart the daemon.
+
+Rerail skips a folder named `git` and a file it cannot run. On macOS the `/usr/bin/git` stub counts only with the
+Command Line Tools or Xcode installed.
 
 </details>
 

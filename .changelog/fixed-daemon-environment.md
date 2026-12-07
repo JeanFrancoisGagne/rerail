@@ -1,0 +1,1 @@
+When a hook starts Rerail's daemon, its Git wrapper and Git environment no longer affect other sessions. The daemon uses the Git you chose the last time you ran `rerail setup` in your terminal. If you have no saved choice or that Git is gone, the daemon checks the usual install locations and its own `PATH`.

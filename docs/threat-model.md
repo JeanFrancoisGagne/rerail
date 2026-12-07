@@ -328,8 +328,9 @@ without hooks or network.
   only a regular file of at most 1 MiB, opened without blocking (`ruleFileSha256`), so an include that is a pipe
   blocks nothing.
 - **Git** (`src/engine/git.ts`):
-  - Runs the first `git` on `PATH` that is a regular file it may execute, resolved to an absolute path by Rerail (so
-    Windows never searches the current folder first), then the usual install locations.
+  - Commands and hooks look on `PATH` before the usual install locations. The daemon tries the Git saved during
+    terminal set-up, then the usual install locations, then its own `PATH`. Rerail runs an executable regular file
+    by absolute path, so Windows never searches the current folder first.
   - Skips relative `PATH` entries, entries in a `node_modules` folder, and entries in the repository it runs in (the
     nearest folder above its working folder with a `.git`). This stops a repository's `bin/` or `node_modules/.bin`
     going first, but not every route (T11).
@@ -1178,16 +1179,16 @@ should not widen it.
   for the process that has them. A daemon started from an environment the repository controls (direnv, say) can so
   run the remote sink, sending to a remote already added, or conversation rules the repository stores. Off, an
   experimental feature's API operations are no MCP tools.
-- Git calls inherit `GIT_*`, and an absolute `PATH` entry outside the repository decides which `git` runs. "The
-  repository" is only the nearest one above the process's working folder, so entries in an outer checkout around a
-  nested worktree or submodule are not skipped, nor is any repository's when the process started outside it. The
-  daemon finds Git once, from the folder and `PATH` it started with, and keeps it. The daemon alone looks again, from the
-  same folder, `PATH` and repository and by the same checks, only when a start of the Git it kept finds no program
-  there. That call waits for the look only within its time limit and until it is stopped: then it fails as its start
-  did, and the look goes on for the calls after it. A hook or a command never looks again: such a start fails that
-  call, and the next process looks for Git afresh at its first call. The daemon alone also asks whether the home share
-  `HOMEDRIVE` and `HOMEPATH` name is a folder, to put that home's `bin` on `PATH` as Git for Windows' launcher does; a
-  hook's or a command's Git gets both homes' `bin`, the share's first.
+- Foreground Git inherits `GIT_*` and looks on the caller's `PATH` first. "The repository" is only the nearest one
+  above the working folder, so this check does not skip an outer checkout around a nested worktree or submodule.
+  The resident daemon builds its own `PATH` and starts without inherited `GIT_*`. Its environment does keep explicit
+  Rerail settings and Node startup options, so this is not isolation from processes running as the same user.
+- The daemon keeps the Git it finds in B3's order. It looks again using the same recorded choice, `PATH` and
+  repository only when starting that Git fails because the file is gone. The call waits only within its time limit
+  and until stopped. If it stops waiting, the look can still finish for later calls. A command or hook never looks
+  again in the same process. On Windows the daemon also checks whether `HOMEDRIVE` and `HOMEPATH` name a home share,
+  to put that home's `bin` on `PATH` as Git for Windows' launcher does. Commands and hooks give Git both homes'
+  `bin` folders with the share's first.
 - A Git call that reads worktree files reads or lists the repository's config, then runs as a Git process that reads
   the config again: a writer that changes the config, or a file it includes, between the two can have its filter
   driver started, as the person's own `git status` would start it (`src/engine/git.ts`). The person's own Git LFS

@@ -24,7 +24,7 @@ const COMMON = new Set([
 const WINDOWS = new Map([
   ...COMMON,
   "SystemRoot", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOMEDRIVE", "HOMEPATH",
-  "ComSpec", "PATHEXT", "PROGRAMDATA", "npm_execpath",
+  "ComSpec", "PATHEXT", "PROGRAMDATA", "PLINK_PROTOCOL", "npm_execpath",
 ].map(name => [name.toUpperCase(), name]));
 
 function allowedName(name: string, platform: NodeJS.Platform): string | undefined {

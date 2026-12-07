@@ -14,6 +14,8 @@ export const CREATED_RULES_FOLDER = "created-rules";
 export const DAEMON_STATE_FILE = "daemon.json";
 export const DAEMON_LOG_FILE = "daemon.log";
 export const DAEMON_ACCESS_TOKEN_FILE = "access-token";
+/** The absolute Git path recorded by set-up for the resident daemon. */
+export const DAEMON_GIT_FILE = "daemon-git.json";
 /** The public keys of the browsers a person connected to the daemon, which get each start's capability without a link. */
 export const DAEMON_BROWSER_KEYS_FILE = "browser-keys.json";
 /** In `~/.rerail` (never `RERAIL_HOME`): which Claude Code status lines Rerail registered. */

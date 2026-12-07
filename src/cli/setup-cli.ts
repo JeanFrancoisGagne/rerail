@@ -21,10 +21,13 @@ import { RERAIL_DATABASE_FILE } from "../engine/storage/database.js";
 import { commandLine, powershellLiteral, type Shell } from "../engine/command-line.js";
 import { ENTRY_POINTS } from "../engine/package-root.js";
 import { RULES_DUMP_FILE } from "../engine/catalog/rule-bootstrap.js";
+import { agentSession } from "../engine/agent-session.js";
+import { gitExecutable } from "../engine/git.js";
+import { recordDaemonGit } from "../engine/storage/rerail-home/git-preference.js";
 import { INSTALLED_PACKS_DIR, installedPacksPrefix, loadRuleCatalog, packsWithRulesNotRun } from "../engine/catalog/rule-catalog.js";
 import { PACK_COMPILE_CHECKS_FILE } from "../engine/catalog/pack-compile-checks.js";
 import { RR_CHILDREN_FOLDER } from "../engine/rr/rr-child-process.js";
-import { MACHINE_ID_FILE, REMOTE_CONFIG_FILE, REMOTE_OUTBOX_FILE, REMOTE_TOKENS_FOLDER, STATUS_LINES_FOLDER } from "../engine/storage/rerail-home.js";
+import { DAEMON_GIT_FILE, MACHINE_ID_FILE, REMOTE_CONFIG_FILE, REMOTE_OUTBOX_FILE, REMOTE_TOKENS_FOLDER, STATUS_LINES_FOLDER } from "../engine/storage/rerail-home.js";
 import { MAIN_INSTANCE_HOLDER_FILE } from "../engine/native/main-instance.js";
 import { LOCKS_DIR } from "../engine/native/file-lock.js";
 import { UNTAKEN_EVENTS_DIR } from "../engine/storage/untaken-events.js";
@@ -115,6 +118,8 @@ export interface SetupContext {
    * cache the uninstall would remove (`cacheHolder`); this one unless a test names another.
    */
   machine?: DaemonMachine;
+  /** Set by the setup CLI for a person's terminal, never by an in-process set-up step. */
+  terminalSetup?: true;
 }
 
 interface RegistrationArguments {
@@ -540,6 +545,7 @@ const RERAIL_HOME_ENTRIES: readonly string[] = [
   DAEMON_PORT_FILE,
   DAEMON_ACCESS_TOKEN_FILE,
   DAEMON_BROWSER_KEYS_FILE,
+  DAEMON_GIT_FILE,
   UNTAKEN_EVENTS_DIR,
   LOCKS_DIR,
   START_LOCK_DIR,
@@ -1490,12 +1496,13 @@ export async function runSetupCommand(
   nodeVersion: string = process.versions.node,
 ): Promise<number> {
   try {
+    const setup = setupInvocation(context, io);
     if (args.includes(JSON_FLAG)) {
-      const step = await setupStep(args, context, machinePlace(context), nodeVersion);
+      const step = await setupStep(args, setup, machinePlace(setup), nodeVersion);
       io.say(JSON.stringify(step));
       return step.step === "error" || (step.question !== null && args.includes(SETUP_FLAGS.allowSessions)) ? 1 : 0;
     }
-    return await setupText(args, context, io, nodeVersion);
+    return await setupText(args, setup, io, nodeVersion);
   } finally {
     io.close();
   }
@@ -1539,6 +1546,17 @@ function setupArguments(args: readonly string[]): SetupArguments {
 /** The command a set-up run came from: `rerail setup` itself, or `rerail start --json` handing over to it. */
 type SetupOrigin = "setup" | "start";
 
+function setupInvocation(context: SetupContext, io: SetupIo): SetupContext {
+  return io.lane === "terminal" && agentSession() === undefined ? { ...context, terminalSetup: true } : context;
+}
+
+async function rememberSetupGit(context: SetupContext, parsed: SetupArguments): Promise<void> {
+  if (context.terminalSetup !== true || parsed.relay || parsed.allowSessions) return;
+  if (parsed.answer !== undefined || parsed.repo !== undefined) return;
+  // Preflight has already kept the Git this invocation found.
+  await recordDaemonGit(context.home, gitExecutable());
+}
+
 /**
  * Make this package the active install (T2) when it is not. Only a fresh `rerail setup` installs over another
  * version. An answer (`--answer`, `--repo`), or a step `rerail start --json` began, installs only while nothing is
@@ -1549,6 +1567,7 @@ type SetupOrigin = "setup" | "start";
  * version run from the home folder does not say nothing is on.
  */
 async function install(context: SetupContext, parsed: SetupArguments, cwd: string, lane: SetupLane, origin: SetupOrigin): Promise<string | undefined> {
+  await rememberSetupGit(context, parsed);
   // `active` is undefined before the first install.
   const [active, running] = await Promise.all([
     realpath(context.updater.currentLink).catch(() => undefined),

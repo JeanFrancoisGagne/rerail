@@ -101,7 +101,7 @@ by a library Rerail does not control for example, then shares the hidden console
 - The daemon runs in the Rerail home, never in the folder of the session that started it. Windows holds a process's
   current folder open, so a daemon started from a repository kept that checkout, and every folder above it, from
   being deleted or renamed. The repository reaches it as `--workspace-root`, and `searchGitFrom`
-  (`src/engine/git.ts`) looks for Git from there, so a `PATH` entry inside the repository is still skipped. The
+  (`src/engine/git.ts`) looks for Git from there, so a recorded Git or a `PATH` entry inside the repository is still skipped. The
   `rerail daemon start` a hook's autostart runs (`autostartDaemon`) starts in the Rerail home too, and hands it the
   session's folder as `--workspace-root`. This holds on every platform.
 - The Rust test `starts_the_daemon_with_a_hidden_console_not_without_one` checks the flags on every OS, and the Windows
@@ -188,8 +188,8 @@ Rerail runs Git for Windows' own `git.exe`, not its launcher, and reads Git's gl
 - A Rerail process keeps the `git.exe` it finds (`ProcessGit` in `src/engine/git.ts`). The daemon alone looks for Git
   again, and only when a start of the Git it kept finds no program there (`ENOENT`). An upgrade from Git for Windows
   2.55 to 2.56 removes the `mingw64\bin\git.exe` a daemon started on 2.55 runs; without the second look, every Git
-  call of that daemon failed until it restarted. The look reads the `PATH`, folder and repository the first look read
-  (`gitLook`) and checks each candidate as the first did, and the call runs once more with the Git it finds. The call
+  call of that daemon failed until it restarted. The look uses the saved set-up choice, `PATH`, folder and repository
+  from the first look (`gitLook`) and checks each candidate as the first did. The call runs once more with the Git it finds. The call
   stays within its own time limit: the look and the second start get what is left of it. The look reads the disk off
   Rerail's thread, so a `PATH` entry on a share that does not answer delays the calls waiting for it, not the daemon,
   and each waits only within its time limit and until it is stopped: then it fails as its start did, and the look goes
@@ -227,10 +227,11 @@ Rerail runs Git for Windows' own `git.exe`, not its launcher, and reads Git's gl
 - A Git laid out otherwise, such as a scoop shim, runs as found. When a batch reader (`readGitBlobs`, `readGitBlobIds`,
   `gitCrlfPaths`) times out, it ends the shim and the Git it started (`endProcessTree`), and answers 500 ms later
   (`settleWhenDone`) should the pipe still be open.
-- After `PATH`, Git is looked for in Program Files on `C:` and on the drive of the account's home (Windows installed on
-  another drive), then in the per-user installs under the account's home: `AppData\Local\Programs\Git` and scoop.
-  These paths are built from the account's home, never from `LOCALAPPDATA`, which a repository's environment can set
-  as easily as `PATH`.
+- Commands and hooks search their own `PATH` before the usual Git install locations. The daemon tries the absolute
+  Git path saved by terminal set-up first, followed by the usual locations and then its own `PATH`. It builds that
+  `PATH` from the selected Node's folder, System32 and the Windows folder. It does not take `PATH` or `GIT_*` from
+  the caller. The usual locations are Program Files on `C:` and on the drive of the account's home, then the per-user
+  installs `AppData\Local\Programs\Git` and scoop under that home. They do not depend on `LOCALAPPDATA`.
 - `gitHome` takes `HOME`, else `HOMEDRIVE` and `HOMEPATH` when that folder exists (a home share), else the profile
   folder, as Git for Windows does. So Rerail reads and watches the `~/.gitconfig` and `core.excludesFile` that Git
   reads.

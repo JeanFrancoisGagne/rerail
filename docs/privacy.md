@@ -202,12 +202,14 @@ did not make.
 <summary>What is covered and repaired</summary>
 
 This covers `~/.rerail/`, `~/.cache/rerail/`, the databases, daemon state, capability and log files, and ledgers.
-SQLite side files inherit the database's mode.
+Terminal set-up saves your Git path locally in `daemon-git.json` under the Rerail home. SQLite side files inherit
+the database's mode.
 
 On macOS and Linux, Rerail removes group and other access from these when it opens one your user owns, fixing old
 releases or loose umasks. Covered: home and cache folders, `rerail.sqlite*` (pre-update copies too),
-`content-v5.sqlite*` (the `.objects`, `.frames` and `.memo` folders are made private to you, and the `.files` database is created private), `harness.sqlite*`, `daemon.json`, `access-token`, `browser-keys.json`, `daemon.log`, `claude-status-lines/`, `created-rules/`. It never follows symlinks or
-touches other users' files.
+`content-v5.sqlite*` (the `.objects`, `.frames` and `.memo` folders and the `.files` database are private),
+`harness.sqlite*`, `daemon.json`, `access-token`, `browser-keys.json`, `daemon-git.json`, `daemon.log`,
+`claude-status-lines/`, `created-rules/`. It never follows symlinks or touches other users' files.
 
 </details>
 

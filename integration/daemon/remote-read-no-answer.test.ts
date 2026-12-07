@@ -5,8 +5,8 @@
  * with nothing written to the checkout's Git config and no restart.
  *
  * The Git that gives no answer ends as one that could not start: on Windows with status 0xC0000142, elsewhere with the
- * loader's line and exit 127. On Linux and macOS it is a script named `git` first on the daemon's `PATH`, which Rerail
- * finds as its Git and which runs the machine's Git for every other ask. On Windows Rerail runs only a `git.exe` and
+ * loader's line and exit 127. On Linux and macOS it is the script recorded as the daemon's Git, which runs the
+ * machine's Git for every other ask. On Windows Rerail runs only a `git.exe` and
  * starts Git through `node:child_process`, so a module the daemon loads before its entry (`--import`) starts the failing
  * process in place of those asks.
  */
@@ -98,9 +98,11 @@ async function standIn(): Promise<{ readonly args: readonly string[]; readonly e
   await mkdir(bin);
   const machineGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
   if ([state, machineGit].some(path => path.includes("'"))) throw new Error(`the Git stand-in cannot quote ${state} or ${machineGit}`);
-  await writeFile(join(bin, "git"), SCRIPT.replace("__GIT__", machineGit).replace("__STATE__", state));
-  await chmod(join(bin, "git"), 0o755);
-  return { args: [], env: { PATH: `${bin}:${process.env.PATH ?? ""}` } };
+  const git = join(bin, "git");
+  await writeFile(git, SCRIPT.replace("__GIT__", machineGit).replace("__STATE__", state));
+  await chmod(git, 0o755);
+  await writeFile(join(home, "daemon-git.json"), JSON.stringify(git));
+  return { args: [], env: {} };
 }
 
 async function startDaemon(): Promise<void> {

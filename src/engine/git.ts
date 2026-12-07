@@ -9,6 +9,8 @@ import { endGitTree, runGitSync, startGit, type GitProcess } from "./git-start.j
 import { fileStamp } from "./file-stamp.js";
 import { CallGuard, OLDER_GIT, READS_NO_WORKTREE, stdoutOrFailure, unanswered, type AskLater, type GitVariables } from "./git-guard/call-guard.js";
 import { guardedCall, inTurn, type StartLater } from "./git-guard/guarded-diff.js";
+import { readDaemonGit } from "./storage/rerail-home/git-preference.js";
+import { defaultRerailHome } from "./storage/rerail-home.js";
 
 /** What Rerail looks for Git with: the system, the account's home, `PATH`, and the folder it runs in. */
 export interface GitSearch {
@@ -18,11 +20,14 @@ export interface GitSearch {
   path: string | undefined;
   /** The folder Rerail runs in, normally inside the repository a coding agent works on; undefined once deleted. */
   cwd: string | undefined;
+  /** Only a resident daemon looks for the recorded Git, then the usual installs, before searching its own PATH. */
+  daemon?: { readonly recorded: string | undefined };
 }
 
 /**
- * Where Git is looked for, in order: each `PATH` entry Rerail can trust, then the usual install locations, so a Git
- * the person put first on `PATH` (MacPorts, mise, a build of their own) is the one Rerail runs. Rerail runs Git from
+ * Commands and hooks look for Git on `PATH`, then in the usual install locations, so a Git the person put first on
+ * `PATH` (MacPorts, mise, a build of their own) is the one they run. A daemon tries the Git recorded by set-up, then
+ * the usual install locations, then its own `PATH`. Rerail runs Git from
  * hooks in whatever environment the coding agent started in, inside repositories it does not trust, so a `PATH` entry
  * a repository could control is skipped: a relative one (which includes the current folder), one inside the
  * repository Rerail runs in (direnv's `PATH_add`), and one inside a `node_modules` folder (`node_modules/.bin`). Rerail
@@ -30,7 +35,7 @@ export interface GitSearch {
  * Rerail runs in" is the nearest folder with a `.git` above the current one, or above the folder {@link searchGitFrom}
  * named (the daemon runs in the Rerail home and names the repository it serves): an entry inside an outer checkout
  * (around a nested worktree or submodule), or any repository when Rerail runs from outside it, is not skipped. The Git
- * found first is kept for the process. The fixed locations come after `PATH`: the system ones, then the per-user installs
+ * found first is kept for the process. Among the fixed locations, Rerail tries system installs before per-user installs
  * whose path only the person's account decides (Git for Windows installed for one user, scoop's Git, Linuxbrew's, a
  * Nix profile's), built from the account's home, never from the environment: `LOCALAPPDATA` can be set by a
  * repository as easily as PATH.
@@ -39,9 +44,25 @@ export function gitCandidates(search: GitSearch = currentSearch(), probe: GitPat
   return [...candidateOrder(search, gitTrust(search, probe))];
 }
 
-/** Where this process looks for Git from: the platform, the account's home, `PATH` and the folder it runs in. */
+let daemonSearch: GitSearch["daemon"];
+
+/** Where this process looks for Git from, with the set-up choice in the daemon only. */
 function currentSearch(): GitSearch {
-  return { platform: process.platform, home: accountHome(), path: process.env.PATH, cwd: currentFolder() };
+  return {
+    platform: process.platform, home: accountHome(), path: process.env.PATH, cwd: currentFolder(),
+    ...(daemonSearch === undefined ? {} : { daemon: daemonSearch }),
+  };
+}
+
+/** Check the recorded program's folder by the same rule as a PATH entry. */
+function* recordedCandidate(recorded: string | undefined, trust: GitTrust): Generator<string> {
+  if (recorded !== undefined && trustedFolder(trust.paths.dirname(recorded), trust)) yield recorded;
+}
+
+function candidateGroups(search: GitSearch, trust: GitTrust): Iterable<string>[] {
+  const onPath = pathCandidates(search, trust);
+  const installed = installLocations(search.platform, search.home);
+  return search.daemon === undefined ? [onPath, installed] : [recordedCandidate(search.daemon.recorded, trust), installed, onPath];
 }
 
 /**
@@ -50,7 +71,7 @@ function currentSearch(): GitSearch {
  */
 function* candidateOrder(search: GitSearch, trust: GitTrust): Generator<string> {
   const seen = new Set<string>();
-  for (const candidates of [pathCandidates(search, trust), installLocations(search.platform, search.home)]) {
+  for (const candidates of candidateGroups(search, trust)) {
     for (const candidate of candidates) {
       const key = trust.windows ? candidate.toLowerCase() : candidate;
       if (seen.has(key)) continue;
@@ -927,11 +948,11 @@ export function gitLivesOnHere(): boolean {
 }
 
 /**
- * Has this process's Git run as the daemon's, which serves the checkout in `folder` and lives on: looked for from that
- * folder ({@link searchGitFrom}), and working as a process that lives on does ({@link gitLivesOn}). The daemon calls it
- * as it starts, before anything runs Git.
+ * Reads the set-up choice before the daemon's first Git call. Git is looked for from the checkout in `folder`
+ * ({@link searchGitFrom}) and kept until it goes away ({@link gitLivesOn}).
  */
 export function prepareDaemonGit(folder: string): void {
+  daemonSearch = { recorded: readDaemonGit(defaultRerailHome()) };
   searchGitFrom(folder);
   gitLivesOn();
 }

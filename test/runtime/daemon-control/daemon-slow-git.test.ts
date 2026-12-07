@@ -1,7 +1,7 @@
 /**
  * A daemon whose Git is slow on its two config asks. A session's first events have the daemon learn which config files
  * the engine's in-process reads take, by asking Rerail's Git two things; here each ask is held until the case lets it
- * go, and every other Git call runs at once. Off Windows a stand-in for Git, first on the daemon's PATH, holds each ask's
+ * go, and every other Git call runs at once. Off Windows the stand-in recorded as the daemon's Git holds each ask's
  * answer: Git is slow to answer. A daemon on Windows runs only a Git program, never a script, so there a preload in the
  * daemon holds each ask's start: Git is slow to start, as every process start is on a busy machine. The session's
  * hooks must not wait on them: each hook has its own time limit, and where Git is slow the two asks alone outlast it.
@@ -57,17 +57,20 @@ interface HeldAsks {
   readonly env: NodeJS.ProcessEnv;
 }
 
-function heldAsks(tools: string): HeldAsks {
+function heldAsks(home: string, tools: string): HeldAsks {
   const files = { asks: join(tools, "asks"), answered: join(tools, "answered"), release: join(tools, "release") };
-  return { ...files, env: process.platform === "win32" ? heldStarts(tools, files) : slowGit(tools, files) };
+  if (process.platform === "win32") return { ...files, env: heldStarts(tools, files) };
+  const git = slowGit(tools, files);
+  writeFileSync(join(home, "daemon-git.json"), JSON.stringify(git));
+  return { ...files, env: process.env };
 }
 
 /**
- * A stand-in for Git in `tools`, first on the daemon's PATH: a call that names the null device as its Git folder (the
+ * A stand-in for Git in `tools`: a call that names the null device as its Git folder (the
  * two asks, which run outside any repository) adds a line to `asks`, waits until `release` exists, then runs Git and adds
  * a line to `answered`; every other call runs Git at once.
  */
-function slowGit(tools: string, files: Omit<HeldAsks, "env">): NodeJS.ProcessEnv {
+function slowGit(tools: string, files: Omit<HeldAsks, "env">): string {
   const git = realGit();
   const script = [
     "#!/bin/sh",
@@ -81,9 +84,10 @@ function slowGit(tools: string, files: Omit<HeldAsks, "env">): NodeJS.ProcessEnv
     `exec '${git}' "$@"`,
     "",
   ].join("\n");
-  writeFileSync(join(tools, "git"), script);
-  chmodSync(join(tools, "git"), 0o755);
-  return { ...process.env, PATH: `${tools}${delimiter}${process.env.PATH ?? ""}` };
+  const standIn = join(tools, "git");
+  writeFileSync(standIn, script);
+  chmodSync(standIn, 0o755);
+  return standIn;
 }
 
 /** The Git this process's `PATH` names first, which the stand-in runs. */
@@ -164,14 +168,12 @@ describe("a daemon whose Git is slow on its config asks", () => {
   it("answers a session's first events while Git holds the asks, and asks no more once Git answers", { timeout: 90_000 }, async () => {
     const home = await folder("rerail-slow-git-home-");
     const tools = await folder("rerail-slow-git-tools-");
-    const { asks, answered, release, env: held } = heldAsks(tools);
+    const { asks, answered, release, env: held } = heldAsks(home, tools);
     const databasePath = defaultRerailDatabasePath({ RERAIL_HOME: home });
     const main = await repository(databasePath);
-    // Conversation rules are an experiment, off in every test: on for this daemon, whose check is one of them. Every
-    // test's setup sets GIT_CONFIG_NOSYSTEM, under which a clone's remote needs no system file; this daemon goes without
-    // it, as on a person's machine, so a session's open reads the remote by the system file Git's asks name.
+    // Enable the conversation check just for this daemon. It ignores the test runner's GIT_CONFIG_NOSYSTEM, so it
+    // asks Git about the system config as it would on a person's machine.
     const env: NodeJS.ProcessEnv = { ...held, RERAIL_EXPERIMENTAL_CONVERSATION_RULES: "1" };
-    delete env.GIT_CONFIG_NOSYSTEM;
     homes.push(home);
     const { daemon } = await startDaemon({ home, packageRoot, ensureSqlite: async root => ({ prefix: root, rebuilt: false }) }, { dev: true, port: 0, env });
     const endpoint = { socketPath: daemon.state.kernelSocketPath, ...(daemon.state.accessToken === undefined ? {} : { accessToken: daemon.state.accessToken }) };
