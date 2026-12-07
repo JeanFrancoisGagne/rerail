@@ -1,15 +1,16 @@
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { text } from "node:stream/consumers";
-import { promisify } from "node:util";
 import { afterEach, expect, test } from "vitest";
 import type { CodeRule } from "../../src/engine/index.js";
 import { CLEARED_AGENT_SESSION_VARIABLES } from "../../test/support/environment/agent-session-variables.js";
 import { setUpTestRepository } from "../../test/support/repository-rules.js";
 import { answerOf, makePlace, PACKAGE_ROOT, recorded, removePlaces, rerail, type Place } from "../support/rerail-place.js";
 import { atTerminal } from "../support/terminal.js";
+import { chooseGit, searchPath, withSearchPath } from "../support/git-terminal-choice.js";
+import { compileWindowsFixture } from "../support/windows-program.js";
 
 const HOOK = [join(PACKAGE_ROOT, "dist", "harness", "hook-launcher.js"), process.execPath, join(PACKAGE_ROOT, "dist", "hosts", "claude", "claude-hook.js")];
 const REFUSAL = "guarded git: refused options that point elsewhere or change its settings";
@@ -29,11 +30,8 @@ const rule: CodeRule = {
 };
 
 /** Git for Windows is started by absolute .exe path, so a .cmd wrapper would not be found. */
-async function windowsGitStandIn(bin: string): Promise<void> {
-  const system = process.env.SystemRoot;
-  if (system === undefined) throw new Error("SystemRoot is needed to compile the Git stand-in");
-  const source = join(bin, "guard.cs");
-  writeFileSync(source, `class Guard {
+function windowsGitStandIn(bin: string): Promise<void> {
+  return compileWindowsFixture(join(bin, "git.exe"), `class Guard {
     static int Main(string[] args) {
       foreach (string arg in args) {
         if (arg != "-c" && arg != "-C") continue;
@@ -43,8 +41,6 @@ async function windowsGitStandIn(bin: string): Promise<void> {
       return 0;
     }
   }`);
-  await promisify(execFile)(join(system, "Microsoft.NET", "Framework", "v4.0.30319", "csc.exe"),
-    ["/nologo", `/out:${join(bin, "git.exe")}`, source], { windowsHide: true });
 }
 
 async function wrapperPath(place: Place): Promise<string> {
@@ -57,13 +53,7 @@ for arg in "$@"; do
 done
 PATH=\${PATH#*:} exec git "$@"
 `, { mode: 0o755 });
-  const path = Object.entries(place.env).find(([key]) => key.toUpperCase() === "PATH")?.[1] ?? "";
-  return `${bin}${delimiter}${path}`;
-}
-
-function withSearchPath(env: NodeJS.ProcessEnv, PATH: string): NodeJS.ProcessEnv {
-  const present = Object.fromEntries(Object.entries(env).filter(([name]) => name.toUpperCase() !== "PATH"));
-  return { ...present, PATH };
+  return `${bin}${delimiter}${searchPath(place.env)}`;
 }
 
 /** One event sent through the built Claude Code hook, as installed by setup. */
@@ -121,9 +111,9 @@ test("a hook with a guarded Git can start a daemon that still steers another ses
   expect(answers, existsSync(log) ? readFileSync(log, "utf8") : undefined).toEqual(expect.arrayContaining([expect.stringContaining(STEER)]));
 }, 60_000);
 
-function terminalSetup(place: Place, extra: string[] = []): Promise<{ code: number; stdout: string }> {
+function terminalSetup(place: Place, extra: string[] = [], nodeArgs: string[] = []): Promise<{ code: number; stdout: string }> {
   const cli = join(PACKAGE_ROOT, "dist", "cli", "cli.js");
-  return atTerminal([process.execPath, cli, "setup", "--json", ...extra], { cwd: place.repo, env: place.env, scratch: place.root });
+  return atTerminal([process.execPath, ...nodeArgs, cli, "setup", "--json", ...extra], { cwd: place.repo, env: place.env, scratch: place.root });
 }
 
 function personEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -171,4 +161,46 @@ test("terminal setup records its Git and relayed, agent and piped setup leave it
   const piped = await rerail(PACKAGE_ROOT, terminal, ["setup", "--json"]);
   expect(piped.code, piped.stdout).toBe(0);
   expect(choice()).toBe(customGit);
+  expect(githubChoice()).toEqual({ executable: customGh, configDir });
+
+  const next = await chooseGit(place.root, terminal.env);
+  const later = await terminalSetup({ ...terminal, env: next.env });
+  expect(later.code, later.stdout).toBe(0);
+  expect(choice()).toBe(next.executable);
+}, 60_000);
+
+test("the daemon that terminal setup starts uses the Git that setup chose", async () => {
+  const place = makePlace();
+  symlinkSync(PACKAGE_ROOT, join(place.home, "current"), "junction");
+  const selected = await chooseGit(place.root, personEnvironment(place.env));
+  expect(recorded(place)).toBeUndefined();
+  const setup = await terminalSetup({ ...place, env: selected.env }, ["--port", "0"]);
+  expect(setup.code, setup.stdout).toBe(0);
+  expect(await daemonAnswers(place), setup.stdout).toBe(true);
+  await hook(place, { session_id: "after-setup", hook_event_name: "SessionStart", source: "startup" });
+  expect(selected.usedOutsideSetup(), "setup's daemon did not run the selected Git").toBe(true);
+}, 60_000);
+
+test("first terminal setup with no eligible Git leaves the Rerail home empty", async () => {
+  const place = makePlace({ autostart: "0" });
+  const emptyHome = join(place.root, "empty-rerail-home");
+  const preload = join(place.root, "git-not-installed.cjs");
+  mkdirSync(emptyHome);
+  // Hide only Git executables from this process's file lookups. The host and other runs keep their real Git.
+  writeFileSync(preload, `const fs = require('node:fs');
+const { basename } = require('node:path');
+const stat = fs.statSync;
+fs.statSync = function (path, ...options) {
+  if (typeof path === 'string' && ['git', 'git.exe'].includes(basename(path).toLowerCase())) {
+    throw Object.assign(new Error('No such file'), { code: 'ENOENT' });
+  }
+  return stat(path, ...options);
+};
+require('node:module').syncBuiltinESMExports();
+`);
+  const env = { ...withSearchPath(personEnvironment(place.env), ""), RERAIL_HOME: emptyHome };
+  const setup = await terminalSetup({ ...place, repo: place.user, env }, [], ["--require", preload]);
+  expect(setup.code, setup.stdout).toBe(1);
+  expect(setup.stdout).toContain("Rerail needs Git, and found none where it looks");
+  expect(readdirSync(emptyHome)).toEqual([]);
 }, 60_000);

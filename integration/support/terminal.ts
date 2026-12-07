@@ -1,9 +1,10 @@
 import { execFile, type ExecFileOptions } from "node:child_process";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { commandLine } from "../../src/engine/index.js";
 import { conptySource } from "./conpty.js";
+import { compileWindowsFixture } from "./windows-program.js";
 
 const run = promisify(execFile);
 
@@ -16,11 +17,7 @@ interface TerminalOptions {
 async function windowsTerminal(scratch: string, options: ExecFileOptions): Promise<string> {
   const terminal = join(scratch, "terminal.exe");
   if (existsSync(terminal)) return terminal;
-  const system = process.env.SystemRoot;
-  if (system === undefined) throw new Error("SystemRoot is needed to compile the pseudo-terminal helper");
-  const source = join(scratch, "terminal.cs");
-  writeFileSync(source, conptySource);
-  await run(join(system, "Microsoft.NET", "Framework", "v4.0.30319", "csc.exe"), ["/nologo", `/out:${terminal}`, source], options);
+  await compileWindowsFixture(terminal, conptySource, options);
   return terminal;
 }
 
