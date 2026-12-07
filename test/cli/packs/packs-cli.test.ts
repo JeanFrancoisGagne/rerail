@@ -572,6 +572,24 @@ describe("rerail packs add in a checkout", () => {
     expect(addedPacks(home, checkout, repositoryKey).packs).toEqual([]);
   });
 
+  it("keeps the database refusal's final period after installing a pack", async () => {
+    const home = temporaryHome();
+    const { checkout } = recordedCheckout(home);
+    const folder = thirdPartyPack(join(home, "copies"), "rerail-pack-conventions", "conventions");
+    // Simulate a file opened by a newer Rerail, using SQLite's highest user_version.
+    const database = new Database(join(home, "rerail.sqlite"));
+    try {
+      database.pragma("user_version = 2147483647");
+    } finally {
+      database.close();
+    }
+
+    await expect(addIn(checkout, [folder], linkingPackStore(home, {}))).rejects.toMatchObject({
+      message: expect.stringMatching(/newer Rerail.*\bstart fresh\.\s+\p{L}/u),
+    });
+    expect(installedPackagesOf("conventions", home)).toHaveLength(1);
+  });
+
   it("adds a pack to the repository when run in a linked worktree of a checkout Rerail knows", async () => {
     const home = temporaryHome();
     const { checkout, repositoryKey } = recordedCheckout(home);
