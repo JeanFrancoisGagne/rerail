@@ -26,7 +26,7 @@ async function traceStartup(root: string): Promise<{ nodeOptions: string; trace:
   await writeFile(preload, `
     import { appendFileSync } from "node:fs";
     import { registerHooks } from "node:module";
-    import { basename, isAbsolute, relative, sep } from "node:path";
+    import { extname, isAbsolute, relative, sep } from "node:path";
     import { fileURLToPath, pathToFileURL } from "node:url";
     import { isMainThread } from "node:worker_threads";
     const runnable = process.argv[1] && pathToFileURL(process.argv[1]).href;
@@ -48,7 +48,8 @@ async function traceStartup(root: string): Promise<{ nodeOptions: string; trace:
       const dlopen = process.dlopen;
       process.dlopen = function (module, file, ...args) {
         const loaded = dlopen.call(this, module, file, ...args);
-        if (basename(file) === "better_sqlite3.node") log("SQLite probe child");
+        // Prebuilt and locally built bindings have different file names.
+        if (extname(file) === ".node" && file.split(sep).includes("better-sqlite3")) log("SQLite probe child");
         return loaded;
       };
     }
