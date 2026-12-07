@@ -29,6 +29,12 @@ async function terminalCommand(argv: [string, ...string[]], scratch: string, opt
   return ["/usr/bin/script", args];
 }
 
+function terminalExit(error: unknown): { code: number; stdout: string } {
+  if (!(error instanceof Error) || !("code" in error) || typeof error.code !== "number") throw error;
+  if (!("stdout" in error) || typeof error.stdout !== "string") throw error;
+  return { code: error.code, stdout: error.stdout };
+}
+
 /** Runs a noninteractive command on a real pseudo-terminal. The terminal joins its output and error streams. */
 export async function atTerminal(argv: [string, ...string[]], { cwd, env, scratch }: TerminalOptions): Promise<{ code: number; stdout: string }> {
   const options: ExecFileOptions = { cwd, env, timeout: 40_000, windowsHide: true };
@@ -36,8 +42,6 @@ export async function atTerminal(argv: [string, ...string[]], { cwd, env, scratc
   try {
     return { code: 0, stdout: (await run(command, args, { ...options, encoding: "utf8" })).stdout };
   } catch (error) {
-    if (!(error instanceof Error) || !("code" in error) || typeof error.code !== "number") throw error;
-    if (!("stdout" in error) || typeof error.stdout !== "string") throw error;
-    return { code: error.code, stdout: error.stdout };
+    return terminalExit(error);
   }
 }
