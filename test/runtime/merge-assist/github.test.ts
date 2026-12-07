@@ -15,6 +15,7 @@ import {
 } from "../../../src/runtime/merge-assist/github.js";
 import { ghConfigDir, ghSignInStamps, type SignInStamp } from "../../../src/runtime/merge-assist/gh-config.js";
 import { daemonEnvironment } from "../../../src/runtime/daemon/environment.js";
+import { installedGithubCli } from "../../../src/runtime/merge-assist/github-cli.js";
 
 const REPOSITORY: GithubRepository = { host: "github.com", owner: "neralabs", name: "rerail" };
 const COMMIT = "ed0e9fcf09b181eb3440042af2cb24e5cc63b722";
@@ -157,6 +158,27 @@ describe("gh invocation", () => {
     const gh = fakeGh(() => ({ stdout: "[]" }));
     await createGithubClient({ env: resident, spawn: gh.spawn }).openPullRequests(REPOSITORY);
     expect(gh.calls[0]?.options.env?.GH_CONFIG_DIR).toBe(directory);
+  });
+
+  it.each([
+    { platform: "linux", account: "/home/person", installed: "/usr/bin/gh" },
+    { platform: "win32", account: "C:\\Users\\person", installed: "C:\\Program Files\\GitHub CLI\\gh.exe" },
+  ] as const)("finds the normal $platform install without the hook PATH", ({ platform, account, installed }) => {
+    expect(installedGithubCli(platform, account, file => file === installed)).toBe(installed);
+  });
+
+  it("keeps GitHub.com sign-in but not host, repository or logging overrides in the daemon", async () => {
+    const source = {
+      ...env, GH_TOKEN: "sample", GITHUB_TOKEN: "fallback", GH_TELEMETRY: "0", DO_NOT_TRACK: "1",
+      GH_HOST: "github.example.invalid", GH_REPO: "user/other", GH_DEBUG: "api",
+    };
+    const resident = daemonEnvironment(source, join(home, program("node")), process.platform);
+    const gh = fakeGh(() => ({ stdout: "[]" }));
+    await createGithubClient({ env: resident, spawn: gh.spawn }).openPullRequests(REPOSITORY);
+    expect(gh.calls[0]?.options.env).toMatchObject({ GH_TOKEN: "sample", GITHUB_TOKEN: "fallback", GH_TELEMETRY: "0", DO_NOT_TRACK: "1" });
+    for (const key of ["GH_HOST", "GH_REPO", "GH_DEBUG", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]) {
+      expect(resident).not.toHaveProperty(key);
+    }
   });
 
   it("reads the API only with GET, an explicit host and the GitHub media type", async () => {

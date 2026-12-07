@@ -6,6 +6,7 @@ import { text } from "node:stream/consumers";
 import { promisify } from "node:util";
 import { afterEach, expect, test } from "vitest";
 import type { CodeRule } from "../../src/engine/index.js";
+import { CLEARED_AGENT_SESSION_VARIABLES } from "../../test/support/environment/agent-session-variables.js";
 import { setUpTestRepository } from "../../test/support/repository-rules.js";
 import { answerOf, makePlace, PACKAGE_ROOT, recorded, removePlaces, rerail, type Place } from "../support/rerail-place.js";
 import { atTerminal } from "../support/terminal.js";
@@ -56,7 +57,13 @@ for arg in "$@"; do
 done
 PATH=\${PATH#*:} exec git "$@"
 `, { mode: 0o755 });
-  return `${bin}${delimiter}${place.env.PATH ?? ""}`;
+  const path = Object.entries(place.env).find(([key]) => key.toUpperCase() === "PATH")?.[1] ?? "";
+  return `${bin}${delimiter}${path}`;
+}
+
+function withSearchPath(env: NodeJS.ProcessEnv, PATH: string): NodeJS.ProcessEnv {
+  const present = Object.fromEntries(Object.entries(env).filter(([name]) => name.toUpperCase() !== "PATH"));
+  return { ...present, PATH };
 }
 
 /** One event sent through the built Claude Code hook, as installed by setup. */
@@ -107,7 +114,7 @@ test("a hook with a guarded Git can start a daemon that still steers another ses
   expect((await rerail(PACKAGE_ROOT, place, ["daemon", "start", "--port", "0"])).code).toBe(0);
   expect((await rerail(PACKAGE_ROOT, place, ["daemon", "stop"])).code).toBe(0);
   expect(recorded(place)).toBeUndefined();
-  await hook(place, { session_id: "guarded-session", hook_event_name: "SessionStart", source: "startup" }, { ...place.env, PATH: path });
+  await hook(place, { session_id: "guarded-session", hook_event_name: "SessionStart", source: "startup" }, withSearchPath(place.env, path));
   await expect.poll(() => daemonAnswers(place), { timeout: 30_000 }).toBe(true);
   const answers = await writeAndEndTurn(place);
   const log = join(place.home, "hook-failures.jsonl");
@@ -119,19 +126,41 @@ function terminalSetup(place: Place, extra: string[] = []): Promise<{ code: numb
   return atTerminal([process.execPath, cli, "setup", "--json", ...extra], { cwd: place.repo, env: place.env, scratch: place.root });
 }
 
+function personEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(env).filter(([key]) => !CLEARED_AGENT_SESSION_VARIABLES.includes(key.toUpperCase())));
+}
+
+async function terminalDescriptors(place: Place): Promise<string> {
+  const probe = join(place.root, "terminal-probe.cjs");
+  writeFileSync(probe, 'console.log(JSON.stringify({ input: process.stdin.isTTY === true, output: process.stdout.isTTY === true }));\n');
+  const result = await atTerminal([process.execPath, probe], { cwd: place.repo, env: place.env, scratch: place.root });
+  return result.stdout;
+}
+
 test("terminal setup records its Git and relayed, agent and piped setup leave it alone", async () => {
   const place = makePlace({ autostart: "0" });
   symlinkSync(PACKAGE_ROOT, join(place.home, "current"), "junction");
-  const terminal = { ...place, repo: place.user };
+  const terminal = { ...place, repo: place.user, env: personEnvironment(place.env) };
   const customPath = await wrapperPath(place);
-  const customGit = join(place.root, "guarded-bin", process.platform === "win32" ? "git.exe" : "git");
+  const windows = process.platform === "win32";
+  const bin = join(place.root, "guarded-bin");
+  const customGit = join(bin, windows ? "git.exe" : "git");
+  const customGh = join(bin, windows ? "gh.exe" : "gh");
+  const configDir = join(place.root, "github-cli-config");
+  writeFileSync(customGh, "", { mode: 0o755 });
   const record = join(place.home, "daemon-git.json");
   const choice = (): unknown => JSON.parse(readFileSync(record, "utf8"));
+  const options = { ...withSearchPath(terminal.env, customPath), GH_CONFIG_DIR: configDir };
 
-  const result = await terminalSetup({ ...terminal, env: { ...terminal.env, PATH: customPath } });
+  const result = await terminalSetup({ ...terminal, env: options });
   expect(result.code, result.stdout).toBe(0);
-  expect(existsSync(record), `terminal setup did not record Git\n${result.stdout}`).toBe(true);
+  if (!existsSync(record)) {
+    throw new Error(`terminal setup did not record Git\n${result.stdout}\n${await terminalDescriptors(terminal)}`);
+  }
   expect(choice()).toBe(customGit);
+  const githubCli = join(place.home, "daemon-github-cli.json");
+  const githubChoice = (): unknown => JSON.parse(readFileSync(githubCli, "utf8"));
+  expect(githubChoice()).toEqual({ executable: customGh, configDir });
 
   const relayed = await terminalSetup(terminal, ["--relay"]);
   expect(relayed.code, relayed.stdout).toBe(0);

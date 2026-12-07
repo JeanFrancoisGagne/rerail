@@ -29,6 +29,7 @@ import { engineIdentity, enginePipeName, fallbackPipe } from "../runtime/daemon/
 import { resolveSessionPaths } from "../runtime/session-paths.js";
 import type { UntakenPass } from "../engine/storage/untaken-events.js";
 import { createMergeAssistService, type MergeAssistRuntime } from "../runtime/merge-assist/service.js";
+import { createGithubClient } from "../runtime/merge-assist/github.js";
 import { NativeSessionServer } from "./native-session-server.js";
 import { startCheckoutPruning, type CheckoutPruning } from "./checkout-pruning.js";
 import { startHistorySync, type HistorySync, type HistorySyncOptions } from "./history-sync.js";
@@ -665,7 +666,9 @@ async function closeAfterFailedStart({ engineService, nativeServer, server, work
  * experiment is off ({@link mergeAssistExperimentEnabled}), so nothing of it runs in this daemon.
  */
 function daemonMergeAssist(database: () => RerailDatabase): { mergeAssist?: MergeAssistRuntime } {
-  return mergeAssistExperimentEnabled() ? { mergeAssist: createMergeAssistService({ database }) } : {};
+  if (!mergeAssistExperimentEnabled()) return {};
+  const github = createGithubClient({ daemonHome: defaultRerailHome() });
+  return { mergeAssist: createMergeAssistService({ database, github }) };
 }
 
 /**

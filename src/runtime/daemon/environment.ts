@@ -14,6 +14,8 @@ const COMMON = new Set([
   "BROWSER", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS",
   "XDG_RUNTIME_DIR", "XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "XDG_SESSION_TYPE", "DESKTOP_SESSION",
   "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS", "XDG_DATA_HOME", "XDG_DATA_DIRS", "XDG_CACHE_HOME",
+  // Merge Assist keeps the person's GitHub CLI config, GitHub.com sign-in and telemetry choice.
+  "GH_CONFIG_DIR", "GH_TOKEN", "GITHUB_TOKEN", "GH_TELEMETRY", "DO_NOT_TRACK",
   "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY",
   // Keep Node startup options and the network settings used by Node and npm.
   "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "NODE_USE_ENV_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR",

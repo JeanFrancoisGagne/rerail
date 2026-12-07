@@ -439,6 +439,17 @@ Command Line Tools or Xcode installed.
 </details>
 
 <details>
+<summary>How Merge Assist finds GitHub CLI</summary>
+
+Terminal set-up also saves the GitHub CLI it finds on `PATH` and, if set, your `GH_CONFIG_DIR`. It saves paths,
+not credentials. Restart the daemon after set-up to use a new choice. Without a saved GitHub CLI, or if it is
+no longer installed, the daemon checks the usual install folders, including `C:\Program Files\GitHub CLI`,
+then its own `PATH`. Without a saved configuration directory, it honors `GH_CONFIG_DIR` from its start environment
+and otherwise uses GitHub CLI's normal configuration folder. Foreground commands still find `gh` on their own `PATH`.
+
+</details>
+
+<details>
 <summary>How Node is recorded</summary>
 
 Set-up records the Node that ran it for the launcher, the hooks and the Claude Code status line. Homebrew's is

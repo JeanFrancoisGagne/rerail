@@ -10,8 +10,10 @@ import { endProcessTree, spawn } from "../../engine/child-process.js";
 import { tmpdir } from "node:os";
 import { z } from "zod";
 import type { GithubReadiness } from "../../engine/merge-assist/model.js";
+import { readDaemonGithubCli } from "../../engine/storage/rerail-home/tool-preferences.js";
 import { programOnPath } from "../../engine/system-programs.js";
 import { ghSignInStamps, type SignInStamp } from "./gh-config.js";
+import { daemonGithubCliCommand, withGithubCliConfig } from "./github-cli.js";
 
 /** Grace a stopped `gh` gets after SIGTERM before SIGKILL. */
 const KILL_GRACE_MS = 2_000;
@@ -61,6 +63,8 @@ export interface GithubClient {
 
 export interface GithubClientOptions {
   readonly env?: NodeJS.ProcessEnv;
+  /** The daemon's Rerail home. Foreground commands keep using their own PATH and configuration. */
+  readonly daemonHome?: string;
   /** Test seam. */
   readonly spawn?: typeof spawn;
   readonly timeoutMs?: number;
@@ -231,6 +235,8 @@ function pullRequestOf(entry: unknown, host: string): PullRequestSummary | null 
 export function createGithubClient(options: GithubClientOptions = {}): GithubClient {
   const spawnProcess = options.spawn ?? spawn;
   const timeoutMs = options.timeoutMs ?? GH_TIMEOUT_MS;
+  const choice = options.daemonHome === undefined ? undefined : readDaemonGithubCli(options.daemonHome);
+  const source = withGithubCliConfig(options.env ?? process.env, choice?.configDir);
   /** Enterprise hosts `gh auth status` has confirmed a stored login for. */
   const signedInHosts = new Set<string>();
 
@@ -239,8 +245,8 @@ export function createGithubClient(options: GithubClientOptions = {}): GithubCli
    * `gh` settles once it exits, its pipes closed by Rerail, so a process it left holding them cannot hold the answer.
    */
   async function run(args: readonly string[]): Promise<GhRun> {
-    const env = ghEnvironment(options.env ?? process.env);
-    const command = programOnPath("gh", { env });
+    const env = ghEnvironment(source);
+    const command = choice === undefined ? programOnPath("gh", { env }) : daemonGithubCliCommand(env, choice.executable);
     if (command === undefined) throw new GithubError("missing", "gh is not installed or not on PATH.");
     const { promise, resolve } = Promise.withResolvers<GhRun | GithubError>();
     const child = spawnProcess(command, [...args], {
@@ -401,5 +407,5 @@ export function createGithubClient(options: GithubClientOptions = {}): GithubCli
     return { pulls, truncated: entries.data.length >= PULL_REQUEST_LIMIT };
   }
 
-  return { readiness, openPullRequests, signInStamp: ghSignInStamps(options.env ?? process.env) };
+  return { readiness, openPullRequests, signInStamp: ghSignInStamps(source) };
 }

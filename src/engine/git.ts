@@ -9,7 +9,7 @@ import { endGitTree, runGitSync, startGit, type GitProcess } from "./git-start.j
 import { fileStamp } from "./file-stamp.js";
 import { CallGuard, OLDER_GIT, READS_NO_WORKTREE, stdoutOrFailure, unanswered, type AskLater, type GitVariables } from "./git-guard/call-guard.js";
 import { guardedCall, inTurn, type StartLater } from "./git-guard/guarded-diff.js";
-import { readDaemonGit } from "./storage/rerail-home/git-preference.js";
+import { readDaemonGit } from "./storage/rerail-home/tool-preferences.js";
 import { defaultRerailHome } from "./storage/rerail-home.js";
 
 /** What Rerail looks for Git with: the system, the account's home, `PATH`, and the folder it runs in. */
@@ -224,7 +224,7 @@ function within(folder: string, path: string, paths: typeof posix): boolean {
  * the same Git as the person's sessions do. An account without a user database entry (a container's arbitrary uid)
  * falls back to `HOME`.
  */
-function accountHome(): string {
+export function accountHome(): string {
   try {
     return userInfo().homedir;
   } catch {

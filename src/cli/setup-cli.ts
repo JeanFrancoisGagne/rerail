@@ -23,11 +23,12 @@ import { ENTRY_POINTS } from "../engine/package-root.js";
 import { RULES_DUMP_FILE } from "../engine/catalog/rule-bootstrap.js";
 import { agentSession } from "../engine/agent-session.js";
 import { gitExecutable } from "../engine/git.js";
-import { recordDaemonGit } from "../engine/storage/rerail-home/git-preference.js";
+import { recordDaemonGit, recordDaemonGithubCli } from "../engine/storage/rerail-home/tool-preferences.js";
+import { setupGithubCliPreference } from "../runtime/merge-assist/github-cli.js";
 import { INSTALLED_PACKS_DIR, installedPacksPrefix, loadRuleCatalog, packsWithRulesNotRun } from "../engine/catalog/rule-catalog.js";
 import { PACK_COMPILE_CHECKS_FILE } from "../engine/catalog/pack-compile-checks.js";
 import { RR_CHILDREN_FOLDER } from "../engine/rr/rr-child-process.js";
-import { DAEMON_GIT_FILE, MACHINE_ID_FILE, REMOTE_CONFIG_FILE, REMOTE_OUTBOX_FILE, REMOTE_TOKENS_FOLDER, STATUS_LINES_FOLDER } from "../engine/storage/rerail-home.js";
+import { DAEMON_GITHUB_CLI_FILE, DAEMON_GIT_FILE, MACHINE_ID_FILE, REMOTE_CONFIG_FILE, REMOTE_OUTBOX_FILE, REMOTE_TOKENS_FOLDER, STATUS_LINES_FOLDER } from "../engine/storage/rerail-home.js";
 import { MAIN_INSTANCE_HOLDER_FILE } from "../engine/native/main-instance.js";
 import { LOCKS_DIR } from "../engine/native/file-lock.js";
 import { UNTAKEN_EVENTS_DIR } from "../engine/storage/untaken-events.js";
@@ -546,6 +547,7 @@ const RERAIL_HOME_ENTRIES: readonly string[] = [
   DAEMON_ACCESS_TOKEN_FILE,
   DAEMON_BROWSER_KEYS_FILE,
   DAEMON_GIT_FILE,
+  DAEMON_GITHUB_CLI_FILE,
   UNTAKEN_EVENTS_DIR,
   LOCKS_DIR,
   START_LOCK_DIR,
@@ -1550,11 +1552,12 @@ function setupInvocation(context: SetupContext, io: SetupIo): SetupContext {
   return io.lane === "terminal" && agentSession() === undefined ? { ...context, terminalSetup: true } : context;
 }
 
-async function rememberSetupGit(context: SetupContext, parsed: SetupArguments): Promise<void> {
+async function rememberSetupTools(context: SetupContext, parsed: SetupArguments): Promise<void> {
   if (context.terminalSetup !== true || parsed.relay || parsed.allowSessions) return;
   if (parsed.answer !== undefined || parsed.repo !== undefined) return;
-  // Preflight has already kept the Git this invocation found.
+  // Preflight has already kept the Git this invocation found. Record both choices before install can start the daemon.
   await recordDaemonGit(context.home, gitExecutable());
+  await recordDaemonGithubCli(context.home, setupGithubCliPreference());
 }
 
 /**
@@ -1567,7 +1570,7 @@ async function rememberSetupGit(context: SetupContext, parsed: SetupArguments): 
  * version run from the home folder does not say nothing is on.
  */
 async function install(context: SetupContext, parsed: SetupArguments, cwd: string, lane: SetupLane, origin: SetupOrigin): Promise<string | undefined> {
-  await rememberSetupGit(context, parsed);
+  await rememberSetupTools(context, parsed);
   // `active` is undefined before the first install.
   const [active, running] = await Promise.all([
     realpath(context.updater.currentLink).catch(() => undefined),
