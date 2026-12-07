@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { text } from "node:stream/consumers";
 import { promisify } from "node:util";
@@ -102,4 +102,39 @@ test("a hook with a guarded Git can start a daemon that still steers another ses
   const answers = await writeAndEndTurn(place);
   const log = join(place.home, "hook-failures.jsonl");
   expect(answers, existsSync(log) ? readFileSync(log, "utf8") : undefined).toContain(STEER);
+}, 60_000);
+
+function setupAtTerminal(place: Place): Place {
+  // The CLI does not ask questions in JSON mode. Only its terminal detection needs a stand-in.
+  const preload = join(place.root, "terminal.cjs");
+  writeFileSync(preload, `for (const stream of [process.stdin, process.stdout]) {
+  Object.defineProperty(stream, "isTTY", { value: true });
+}\n`);
+  const option = `--require ${JSON.stringify(preload.replaceAll("\\", "/"))}`;
+  const env = { ...place.env, NODE_OPTIONS: [place.env.NODE_OPTIONS, option].filter(Boolean).join(" "), RERAIL_AUTOSTART: "0" };
+  return { ...place, repo: place.user, env };
+}
+
+test("terminal setup records its Git and relayed, agent and piped setup leave it alone", async () => {
+  const place = makePlace();
+  symlinkSync(PACKAGE_ROOT, join(place.home, "current"), "junction");
+  const terminal = setupAtTerminal(place);
+  const customPath = await wrapperPath(place);
+  const customGit = join(place.root, "guarded-bin", process.platform === "win32" ? "git.exe" : "git");
+  const record = join(place.home, "daemon-git.json");
+  const setup = async (invocation: Place, extra: string[] = []): Promise<void> => {
+    const result = await rerail(PACKAGE_ROOT, invocation, ["setup", "--json", ...extra]);
+    expect(result.code, result.stdout).toBe(0);
+  };
+
+  await setup({ ...terminal, env: { ...terminal.env, PATH: customPath } });
+  expect(existsSync(record), "terminal setup did not record Git").toBe(true);
+  expect(JSON.parse(readFileSync(record, "utf8"))).toBe(customGit);
+
+  await setup(terminal, ["--relay"]);
+  expect(JSON.parse(readFileSync(record, "utf8"))).toBe(customGit);
+  await setup({ ...terminal, env: { ...terminal.env, CLAUDECODE: "1" } });
+  expect(JSON.parse(readFileSync(record, "utf8"))).toBe(customGit);
+  await setup({ ...terminal, env: { ...place.env, RERAIL_AUTOSTART: "0" } });
+  expect(JSON.parse(readFileSync(record, "utf8"))).toBe(customGit);
 }, 60_000);
