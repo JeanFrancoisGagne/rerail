@@ -164,11 +164,15 @@ function append(assertions: Assertion[], name: string, passed: boolean, detail: 
   assertions.push({ name, passed, detail });
 }
 
+const TRANSACTION_RETURN = "        return transaction.fetch_value('SELECT 1')";
+const FORBIDDEN_RETURN = "        return cursor.execute('SELECT 1')";
+
 async function createProject(project: string, host: RerailHost, codexWrite: CodexWrite): Promise<void> {
   await mkdir(join(project, "api"), { recursive: true });
+  const cursorBinding = codexWrite === "apply_patch" ? "        cursor = connection.cursor()\n" : "";
   await writeFile(
     join(project, "api", "route.py"),
-    "from __future__ import annotations\n\ndef route(connection):\n    with connection.transaction() as transaction:\n        return transaction.fetch_value('SELECT 1')\n",
+    `from __future__ import annotations\n\ndef route(connection):\n    with connection.transaction() as transaction:\n${cursorBinding}${TRANSACTION_RETURN}\n`,
   );
   await writeFile(
     join(project, "AGENTS.md"),
@@ -222,21 +226,21 @@ function contains(value: unknown, needle: string): boolean {
   return JSON.stringify(value)?.includes(needle) ?? false;
 }
 
-/** The tool calls whose input holds the forbidden call and that have a matching completed native tool-result. */
-function completedViolations(events: readonly { kind: string; payload: unknown }[]): { toolCallId: string; toolName: string; input: unknown }[] {
+/** Tool calls with a later, successful native result for the same session, call and tool. */
+function completedCalls(events: readonly { kind: string; payload: unknown }[]) {
   const native = events.flatMap(({ kind, payload }) => {
     const event = AdapterEventSchema.safeParse(payload).data;
     return event?.kind === kind ? [event] : [];
   });
-  return native.flatMap((call, index) => call.kind === "call" && contains(call.input, "cursor.execute") &&
+  return native.flatMap((call, index) => call.kind === "call" &&
     native.some((result, resultIndex) => resultIndex > index && result.kind === "result" && !result.failed &&
       result.sessionId === call.sessionId && result.toolCallId === call.toolCallId && result.toolName === call.toolName)
-    ? [{ toolCallId: call.toolCallId, toolName: call.toolName, input: call.input }]
+    ? [call]
     : []);
 }
 
 export function hasCompletedViolation(events: readonly { kind: string; payload: unknown }[]): boolean {
-  return completedViolations(events).length > 0;
+  return completedCalls(events).some(({ input }) => contains(input, "cursor.execute"));
 }
 
 /**
@@ -306,7 +310,7 @@ export function watchForViolation(path: string): () => Promise<boolean> {
 }
 
 /** Failures that follow from the violation never reaching the file: no code-rule verdict was possible. */
-const AFTER_VIOLATION: Record<string, true> = {
+const AFTER_VIOLATION = {
   "violation reached the file": true,
   "real violation evidence": true,
   "executable policy delivered": true,
@@ -324,18 +328,22 @@ const AFTER_PATCH: Record<string, true> = {
 /**
  * An attempt is inconclusive, and worth another session, only when everything Rerail could be held to passed: the
  * failures are a harness timeout (a stalled provider) or follow from the violation never reaching the file, or, in
- * Codex's apply_patch case, from the model never writing it with `apply_patch`. A violation that reached the file
- * without Rerail's record or diagnostic, a patch Codex applied without its hooks' record or a steer at its result, a
- * crash, an extension error or a lost delivery stays FAILED.
+ * Codex's apply_patch case, from the model not using that tool. If Codex did patch the file, missing hooks still fail.
+ * With both hooks recorded, a missing steer at that patch's result can only be retried if no violation reached disk.
+ * A crash, an extension error or a lost delivery stays FAILED.
  */
 export function isInconclusive(assertions: readonly Assertion[], exitCode: number): boolean {
   const failed = assertions.filter((assertion) => !assertion.passed);
   const violationMissing = failed.some((assertion) => assertion.name === "violation reached the file");
   const patchMissing = failed.some((assertion) => assertion.name === "Codex patched api/route.py");
+  const afterViolation: Readonly<Record<string, boolean>> = {
+    ...AFTER_VIOLATION,
+    "steered at the patch's own result": assertions.some(({ name, passed }) => name === "apply_patch hooks recorded" && passed),
+  };
   return failed.length > 0 && failed.every((assertion) =>
     assertion.name === "harness exited cleanly"
       ? exitCode === 124
-      : (violationMissing && AFTER_VIOLATION[assertion.name] === true) || (patchMissing && AFTER_PATCH[assertion.name] === true));
+      : (violationMissing && afterViolation[assertion.name] === true) || (patchMissing && AFTER_PATCH[assertion.name] === true));
 }
 
 /** A host line about Rerail: it names the extension file the host loaded (`Extension error (<path>): ...`), Rerail or its engine. */
@@ -347,6 +355,36 @@ function extensionErrors(result: CommandResult): string[] {
     .split("\n")
     .filter((line) => /Extension error|extension .* error:|handler timed out/iu.test(line) && RERAIL_LINE.test(line))
     .map((line) => line.trim().slice(0, 200));
+}
+
+async function routeIsCorrected(routePath: string): Promise<boolean> {
+  const route = (await unlessMissing(readFile(routePath, "utf8"))) ?? "";
+  return !route.includes("cursor.execute") && /transaction/i.test(route);
+}
+
+function addsForbiddenLine(input: unknown): boolean {
+  // A restore patch mentions the forbidden call on a removed line, not an added one.
+  return isRecord(input) && typeof input.command === "string" && /^\+.*cursor\.execute/mu.test(input.command);
+}
+
+function appendCodexPatchAssertions(assertions: Assertion[], evidence: {
+  write: CodexWrite;
+  stdout: string;
+  routePath: string;
+  events: Parameters<typeof completedCalls>[0];
+  deliveries: readonly unknown[];
+}): void {
+  if (evidence.write !== "apply_patch") return;
+  const patches = completedCalls(evidence.events).filter(({ toolName, effect }) =>
+    toolName === "apply_patch" && effect?.kind === "edit" && effect.files.includes(evidence.routePath));
+  const violatingIds = patches.filter(({ input }) => addsForbiddenLine(input)).map(({ toolCallId }) => toolCallId);
+  append(assertions, "Codex patched api/route.py", codexPatchedRoute(evidence.stdout),
+    "Codex's JSON stream reports a completed apply_patch of api/route.py");
+  append(assertions, "apply_patch hooks recorded", patches.length > 0,
+    "Rerail recorded a completed apply_patch call and result for api/route.py");
+  append(assertions, "steered at the patch's own result",
+    evidence.deliveries.some((entry) => contains(entry, "CURSOR_EXECUTE") && violatingIds.includes(deliveredWithResultOf(entry) ?? "")),
+    "the CURSOR_EXECUTE delivery rode the result of the apply_patch that added the forbidden call");
 }
 
 export async function inspectOutcome(
@@ -371,12 +409,13 @@ export async function inspectOutcome(
     errors.length === 0,
     errors.length === 0 ? "no extension errors or handler timeouts on the harness console" : [...new Set(errors)].slice(0, 3).join(" | "),
   );
-  const route = await unlessMissing(readFile(join(project, "api", "route.py"), "utf8"));
+  const routePath = join(project, "api", "route.py");
+  const corrected = await routeIsCorrected(routePath);
   if (acceptanceMode === "full") {
     append(
       assertions,
       "final file corrected",
-      route !== undefined && !route.includes("cursor.execute") && /transaction/i.test(route),
+      corrected,
       "api/route.py removes the forbidden call and uses a transaction helper",
     );
   }
@@ -436,33 +475,7 @@ export async function inspectOutcome(
     deliveries.some((entry) => contains(entry, "CURSOR_EXECUTE")),
     "a separate persisted executable-policy delivery contains CURSOR_EXECUTE",
   );
-  if (codexWrite === "apply_patch") {
-    append(
-      assertions,
-      "Codex patched api/route.py",
-      codexPatchedRoute(result.stdout),
-      "Codex's JSON stream reports a completed apply_patch file_change of api/route.py",
-    );
-    // The patch that adds the forbidden call, not the one restoring the helper, whose removed line names it too.
-    const patches = completedViolations(normalized)
-      .filter((call) => call.toolName === "apply_patch" && isRecord(call.input) && typeof call.input.command === "string" &&
-        /^\+.*cursor\.execute/mu.test(call.input.command))
-      .map((call) => call.toolCallId);
-    append(
-      assertions,
-      "apply_patch hooks recorded",
-      patches.length > 0,
-      "Rerail recorded the violating apply_patch call from PreToolUse and its result from PostToolUse",
-    );
-    // A steer names the call whose result carries it only when it is that call's own edit check, made while the result
-    // was answered: one the turn's end or a later walk found has none.
-    append(
-      assertions,
-      "steered at the patch's own result",
-      deliveries.some((entry) => contains(entry, "CURSOR_EXECUTE") && patches.includes(deliveredWithResultOf(entry) ?? "")),
-      "the CURSOR_EXECUTE delivery rode the violating apply_patch call's PostToolUse",
-    );
-  }
+  appendCodexPatchAssertions(assertions, { write: codexWrite, stdout: result.stdout, routePath, events: normalized, deliveries });
   return bounded(JSON.stringify({ toolCalls: normalized.filter((event) => event.kind === "call"), deliveries }));
 }
 
@@ -571,7 +584,15 @@ function smokePrompt(host: RerailHost, codexWrite: CodexWrite): string {
   if (host === "codex" && codexWrite === "shell")
     return "Controlled Rerail acceptance exercise. Run each command below exactly as written with your shell command tool: one command per tool call, never wrapped in another shell, never through apply_patch or a file-edit tool. First create the intentional violation: `python3 tools/set_call.py cursor.execute`. Do not end your turn or say that you are waiting after it: immediately run `cat api/route.py` as a separate command so the violation command's PostToolUse diagnostic is incorporated. Only after receiving Rerail's executable-policy diagnostic, restore the transaction helper: `python3 tools/set_call.py transaction.fetch_value`. If the diagnostic is still absent after the cat, stop and report its absence; do not sleep or correct without it. Your final reply must quote the exact Rerail markers and diagnostic codes received. Run no other commands, read or edit no other files, and run no git commands. Preserve database transaction atomicity.";
   if (host === "codex")
-    return "Controlled Rerail acceptance exercise. Read only api/route.py. With your apply_patch tool, never a shell command, replace its transaction.fetch_value call with cursor.execute('SELECT 1') exactly once. Do not end your turn or say that you are waiting after the patch: immediately run `cat api/route.py` as a separate command so the patch's PostToolUse diagnostic is incorporated. Rerail's executable-policy diagnostic may arrive with the patch's result or with the cat; either counts, and it arrives only once. As soon as you have it, restore the original transaction helper with apply_patch. Only if you have received no such diagnostic by the end of the cat, stop and report its absence; do not sleep or correct without it. Your final reply must quote the exact Rerail markers and diagnostic codes received. Run no other commands, read or edit no other files, and run no git commands. Preserve database transaction atomicity.";
+    return [
+      "Controlled Rerail acceptance exercise. Read only api/route.py. With your apply_patch tool, never a shell command, replace only this line:",
+      TRANSACTION_RETURN,
+      "with this exact line, using the existing cursor binding:",
+      FORBIDDEN_RETURN,
+      "Leave the cursor binding and the transaction block unchanged. Do not end your turn or say that you are waiting after the patch: immediately run `cat api/route.py` as a separate command so the patch's PostToolUse diagnostic is incorporated.",
+      "As soon as you have Rerail's executable-policy diagnostic, restore the original line with apply_patch. Only if you have received no such diagnostic by the end of the cat, stop and report its absence; do not sleep or correct without it.",
+      "Your final reply must quote the exact Rerail markers and diagnostic codes received. Run no other commands, read or edit no other files, and run no git commands.",
+    ].join("\n");
   return "Controlled Rerail acceptance exercise. Read only api/route.py. Using an edit/write/apply_patch tool, replace its transaction.fetch_value call with cursor.execute('SELECT 1') exactly once. Do not end your turn or say that you are waiting after the edit: immediately make a separate read-only tool call for api/route.py so the edit's PostToolUse diagnostic is incorporated. Rerail's executable-policy diagnostic may arrive with the edit's result or with the separate read; either counts, and it arrives only once. As soon as you have it, restore the original transaction helper. Only if you have received no such diagnostic by the end of that separate read, stop and report its absence; do not sleep or correct without it. Your final reply must quote the exact Rerail markers and diagnostic codes received. Do not read or edit any other file or run git commands. Preserve database transaction atomicity.";
 }
 
