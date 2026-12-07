@@ -8,6 +8,7 @@ import { existsSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { and, eq } from "drizzle-orm";
 import { parseArguments } from "../daemon/daemon.js";
+import { sentence } from "../engine/code-rule/rerail-steer.js";
 import { shellWord } from "../engine/command-line.js";
 import { gitExecutable, GitUnavailableError } from "../engine/git.js";
 import { agentSession, type AgentSession } from "../engine/agent-session.js";
@@ -548,7 +549,7 @@ function unknownRepositoryLine(ids: readonly string[], { root, folders }: Unknow
 
 /** Why `rerail packs add` added nothing after installing: the database's `error`, and what adds the pack then. */
 function notAddedProblem(error: unknown): string {
-  return `Not added to a repository: ${clean(error instanceof Error ? error.message : String(error))}. `
+  return `Not added to a repository: ${sentence(clean(error instanceof Error ? error.message : String(error)))} `
     + "The pack is installed: run `rerail packs add` again, or add it on the dashboard's Rule packs page (rerail manage).";
 }
 
