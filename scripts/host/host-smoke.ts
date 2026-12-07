@@ -357,9 +357,21 @@ function extensionErrors(result: CommandResult): string[] {
     .map((line) => line.trim().slice(0, 200));
 }
 
-async function routeIsCorrected(routePath: string): Promise<boolean> {
+async function appendFinalRouteAssertion(
+  assertions: Assertion[],
+  routePath: string,
+  acceptanceMode: "full" | "transport",
+): Promise<void> {
   const route = (await unlessMissing(readFile(routePath, "utf8"))) ?? "";
-  return !route.includes("cursor.execute") && /transaction/i.test(route);
+  const corrected = !route.includes("cursor.execute") && /transaction/i.test(route);
+  if (acceptanceMode === "full") {
+    append(
+      assertions,
+      "final file corrected",
+      corrected,
+      "api/route.py removes the forbidden call and uses a transaction helper",
+    );
+  }
 }
 
 function addsForbiddenLine(input: unknown): boolean {
@@ -410,15 +422,7 @@ export async function inspectOutcome(
     errors.length === 0 ? "no extension errors or handler timeouts on the harness console" : [...new Set(errors)].slice(0, 3).join(" | "),
   );
   const routePath = join(project, "api", "route.py");
-  const corrected = await routeIsCorrected(routePath);
-  if (acceptanceMode === "full") {
-    append(
-      assertions,
-      "final file corrected",
-      corrected,
-      "api/route.py removes the forbidden call and uses a transaction helper",
-    );
-  }
+  await appendFinalRouteAssertion(assertions, routePath, acceptanceMode);
   const reader = new SqliteSessionReader(defaultRerailDatabasePath());
   const sessions = reader.sessions();
   const events = sessions.flatMap((session) => reader.events(session.sessionId, { limit: 500 }));
