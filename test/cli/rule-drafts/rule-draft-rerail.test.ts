@@ -4,7 +4,7 @@
  * a pack's `.rerail` rule, which keeps the files the rule includes from beside it; and a worktree's own `.rerail` rule.
  */
 import { execFileSync } from "node:child_process";
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -28,6 +28,18 @@ import { setUpTestRepository } from "../../support/repository-rules.js";
 
 /** Reading a `.rerail` rule starts the runner's child, which reads core's library; on a loaded machine that takes seconds. */
 const CHILD_TIMEOUT = 120_000;
+
+const disappearingDraft = vi.hoisted((): { file?: string } => ({}));
+vi.mock("../../../src/engine/catalog/rerail-rules/rerail-rule.js", async () => {
+  const rules = await vi.importActual<typeof import("../../../src/engine/catalog/rerail-rules/rerail-rule.js")>("../../../src/engine/catalog/rerail-rules/rerail-rule.js");
+  return { ...rules, describeRerailRules: (paths: readonly string[]) => {
+    const descriptions = rules.describeRerailRules(paths);
+    const file = disappearingDraft.file;
+    // Remove the real file only after the engine has described it in place.
+    if (file !== undefined && descriptions.some(rule => rule.ok && rule.path === file)) unlinkSync(file);
+    return descriptions;
+  } };
+});
 
 const temporary: string[] = [];
 afterEach(() => {
@@ -188,6 +200,28 @@ describe("rerail rules add of a .rerail file", { timeout: CHILD_TIMEOUT }, () =>
     expect(added.exit).toBe(1);
     expect(added.stderr).toContain(`● The rule was not added: Could not read "${file}": the path does not exist. Check the path`);
     expect(library()).toEqual(before);
+  });
+
+  it.each(["test", "add"] as const)("rules %s explains a draft that disappears after the engine reads it", async action => {
+    const repo = repository();
+    const file = join(repo, "vanishing.rerail");
+    writeFileSync(file, printRule("vanishing"));
+    const before = library();
+    disappearingDraft.file = file;
+    try {
+      const args = [file, "--repo", repo, ...(action === "test" ? ["--json"] : [])];
+      const { exit, stdout, stderr } = await run(action, args);
+      expect(existsSync(file)).toBe(false);
+      expect(exit).toBe(1);
+      const message = action === "test" ? (JSON.parse(stdout) as RuleDraftReport).error : stderr;
+      expect(message).toContain(file);
+      expect(message).not.toMatch(/\bENOENT\b/u);
+      expect(message).toMatch(/\b(?:missing|does not exist|not found)\b/iu);
+      expect(message).toMatch(/\b(?:check|verify|correct)\b.*\b(?:path|file ?name)\b/iu);
+      expect(library()).toEqual(before);
+    } finally {
+      delete disappearingDraft.file;
+    }
   });
 
   it("runs its tests beside the file, and refuses it, saying why, where its only test reads a fixture file that is not there", async () => {
