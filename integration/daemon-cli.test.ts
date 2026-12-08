@@ -202,13 +202,13 @@ describe("Rerail daemon CLI", () => {
   }, 90_000);
 
   // A --tls-key that names no file this account can read is a mistake in the command, not a key others can read: the
-  // start fails with the reason main gives, naming the key, and no daemon runs, on this computer or for others.
+  // start names the key and the reason, and no daemon runs, on this computer or for others.
   test("refuses to start when --tls-key names no file", async () => {
     const root = await mkdtemp(join(tmpdir(), "rerail-daemon-cli-"));
     const cli = join(process.cwd(), "dist", "cli", "cli.js");
     const env = { ...process.env, RERAIL_HOME: root };
     const certFile = join(root, "cert.pem");
-    const unread = (keyFile: string): [string, string] => [keyFile, `Could not read who may read ${literal(keyFile)}: `];
+    const unread = (keyFile: string, reason: string): [string, string] => [keyFile, `"${literal(keyFile)}"[:.] ${reason}`];
     try {
       await writeFile(certFile, selfSignedCertificate().cert);
       const folder = join(root, "keys");
@@ -219,9 +219,11 @@ describe("Rerail daemon CLI", () => {
       // folder, and a key this account may not read. A file it reads that holds no key, the certificate say, serves
       // this computer alone (daemon-tls.test.ts).
       const keys: [string, string][] = [
-        unread(join(root, "keyy.pem")), unread(join(certFile, "key.pem")), [folder, await letOthersRead(folder, 0o755)],
+        unread(join(root, "keyy.pem"), "the path does not exist"),
+        unread(join(certFile, "key.pem"), "(?:part of the path is not a directory|the path does not exist)"),
+        [folder, await letOthersRead(folder, 0o755)],
       ];
-      if (process.platform === "win32") keys.push(unread(await keyGetAclCannotRead(root)));
+      if (process.platform === "win32") keys.push(unread(await keyGetAclCannotRead(root), "Check that your account can inspect its permissions"));
       const lockedOutRefusal = await lockOut(lockedOut);
       // Root, and a Windows account whose backup privilege is on (as over ssh, Node opening files for backup), still
       // read that key: for them it is a key this account reads, which serves this computer alone.
@@ -251,12 +253,11 @@ describe("Rerail daemon CLI", () => {
       await writeFile(keyFile, selfSignedCertificate().key);
       await writeFile(join(root, "other.pem"), selfSignedCertificate().cert);
       await letOthersRead(keyFile, 0o644);
-      const notFound = `ENOENT: no such file or directory, open '${literal(misspelled)}'`;
-      // A misspelled certificate, on loopback and for other machines; a folder, named though its read error names no
-      // file; the key given as the certificate too; another key's certificate.
+      const notFound = `Could not read "${literal(misspelled)}": the path does not exist`;
+      // A misspelled certificate on loopback and for other machines, a folder, the key, and another key's certificate.
       const starts: [string[], string][] = [
         [["--tls-cert", misspelled], notFound], [["--host", "0.0.0.0", "--allow-remote", "--tls-cert", misspelled], notFound],
-        [["--tls-cert", root], `EISDIR: illegal operation on a directory, read '${literal(root)}'`],
+        [["--tls-cert", root], `Could not read "${literal(root)}": the path is a directory`],
         [["--tls-cert", keyFile], `The TLS certificate ${literal(keyFile)} could not be read as a PEM X\\.509 certificate: `],
         [["--tls-cert", join(root, "other.pem")], "error:\\w+:x509 certificate routines::key values mismatch"],
       ];

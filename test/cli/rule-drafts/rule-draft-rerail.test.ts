@@ -186,7 +186,7 @@ describe("rerail rules add of a .rerail file", { timeout: CHILD_TIMEOUT }, () =>
     const added = await run("add", [file, "--repo", repo]);
 
     expect(added.exit).toBe(1);
-    expect(added.stderr).toContain(`● The rule was not added: ${file} cannot be read: `);
+    expect(added.stderr).toContain(`● The rule was not added: Could not read "${file}": the path does not exist. Check the path`);
     expect(library()).toEqual(before);
   });
 

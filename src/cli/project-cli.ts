@@ -1,5 +1,4 @@
 import { closeSync, existsSync, mkdirSync, openSync, rmSync } from "node:fs";
-import { readFileInputSync } from "../runtime/input/file.js";
 import { renameWithRetrySync, replaceFileSync } from "../engine/file-replace.js";
 import { dirname, join, resolve } from "node:path";
 import Database from "better-sqlite3";
@@ -11,6 +10,7 @@ import { parseArguments } from "../daemon/daemon.js";
 import { defaultRerailDatabasePath, eraseFreedPages, openRerailDatabase, resetRepositoryHistoryIn, type RerailDatabase } from "../engine/storage/database.js";
 import { STATUS_LINES_FOLDER } from "../engine/storage/rerail-home.js";
 import { removeUnrecordedStatusFiles } from "../presentation/claude-status-files.js";
+import { readFileInputSync } from "../runtime/input/file.js";
 import { SqliteSessionReader } from "../runtime/session-store.js";
 import { parseJsonWithoutDuplicateKeys } from "../engine/json-duplicate-keys.js";
 import { listRepositories, lookupCheckout, repositoryHistoryIds } from "../engine/catalog/repository-registry.js";
