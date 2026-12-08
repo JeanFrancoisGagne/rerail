@@ -110,6 +110,50 @@ async function strategySession(options: {
   };
 }
 
+type RewindAuditorOptions = Parameters<NonNullable<RerailRuntimeOptions["createAuditor"]>>[0];
+type RecordRewindEvent = (event: string) => void;
+
+function traceRewindSteers(delivery: RewindAuditorOptions["steerDelivery"], trace: RecordRewindEvent): RewindAuditorOptions["steerDelivery"] {
+  return { ...delivery, requestSteer: (...args) => {
+    const metadata = args[3];
+    trace(`steer request revision=${metadata?.revision} paths=${metadata?.scope.join(",")}`);
+    const receipt = delivery.requestSteer(...args);
+    void receipt.then(disposition => trace(`steer disposition=${disposition}`), error => trace(`steer rejected: ${String(error)}`));
+    return receipt;
+  } };
+}
+
+function traceRewindAuditor(options: RewindAuditorOptions, trace: RecordRewindEvent): NativeCodeRuleEnforcer {
+  const store = options.audits;
+  const finish = store.finish.bind(store);
+  vi.spyOn(store, "finish").mockImplementation((id, outcome) => {
+    finish(id, outcome);
+    const findings = (outcome.violations ?? []).map(hit => `${hit.path}:${hit.ruleId}`);
+    const failures = (outcome.failures ?? []).map(failure => `${failure.code}:${failure.message}`);
+    trace(`audit ${id} ${outcome.status}; findings=${findings.join(",")} failures=${failures.join(",")}`);
+  });
+  const auditor = new NativeCodeRuleEnforcer(needleCatalog(), {
+    ...options,
+    timingLog: line => trace(line.trim()),
+    steerDelivery: traceRewindSteers(options.steerDelivery, trace),
+  });
+  const audit = auditor.auditGeneratedEdits.bind(auditor);
+  auditor.auditGeneratedEdits = (id, batch) => {
+    const paths = batch.edits.map(edit => `${edit.path}:${edit.readError ?? edit.previousReadError ?? "read"}`);
+    trace(`submit revision=${batch.revision} mode=${batch.mode ?? "default"} paths=${paths.join(",")}`);
+    return audit(id, batch);
+  };
+  const settle = auditor.settleGeneratedEdits.bind(auditor);
+  auditor.settleGeneratedEdits = only => {
+    const scope = only ?? "all";
+    trace(`settle ${scope} start`);
+    const settled = settle(only);
+    void settled.then(() => trace(`settle ${scope} done`), error => trace(`settle ${scope} rejected: ${String(error)}`));
+    return settled;
+  };
+  return auditor;
+}
+
 describe("The rewind steer strategy", () => {
   for (const host of ["omp", "claude-code"] as const) {
     it(`rolls back a new file that breaks a rule, and steers in the edit's own result (${host})`, async () => {
@@ -161,21 +205,37 @@ describe("The rewind steer strategy", () => {
 
   it("leaves every file with the edit's text, and steers as a message, when one of them cannot be put back", async ({ skip }) => {
     skip(process.platform === "win32", "Windows ignores a folder's read-only mode, so no folder here refuses a new file");
-    const session = await strategySession({ strategy: "rewind", host: "omp", files: { "a/x.py": "X = 0\n", "b/y.py": "Y = 0\n" } });
+    const startedAt = performance.now();
+    const events: string[] = [];
+    const trace = (event: string): void => { events.push(`[1482] +${(performance.now() - startedAt).toFixed(3)} ms ${event}`); };
+    const message = () => `Rewind event order:\n${events.join("\n")}\n`;
+    let checker: NativeCodeRuleEnforcer | undefined;
+    const session = await strategySession({
+      strategy: "rewind", host: "omp", files: { "a/x.py": "X = 0\n", "b/y.py": "Y = 0\n" },
+      createAuditor: options => (checker = traceRewindAuditor(options, trace)),
+    });
     const locked = join(session.root, "b");
-    const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(line => {
+      trace(String(line).trim());
+      return true;
+    });
     try {
+      trace(`evaluator-opening wait returned; ${JSON.stringify(checker?.snapshotStatus())}`);
       await session.call("w1", ["a/x.py", "b/y.py"]);
+      trace("call answered");
       await writeFile(join(session.root, "a/x.py"), "X = NEEDLE\n");
       await writeFile(join(session.root, "b/y.py"), "Y = NEEDLE\n");
       // Nothing can be created in `b`, so `b/y.py` cannot be put back once `a/x.py` has been.
       await chmod(locked, 0o555);
+      trace("result entered");
       const deliveries = await session.result("w1");
-      expect(deliveries).toEqual([expect.objectContaining({ strategy: "message", toolCallId: "w1", content: expect.stringContaining("No needle") })]);
-      expect(deliveries[0]).not.toHaveProperty("rewound");
-      expect(await readFile(join(session.root, "a/x.py"), "utf8")).toBe("X = NEEDLE\n");
-      expect(await readFile(join(session.root, "b/y.py"), "utf8")).toBe("Y = NEEDLE\n");
-      expect(stderr).toHaveBeenCalledWith(expect.stringMatching(/^rerail: could not roll back tool call w1: /u));
+      const tags = deliveries.map(({ strategy, toolCallId }) => `${strategy}:${toolCallId ?? "none"}`);
+      trace(`result answered count=${deliveries.length}; deliveries=${tags.join(",")}; ${JSON.stringify(checker?.snapshotStatus())}`);
+      expect(deliveries, message()).toEqual([expect.objectContaining({ strategy: "message", toolCallId: "w1", content: expect.stringContaining("No needle") })]);
+      expect(deliveries[0], message()).not.toHaveProperty("rewound");
+      expect(await readFile(join(session.root, "a/x.py"), "utf8"), message()).toBe("X = NEEDLE\n");
+      expect(await readFile(join(session.root, "b/y.py"), "utf8"), message()).toBe("Y = NEEDLE\n");
+      expect(stderr, message()).toHaveBeenCalledWith(expect.stringMatching(/^rerail: could not roll back tool call w1: /u));
     } finally {
       stderr.mockRestore();
       await chmod(locked, 0o755);
