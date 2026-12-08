@@ -284,7 +284,7 @@ test("a daemon runs the terminal's bare conflict hook without forwarding either 
     status = await mergeAssist(place, "conflicts");
     return status;
   }, { timeout: 15_000 }).toMatchObject({ conflicts: [expect.objectContaining({ hook: expect.any(Object) })] });
-  expect(status).toMatchObject({ conflicts: [expect.objectContaining({ hook: { ok: true, note: CONFLICT_NOTE } })] });
+  expect(status, JSON.stringify(status)).toMatchObject({ conflicts: [{ hook: { ok: true, note: CONFLICT_NOTE } }] });
 }, 60_000);
 
 test("first terminal setup with no eligible Git leaves the Rerail home empty", async () => {
