@@ -279,9 +279,12 @@ test("a daemon runs the terminal's bare conflict hook without forwarding either 
   expect(started.code, started.stdout).toBe(0);
   expect(await daemonAnswers(place)).toBe(true);
   await hook(place, { session_id: "conflict-hook-session", hook_event_name: "SessionStart", source: "startup" });
-  await expect.poll(() => mergeAssist(place, "conflicts"), { timeout: 15_000 }).toMatchObject({
-    conflicts: [expect.objectContaining({ hook: expect.objectContaining({ ok: true, note: CONFLICT_NOTE }) })],
-  });
+  let status: unknown;
+  await expect.poll(async () => {
+    status = await mergeAssist(place, "conflicts");
+    return status;
+  }, { timeout: 15_000 }).toMatchObject({ conflicts: [expect.objectContaining({ hook: expect.any(Object) })] });
+  expect(status).toMatchObject({ conflicts: [expect.objectContaining({ hook: { ok: true, note: CONFLICT_NOTE } })] });
 }, 60_000);
 
 test("first terminal setup with no eligible Git leaves the Rerail home empty", async () => {
