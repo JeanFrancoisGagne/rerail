@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { skippedTests, withFixturesAt, type SkippedTests } from "../engine/catalog/rerail-rules/test-blocks.js";
 import { opendir, readFile, stat } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { FileInputError, readFileInputSync } from "../runtime/input/file.js";
 import { resolveModelPath } from "../runtime/session-paths.js";
 import { z } from "zod";
 import { libraryUpsertBodySchema } from "../api/repository-contracts.js";
@@ -292,9 +293,18 @@ function storedLibraryMode(id: string): RuleMode | undefined {
   return readRecorded(database => getLibraryRule(database, id)?.document.rule.mode, () => undefined);
 }
 
+function readRuleFile(file: string, path = resolve(file)): string {
+  try {
+    return readFileInputSync(file, path);
+  } catch (error) {
+    if (!(error instanceof FileInputError)) throw error;
+    throw new RuleDraftError(error.message);
+  }
+}
+
 /** The draft in `file`; with `bareRule`, a rule document on its own is read as a draft with no cases (`asDraft`), marked `bare`. */
 export function readRuleDraft(file: string, options: { readonly bareRule?: boolean } = {}): RuleDraft {
-  const text = readFileSync(resolve(file), "utf8");
+  const text = readRuleFile(file);
   let value: unknown;
   try {
     value = JSON.parse(text);
@@ -1178,12 +1188,7 @@ interface RerailFile {
 /** The `.rerail` rule file `file`, read by the engine where it is; refused where it cannot be read or names no `.policy` id. */
 function readRerailFile(file: string): RerailFile {
   const path = resolve(file);
-  let source: string;
-  try {
-    source = readFileSync(path, "utf8");
-  } catch (error) {
-    throw new RuleDraftError(`${file} cannot be read: ${errorMessage(error)}`);
-  }
+  const source = readRuleFile(file, path);
   let described: RrDescription;
   try {
     [described] = describeRerailRules([path]) as [RrDescription];

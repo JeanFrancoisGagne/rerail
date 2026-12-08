@@ -26,6 +26,7 @@ import { watchResidentMemory } from "./memory-ceiling.js";
 import { startRemoteSink, type RemoteSinkLoop } from "../runtime/remote-outbox.js";
 import { chooseEngineSocketPath, engineWorktreeWalks, startEngineService, type EngineService } from "../runtime/engine-service.js";
 import { engineIdentity, enginePipeName, fallbackPipe } from "../runtime/daemon/engine-pipe.js";
+import { FileInputError, readFileInput } from "../runtime/input/file.js";
 import { resolveSessionPaths } from "../runtime/session-paths.js";
 import type { UntakenPass } from "../engine/storage/untaken-events.js";
 import { createMergeAssistService, type MergeAssistRuntime } from "../runtime/merge-assist/service.js";
@@ -1354,23 +1355,27 @@ export class TlsKeyUnparsedError extends Error {
  * (`refuseUnparsed`), in a line that names the file. `access` is for tests.
  */
 export async function loadDaemonTls(tls: DaemonTlsFiles, access: AccessReader = {}): Promise<DaemonTlsMaterial> {
-  let others: string | undefined;
-  try {
-    others = await openToOthers(tls.keyFile, access);
-  } catch (error) {
-    // Unread is refused, as a key others can read is: the daemon would otherwise serve with it unchecked.
-    throw new Error(`Could not read who may read ${tls.keyFile}: ${errorText(error)}`, { cause: error });
-  }
+  const others = await tlsKeyOtherReaders(tls.keyFile, access);
   if (others !== undefined) {
     // A function, so a `$` in the key's path is never read as a replacement pattern.
     const hint = privateKeyHint(access.platform ?? process.platform).replace("key.pem", () => `"${tls.keyFile}"`);
     throw await refusedKey(tls, `${tls.keyFile} ${others}; a TLS private key must be readable by its owner only: ${hint}`);
   }
-  const [cert, key] = await Promise.all([readFile(tls.certFile, "utf8"), readFile(tls.keyFile, "utf8")]);
+  const [cert, key] = await Promise.all([readFileInput(tls.certFile), readFileInput(tls.keyFile)]);
   // The certificate first: one the start would refuse beside a good key is refused now, not once the key is fixed.
   refuseUnparsed(CERTIFICATE_FILE, tls.certFile, cert);
   refuseUnparsed(PRIVATE_KEY_FILE, tls.keyFile, key);
   return { cert, key };
+}
+
+async function tlsKeyOtherReaders(file: string, access: AccessReader): Promise<string | undefined> {
+  try {
+    return await openToOthers(file, access);
+  } catch (error) {
+    // Get-Acl can fail without a filesystem code. Check the path without opening the key or accepting an unread ACL.
+    await stat(file).catch((failure: unknown) => { throw new FileInputError(file, failure); });
+    throw new Error(`Could not check who may read "${file}". Check that your account can inspect its permissions.`, { cause: error });
+  }
 }
 
 /**
@@ -1599,20 +1604,19 @@ async function childOpen(child: ReturnType<typeof spawn>): Promise<ChildOpen> {
  * What the file at `path` holds: opened once without waiting (`OPEN_WITHOUT_WAITING`), then checked and read through
  * that handle, so the file checked is the file read. Undefined for a file another program holds under a lease, for a
  * path that is no regular file or folder (a FIFO, a device), which is never read, and for a file larger than
- * `REFUSED_TLS_FILE_MAX_BYTES`, of which no more than that is read. Throws what opening the path throws, and what
- * reading it throws (a folder's `EISDIR`) with the path added, as an error of the open names it.
+ * `REFUSED_TLS_FILE_MAX_BYTES`, of which no more than that is read. Reports other open or read failures with the path.
  */
 async function readWithoutWaiting(path: string): Promise<Buffer | undefined> {
-  const handle = await open(path, OPEN_WITHOUT_WAITING).catch((error: unknown) => {
-    if ((error as NodeJS.ErrnoException).code === "EAGAIN") return undefined;
-    throw error;
+  const handle = await open(path, OPEN_WITHOUT_WAITING).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "EAGAIN") return undefined;
+    throw new FileInputError(path, error);
   });
   if (handle === undefined) return undefined;
   try {
     const found = await handle.stat();
     return found.isFile() || found.isDirectory() ? await readAtMost(handle, REFUSED_TLS_FILE_MAX_BYTES) : undefined;
   } catch (error) {
-    throw new Error(`${errorText(error)} '${path}'`, { cause: error });
+    throw new FileInputError(path, error);
   } finally {
     await handle.close();
   }

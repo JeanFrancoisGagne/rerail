@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { ChildProcess, execFile, spawn } from "node:child_process";
 import { createPrivateKey } from "node:crypto";
 import { once } from "node:events";
-import { chmod, mkdir, mkdtemp, open, readFile, rm, truncate, writeFile, type FileHandle } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, rm, truncate, writeFile, type FileHandle } from "node:fs/promises";
 import { createServer as createHttpsServer } from "node:https";
 import type { AddressInfo } from "node:net";
 import { tmpdir, userInfo } from "node:os";
@@ -428,13 +428,13 @@ Start-Sleep ${HOLD_MS / 1_000}`;
     const unread = { platform: "win32" as const, acl: { otherReaders: (): string[] => {
       throw new Error("Get-Acl failed");
     } } };
-    await expect(loadDaemonTls(files, unread)).rejects.toThrow(`Could not read who may read ${files.keyFile}: Get-Acl failed`);
+    await expect(loadDaemonTls(files, unread)).rejects.toThrow(`Could not check who may read "${files.keyFile}". Check that your account can inspect its permissions.`);
     // Only a key others can read is answered by serving this computer alone. One whose readers could not be read, a
     // missing one too, is a mistake in the command and stops the start.
     await expect(loadDaemonTls(files, shared)).rejects.toBeInstanceOf(TlsKeyExposedError);
     await expect(loadDaemonTls(files, unread)).rejects.not.toBeInstanceOf(TlsKeyExposedError);
     const missing = { ...files, keyFile: join(root, "keyy.pem") };
-    await expect(loadDaemonTls(missing, { platform: "linux" })).rejects.toThrow(`Could not read who may read ${missing.keyFile}: ENOENT`);
+    await expect(loadDaemonTls(missing, { platform: "linux" })).rejects.toThrow(`"${missing.keyFile}": the path does not exist. Check the path`);
     await expect(loadDaemonTls(missing, { platform: "linux" })).rejects.not.toBeInstanceOf(TlsKeyExposedError);
     // So is a folder others can read: it is refused for that, but this account reads no key there.
     const folder = { ...files, keyFile: root };
@@ -484,7 +484,7 @@ Start-Sleep ${HOLD_MS / 1_000}`;
     const certFile = join(root, certName);
     if (certText !== undefined) await writeFile(certFile, certText);
     const error = certText === undefined
-      ? await readFile(certFile, "utf8").then(() => "read", (thrown: Error) => thrown.message)
+      ? `"${certFile}": the path ${certName === "." ? "is a directory" : "does not exist"}`
       : `The TLS certificate ${certFile} ${certText === "" ? "is empty: it must hold" : "could not be read as"} a PEM X.509 certificate`;
     const shared = { platform: "win32" as const, acl: { otherReaders: () => ["BU"] } };
     const refused = loadDaemonTls({ certFile, keyFile }, shared);
@@ -510,12 +510,11 @@ Start-Sleep ${HOLD_MS / 1_000}`;
     await writeFile(join(root, "text.pem"), "not a certificate\n");
     await writeFile(join(root, "other.pem"), selfSignedCertificate().cert);
     const shared = { platform: "win32" as const, acl: { otherReaders: () => ["BU"] } };
-    // What reading it gives, as a start with a private key reads it.
-    const readError = async (path: string): Promise<string> => await readFile(path, "utf8").then(() => "read", (error: Error) => error.message);
     // A misspelled path and a folder fail to read; a file of text and the key itself hold no certificate; another key's
     // certificate is not this key's. Each is a mistake in the command, which the start names once the key is private.
+    const missing = join(root, "certt.pem");
     const certificates: [string, string][] = [
-      [join(root, "certt.pem"), await readError(join(root, "certt.pem"))], [root, await readError(root)],
+      [missing, `"${missing}": the path does not exist`], [root, `"${root}": the path is a directory`],
       [join(root, "text.pem"), `The TLS certificate ${join(root, "text.pem")} could not be read as a PEM X.509 certificate: `],
       [keyFile, `The TLS certificate ${keyFile} could not be read as a PEM X.509 certificate: `], [join(root, "other.pem"), "key values mismatch"],
     ];
@@ -524,8 +523,6 @@ Start-Sleep ${HOLD_MS / 1_000}`;
       await expect(refused).rejects.toThrow(error);
       await expect(refused).rejects.not.toBeInstanceOf(TlsKeyExposedError);
     }
-    // A folder's read error names no file: the start names the folder, which main's message beside a private key leaves out.
-    await expect(loadDaemonTls({ certFile: root, keyFile }, shared)).rejects.toThrow(`${await readError(root)} '${root}'`);
     // The certificate it would serve with once the key is private: meanwhile it serves this computer alone.
     await expect(loadDaemonTls({ certFile: join(root, "cert.pem"), keyFile }, shared)).rejects.toBeInstanceOf(TlsKeyExposedError);
   });

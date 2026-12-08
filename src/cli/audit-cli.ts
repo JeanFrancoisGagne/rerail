@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileInputSync } from "../runtime/input/file.js";
 import { describeScan, runHeadlessScan, type HeadlessScanOptions, type ScanReport } from "./headless-scan.js";
 import { RemoteOutbox } from "../runtime/remote-outbox.js";
 import type { RuleDocument } from "../engine/catalog/rule-store.js";
@@ -245,7 +245,7 @@ function parseScanArguments(args: readonly string[]): ScanArguments {
         index += 2;
         break;
       case "--paths-from": {
-        const listed = readFileSync(requireValue(args, index, argument), "utf8").split(/\r?\n/u).map(line => line.trim()).filter(line => line.length > 0);
+        const listed = readFileInputSync(requireValue(args, index, argument)).split(/\r?\n/u).map(line => line.trim()).filter(line => line.length > 0);
         paths = [...(paths ?? []), ...listed];
         index += 2;
         break;

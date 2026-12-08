@@ -1,4 +1,5 @@
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, rmSync } from "node:fs";
+import { readFileInputSync } from "../runtime/input/file.js";
 import { renameWithRetrySync, replaceFileSync } from "../engine/file-replace.js";
 import { dirname, join, resolve } from "node:path";
 import Database from "better-sqlite3";
@@ -164,7 +165,7 @@ export function runRulesCommand(
     if (file === undefined || file.startsWith("--")) throw new Error(`rules import needs a dump file\n\n${usage()}`);
     parseArguments(args.slice(2), { flags: [], options: [] }, argument => `Unknown rules import option: ${argument}\n\n${usage()}`);
     const source = resolve(file);
-    const value = parseJsonWithoutDuplicateKeys(readFileSync(source, "utf8"), source);
+    const value = parseJsonWithoutDuplicateKeys(readFileInputSync(file, source), source);
     const db = openRerailDatabase(database);
     try {
       const report = importRulesDump(db, loadRuleCatalog(), value);

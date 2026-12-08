@@ -1,0 +1,1 @@
+When `rerail rules test`, `rules add`, or `rules import` cannot read the file you named, Rerail gives the path, the reason, and what to check instead of printing a Node error. The same applies to the list file in `scan --paths-from` and to the daemon's TLS certificate and key files.

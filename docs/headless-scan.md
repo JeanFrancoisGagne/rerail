@@ -36,7 +36,8 @@ rerail scan [--repo <dir>] [--scope repository|git-diff] [--base <ref>] [--rules
 <details>
 <summary>Option details</summary>
 
-- `--scope repository` with `--path`/`--paths-from`: paths are relative to the checkout; missing ones are skipped.
+- `--scope repository` with `--path`/`--paths-from`: the paths to scan are relative to the checkout; missing ones are skipped.
+  If Rerail cannot read the list file itself, it names the file, explains why and exits 1.
 - `--scope git-diff`: the merge base is of `<ref>` and `HEAD`, so `--base` gives a pull request's changes. Deleted
   files are not scanned. No changed files is a completed scan with nothing in it.
 - `--rules-ref`: replaces the working tree's rules, its `.rerail/packs.json` and every pack that file keeps in the

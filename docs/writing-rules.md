@@ -155,6 +155,9 @@ rerail rules export --output rules.json # your rules, to read or edit one
 rerail rules show <id> > draft.json     # one rule as a draft, a By Rerail one too; adding it back stores your copy
 ```
 
+If `rules test`, `rules add`, or `rules import` cannot read the file you name, it exits 1 and tells you what to check.
+`rules test --json` puts the explanation in the report's `error` field.
+
 A `.rerail` file is a rule in Rerail's new rule language. `rules test` runs its tests from any install, and checks
 the repo as it does a draft ([what the report shows](#what-the-report-shows-and-skips)).
 
