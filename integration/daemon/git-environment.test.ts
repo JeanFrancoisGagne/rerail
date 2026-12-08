@@ -283,7 +283,7 @@ test("a daemon runs the terminal's bare conflict hook without forwarding either 
   await expect.poll(async () => {
     status = await mergeAssist(place, "conflicts");
     return status;
-  }, { timeout: 15_000 }).toMatchObject({ conflicts: [expect.objectContaining({ hook: expect.any(Object) })] });
+  }, { timeout: 15_000 }).toMatchObject({ conflicts: [{ hook: { ok: expect.any(Boolean) } }] });
   expect(status, JSON.stringify(status)).toMatchObject({ conflicts: [{ hook: { ok: true, note: CONFLICT_NOTE } }] });
 }, 60_000);
 
