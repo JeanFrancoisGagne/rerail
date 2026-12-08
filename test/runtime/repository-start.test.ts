@@ -36,6 +36,7 @@ import { startRerail } from "../../src/cli/index.js";
 import { hookRerailStarted } from "../../src/harness/index.js";
 import { closeNativeTestDaemons, startNativeTestDaemon } from "../support/native-daemon.js";
 import { fakeSetupEnvironment } from "../support/fake-setup-environment.js";
+import { initGitRepository } from "../support/git/repository.js";
 import { RerailRuntime } from "../../src/runtime/runtime.js";
 import { testEmbedder } from "../support/hook-events.js";
 import { startTestRepository, stopTestRepository } from "../support/started-repository.js";
@@ -114,7 +115,7 @@ describe("repository start state", () => {
   it("is off until started, leaves no trace while off, and keeps rules when started again", async () => {
     const root = await temporary("rerail-start-");
     const databasePath = join(root, "home", "rerail.sqlite");
-    const main = gitRepository(join(root, "acme-web"));
+    const main = initGitRepository(join(root, "acme-web"));
     writeFiles(main, { "src/index.ts": "export {};\n" });
 
     expect(isRerailStarted(main, databasePath)).toBe(false);

@@ -14,6 +14,7 @@ import { commit } from "../support/merge-assist/git.js";
 import { FakeGithub, mergeAssistWorkspaces } from "../support/merge-assist/workspace.js";
 import { installPack, installPackDirectory, thirdPartyPack, uninstallPack } from "../support/installed-packs.js";
 import { gitRepository } from "../support/repository-setup.js";
+import { initGitRepository } from "../support/git/repository.js";
 import { removeFolder } from "../support/platform/remove-folder.js";
 import { startDatabaseWriter } from "../support/processes/database-writer.js";
 import { drivenWatch } from "../support/platform/driven-watch.js";
@@ -533,7 +534,7 @@ describe("the daemon's change stream (GET /api/changes)", () => {
 
   it("reads nothing of Merge Assist's at the stream's start or its beats while its experiment is off", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
-    const checkout = gitRepository(join(realpathSync(root), "web"));
+    const checkout = initGitRepository(join(realpathSync(root), "web"));
     recordCheckout(database, checkout, "person");
     const signInStamp = vi.fn(async () => "hosts.yml as first written");
     const mergeAssist = { signInStamp } as unknown as MergeAssistService;
