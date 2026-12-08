@@ -2,7 +2,7 @@ import type { ChildProcess, spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { loopInPlace } from "../../support/platform/links.js";
@@ -13,7 +13,7 @@ import {
   PULL_REQUEST_LIMIT,
   type GithubRepository,
 } from "../../../src/runtime/merge-assist/github.js";
-import { ghConfigDir, ghSignInStamps, type SignInStamp } from "../../../src/runtime/merge-assist/gh-config.js";
+import { ghConfigDir, ghSignInStamps, hostsFileStamp, type SignInStamp } from "../../../src/runtime/merge-assist/gh-config.js";
 import { daemonEnvironment } from "../../../src/runtime/daemon/environment.js";
 import { installedGithubCli } from "../../../src/runtime/merge-assist/github-cli.js";
 
@@ -43,7 +43,7 @@ interface Reply {
 interface Call {
   readonly command: string;
   readonly args: readonly string[];
-  readonly options: { env?: NodeJS.ProcessEnv; shell?: boolean; stdio?: unknown };
+  readonly options: { cwd?: string; env?: NodeJS.ProcessEnv; shell?: boolean; stdio?: unknown };
   readonly kills: string[];
 }
 
@@ -159,6 +159,22 @@ describe("gh invocation", () => {
     await createGithubClient({ env: resident, spawn: gh.spawn, daemonHome: home }).openPullRequests(REPOSITORY);
     const forwarded = Object.entries(gh.calls[0]?.options.env ?? {}).find(([name]) => (WINDOWS ? name.toUpperCase() : name) === "GH_CONFIG_DIR");
     expect(forwarded?.[1]).toBe(directory);
+  });
+
+  it("watches the same sign-in file that the daemon's CLI reads with a relative GH_CONFIG_DIR", async () => {
+    const directory = join(home, "test sign-in");
+    mkdirSync(directory);
+    const file = join(directory, "hosts.yml");
+    writeFileSync(file, "# Fixture, no sign-in\n");
+    const gh = fakeGh(() => ({ stdout: "[]" }));
+    const source = daemonEnvironment({ ...env, GH_CONFIG_DIR: relative(tmpdir(), directory) }, join(home, program("node")), process.platform);
+    const client = createGithubClient({ env: source, spawn: gh.spawn, daemonHome: home });
+    await client.openPullRequests(REPOSITORY);
+    const spawn = gh.calls[0]!.options;
+    expect(resolve(spawn.cwd ?? process.cwd(), ghConfigDir(spawn.env ?? {}))).toBe(directory);
+    const stamp = client.signInStamp();
+    expect(stamp.environment).toBe(ghSignInStamps({ ...source, GH_CONFIG_DIR: directory })().environment);
+    await expect(stamp.file).resolves.toBe(await hostsFileStamp(file));
   });
 
   it.each([

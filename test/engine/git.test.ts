@@ -1403,6 +1403,24 @@ describe("ProcessGit", () => {
     await expect(git.afterMissing(installed)).resolves.toBe(onPath);
   });
 
+  it("keeps a recorded portable Windows Git when an upgrade removes the selected build", async () => {
+    const install = String.raw`D:\tools\portable-git`;
+    const before = win32.join(install, "mingw64", "bin", "git.exe");
+    const after = win32.join(install, "ucrt64", "bin", "git.exe");
+    const system = String.raw`C:\Program Files\Git\cmd\git.exe`;
+    const files = new Set([win32.join(install, "cmd", "git.exe"), win32.join(install, "etc", "gitconfig"), before, system]);
+    const disk = disks(files);
+    const search = { platform: "win32" as const, home: String.raw`C:\Users\me`, path: undefined, cwd: undefined, daemon: { recorded: before } };
+    const resident = new ProcessGit(() => gitLook(search, disk.now), disk);
+    resident.livesOn();
+    expect(resident.path()).toBe(before);
+    files.delete(before);
+    files.add(after);
+    const restarted = new ProcessGit(() => gitLook(search, disk.now), disk);
+    const selected = [await resident.afterMissing(before), restarted.path()];
+    expect(selected).toEqual([after, after]);
+  });
+
   it("looks again once the Git it kept is gone, once for every start that failed on it", async () => {
     // Git for Windows 2.56 removes the mingw64 git.exe that a process started on 2.55 kept, and adds ucrt64's.
     const install = String.raw`C:\Program Files\Git`;

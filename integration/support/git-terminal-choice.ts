@@ -38,7 +38,7 @@ class ForwardGit {
 }
 
 /** Put a Git beside the repository, not in it. Only a call outside the setup environment leaves a receipt. */
-export async function chooseGit(root: string, env: NodeJS.ProcessEnv): Promise<{
+export async function chooseGit(root: string, env: NodeJS.ProcessEnv, name = "selected-git"): Promise<{
   executable: string;
   env: NodeJS.ProcessEnv;
   usedOutsideSetup(): boolean;
@@ -47,8 +47,8 @@ export async function chooseGit(root: string, env: NodeJS.ProcessEnv): Promise<{
   const realGit = previous.split(delimiter).map(entry => entry.replace(/^"(.*)"$/u, "$1"))
     .filter(isAbsolute).map(entry => join(entry, git)).find(existsSync);
   if (realGit === undefined) throw new Error("The integration host needs Git on PATH");
-  const bin = join(root, "selected-git");
-  const evidence = join(root, "selected-git-calls");
+  const bin = join(root, name);
+  const evidence = join(root, `${name}-calls`);
   mkdirSync(bin);
   mkdirSync(evidence);
   const executable = join(bin, git);

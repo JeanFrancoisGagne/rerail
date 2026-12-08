@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { text } from "node:stream/consumers";
 import { afterEach, expect, test } from "vitest";
@@ -186,6 +186,33 @@ test("the daemon that terminal setup starts uses the Git that setup chose", asyn
   expect(await daemonAnswers(place), setup.stdout).toBe(true);
   await hook(place, { session_id: "after-setup", hook_event_name: "SessionStart", source: "startup" });
   expect(selected.usedOutsideSetup(), "setup's daemon did not run the selected Git").toBe(true);
+}, 60_000);
+
+test.skipIf(process.platform !== "win32")("terminal setup's portable Git keeps working when Windows replaces its build", async () => {
+  const place = makePlace({ autostart: "0" });
+  symlinkSync(PACKAGE_ROOT, join(place.home, "current"), "junction");
+  const env = personEnvironment(place.env);
+  const before = await chooseGit(place.root, env, "old-git");
+  const after = await chooseGit(place.root, env, "new-git");
+  const install = join(place.root, "portable-git");
+  const cmd = join(install, "cmd");
+  const oldBuild = join(install, "mingw64");
+  const newBin = join(install, "ucrt64", "bin");
+  for (const folder of [cmd, join(oldBuild, "bin"), newBin, join(install, "etc")]) mkdirSync(folder, { recursive: true });
+  writeFileSync(join(install, "etc", "gitconfig"), "");
+  copyFileSync(before.executable, join(cmd, "git.exe"));
+  copyFileSync(before.executable, join(oldBuild, "bin", "git.exe"));
+  const path = `${cmd}${delimiter}${searchPath(env)}`;
+  const setup = await terminalSetup({ ...place, env: withSearchPath(before.env, path) });
+  expect(setup.code, setup.stdout).toBe(0);
+  expect(recorded(place)).toBeUndefined();
+
+  renameSync(oldBuild, join(install, "retired"));
+  copyFileSync(after.executable, join(newBin, "git.exe"));
+  expect((await rerail(PACKAGE_ROOT, place, ["daemon", "start", "--port", "0"])).code).toBe(0);
+  expect(await daemonAnswers(place)).toBe(true);
+  await hook(place, { session_id: "after-git-upgrade", hook_event_name: "SessionStart", source: "startup" });
+  expect(after.usedOutsideSetup(), "daemon did not run the upgraded portable Git").toBe(true);
 }, 60_000);
 
 test("first terminal setup with no eligible Git leaves the Rerail home empty", async () => {
