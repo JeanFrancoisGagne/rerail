@@ -6,6 +6,7 @@ import { text } from "node:stream/consumers";
 import { afterEach, expect, test } from "vitest";
 import type { CodeRule } from "../../src/engine/index.js";
 import { CLEARED_AGENT_SESSION_VARIABLES } from "../../test/support/environment/agent-session-variables.js";
+import { commit, git } from "../../test/support/merge-assist/git.js";
 import { setUpTestRepository } from "../../test/support/repository-rules.js";
 import { answerOf, makePlace, PACKAGE_ROOT, recorded, removePlaces, rerail, type Place } from "../support/rerail-place.js";
 import { atTerminal } from "../support/terminal.js";
@@ -213,6 +214,74 @@ test.skipIf(process.platform !== "win32")("terminal setup's portable Git keeps w
   expect(await daemonAnswers(place)).toBe(true);
   await hook(place, { session_id: "after-git-upgrade", hook_event_name: "SessionStart", source: "startup" });
   expect(after.usedOutsideSetup(), "daemon did not run the upgraded portable Git").toBe(true);
+}, 60_000);
+
+const CONFLICT_COMMAND = "rerail-test-conflict-command";
+const CONFLICT_NOTE = "The terminal's conflict hook ran with the daemon's PATH";
+
+async function conflictCommand(bin: string): Promise<void> {
+  mkdirSync(bin);
+  if (process.platform === "win32") {
+    await compileWindowsFixture(join(bin, `${CONFLICT_COMMAND}.exe`), `using System;
+class ConflictCommand {
+    static int Main(string[] args) {
+        var path = (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';');
+        foreach (var entry in path) {
+            foreach (var folder in args) {
+                if (String.Equals(entry, folder, StringComparison.OrdinalIgnoreCase)) return 23;
+            }
+        }
+        Console.WriteLine(${JSON.stringify(JSON.stringify({ note: CONFLICT_NOTE }))});
+        return 0;
+    }
+}`);
+  } else {
+    writeFileSync(join(bin, CONFLICT_COMMAND), `#!/bin/sh
+for folder do
+  case ":$PATH:" in *":$folder:"*) exit 23 ;; esac
+done
+printf '%s\\n' ${JSON.stringify(JSON.stringify({ note: CONFLICT_NOTE }))}
+`, { mode: 0o755 });
+  }
+}
+
+function conflictingBranches(repo: string): void {
+  git(repo, "branch", "-M", "main");
+  git(repo, "switch", "-qc", "peer");
+  git(repo, "update-ref", "refs/remotes/origin/peer", commit(repo, { "a.py": "x = 2\n" }));
+  git(repo, "switch", "-qc", "mine", "main");
+  commit(repo, { "a.py": "x = 3\n" });
+}
+
+async function mergeAssist(place: Place, ...args: string[]): Promise<unknown> {
+  const result = await rerail(PACKAGE_ROOT, place, ["merge-assist", ...args, "--json"]);
+  expect(result.code, result.stdout).toBe(0);
+  return JSON.parse(result.stdout);
+}
+
+test("a daemon runs the terminal's bare conflict hook without forwarding either PATH", async () => {
+  const base = makePlace({ autostart: "0" });
+  const place = { ...base, env: { ...personEnvironment(base.env), RERAIL_EXPERIMENTAL_MERGE_ASSIST: "1" } };
+  symlinkSync(PACKAGE_ROOT, join(place.home, "current"), "junction");
+  const terminalBin = join(place.root, "terminal tools");
+  const starterBin = join(place.root, "starter tools");
+  await conflictCommand(terminalBin);
+  mkdirSync(starterBin);
+  const path = searchPath(place.env);
+  const setup = await terminalSetup({ ...place, env: withSearchPath(place.env, `${terminalBin}${delimiter}${path}`) });
+  expect(setup.code, setup.stdout).toBe(0);
+  await mergeAssist(place, "on");
+  await mergeAssist(place, "settings", "--hook-command", JSON.stringify([CONFLICT_COMMAND, terminalBin, starterBin]));
+  conflictingBranches(place.repo);
+
+  const starter = { ...place, env: withSearchPath(place.env, `${starterBin}${delimiter}${path}`) };
+  const started = await rerail(PACKAGE_ROOT, starter, ["daemon", "start", "--port", "0"]);
+  expect(started.code, started.stdout).toBe(0);
+  expect(await daemonAnswers(place)).toBe(true);
+  await hook(place, { session_id: "conflict-hook-session", hook_event_name: "SessionStart", source: "startup" });
+  await expect.poll(() => mergeAssist(place, "conflicts"), { timeout: 15_000 }).toMatchObject({
+    conflicts: [expect.objectContaining({ hook: expect.objectContaining({ ok: true, note: CONFLICT_NOTE }) })],
+  });
 }, 60_000);
 
 test("first terminal setup with no eligible Git leaves the Rerail home empty", async () => {
