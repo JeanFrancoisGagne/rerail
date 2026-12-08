@@ -72,6 +72,7 @@ it("explains bad file input in the rules test JSON report", () => {
   const path = "missing file.json";
   const { status, stdout } = rerail(["rules", "test", path, "--json"]);
   expect(status).toBe(1);
+  expect(stdout).toMatch(/^\s*\{/u);
   expect(JSON.parse(stdout)).toMatchObject({ ok: false, valid: false, error: expect.stringMatching(/missing file\.json.*does not exist/iu) });
 });
 
