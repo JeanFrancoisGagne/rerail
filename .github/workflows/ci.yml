@@ -1752,7 +1752,30 @@ jobs:
           host="$(node scripts/host/install-omp-host.mjs)"
           printf 'RERAIL_OMP_EXECUTABLE=%s\n' "$host" >> "$GITHUB_ENV"
 
+      - name: Provision Bubblewrap for the missing-Git setup test
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends bubblewrap
+          check_bwrap() {
+            /usr/bin/bwrap --die-with-parent --clearenv --unshare-pid \
+              --ro-bind / / --dev /dev --proc /proc /usr/bin/true
+          }
+          if ! check_bwrap; then
+            # Ubuntu may restrict user namespaces. Grant them to Bubblewrap only.
+            test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 1
+            sudo apparmor_parser --replace <<'PROFILE'
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile rerail-test-bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+            check_bwrap
+          fi
+
       - name: Integration tests
+        env:
+          RERAIL_TEST_BWRAP: /usr/bin/bwrap
         run: npm run test:integration:built
 
   # Rule packs installed from npm, against the registry: set-up on a project outside this repository, and

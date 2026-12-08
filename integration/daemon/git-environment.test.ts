@@ -371,6 +371,7 @@ require('node:module').syncBuiltinESMExports();
 }
 
 function linuxSetupWithoutGit(place: Place): Promise<{ code: number; stdout: string }> {
+  const bwrap = place.env.RERAIL_TEST_BWRAP ?? "bwrap";
   const node = realpathSync.native(process.execPath);
   const shell = realpathSync.native("/bin/sh");
   const libraries = new Set(execFileSync("/usr/bin/ldd", [node, shell], { encoding: "utf8" })
@@ -379,7 +380,7 @@ function linuxSetupWithoutGit(place: Place): Promise<{ code: number; stdout: str
   const runtime = ["dist", "native", "node_modules", "package.json"].flatMap(entry =>
     ["--ro-bind", realpathSync.native(join(PACKAGE_ROOT, entry)), `/package/${entry}`]);
   return atTerminal([
-    "/usr/bin/bwrap", "--die-with-parent", "--clearenv", "--unshare-pid", "--dev", "/dev", "--proc", "/proc",
+    bwrap, "--die-with-parent", "--clearenv", "--unshare-pid", "--dev", "/dev", "--proc", "/proc",
     "--bind", place.root, "/case", "--ro-bind", node, "/bin/node", "--ro-bind", shell, "/bin/sh", ...runtime,
     ...Array.from(libraries, file => ["--ro-bind", file, file]).flat(),
     "--ro-bind-try", "/etc/os-release", "/etc/os-release", "--chdir", "/case/user-home",
