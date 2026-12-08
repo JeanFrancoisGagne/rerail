@@ -24,6 +24,14 @@ const PR_FIELDS = "number,title,url,headRefName,headRefOid,headRepositoryOwner,i
 const WINDOWS = process.platform === "win32";
 /** The file name of a program called `name` on this platform: Windows runs only a file with an extension in PATHEXT. */
 const program = (name: string): string => (WINDOWS ? `${name}.exe` : name);
+
+function childConfigDir(env: NodeJS.ProcessEnv = {}): string | undefined {
+  if (!WINDOWS) return env.GH_CONFIG_DIR;
+  // Node sorts Windows environment keys before forwarding the first spelling of each name.
+  const key = Object.keys(env).sort().find(name => name.toUpperCase() === "GH_CONFIG_DIR");
+  return key === undefined ? undefined : env[key];
+}
+
 /**
  * How a stopped gh is ended: asked with SIGTERM, or on Windows, which has no signal that asks, its tree ended at once,
  * which for this stand-in (no pid, so no tree to reach) kills it alone.
@@ -138,6 +146,9 @@ describe("gh invocation", () => {
     mkdirSync(tools);
     const executable = join(tools, program("gh"));
     const configDir = join(home, "chosen config");
+    const hosts = join(configDir, "hosts.yml");
+    mkdirSync(configDir);
+    writeFileSync(hosts, "# Test fixture, no sign-in\n");
     writeFileSync(executable, "", { mode: 0o755 });
     writeFileSync(join(home, "daemon-github-cli.json"), JSON.stringify({ executable, configDir }));
     const source = { ...env, PATH: join(home, "hook tools"), GH_CONFIG_DIR: join(home, "hook config") };
@@ -147,8 +158,10 @@ describe("gh invocation", () => {
     const client = createGithubClient(options);
     await client.openPullRequests(REPOSITORY);
     expect(gh.calls[0]?.command).toBe(executable);
-    expect(gh.calls[0]?.options.env?.GH_CONFIG_DIR).toBe(configDir);
-    expect(client.signInStamp().environment).toBe(ghSignInStamps({ ...resident, GH_CONFIG_DIR: configDir })().environment);
+    expect(childConfigDir(gh.calls[0]?.options.env)).toBe(configDir);
+    const stamp = client.signInStamp();
+    expect(stamp.environment).toBe(ghSignInStamps({ ...resident, GH_CONFIG_DIR: configDir })().environment);
+    await expect(stamp.file).resolves.toBe(await hostsFileStamp(hosts));
   });
 
   it("passes the daemon's GH_CONFIG_DIR to the CLI when setup has not chosen a directory", async () => {
@@ -157,8 +170,7 @@ describe("gh invocation", () => {
     const resident = daemonEnvironment({ ...env, [key]: directory }, join(home, program("node")), process.platform);
     const gh = fakeGh(() => ({ stdout: "[]" }));
     await createGithubClient({ env: resident, spawn: gh.spawn, daemonHome: home }).openPullRequests(REPOSITORY);
-    const forwarded = Object.entries(gh.calls[0]?.options.env ?? {}).find(([name]) => (WINDOWS ? name.toUpperCase() : name) === "GH_CONFIG_DIR");
-    expect(forwarded?.[1]).toBe(directory);
+    expect(childConfigDir(gh.calls[0]?.options.env)).toBe(directory);
   });
 
   it("watches the same sign-in file that the daemon's CLI reads with a relative GH_CONFIG_DIR", async () => {

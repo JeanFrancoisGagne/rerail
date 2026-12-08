@@ -68,9 +68,14 @@ async function hook(place: Place, input: Record<string, unknown>, env = place.en
   return stdout;
 }
 
-async function daemonAnswers(place: Place): Promise<boolean> {
+async function answeringDaemonPid(place: Place): Promise<number | undefined> {
   const daemon = recorded(place);
-  return daemon !== undefined && await answerOf(new URL("/healthz", daemon.url).href) === "answers";
+  if (daemon === undefined || await answerOf(new URL("/healthz", daemon.url).href) !== "answers") return undefined;
+  return daemon.pid;
+}
+
+async function daemonAnswers(place: Place): Promise<boolean> {
+  return await answeringDaemonPid(place) !== undefined;
 }
 
 function modelContext(stdout: string, event: string): string {
@@ -106,10 +111,15 @@ test("a hook with a guarded Git can start a daemon that still steers another ses
   expect((await rerail(PACKAGE_ROOT, place, ["daemon", "stop"])).code).toBe(0);
   expect(recorded(place)).toBeUndefined();
   await hook(place, { session_id: "guarded-session", hook_event_name: "SessionStart", source: "startup" }, withSearchPath(place.env, path));
-  await expect.poll(() => daemonAnswers(place), { timeout: 30_000 }).toBe(true);
+  let started: number | undefined;
+  await expect.poll(async () => {
+    started = await answeringDaemonPid(place);
+    return started;
+  }, { timeout: 30_000 }).toEqual(expect.any(Number));
   const answers = await writeAndEndTurn(place);
   const log = join(place.home, "hook-failures.jsonl");
   expect(answers, existsSync(log) ? readFileSync(log, "utf8") : undefined).toEqual(expect.arrayContaining([expect.stringContaining(STEER)]));
+  expect(recorded(place)?.pid, "the clean session must use the daemon started by the guarded hook").toBe(started);
 }, 60_000);
 
 function terminalSetup(place: Place, extra: string[] = [], nodeArgs: string[] = []): Promise<{ code: number; stdout: string }> {
@@ -133,20 +143,74 @@ function chosenExecutable(choice: unknown): string | undefined {
   return typeof choice.executable === "string" ? realpathSync.native(choice.executable) : undefined;
 }
 
+const GH_RECEIPT = "rerail-test-gh-ran";
+
+/** Stand in for the signed-out CLI without reading sign-in or making a network request. */
+async function githubCliFixture(executable: string): Promise<void> {
+  if (process.platform === "win32") {
+    await compileWindowsFixture(executable, `using System;
+using System.IO;
+class SignedOut {
+    static int Main() {
+        var folder = Environment.GetEnvironmentVariable("GH_CONFIG_DIR");
+        if (!String.IsNullOrEmpty(folder)) File.WriteAllText(Path.Combine(folder, "${GH_RECEIPT}"), "ran");
+        Console.Error.WriteLine("not logged in");
+        return 1;
+    }
+}`);
+  } else {
+    writeFileSync(executable, `#!/bin/sh
+if [ -n "$GH_CONFIG_DIR" ]; then printf 'ran' > "$GH_CONFIG_DIR/${GH_RECEIPT}"; fi
+printf '%s\\n' 'not logged in' >&2
+exit 1
+`, { mode: 0o755 });
+  }
+}
+
+async function expectDaemonToUseGithubChoice(place: Place, bin: string, configDir: string): Promise<void> {
+  const env = Object.fromEntries(Object.entries(place.env).filter(([key]) => !/^(GH_CONFIG_DIR|GH_TOKEN|GITHUB_TOKEN)$/i.test(key)));
+  const starterConfig = join(place.root, "starter-github-cli-config");
+  mkdirSync(starterConfig);
+  const resident = {
+    ...place, env: { ...env, GH_CONFIG_DIR: starterConfig, RERAIL_EXPERIMENTAL_MERGE_ASSIST: "1" },
+  };
+  git(place.repo, "remote", "add", "origin", "https://github.example.invalid/rerail/test.git");
+  const setupEnv = { ...resident.env, GH_CONFIG_DIR: place.user };
+  const enabled = await mergeAssist({
+    ...resident, env: withSearchPath(setupEnv, `${bin}${delimiter}${searchPath(setupEnv)}`),
+  }, "on");
+  expect(enabled).toMatchObject({ enabled: true });
+  const receipt = join(configDir, GH_RECEIPT);
+  const starterReceipt = join(starterConfig, GH_RECEIPT);
+  expect(existsSync(receipt)).toBe(false);
+  const start = await rerail(PACKAGE_ROOT, resident, ["daemon", "start", "--port", "0"]);
+  expect(start.code, start.stdout).toBe(0);
+  try {
+    await hook(resident, { session_id: "after-github-cli-setup", hook_event_name: "SessionStart", source: "startup" });
+    await expect.poll(() => existsSync(receipt) || existsSync(starterReceipt), {
+      timeout: 15_000, message: "the daemon did not run the GitHub CLI chosen in setup",
+    }).toBe(true);
+    expect(existsSync(receipt), "the daemon's chosen GitHub CLI did not use the folder saved by setup").toBe(true);
+  } finally {
+    await rerail(PACKAGE_ROOT, resident, ["daemon", "stop"]);
+  }
+}
+
 test("terminal setup records its Git and relayed, agent and piped setup leave it alone", async () => {
   const place = makePlace({ autostart: "0" });
   symlinkSync(PACKAGE_ROOT, join(place.home, "current"), "junction");
   const terminal = { ...place, repo: place.user, env: personEnvironment(place.env) };
-  const customPath = await wrapperPath(place);
-  const windows = process.platform === "win32";
-  const bin = join(place.root, "guarded-bin");
-  const customGit = join(bin, windows ? "git.exe" : "git");
-  const customGh = join(bin, windows ? "gh.exe" : "gh");
+  const selected = await chooseGit(place.root, terminal.env);
+  const customGit = selected.executable;
+  const bin = join(place.root, "github-tools");
+  const customGh = join(bin, process.platform === "win32" ? "gh.exe" : "gh");
   const configDir = join(place.root, "github-cli-config");
-  writeFileSync(customGh, "", { mode: 0o755 });
+  for (const folder of [bin, configDir]) mkdirSync(folder);
+  await githubCliFixture(customGh);
   const record = join(place.home, "daemon-git.json");
   const choice = (): unknown => JSON.parse(readFileSync(record, "utf8"));
-  const options = { ...withSearchPath(terminal.env, customPath), GH_CONFIG_DIR: configDir };
+  const setupPath = `${bin}${delimiter}${searchPath(selected.env)}`;
+  const options = { ...withSearchPath(selected.env, setupPath), GH_CONFIG_DIR: configDir };
 
   const result = await terminalSetup({ ...terminal, env: options });
   expect(result.code, result.stdout).toBe(0);
@@ -155,10 +219,12 @@ test("terminal setup records its Git and relayed, agent and piped setup leave it
   }
   expect(choice()).toBe(customGit);
   const githubCli = join(place.home, "daemon-github-cli.json");
-  const githubChoice = (): unknown => JSON.parse(readFileSync(githubCli, "utf8"));
-  const saved = githubChoice();
-  expect(saved).toEqual({ executable: expect.any(String), configDir });
-  expect(chosenExecutable(saved)).toBe(realpathSync.native(customGh));
+  const expectSavedGithubChoice = (): void => {
+    const saved: unknown = JSON.parse(readFileSync(githubCli, "utf8"));
+    expect(saved).toMatchObject({ configDir });
+    expect(chosenExecutable(saved)).toBe(realpathSync.native(customGh));
+  };
+  expectSavedGithubChoice();
 
   const relayed = await terminalSetup(terminal, ["--relay"]);
   expect(relayed.code, relayed.stdout).toBe(0);
@@ -169,9 +235,10 @@ test("terminal setup records its Git and relayed, agent and piped setup leave it
   const piped = await rerail(PACKAGE_ROOT, terminal, ["setup", "--json"]);
   expect(piped.code, piped.stdout).toBe(0);
   expect(choice()).toBe(customGit);
-  expect(githubChoice()).toEqual(saved);
+  expectSavedGithubChoice();
+  await expectDaemonToUseGithubChoice(place, bin, configDir);
 
-  const next = await chooseGit(place.root, terminal.env);
+  const next = await chooseGit(place.root, terminal.env, "next-git");
   const later = await terminalSetup({ ...terminal, env: next.env });
   expect(later.code, later.stdout).toBe(0);
   expect(choice()).toBe(next.executable);
@@ -287,35 +354,49 @@ test("a daemon runs the terminal's bare conflict hook without forwarding either 
   expect(status, JSON.stringify(status)).toMatchObject({ conflicts: [{ hook: { ok: true, note: CONFLICT_NOTE } }] });
 }, 60_000);
 
-test("first terminal setup with no eligible Git leaves the Rerail home empty", async () => {
-  const place = makePlace({ autostart: "0" });
-  const emptyHome = join(place.root, "empty-rerail-home");
-  const preload = join(place.root, "git-not-installed.cjs");
-  mkdirSync(emptyHome);
-  // Route Git file probes to an absent file in this setup process, not on the host's filesystem.
+function withoutSystemGit(root: string): string {
+  const preload = join(root, "git-not-installed.cjs");
+  // The child has an empty PATH directory and home. Only the host's fixed install paths need hiding.
   writeFileSync(preload, `const fs = require('node:fs');
-const { basename, join } = require('node:path');
+const os = require('node:os');
+const { basename, isAbsolute, join } = require('node:path');
 const { fileURLToPath } = require('node:url');
+const { promisify } = require('node:util');
 const absent = join(__dirname, 'absent', 'git');
+const userInfo = os.userInfo;
+os.userInfo = options => ({ ...userInfo(options), homedir: process.env.HOME });
 function withoutGit(probe) {
-  return function (file, ...options) {
-    const name = file instanceof URL ? fileURLToPath(file) : Buffer.isBuffer(file) ? file.toString() : file;
-    return probe(typeof name === 'string' && /^git(?:\\.exe)?$/i.test(basename(name)) ? absent : file, ...options);
-  };
+  return new Proxy(probe, {
+    apply(target, receiver, args) {
+      const [file] = args;
+      const name = file instanceof URL ? fileURLToPath(file) : Buffer.isBuffer(file) ? file.toString() : file;
+      if (typeof name === 'string' && isAbsolute(name) && /^git(?:\\.exe)?$/i.test(basename(name))) args[0] = absent;
+      return Reflect.apply(target, receiver, args);
+    },
+    get(target, key, receiver) {
+      const value = Reflect.get(target, key, receiver);
+      return (key === 'native' || key === promisify.custom) && typeof value === 'function' ? withoutGit(value) : value;
+    },
+  });
 }
-const nativeRealpath = fs.realpathSync.native;
-for (const name of ['statSync', 'lstatSync', 'existsSync', 'accessSync', 'realpathSync', 'openSync']) {
-  fs[name] = withoutGit(fs[name]);
-}
-fs.realpathSync.native = withoutGit(nativeRealpath);
-for (const name of ['stat', 'lstat', 'access', 'realpath', 'open']) {
-  fs.promises[name] = withoutGit(fs.promises[name]);
+for (const api of [fs, fs.promises]) {
+  for (const [name, probe] of Object.entries(api)) {
+    if (/^[a-z]/.test(name) && typeof probe === 'function') api[name] = withoutGit(probe);
+  }
 }
 require('node:module').syncBuiltinESMExports();
 `);
-  const env = { ...withSearchPath(personEnvironment(place.env), ""), RERAIL_HOME: emptyHome };
-  const setup = await terminalSetup({ ...place, repo: place.user, env }, [], ["--require", preload]);
+  return preload;
+}
+
+test("first terminal setup with no eligible Git leaves the Rerail home empty", async () => {
+  const place = makePlace({ autostart: "0" });
+  const emptyHome = join(place.root, "empty-rerail-home");
+  const emptyPath = join(place.root, "empty-path");
+  for (const folder of [emptyHome, emptyPath]) mkdirSync(folder);
+  const env = { ...withSearchPath(personEnvironment(place.env), emptyPath), RERAIL_HOME: emptyHome };
+  const setup = await terminalSetup({ ...place, repo: place.user, env }, [], ["--require", withoutSystemGit(place.root)]);
   expect(setup.code, setup.stdout).toBe(1);
-  expect(setup.stdout).toContain("Rerail needs Git, and found none where it looks");
+  expect(setup.stdout, setup.stdout).toContain("Rerail needs Git, and found none where it looks");
   expect(readdirSync(emptyHome)).toEqual([]);
 }, 60_000);
