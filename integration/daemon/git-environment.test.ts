@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { text } from "node:stream/consumers";
 import { afterEach, expect, test } from "vitest";
@@ -131,16 +131,16 @@ function personEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return Object.fromEntries(Object.entries(env).filter(([key]) => !CLEARED_AGENT_SESSION_VARIABLES.includes(key.toUpperCase())));
 }
 
-async function terminalDescriptors(place: Place): Promise<string> {
-  const probe = join(place.root, "terminal-probe.cjs");
-  writeFileSync(probe, 'console.log(JSON.stringify({ input: process.stdin.isTTY === true, output: process.stdout.isTTY === true }));\n');
-  const result = await atTerminal([process.execPath, probe], { cwd: place.repo, env: place.env, scratch: place.root });
-  return result.stdout;
-}
-
-function chosenExecutable(choice: unknown): string | undefined {
-  if (typeof choice !== "object" || choice === null || !("executable" in choice)) return undefined;
-  return typeof choice.executable === "string" ? realpathSync.native(choice.executable) : undefined;
+async function withFreshDaemon(place: Place, sessionId: string, observe: () => void | Promise<void>): Promise<void> {
+  const start = await rerail(PACKAGE_ROOT, place, ["daemon", "start", "--port", "0"]);
+  expect(start.code, start.stdout).toBe(0);
+  try {
+    await hook(place, { session_id: sessionId, hook_event_name: "SessionStart", source: "startup" });
+    await observe();
+  } finally {
+    const stop = await rerail(PACKAGE_ROOT, place, ["daemon", "stop"]);
+    expect(stop.code, stop.stdout).toBe(0);
+  }
 }
 
 const GH_RECEIPT = "rerail-test-gh-ran";
@@ -167,7 +167,7 @@ exit 1
   }
 }
 
-async function expectDaemonToUseGithubChoice(place: Place, bin: string, configDir: string): Promise<void> {
+async function expectDaemonToKeepToolChoices(place: Place, bin: string, configDir: string, usedGit: () => boolean): Promise<void> {
   const env = Object.fromEntries(Object.entries(place.env).filter(([key]) => !/^(GH_CONFIG_DIR|GH_TOKEN|GITHUB_TOKEN)$/i.test(key)));
   const starterConfig = join(place.root, "starter-github-cli-config");
   mkdirSync(starterConfig);
@@ -183,65 +183,46 @@ async function expectDaemonToUseGithubChoice(place: Place, bin: string, configDi
   const receipt = join(configDir, GH_RECEIPT);
   const starterReceipt = join(starterConfig, GH_RECEIPT);
   expect(existsSync(receipt)).toBe(false);
-  const start = await rerail(PACKAGE_ROOT, resident, ["daemon", "start", "--port", "0"]);
-  expect(start.code, start.stdout).toBe(0);
-  try {
-    await hook(resident, { session_id: "after-github-cli-setup", hook_event_name: "SessionStart", source: "startup" });
+  expect(usedGit(), "setup must not leave a Git receipt for the daemon").toBe(false);
+  await withFreshDaemon(resident, "after-excluded-setup", async () => {
+    expect(usedGit(), "the daemon did not keep the Git chosen before relayed, agent and piped setup").toBe(true);
     await expect.poll(() => existsSync(receipt) || existsSync(starterReceipt), {
       timeout: 15_000, message: "the daemon did not run the GitHub CLI chosen in setup",
     }).toBe(true);
     expect(existsSync(receipt), "the daemon's chosen GitHub CLI did not use the folder saved by setup").toBe(true);
-  } finally {
-    await rerail(PACKAGE_ROOT, resident, ["daemon", "stop"]);
-  }
+  });
 }
 
-test("terminal setup records its Git and relayed, agent and piped setup leave it alone", async () => {
+test("the daemon keeps the terminal's Git through relayed, agent and piped setup and uses a new terminal choice", async () => {
   const place = makePlace({ autostart: "0" });
   symlinkSync(PACKAGE_ROOT, join(place.home, "current"), "junction");
   const terminal = { ...place, repo: place.user, env: personEnvironment(place.env) };
   const selected = await chooseGit(place.root, terminal.env);
-  const customGit = selected.executable;
   const bin = join(place.root, "github-tools");
   const customGh = join(bin, process.platform === "win32" ? "gh.exe" : "gh");
   const configDir = join(place.root, "github-cli-config");
   for (const folder of [bin, configDir]) mkdirSync(folder);
   await githubCliFixture(customGh);
-  const record = join(place.home, "daemon-git.json");
-  const choice = (): unknown => JSON.parse(readFileSync(record, "utf8"));
   const setupPath = `${bin}${delimiter}${searchPath(selected.env)}`;
   const options = { ...withSearchPath(selected.env, setupPath), GH_CONFIG_DIR: configDir };
 
   const result = await terminalSetup({ ...terminal, env: options });
   expect(result.code, result.stdout).toBe(0);
-  if (!existsSync(record)) {
-    throw new Error(`terminal setup did not record Git\n${result.stdout}\n${await terminalDescriptors(terminal)}`);
-  }
-  expect(choice()).toBe(customGit);
-  const githubCli = join(place.home, "daemon-github-cli.json");
-  const expectSavedGithubChoice = (): void => {
-    const saved: unknown = JSON.parse(readFileSync(githubCli, "utf8"));
-    expect(saved).toMatchObject({ configDir });
-    expect(chosenExecutable(saved)).toBe(realpathSync.native(customGh));
-  };
-  expectSavedGithubChoice();
-
   const relayed = await terminalSetup(terminal, ["--relay"]);
   expect(relayed.code, relayed.stdout).toBe(0);
-  expect(choice()).toBe(customGit);
   const agent = await terminalSetup({ ...terminal, env: { ...terminal.env, CLAUDECODE: "1" } });
   expect(agent.code, agent.stdout).toBe(0);
-  expect(choice()).toBe(customGit);
   const piped = await rerail(PACKAGE_ROOT, terminal, ["setup", "--json"]);
   expect(piped.code, piped.stdout).toBe(0);
-  expect(choice()).toBe(customGit);
-  expectSavedGithubChoice();
-  await expectDaemonToUseGithubChoice(place, bin, configDir);
+  await expectDaemonToKeepToolChoices(place, bin, configDir, selected.usedOutsideSetup);
 
   const next = await chooseGit(place.root, terminal.env, "next-git");
   const later = await terminalSetup({ ...terminal, env: next.env });
   expect(later.code, later.stdout).toBe(0);
-  expect(choice()).toBe(next.executable);
+  expect(next.usedOutsideSetup(), "setup must not leave a Git receipt for the daemon").toBe(false);
+  await withFreshDaemon(place, "after-reselection", () => {
+    expect(next.usedOutsideSetup(), "the daemon did not run the newly selected Git").toBe(true);
+  });
 }, 60_000);
 
 test("the daemon that terminal setup starts uses the Git that setup chose", async () => {
