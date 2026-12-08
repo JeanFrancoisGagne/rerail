@@ -1,6 +1,6 @@
 import type { ChildProcess, spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { PassThrough } from "node:stream";
@@ -143,8 +143,10 @@ describe("gh invocation", () => {
 
   it("uses the GitHub CLI and config chosen in setup even after the daemon starts with another PATH", async () => {
     const tools = join(home, "chosen tools");
+    const alias = join(home, "chosen tools link");
     mkdirSync(tools);
-    const executable = join(tools, program("gh"));
+    symlinkSync(tools, alias, "junction");
+    const executable = join(alias, program("gh"));
     const configDir = join(home, "chosen config");
     const hosts = join(configDir, "hosts.yml");
     mkdirSync(configDir);
@@ -157,7 +159,8 @@ describe("gh invocation", () => {
     const options = { env: resident, spawn: gh.spawn, daemonHome: home };
     const client = createGithubClient(options);
     await client.openPullRequests(REPOSITORY);
-    expect(gh.calls[0]?.command).toBe(executable);
+    const command = gh.calls[0]?.command;
+    expect(command && realpathSync.native(command)).toBe(realpathSync.native(executable));
     expect(childConfigDir(gh.calls[0]?.options.env)).toBe(configDir);
     const stamp = client.signInStamp();
     expect(stamp.environment).toBe(ghSignInStamps({ ...resident, GH_CONFIG_DIR: configDir })().environment);
