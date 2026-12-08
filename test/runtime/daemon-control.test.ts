@@ -4095,12 +4095,15 @@ describe("launching the daemon", () => {
     else await expect((start === "startDaemon" ? startDaemon : startDaemonForPackage)(control, { dev: true, port: 0 }, machine)).rejects.toThrow(/exited/u);
     expect(launches).toHaveLength(1);
     const env = launches[0]!.env;
-    expect(env).toMatchObject({ RERAIL_HOME: home, SystemRoot: String.raw`D:\Windows`, TEMP: home });
+    const entries = Object.entries(env).map(([name, value]) => [name.toUpperCase(), value]);
+    expect(entries.filter(([name]) => name === "SYSTEMROOT")).toEqual([["SYSTEMROOT", String.raw`D:\Windows`]]);
+    const effective = Object.fromEntries(entries);
+    expect(effective).toMatchObject({ RERAIL_HOME: home, TEMP: home });
     const path = windowsSearchFolders(env);
     expect(path).toContain(String.raw`d:\windows\system32`);
     expect(path).not.toContain(wrapper.toLowerCase());
-    expect(env).not.toHaveProperty("Git_Dir");
-    expect(env).not.toHaveProperty("AGENT_STATE");
+    expect(effective).not.toHaveProperty("GIT_DIR");
+    expect(effective).not.toHaveProperty("AGENT_STATE");
   });
 
   /**

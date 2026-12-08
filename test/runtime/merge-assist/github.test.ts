@@ -156,8 +156,9 @@ describe("gh invocation", () => {
     const directory = join(home, "custom config");
     const resident = daemonEnvironment({ ...env, [key]: directory }, join(home, program("node")), process.platform);
     const gh = fakeGh(() => ({ stdout: "[]" }));
-    await createGithubClient({ env: resident, spawn: gh.spawn }).openPullRequests(REPOSITORY);
-    expect(gh.calls[0]?.options.env?.GH_CONFIG_DIR).toBe(directory);
+    await createGithubClient({ env: resident, spawn: gh.spawn, daemonHome: home }).openPullRequests(REPOSITORY);
+    const forwarded = Object.entries(gh.calls[0]?.options.env ?? {}).find(([name]) => (WINDOWS ? name.toUpperCase() : name) === "GH_CONFIG_DIR");
+    expect(forwarded?.[1]).toBe(directory);
   });
 
   it.each([

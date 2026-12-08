@@ -24,8 +24,8 @@ using System.Linq;
 class ForwardGit {
     ${windowsArgumentQuoter}
     static int Main(string[] args) {
-        if (Environment.GetEnvironmentVariable("${SETUP_MARKER}") == null && args.Contains("rev-parse")) {
-            File.WriteAllText(Path.Combine(${JSON.stringify(evidence)}, Process.GetCurrentProcess().Id.ToString()), "rev-parse");
+        if (Environment.GetEnvironmentVariable("${SETUP_MARKER}") == null) {
+            File.WriteAllText(Path.Combine(${JSON.stringify(evidence)}, Process.GetCurrentProcess().Id.ToString()), "ran");
         }
         var start = new ProcessStartInfo(${JSON.stringify(realGit)}, string.Join(" ", args.Select(Quote)));
         start.UseShellExecute = false;
@@ -55,9 +55,7 @@ export async function chooseGit(root: string, env: NodeJS.ProcessEnv): Promise<{
   if (windows) await compileWindowsFixture(executable, forwardingProgram(realGit, evidence));
   else writeFileSync(executable, `#!/bin/sh
 if [ -z "\${${SETUP_MARKER}+set}" ]; then
-  for arg in "$@"; do
-    if [ "$arg" = rev-parse ]; then printf 'rev-parse\\n' > ${shellWord("posix", evidence)}/"$$"; break; fi
-  done
+  printf 'ran\\n' > ${shellWord("posix", evidence)}/"$$"
 fi
 exec ${shellWord("posix", realGit)} "$@"
 `, { mode: 0o755 });

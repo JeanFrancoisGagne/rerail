@@ -193,16 +193,25 @@ test("first terminal setup with no eligible Git leaves the Rerail home empty", a
   const emptyHome = join(place.root, "empty-rerail-home");
   const preload = join(place.root, "git-not-installed.cjs");
   mkdirSync(emptyHome);
-  // Hide only Git executables from this process's file lookups. The host and other runs keep their real Git.
+  // Route Git file probes to an absent file in this setup process, not on the host's filesystem.
   writeFileSync(preload, `const fs = require('node:fs');
-const { basename } = require('node:path');
-const stat = fs.statSync;
-fs.statSync = function (path, ...options) {
-  if (typeof path === 'string' && ['git', 'git.exe'].includes(basename(path).toLowerCase())) {
-    throw Object.assign(new Error('No such file'), { code: 'ENOENT' });
-  }
-  return stat(path, ...options);
-};
+const { basename, join } = require('node:path');
+const { fileURLToPath } = require('node:url');
+const absent = join(__dirname, 'absent', 'git');
+function withoutGit(probe) {
+  return function (file, ...options) {
+    const name = file instanceof URL ? fileURLToPath(file) : Buffer.isBuffer(file) ? file.toString() : file;
+    return probe(typeof name === 'string' && /^git(?:\\.exe)?$/i.test(basename(name)) ? absent : file, ...options);
+  };
+}
+const nativeRealpath = fs.realpathSync.native;
+for (const name of ['statSync', 'lstatSync', 'existsSync', 'accessSync', 'realpathSync', 'openSync']) {
+  fs[name] = withoutGit(fs[name]);
+}
+fs.realpathSync.native = withoutGit(nativeRealpath);
+for (const name of ['stat', 'lstat', 'access', 'realpath', 'open']) {
+  fs.promises[name] = withoutGit(fs.promises[name]);
+}
 require('node:module').syncBuiltinESMExports();
 `);
   const env = { ...withSearchPath(personEnvironment(place.env), ""), RERAIL_HOME: emptyHome };
