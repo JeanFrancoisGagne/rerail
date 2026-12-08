@@ -67,14 +67,20 @@ on:
         required: false
         default: "both"
         type: string
+      proof:
+        description: A short digest of files, rounds and rounds_on (fork-ci.py's proof_digest), for the concurrency group
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
 
-# One run per proof: a newer run with every input the same cancels the older one. Another proof of the same ref (its
-# whole comparison beside a narrow run of rounds, or the same files against another base) runs beside it.
+# One run per proof: a newer run of the same ref, base and proof cancels the older one. Another proof of the same ref
+# (its whole comparison beside a narrow run of rounds, or the same files against another base) runs beside it. The
+# files enter only through the proof digest: GitHub refuses a group name of 400 characters or more.
 concurrency:
-  group: fork-ci-${{ inputs.ref }}-${{ inputs.base }}-${{ inputs.files }}-${{ inputs.rounds }}-${{ inputs.rounds_on }}
+  group: fork-ci-${{ inputs.ref }}-${{ inputs.base }}-${{ inputs.proof }}
   cancel-in-progress: true
 
 defaults:
