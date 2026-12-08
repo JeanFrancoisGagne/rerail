@@ -1,6 +1,6 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { text } from "node:stream/consumers";
 import { afterEach, expect, test } from "vitest";
@@ -370,13 +370,36 @@ require('node:module').syncBuiltinESMExports();
   return preload;
 }
 
+function linuxSetupWithoutGit(place: Place): Promise<{ code: number; stdout: string }> {
+  const node = realpathSync.native(process.execPath);
+  const shell = realpathSync.native("/bin/sh");
+  const libraries = new Set(execFileSync("/usr/bin/ldd", [node, shell], { encoding: "utf8" })
+    .split("\n").flatMap(line => line.match(/^\s+(?:\S+ => )?(\/.*)(?= \()/u)?.[1] ?? []));
+  // Bubblewrap mounts only the runtime and fixture. Native lookups and children also see no installed Git.
+  const runtime = ["dist", "native", "node_modules", "package.json"].flatMap(entry =>
+    ["--ro-bind", realpathSync.native(join(PACKAGE_ROOT, entry)), `/package/${entry}`]);
+  return atTerminal([
+    "/usr/bin/bwrap", "--die-with-parent", "--clearenv", "--unshare-pid", "--dev", "/dev", "--proc", "/proc",
+    "--bind", place.root, "/case", "--ro-bind", node, "/bin/node", "--ro-bind", shell, "/bin/sh", ...runtime,
+    ...Array.from(libraries, file => ["--ro-bind", file, file]).flat(),
+    "--ro-bind-try", "/etc/os-release", "/etc/os-release", "--chdir", "/case/user-home",
+    "--setenv", "HOME", "/case/user-home", "--setenv", "RERAIL_HOME", "/case/empty-rerail-home",
+    "--setenv", "RERAIL_AUTOSTART", "0", "--setenv", "PATH", "/case/empty-path",
+    "/bin/node", "/package/dist/cli/cli.js", "setup", "--json",
+  ], { cwd: place.user, env: place.env, scratch: place.root });
+}
+
 test("first terminal setup with no eligible Git leaves the Rerail home empty", async () => {
   const place = makePlace({ autostart: "0" });
   const emptyHome = join(place.root, "empty-rerail-home");
   const emptyPath = join(place.root, "empty-path");
   for (const folder of [emptyHome, emptyPath]) mkdirSync(folder);
   const env = { ...withSearchPath(personEnvironment(place.env), emptyPath), RERAIL_HOME: emptyHome };
-  const setup = await terminalSetup({ ...place, repo: place.user, env }, [], ["--require", withoutSystemGit(place.root)]);
+  // Windows runners share an installed Git. This fixture has no supported way to hide it from the whole process.
+  // Keep the JavaScript lookup stand-in there and on macOS.
+  const setup = await (process.platform === "linux"
+    ? linuxSetupWithoutGit(place)
+    : terminalSetup({ ...place, repo: place.user, env }, [], ["--require", withoutSystemGit(place.root)]));
   expect(setup.code, setup.stdout).toBe(1);
   expect(setup.stdout, setup.stdout).toContain("Rerail needs Git, and found none where it looks");
   expect(readdirSync(emptyHome)).toEqual([]);
