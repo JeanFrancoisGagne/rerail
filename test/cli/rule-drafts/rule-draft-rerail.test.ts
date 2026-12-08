@@ -6,7 +6,7 @@
 import { execFileSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runRuleDraftCommand, type RuleDraftReport } from "../../../src/cli/rule-draft.js";
 import {
@@ -20,6 +20,7 @@ import {
   recordCheckout,
   runRerailPolicies,
 } from "../../../src/engine/index.js";
+import { expectFileRefusal } from "../../support/platform/file-refusal.js";
 import { installPackDirectory } from "../../support/installed-packs.js";
 import { fixturesPath } from "../../support/oracles.js";
 import { NO_POSIX_MODES, POSIX_MODES } from "../../support/platform/file-mode.js";
@@ -36,7 +37,7 @@ vi.mock("../../../src/engine/catalog/rerail-rules/rerail-rule.js", async () => {
     const descriptions = rules.describeRerailRules(paths);
     const file = disappearingDraft.file;
     // Remove the real file only after the engine has described it in place.
-    if (file !== undefined && descriptions.some(rule => rule.ok && rule.path === file)) unlinkSync(file);
+    if (file !== undefined && descriptions.some((rule, index) => rule.ok && paths[index] === file)) unlinkSync(file);
     return descriptions;
   } };
 });
@@ -198,7 +199,7 @@ describe("rerail rules add of a .rerail file", { timeout: CHILD_TIMEOUT }, () =>
     const added = await run("add", [file, "--repo", repo]);
 
     expect(added.exit).toBe(1);
-    expect(added.stderr).toContain(`● The rule was not added: Could not read "${file}": the path does not exist. Check the path`);
+    expectFileRefusal(added.stderr, file, "missing");
     expect(library()).toEqual(before);
   });
 
@@ -209,16 +210,19 @@ describe("rerail rules add of a .rerail file", { timeout: CHILD_TIMEOUT }, () =>
     const before = library();
     disappearingDraft.file = file;
     try {
-      const args = [file, "--repo", repo, ...(action === "test" ? ["--json"] : [])];
+      const operand = `${repo}${sep}.${sep}vanishing.rerail`;
+      const args = [operand, "--repo", repo, ...(action === "test" ? ["--json"] : [])];
       const { exit, stdout, stderr } = await run(action, args);
       expect(existsSync(file)).toBe(false);
       expect(exit).toBe(1);
-      const message = action === "test" ? (JSON.parse(stdout) as RuleDraftReport).error : stderr;
-      expect(message).toContain(file);
-      expect(message).not.toMatch(/\bENOENT\b/u);
-      expect(message).toMatch(/\b(?:missing|does not exist|not found)\b/iu);
-      expect(message).toMatch(/\b(?:check|verify|correct)\b.*\b(?:path|file ?name)\b/iu);
       expect(library()).toEqual(before);
+      if (action === "test") {
+        const report: { error?: unknown } = JSON.parse(stdout);
+        expect(report).toMatchObject({ ok: false, valid: false });
+        expectFileRefusal(report.error, operand, "missing");
+      } else {
+        expectFileRefusal(stderr, operand, "missing");
+      }
     } finally {
       delete disappearingDraft.file;
     }

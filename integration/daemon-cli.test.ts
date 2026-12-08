@@ -1,3 +1,4 @@
+import { ok } from "node:assert/strict";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { closeSync, existsSync, openSync, readFileSync, writeFileSync } from "node:fs";
@@ -9,9 +10,17 @@ import { promisify } from "node:util";
 import { describe, expect, test, vi } from "vitest";
 import { ENTRY_POINTS, openRerailDatabase, setUpRepository } from "../src/engine/index.js";
 import type { DaemonState } from "../src/runtime/index.js";
+import { expectFileRefusal, type FileProblem } from "../test/support/platform/file-refusal.js";
 import { startTestRepository } from "../test/support/started-repository.js";
 import { selfSignedCertificate } from "../test/support/self-signed-certificate.js";
 import { setupThenStart, StartingDaemonHome, twoStartsAtOnce, WAITS_BESIDE_STARTING } from "./support/starting-daemon.js";
+
+async function daemonStartRefusal(start: Promise<unknown>): Promise<string> {
+  const error = await start.then(() => undefined, (thrown: unknown) => thrown);
+  expect(error).toMatchObject({ code: 1 });
+  ok(error instanceof Error && "stderr" in error && typeof error.stderr === "string", "expected a daemon refusal on stderr");
+  return error.stderr;
+}
 
 describe("Rerail daemon CLI", () => {
   test("starts in dev mode, exposes health, and stops through the CLI", async () => {
@@ -208,7 +217,6 @@ describe("Rerail daemon CLI", () => {
     const cli = join(process.cwd(), "dist", "cli", "cli.js");
     const env = { ...process.env, RERAIL_HOME: root };
     const certFile = join(root, "cert.pem");
-    const unread = (keyFile: string, reason: string): [string, string] => [keyFile, `"${literal(keyFile)}"[:.] ${reason}`];
     try {
       await writeFile(certFile, selfSignedCertificate().cert);
       const folder = join(root, "keys");
@@ -218,20 +226,22 @@ describe("Rerail daemon CLI", () => {
       // A misspelled name and a path through a file; then paths others can read that this account reads as no file: a
       // folder, and a key this account may not read. A file it reads that holds no key, the certificate say, serves
       // this computer alone (daemon-tls.test.ts).
-      const keys: [string, string][] = [
-        unread(join(root, "keyy.pem"), "the path does not exist"),
-        unread(join(certFile, "key.pem"), "(?:part of the path is not a directory|the path does not exist)"),
-        [folder, await letOthersRead(folder, 0o755)],
+      const keys: [string, FileProblem | RegExp][] = [
+        [join(root, "keyy.pem"), "missing"],
+        [join(certFile, "key.pem"), "blocked path"],
+        [folder, new RegExp(await letOthersRead(folder, 0o755), "u")],
       ];
-      if (process.platform === "win32") keys.push(unread(await keyGetAclCannotRead(root), "Check that your account can inspect its permissions"));
+      if (process.platform === "win32") keys.push([await keyGetAclCannotRead(root), "unknown permissions"]);
       const lockedOutRefusal = await lockOut(lockedOut);
       // Root, and a Windows account whose backup privilege is on (as over ssh, Node opening files for backup), still
       // read that key: for them it is a key this account reads, which serves this computer alone.
-      if (!(await readFile(lockedOut).then(() => true, () => false))) keys.push([lockedOut, lockedOutRefusal]);
+      if (!(await readFile(lockedOut).then(() => true, () => false))) keys.push([lockedOut, new RegExp(lockedOutRefusal, "u")]);
       for (const [keyFile, refusal] of keys) {
         const remote = ["--host", "0.0.0.0", "--allow-remote", "--tls-cert", certFile, "--tls-key", keyFile];
         const start = promisify(execFile)(process.execPath, [cli, "daemon", "start", "--dev", "--port", "0", ...remote], { env });
-        await expect(start).rejects.toMatchObject({ code: 1, stderr: expect.stringMatching(new RegExp(refusal, "u")) });
+        const stderr = await daemonStartRefusal(start);
+        if (refusal instanceof RegExp) expect(stderr).toMatch(refusal);
+        else expectFileRefusal(stderr, keyFile, refusal);
         expect(existsSync(join(root, "daemon.json"))).toBe(false);
       }
     } finally {
@@ -253,17 +263,18 @@ describe("Rerail daemon CLI", () => {
       await writeFile(keyFile, selfSignedCertificate().key);
       await writeFile(join(root, "other.pem"), selfSignedCertificate().cert);
       await letOthersRead(keyFile, 0o644);
-      const notFound = `Could not read "${literal(misspelled)}": the path does not exist`;
       // A misspelled certificate on loopback and for other machines, a folder, the key, and another key's certificate.
-      const starts: [string[], string][] = [
-        [["--tls-cert", misspelled], notFound], [["--host", "0.0.0.0", "--allow-remote", "--tls-cert", misspelled], notFound],
-        [["--tls-cert", root], `Could not read "${literal(root)}": the path is a directory`],
-        [["--tls-cert", keyFile], `The TLS certificate ${literal(keyFile)} could not be read as a PEM X\\.509 certificate: `],
-        [["--tls-cert", join(root, "other.pem")], "error:\\w+:x509 certificate routines::key values mismatch"],
+      const starts: [string, FileProblem | RegExp, string[]?][] = [
+        [misspelled, "missing"], [misspelled, "missing", ["--host", "0.0.0.0", "--allow-remote"]],
+        [root, "directory"],
+        [keyFile, new RegExp(`rerail daemon: The TLS certificate ${literal(keyFile)} could not be read as a PEM X\\.509 certificate: `, "u")],
+        [join(root, "other.pem"), /rerail daemon: error:\w+:x509 certificate routines::key values mismatch/u],
       ];
-      for (const [options, message] of starts) {
-        const start = promisify(execFile)(process.execPath, [cli, "daemon", "start", "--dev", "--port", "0", ...options, "--tls-key", keyFile], { env });
-        await expect(start).rejects.toMatchObject({ code: 1, stderr: expect.stringMatching(new RegExp(`rerail daemon: ${message}`, "u")) });
+      for (const [certFile, refusal, options = []] of starts) {
+        const start = promisify(execFile)(process.execPath, [cli, "daemon", "start", "--dev", "--port", "0", ...options, "--tls-cert", certFile, "--tls-key", keyFile], { env });
+        const stderr = await daemonStartRefusal(start);
+        if (refusal instanceof RegExp) expect(stderr).toMatch(refusal);
+        else expectFileRefusal(stderr, certFile, refusal);
         expect(existsSync(join(root, "daemon.json"))).toBe(false);
       }
     } finally {

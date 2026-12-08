@@ -1177,8 +1177,9 @@ function storedEdit(database: RerailDatabase, ruleCatalog: RuleCatalog, edit: Li
   }
 }
 
-/** A `.rerail` rule file as `rules add` reads it: where it is, its text, the id its `.policy` names, and the engine's reading of it there. */
+/** A `.rerail` draft as named, resolved, and described by the engine. */
 interface RerailFile {
+  readonly operand: string;
   readonly path: string;
   readonly source: string;
   readonly id: string;
@@ -1197,7 +1198,7 @@ function readRerailFile(file: string): RerailFile {
   }
   const id = described.ok ? described.id : policyIdOf(source);
   if (id === undefined) throw new RuleDraftError(described.ok ? `${file} names no .policy id` : described.error);
-  return { path, source, id, described };
+  return { operand: file, path, source, id, described };
 }
 
 /**
@@ -1234,11 +1235,16 @@ interface AddedRuleTests {
  * where the engine cannot run them.
  */
 function addedRuleTests(file: RerailFile, stored: RerailRule): AddedRuleTests {
-  const inPlace = file.described.ok;
-  const read = file.described.ok ? file.described : { path: stored.path, files: [{ path: stored.path, sha256: stored.sha256 }, ...stored.includes] };
+  const { described } = file;
+  const inPlace = described.ok;
+  const { read, source } = inPlace
+    ? { read: described, source: readRuleFile(file.operand, described.path) }
+    : {
+        read: { path: stored.path, files: [{ path: stored.path, sha256: stored.sha256 }, ...stored.includes] },
+        source: readFileSync(stored.path, "utf8"),
+      };
   // Fixtures are files beside the person's file, wherever its tests run from.
   const folder = dirname(file.path);
-  const source = readFileSync(read.path, "utf8");
   const skipped = skippedTests(source, folder);
   if (skipped === undefined) return { results: inPlace ? rrTestResults(read.path) : testsWithout(file.id, read, withFixturesAt(source, folder)) };
   const results = skipped.rest === undefined ? [] : testsWithout(file.id, read, skipped.rest);

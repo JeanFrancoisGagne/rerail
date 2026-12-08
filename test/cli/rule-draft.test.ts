@@ -25,6 +25,7 @@ import {
 } from "../../src/engine/index.js";
 import { runRuleDraftCommand, type RuleDraftReport } from "../../src/cli/rule-draft.js";
 import { BLOCK_STEERS_NOTE } from "../../src/engine/index.js";
+import { expectFileRefusal } from "../support/platform/file-refusal.js";
 import { installJsonPack, installPackDirectory, withOlderTokenRule } from "../support/installed-packs.js";
 import { repositoryPath } from "../support/oracles.js";
 import { NO_POSIX_MODES, POSIX_MODES } from "../support/platform/file-mode.js";
@@ -877,9 +878,9 @@ describe("rerail rules test on a .rerail file", { timeout: RR_TIMEOUT }, () => {
 
     expect(exit).toBe(1);
     expect(report).toMatchObject({ ok: false, valid: false, repository: null });
-    const why = `"${file}": the path does not exist. Check the path`;
-    expect(report.error).toContain(why);
-    expect(text.stdout).toContain(`● The rule is not valid: Could not read ${why}`);
+    expect(text.exit).toBe(1);
+    expectFileRefusal(report.error, file, "missing");
+    expectFileRefusal(text.stdout, file, "missing");
   });
 
   it("reports a .rerail file that does not parse, though it holds no test, as no pass", async () => {

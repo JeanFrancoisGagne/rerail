@@ -24,6 +24,7 @@ import {
   TlsKeyUnparsedError,
 } from "../../src/daemon/daemon.js";
 import { DAEMON_STATE_FILE, daemonFetch, probeDaemon, readDaemonState, type DaemonState } from "../../src/runtime/index.js";
+import { expectFileRefusal, type FileProblem } from "../support/platform/file-refusal.js";
 import { selfSignedCertificate } from "../support/self-signed-certificate.js";
 import { removeFolder } from "../support/platform/remove-folder.js";
 
@@ -151,6 +152,13 @@ function stillRuns(child: ChildProcess): boolean {
   } catch (error) {
     return (error as NodeJS.ErrnoException).code !== "ESRCH";
   }
+}
+
+async function expectTlsFileRefusal(refused: Promise<unknown>, file: string, problem: FileProblem): Promise<void> {
+  const error = await refused.then(() => undefined, (thrown: unknown) => thrown);
+  expect(error).not.toBeInstanceOf(TlsKeyExposedError);
+  expect(error).not.toBeInstanceOf(TlsKeyUnparsedError);
+  expectFileRefusal(error instanceof Error ? error.message : undefined, file, problem);
 }
 
 describe("TLS daemon", () => {
@@ -428,14 +436,11 @@ Start-Sleep ${HOLD_MS / 1_000}`;
     const unread = { platform: "win32" as const, acl: { otherReaders: (): string[] => {
       throw new Error("Get-Acl failed");
     } } };
-    await expect(loadDaemonTls(files, unread)).rejects.toThrow(`Could not check who may read "${files.keyFile}". Check that your account can inspect its permissions.`);
-    // Only a key others can read is answered by serving this computer alone. One whose readers could not be read, a
-    // missing one too, is a mistake in the command and stops the start.
+    // Only a key others can read is answered by serving this computer alone. An unreadable ACL or missing key stops the start.
     await expect(loadDaemonTls(files, shared)).rejects.toBeInstanceOf(TlsKeyExposedError);
-    await expect(loadDaemonTls(files, unread)).rejects.not.toBeInstanceOf(TlsKeyExposedError);
     const missing = { ...files, keyFile: join(root, "keyy.pem") };
-    await expect(loadDaemonTls(missing, { platform: "linux" })).rejects.toThrow(`"${missing.keyFile}": the path does not exist. Check the path`);
-    await expect(loadDaemonTls(missing, { platform: "linux" })).rejects.not.toBeInstanceOf(TlsKeyExposedError);
+    await expectTlsFileRefusal(loadDaemonTls(files, unread), files.keyFile, "unknown permissions");
+    await expectTlsFileRefusal(loadDaemonTls(missing, { platform: "linux" }), missing.keyFile, "missing");
     // So is a folder others can read: it is refused for that, but this account reads no key there.
     const folder = { ...files, keyFile: root };
     await expect(loadDaemonTls(folder, shared)).rejects.toThrow(`${root} can be read by other accounts (BU)`);
@@ -513,8 +518,9 @@ Start-Sleep ${HOLD_MS / 1_000}`;
     // A misspelled path and a folder fail to read; a file of text and the key itself hold no certificate; another key's
     // certificate is not this key's. Each is a mistake in the command, which the start names once the key is private.
     const missing = join(root, "certt.pem");
+    await expectTlsFileRefusal(loadDaemonTls({ certFile: missing, keyFile }, shared), missing, "missing");
+    await expectTlsFileRefusal(loadDaemonTls({ certFile: root, keyFile }, shared), root, "directory");
     const certificates: [string, string][] = [
-      [missing, `"${missing}": the path does not exist`], [root, `"${root}": the path is a directory`],
       [join(root, "text.pem"), `The TLS certificate ${join(root, "text.pem")} could not be read as a PEM X.509 certificate: `],
       [keyFile, `The TLS certificate ${keyFile} could not be read as a PEM X.509 certificate: `], [join(root, "other.pem"), "key values mismatch"],
     ];

@@ -4,11 +4,12 @@ import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { expectFileRefusal, type FileProblem } from "../../support/platform/file-refusal.js";
 import { removeFolderSync } from "../../support/platform/remove-folder.js";
+import { selfSignedCertificate } from "../../support/self-signed-certificate.js";
 
 const CLI = fileURLToPath(new URL("../../../dist/cli/cli.js", import.meta.url));
 const POSIX_PERMISSIONS = process.platform !== "win32" && process.getuid?.() !== 0;
-const RAW_READ_ERROR = /\b(?:ENOENT|ENOTDIR|EISDIR|EACCES|EPERM)\b/u;
 
 let root: string;
 
@@ -28,14 +29,11 @@ function rerail(args: readonly string[]) {
   return run;
 }
 
-function expectRefusal(args: readonly string[], path: string, reason: RegExp, nextStep: RegExp): void {
+function expectRefusal(args: readonly string[], path: string, problem: FileProblem): void {
   const { status, stdout, stderr } = rerail(args);
   const output = stdout + stderr;
   expect(status, output).toBe(1);
-  expect(output).toContain(path);
-  expect(output).not.toMatch(RAW_READ_ERROR);
-  expect(output).toMatch(reason);
-  expect(output).toMatch(nextStep);
+  expectFileRefusal(output, path, problem);
 }
 
 const inputs = [
@@ -50,13 +48,13 @@ const inputs = [
 describe.each(inputs)("$label", ({ args, extension }) => {
   it("explains bad file input when the path is missing", () => {
     const path = `missing file.${extension}`;
-    expectRefusal([...args, path], path, /does not exist/iu, /check the path/iu);
+    expectRefusal([...args, path], path, "missing");
   });
 
   it("explains bad file input when the path is a directory", () => {
     const path = `folder.${extension}`;
     mkdirSync(join(root, path));
-    expectRefusal([...args, path], path, /is a directory/iu, /pass a file/iu);
+    expectRefusal([...args, path], path, "directory");
   });
 
   // chmod does not revoke read access on Windows or from a POSIX superuser.
@@ -64,7 +62,7 @@ describe.each(inputs)("$label", ({ args, extension }) => {
     const path = `unreadable.${extension}`;
     writeFileSync(join(root, path), "{}");
     chmodSync(join(root, path), 0);
-    expectRefusal([...args, path], path, /permission/iu, /check.*read access/iu);
+    expectRefusal([...args, path], path, "denied");
   });
 });
 
@@ -73,22 +71,24 @@ it("explains bad file input in the rules test JSON report", () => {
   const { status, stdout } = rerail(["rules", "test", path, "--json"]);
   expect(status).toBe(1);
   expect(stdout).toMatch(/^\s*\{/u);
-  expect(JSON.parse(stdout)).toMatchObject({ ok: false, valid: false, error: expect.stringMatching(/missing file\.json.*does not exist/iu) });
+  const report: { error?: unknown } = JSON.parse(stdout);
+  expect(report).toMatchObject({ ok: false, valid: false });
+  expectFileRefusal(report.error, path, "missing");
 });
 
 it("explains bad file input for a missing daemon TLS certificate", () => {
   const cert = "missing certificate.pem";
   const key = "owner-only.pem";
-  writeFileSync(join(root, key), "not a PEM key", { mode: 0o600 });
+  writeFileSync(join(root, key), selfSignedCertificate().key, { mode: 0o600 });
   if (process.platform === "win32") {
     const acl = spawnSync("icacls.exe", [join(root, key), "/inheritance:r", "/grant:r", `${userInfo().username}:R`], { encoding: "utf8" });
     expect(acl.status, acl.stderr).toBe(0);
   }
-  expectRefusal(["daemon", "start", "--tls-cert", cert, "--tls-key", key], cert, /does not exist/iu, /check the path/iu);
+  expectRefusal(["daemon", "start", "--tls-cert", cert, "--tls-key", key], cert, "missing");
 }, 35_000);
 
 it("explains bad file input for a missing daemon TLS key", () => {
   const key = "missing key.pem";
-  writeFileSync(join(root, "cert.pem"), "not a certificate");
-  expectRefusal(["daemon", "start", "--tls-cert", "cert.pem", "--tls-key", key], key, /does not exist/iu, /check the path/iu);
+  writeFileSync(join(root, "cert.pem"), selfSignedCertificate().cert);
+  expectRefusal(["daemon", "start", "--tls-cert", "cert.pem", "--tls-key", key], key, "missing");
 }, 35_000);
