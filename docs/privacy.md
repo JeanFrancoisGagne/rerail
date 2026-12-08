@@ -203,14 +203,16 @@ did not make.
 
 This covers `~/.rerail/`, `~/.cache/rerail/`, the databases, daemon state, capability and log files, and ledgers.
 Terminal set-up saves your Git path locally in `daemon-git.json` under the Rerail home. It saves the GitHub CLI
-executable and configuration paths in `daemon-github-cli.json`. Neither record contains credentials. SQLite side
-files inherit the database's mode.
+executable and configuration paths in `daemon-github-cli.json` and the search folders available for Merge Assist's
+conflict hook in `daemon-conflict-path.json`. These records hold paths, not credentials. SQLite side files inherit
+the database's mode.
 
 On macOS and Linux, Rerail removes group and other access from these when it opens one your user owns, fixing old
 releases or loose umasks. Covered: home and cache folders, `rerail.sqlite*` (pre-update copies too),
 `content-v5.sqlite*` (the `.objects`, `.frames` and `.memo` folders and the `.files` database are private),
 `harness.sqlite*`, `daemon.json`, `access-token`, `browser-keys.json`, `daemon-git.json`, `daemon-github-cli.json`,
-`daemon.log`, `claude-status-lines/`, `created-rules/`. It never follows symlinks or touches other users' files.
+`daemon-conflict-path.json`, `daemon.log`, `claude-status-lines/`, `created-rules/`. It never follows symlinks or
+touches other users' files.
 
 </details>
 

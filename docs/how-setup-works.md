@@ -431,7 +431,8 @@ When you run `rerail setup` in your terminal, it saves the absolute path of the 
 Set-up run through a coding agent or a pipe does not replace it. A daemon tries that Git first, then the usual install
 locations, then its own `PATH`. It builds that `PATH` at each start and does not take `GIT_*` or `PATH` from the hook
 or command that started it. To choose a different Git, put it first on `PATH` in your terminal, run `rerail setup`,
-and restart the daemon.
+and restart the daemon. If a Git for Windows upgrade removes the saved executable, Rerail checks the same
+installation for a replacement before trying other installs.
 
 Rerail skips a folder named `git` and a file it cannot run. On macOS the `/usr/bin/git` stub counts only with the
 Command Line Tools or Xcode installed.
@@ -439,13 +440,20 @@ Command Line Tools or Xcode installed.
 </details>
 
 <details>
-<summary>How Merge Assist finds GitHub CLI</summary>
+<summary>How Merge Assist finds GitHub CLI and conflict hook commands</summary>
 
 Terminal set-up also saves the GitHub CLI it finds on `PATH` and, if set, your `GH_CONFIG_DIR`. It saves paths,
 not credentials. Restart the daemon after set-up to use a new choice. Without a saved GitHub CLI, or if it is
 no longer installed, the daemon checks the usual install folders, including `C:\Program Files\GitHub CLI`,
 then its own `PATH`. Without a saved configuration directory, it honors `GH_CONFIG_DIR` from its start environment
-and otherwise uses GitHub CLI's normal configuration folder. Foreground commands still find `gh` on their own `PATH`.
+and otherwise uses GitHub CLI's normal configuration folder. The CLI and Rerail look for sign-in in the same
+folder. Set-up resolves a relative `GH_CONFIG_DIR` from your current folder; a relative value from the daemon's
+start environment is relative to the temporary folder from which Rerail runs GitHub CLI. Foreground commands
+still find `gh` on their own `PATH`.
+
+For a conflict hook configured by name alone, the daemon checks the eligible search folders saved by terminal
+set-up, then its own `PATH`. It uses the saved folders to find the executable, not as the command's `PATH`.
+If a custom command is missing, rerun terminal set-up and restart the daemon, or configure the command by path.
 
 </details>
 
