@@ -22,13 +22,14 @@ import { commandLine, powershellLiteral, type Shell } from "../engine/command-li
 import { ENTRY_POINTS } from "../engine/package-root.js";
 import { RULES_DUMP_FILE } from "../engine/catalog/rule-bootstrap.js";
 import { agentSession } from "../engine/agent-session.js";
-import { gitExecutable } from "../engine/git.js";
-import { recordDaemonGit, recordDaemonGithubCli } from "../engine/storage/rerail-home/tool-preferences.js";
+import { gitExecutable, trustedPathEntries } from "../engine/git.js";
+import { recordDaemonConflictPath, recordDaemonGit, recordDaemonGithubCli } from "../engine/storage/rerail-home/tool-preferences.js";
+import { pathKey } from "../engine/system-programs.js";
 import { setupGithubCliPreference } from "../runtime/merge-assist/github-cli.js";
 import { INSTALLED_PACKS_DIR, installedPacksPrefix, loadRuleCatalog, packsWithRulesNotRun } from "../engine/catalog/rule-catalog.js";
 import { PACK_COMPILE_CHECKS_FILE } from "../engine/catalog/pack-compile-checks.js";
 import { RR_CHILDREN_FOLDER } from "../engine/rr/rr-child-process.js";
-import { DAEMON_GITHUB_CLI_FILE, DAEMON_GIT_FILE, MACHINE_ID_FILE, REMOTE_CONFIG_FILE, REMOTE_OUTBOX_FILE, REMOTE_TOKENS_FOLDER, STATUS_LINES_FOLDER } from "../engine/storage/rerail-home.js";
+import { DAEMON_CONFLICT_PATH_FILE, DAEMON_GITHUB_CLI_FILE, DAEMON_GIT_FILE, MACHINE_ID_FILE, REMOTE_CONFIG_FILE, REMOTE_OUTBOX_FILE, REMOTE_TOKENS_FOLDER, STATUS_LINES_FOLDER } from "../engine/storage/rerail-home.js";
 import { MAIN_INSTANCE_HOLDER_FILE } from "../engine/native/main-instance.js";
 import { LOCKS_DIR } from "../engine/native/file-lock.js";
 import { UNTAKEN_EVENTS_DIR } from "../engine/storage/untaken-events.js";
@@ -548,6 +549,7 @@ const RERAIL_HOME_ENTRIES: readonly string[] = [
   DAEMON_BROWSER_KEYS_FILE,
   DAEMON_GIT_FILE,
   DAEMON_GITHUB_CLI_FILE,
+  DAEMON_CONFLICT_PATH_FILE,
   UNTAKEN_EVENTS_DIR,
   LOCKS_DIR,
   START_LOCK_DIR,
@@ -1555,9 +1557,10 @@ function setupInvocation(context: SetupContext, io: SetupIo): SetupContext {
 async function rememberSetupTools(context: SetupContext, parsed: SetupArguments): Promise<void> {
   if (context.terminalSetup !== true || parsed.relay || parsed.allowSessions) return;
   if (parsed.answer !== undefined || parsed.repo !== undefined) return;
-  // Preflight has already kept the Git this invocation found. Record both choices before install can start the daemon.
+  // Preflight has kept the Git this invocation found. Record the terminal's choices before install can start the daemon.
   await recordDaemonGit(context.home, gitExecutable());
   await recordDaemonGithubCli(context.home, setupGithubCliPreference());
+  await recordDaemonConflictPath(context.home, trustedPathEntries({ path: process.env[pathKey(process.env)] }));
 }
 
 /**

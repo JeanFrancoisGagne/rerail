@@ -1,17 +1,19 @@
 /**
  * The command handler (docs/merge-assist-v1-build.md): the person's conflict hook command, run on every conflict
- * event. It runs from the checkout's root as an argv array, never through a shell, with the person's environment plus
- * `RERAIL_CONFLICT_EVENT` and `RERAIL_CONFLICT_ID`; the conflict reaches it only on stdin, as one JSON object, never in
+ * event. It runs from the checkout's root as an argv array, never through a shell, with the calling process's
+ * environment plus `RERAIL_CONFLICT_EVENT` and `RERAIL_CONFLICT_ID`. The conflict reaches it only on stdin, never in
  * its arguments. It may answer on stdout with `{ "note"?: string, "status"?: string }` (at most 4 KiB): `note` joins
  * the agent's note for the conflict, `status` replaces the conflict's summary wherever its line shows. A non-zero exit,
  * a timeout or output that is not that JSON is recorded on the conflict (`hook: { ok: false, error }`) and changes
  * nothing else: delivery goes on without it.
  */
 import type { ChildProcess } from "node:child_process";
-import { resolve as resolvePath } from "node:path";
+import { realpathSync, statSync } from "node:fs";
+import { delimiter, dirname, resolve as resolvePath } from "node:path";
 import { endProcessTree, spawn, type ProcessTreeOptions } from "../../engine/child-process.js";
+import { trustedPathEntries, trustedPathFolders } from "../../engine/git.js";
 import type { ConflictEvent, ConflictHookCommand, ConflictHookOutcome } from "../../engine/merge-assist/model.js";
-import { namesOneFile, programOnPath } from "../../engine/system-programs.js";
+import { namesOneFile, pathKey, programOnPath } from "../../engine/system-programs.js";
 import type { ConflictHandler, ConflictHandlerContext } from "./conflict-hook.js";
 import type { StoredConflict } from "./conflict-store.js";
 import { isoSeconds } from "./state.js";
@@ -51,6 +53,28 @@ function hookProgram(program: string, cwd: string, env: NodeJS.ProcessEnv): stri
   if (namesOneFile(program)) return program;
   if (/[\\/]/u.test(program)) return resolvePath(cwd, program);
   return programOnPath(program, { env });
+}
+
+function trustedHookFile(file: string, cwd: string): boolean {
+  try {
+    const target = realpathSync.native(file);
+    const folder = dirname(target);
+    return !folder.includes(delimiter) && trustedPathEntries({ cwd, path: folder }).length > 0 && statSync(target).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** Use the saved folders only to find the executable, never as the child's PATH. */
+function savedHookCommand(command: ConflictHookCommand, folders: readonly string[], context: ConflictHandlerContext): ConflictHookCommand {
+  const [program, ...args] = command.command;
+  if (program === undefined || /[\\/]/u.test(program)) return command;
+  const { env, checkout: { path: cwd } } = context;
+  for (const folder of trustedPathFolders({ cwd, path: folders.join(delimiter) })) {
+    const file = programOnPath(program, { env: { ...env, [pathKey(env)]: folder } });
+    if (file !== undefined && trustedHookFile(file, cwd)) return { ...command, command: [file, ...args] };
+  }
+  return command;
 }
 
 /** Output fit for a person: no escape sequences or control characters, bearer and API tokens masked, the last 300 characters. */
@@ -241,14 +265,15 @@ function payloadOf(event: ConflictEvent, stored: StoredConflict, context: Confli
  * `detected`, so its `note` joins the note; never longer than the hook's bound on such a wait (`NOTE_WAIT_MS`): an
  * answer after that follows as a note of its own.
  */
-export function commandHandler(running: RunningCommands): ConflictHandler {
+export function commandHandler(running: RunningCommands, folders: readonly string[] = []): ConflictHandler {
   return {
     name: "command",
     awaits: (event, context) => context.settings.hook !== null && event === "detected",
     on: async (event, stored, context) => {
       const command = context.settings.hook;
       if (command === null) return;
-      const answer = await runHookCommand(command, payloadOf(event, stored, context), { cwd: context.checkout.path, env: context.env, running });
+      const selected = folders.length === 0 ? command : savedHookCommand(command, folders, context);
+      const answer = await runHookCommand(selected, payloadOf(event, stored, context), { cwd: context.checkout.path, env: context.env, running });
       return { hook: { event, ...answer, at: isoSeconds(context.now()) } };
     },
   };

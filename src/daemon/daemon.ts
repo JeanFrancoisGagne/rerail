@@ -58,6 +58,7 @@ import { defaultRerailDatabasePath, type RerailDatabase } from "../engine/storag
 import { moveRuleProvenancesInWorker } from "../engine/storage/rule-provenance-move.js";
 import { enabledExperiments, mergeAssistExperimentEnabled, remoteSinkEnabled } from "../engine/experimental-features.js";
 import { defaultRerailHome } from "../engine/storage/rerail-home.js";
+import { readDaemonConflictPath } from "../engine/storage/rerail-home/tool-preferences.js";
 import { openToOthers, type AccessReader } from "../engine/storage/private-files.js";
 import { holdHomeDaemonLock, type HolderRuns, type HomeDaemonLease } from "../engine/native/home-daemon-lock.js";
 import { acquireMainInstance, contentStoreProblem } from "../engine/native/main-instance.js";
@@ -667,8 +668,9 @@ async function closeAfterFailedStart({ engineService, nativeServer, server, work
  */
 function daemonMergeAssist(database: () => RerailDatabase): { mergeAssist?: MergeAssistRuntime } {
   if (!mergeAssistExperimentEnabled()) return {};
-  const github = createGithubClient({ daemonHome: defaultRerailHome() });
-  return { mergeAssist: createMergeAssistService({ database, github }) };
+  const home = defaultRerailHome();
+  const github = createGithubClient({ daemonHome: home });
+  return { mergeAssist: createMergeAssistService({ database, github, conflictCommandFolders: readDaemonConflictPath(home) }) };
 }
 
 /**

@@ -188,8 +188,13 @@ function* pathCandidates(search: GitSearch, trust: GitTrust, program = trust.win
  * {@link trustedProgramOnPath}.
  */
 export function trustedPathEntries(search: Partial<GitSearch> = {}, probe: GitPathProbe = machine): string[] {
+  return [...trustedPathFolders(search, probe)];
+}
+
+/** The same check as {@link trustedPathEntries}, stopping before folders the caller never needs. */
+export function trustedPathFolders(search: Partial<GitSearch> = {}, probe: GitPathProbe = machine): Iterable<string> {
   const full = { ...currentSearch(), ...search };
-  return [...trustedEntries(full, gitTrust(full, probe))];
+  return trustedEntries(full, gitTrust(full, probe));
 }
 
 /**
@@ -561,16 +566,21 @@ interface GitForWindowsBuild {
   readonly build: string;
 }
 
-/**
- * The install and build of `path` when it is a Git for Windows build's own git.exe, `<Git>\<build>\bin\git.exe`, in an
- * install whose launcher `<Git>\cmd\git.exe` runs ({@link behindLauncher}'s checks); else undefined.
- */
-function gitForWindowsBuild(path: string, probe: GitProbe): GitForWindowsBuild | undefined {
+/** The install and build named by `<Git>\<build>\bin\git.exe`, even if an upgrade removed that executable. */
+function windowsBuildPath(path: string): GitForWindowsBuild | undefined {
   const bin = win32.dirname(path);
-  const root = win32.dirname(win32.dirname(bin));
-  const build = win32.basename(win32.dirname(bin)).toLowerCase();
+  const buildFolder = win32.dirname(bin);
+  const build = win32.basename(buildFolder).toLowerCase();
   if (win32.basename(path).toLowerCase() !== "git.exe" || win32.basename(bin).toLowerCase() !== "bin" || !GIT_FOR_WINDOWS_BUILDS.includes(build)) return undefined;
-  return probe.runnable(win32.join(root, "cmd", "git.exe")) && gitForWindowsFiles(root, build, probe) ? { root, build } : undefined;
+  return { root: win32.dirname(buildFolder), build };
+}
+
+/** A Git for Windows build whose launcher runs and whose installation files are present. */
+function gitForWindowsBuild(path: string, probe: GitProbe): GitForWindowsBuild | undefined {
+  const install = windowsBuildPath(path);
+  if (install === undefined) return undefined;
+  const { root, build } = install;
+  return probe.runnable(win32.join(root, "cmd", "git.exe")) && gitForWindowsFiles(root, build, probe) ? install : undefined;
 }
 
 /**
@@ -707,14 +717,28 @@ export function gitLook(search: GitSearch = currentSearch(), probe: GitProbe & G
   return (disk = probe) => firstInstalled(search, { ...trust, probe: disk }, disk);
 }
 
-/** The first candidate ({@link candidateOrder}) that {@link gitInstalled} takes, behind its launcher on Windows. */
+/** Recover a missing recorded build only through a trusted launcher with another verified build in the same install. */
+function upgradedGit(path: string, trust: GitTrust, probe: GitProbe): string | undefined {
+  const previous = windowsBuildPath(path);
+  if (previous === undefined) return undefined;
+  const launcher = win32.join(previous.root, "cmd", "git.exe");
+  if (!trustedFolder(win32.dirname(launcher), trust)) return undefined;
+  const replacement = behindLauncher(launcher, trust, probe);
+  return replacement === launcher ? undefined : replacement;
+}
+
+function installedCandidate(candidate: string, search: GitSearch, trust: GitTrust, probe: GitProbe): string | undefined {
+  if (gitInstalled(candidate, search.platform, probe)) return trust.windows ? behindLauncher(candidate, trust, probe) : candidate;
+  return trust.windows && candidate === search.daemon?.recorded ? upgradedGit(candidate, trust, probe) : undefined;
+}
+
+/** The first usable candidate ({@link candidateOrder}), behind its launcher on Windows. */
 function firstInstalled(search: GitSearch, trust: GitTrust, probe: GitProbe & GitPathProbe): FoundGit {
   const looked: string[] = [];
   for (const candidate of candidateOrder(search, trust)) {
     looked.push(candidate);
-    if (gitInstalled(candidate, search.platform, probe)) {
-      return { path: search.platform === "win32" ? behindLauncher(candidate, trust, probe) : candidate, looked };
-    }
+    const path = installedCandidate(candidate, search, trust, probe);
+    if (path !== undefined) return { path, looked };
   }
   return { path: undefined, looked };
 }

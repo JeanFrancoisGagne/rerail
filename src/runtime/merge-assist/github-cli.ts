@@ -8,11 +8,15 @@ import { pathKey, programOnPath } from "../../engine/system-programs.js";
 export function setupGithubCliPreference(env: NodeJS.ProcessEnv = process.env): GithubCliPreference {
   const path = trustedPathEntries({ path: env[pathKey(env)] }).join(delimiter);
   const executable = programOnPath("gh", { env: { ...env, [pathKey(env)]: path } });
+  const folder = configuredGithubCliFolder(env);
+  return { executable, configDir: folder === undefined ? undefined : resolve(folder) };
+}
+
+function configuredGithubCliFolder(env: NodeJS.ProcessEnv): string | undefined {
   const key = process.platform === "win32"
     ? Object.keys(env).find(name => name.toUpperCase() === "GH_CONFIG_DIR") ?? "GH_CONFIG_DIR"
     : "GH_CONFIG_DIR";
-  const folder = env[key];
-  return { executable, configDir: folder ? resolve(folder) : undefined };
+  return env[key] || undefined;
 }
 
 function windowsInstalls(home: string): string[] {
@@ -57,9 +61,11 @@ export function daemonGithubCliCommand(env: NodeJS.ProcessEnv, executable: strin
   return savedGithubCli(executable) ?? installedGithubCli() ?? programOnPath("gh", { env });
 }
 
-export function withGithubCliConfig(env: NodeJS.ProcessEnv, directory: string | undefined): NodeJS.ProcessEnv {
-  if (directory === undefined) return env;
+/** Both the CLI and the sign-in stamp use the directory the child would read from its working folder. */
+export function withGithubCliConfig(env: NodeJS.ProcessEnv, directory: string | undefined, cwd: string): NodeJS.ProcessEnv {
+  const folder = directory ?? configuredGithubCliFolder(env);
+  if (folder === undefined) return env;
   const copy = Object.fromEntries(Object.entries(env).filter(([key]) =>
     (process.platform === "win32" ? key.toUpperCase() : key) !== "GH_CONFIG_DIR"));
-  return { ...copy, GH_CONFIG_DIR: directory };
+  return { ...copy, GH_CONFIG_DIR: resolve(cwd, folder) };
 }

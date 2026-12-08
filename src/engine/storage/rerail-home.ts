@@ -18,6 +18,8 @@ export const DAEMON_ACCESS_TOKEN_FILE = "access-token";
 export const DAEMON_GIT_FILE = "daemon-git.json";
 /** The GitHub CLI executable and configuration directory recorded by set-up. No credentials. */
 export const DAEMON_GITHUB_CLI_FILE = "daemon-github-cli.json";
+/** The terminal's search folders, used only to find a configured bare conflict command. */
+export const DAEMON_CONFLICT_PATH_FILE = "daemon-conflict-path.json";
 /** The public keys of the browsers a person connected to the daemon, which get each start's capability without a link. */
 export const DAEMON_BROWSER_KEYS_FILE = "browser-keys.json";
 /** In `~/.rerail` (never `RERAIL_HOME`): which Claude Code status lines Rerail registered. */

@@ -236,7 +236,8 @@ export function createGithubClient(options: GithubClientOptions = {}): GithubCli
   const spawnProcess = options.spawn ?? spawn;
   const timeoutMs = options.timeoutMs ?? GH_TIMEOUT_MS;
   const choice = options.daemonHome === undefined ? undefined : readDaemonGithubCli(options.daemonHome);
-  const source = withGithubCliConfig(options.env ?? process.env, choice?.configDir);
+  const cwd = tmpdir();
+  const source = withGithubCliConfig(options.env ?? process.env, choice?.configDir, cwd);
   /** Enterprise hosts `gh auth status` has confirmed a stored login for. */
   const signedInHosts = new Set<string>();
 
@@ -250,7 +251,7 @@ export function createGithubClient(options: GithubClientOptions = {}): GithubCli
     if (command === undefined) throw new GithubError("missing", "gh is not installed or not on PATH.");
     const { promise, resolve } = Promise.withResolvers<GhRun | GithubError>();
     const child = spawnProcess(command, [...args], {
-      cwd: tmpdir(),
+      cwd,
       env,
       shell: false,
       stdio: ["ignore", "pipe", "pipe"],

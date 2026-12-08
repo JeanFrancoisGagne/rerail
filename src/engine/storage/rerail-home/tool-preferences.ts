@@ -1,9 +1,9 @@
 import { closeSync, constants, fstatSync, lstatSync, readSync } from "node:fs";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { replaceFile } from "../../file-replace.js";
 import { openNoFollowSync } from "../../no-follow.js";
 import { makeRerailHome } from "../private-files.js";
-import { DAEMON_GITHUB_CLI_FILE, DAEMON_GIT_FILE } from "../rerail-home.js";
+import { DAEMON_CONFLICT_PATH_FILE, DAEMON_GITHUB_CLI_FILE, DAEMON_GIT_FILE } from "../rerail-home.js";
 import { namesOneFile } from "../../system-programs.js";
 
 /** A GitHub CLI choice stores paths only. Sign-in stays in the CLI's own storage or environment. */
@@ -18,6 +18,19 @@ export function recordDaemonGit(home: string, git: string): Promise<void> {
 
 export function recordDaemonGithubCli(home: string, choice: GithubCliPreference): Promise<void> {
   return recordChoice(home, DAEMON_GITHUB_CLI_FILE, choice);
+}
+
+export function recordDaemonConflictPath(home: string, folders: readonly string[]): Promise<void> {
+  return recordChoice(home, DAEMON_CONFLICT_PATH_FILE, folders);
+}
+
+export function readDaemonConflictPath(home: string): string[] {
+  const value = readChoice(home, DAEMON_CONFLICT_PATH_FILE);
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((entry: unknown) => {
+    const folder = absolutePath(entry);
+    return folder === undefined || folder.includes(delimiter) ? [] : [folder];
+  });
 }
 
 export function readDaemonGit(home: string): string | undefined {
@@ -38,7 +51,7 @@ function absolutePath(value: unknown): string | undefined {
 }
 
 /** Replace a complete choice so daemon startup never observes a partial write. */
-async function recordChoice(home: string, file: string, choice: string | GithubCliPreference): Promise<void> {
+async function recordChoice(home: string, file: string, choice: string | GithubCliPreference | readonly string[]): Promise<void> {
   makeRerailHome(home);
   await replaceFile(join(home, file), `${JSON.stringify(choice)}\n`, { mode: 0o600 });
 }

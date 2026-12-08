@@ -1386,7 +1386,7 @@ describe("ProcessGit", () => {
     expect(() => new ProcessGit(() => lookOver("/opt/git/bin", nowhere), nowhere).path()).toThrow(GitUnavailableError);
   });
 
-  it("runs the Git recorded by set-up, then an installed Git, then a Git on PATH as the others disappear", async () => {
+  it("selects the Git recorded by set-up, then an installed Git, then a Git on PATH as the others disappear", async () => {
     const recorded = "/home/me/custom/bin/git";
     const installed = "/usr/bin/git";
     const onPath = "/opt/tools/bin/git";

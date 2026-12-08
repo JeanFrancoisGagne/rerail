@@ -136,6 +136,8 @@ export interface MergeAssistServiceOptions {
   readonly github?: GithubClient;
   readonly now?: () => number;
   readonly env?: NodeJS.ProcessEnv;
+  /** The terminal's folders for finding a bare command in the daemon, never passed to the child. */
+  readonly conflictCommandFolders?: readonly string[];
   /** The most a conflict's agent note waits for the person's hook command (`NOTE_WAIT_MS` by default). */
   readonly noteWaitMs?: number;
   /**
@@ -236,7 +238,7 @@ class DatabaseMergeAssist implements MergeAssistRuntime {
   constructor(options: MergeAssistServiceOptions) {
     this.#options = options;
     this.#now = options.now ?? Date.now;
-    this.#hook = new ConflictHook([deliveryHandler, commandHandler(this.#commands)], options.noteWaitMs);
+    this.#hook = new ConflictHook([deliveryHandler, commandHandler(this.#commands, options.conflictCommandFolders)], options.noteWaitMs);
     this.#signIn = new SignInReads({
       database: () => this.#db,
       github: () => this.#githubClient,
