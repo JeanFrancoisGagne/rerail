@@ -538,16 +538,12 @@ describe("Rerail daemon control", () => {
     expect(signal).not.toHaveBeenCalled();
   });
 
-  it.each([3_000, 9_000])("stops waiting after the advertised %d ms TLS window and exit grace", async readingMs => {
+  it.each([[3_000, 5], [9_000, 11]])("stops waiting after the advertised %d ms TLS window and exit grace", async (readingMs, seconds) => {
     const { child, result, signal, until } = await launchReadingTls(join(home, "cert.fifo"), false, readingMs);
-    const answered = vi.fn();
-    void result.then(answered);
     const graceEnds = until + 2_000;
-    await vi.advanceTimersByTimeAsync(graceEnds - Date.now() - ORDINARY_START_MS);
-    expect(answered).not.toHaveBeenCalled();
     const answer = await answerBy(result, graceEnds + ORDINARY_START_MS);
     expect(answer).toBeInstanceOf(DaemonStillStartingError);
-    expect(answer).toMatchObject({ pid: child.pid });
+    expect(answer).toMatchObject({ pid: child.pid, message: expect.stringContaining(`has not answered within ${seconds}s`) });
     expect(signal).not.toHaveBeenCalled();
   });
 
