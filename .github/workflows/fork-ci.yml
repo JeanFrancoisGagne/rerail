@@ -72,6 +72,21 @@ on:
         required: false
         default: ""
         type: string
+      reuse_base:
+        description: A complete base report held by fork-ci.py, with its run ID, expected workflow commit and leg IDs
+        required: false
+        default: ""
+        type: string
+      proof_script:
+        description: The script in .fork-proof/ to run instead of the ordinary checks
+        required: false
+        default: ""
+        type: string
+      proof_commit:
+        description: The full commit ID on the proof branch, so the script and checkout cannot change after dispatch
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -116,6 +131,7 @@ jobs:
   # commit}. When the head is main's commit itself only the base side runs.
   plan:
     name: Plan
+    if: inputs.proof_script == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -124,6 +140,7 @@ jobs:
       whole: ${{ steps.commits.outputs.whole }}
       kept: ${{ steps.kept.outputs.cache-hit == 'true' }}
       kept-key: ${{ steps.commits.outputs.kept-key }}
+      reused-base: ${{ steps.commits.outputs.reused-base }}
       engines: ${{ steps.jobs.outputs.engines }}
       build: ${{ steps.jobs.outputs.build }}
       lint: ${{ steps.jobs.outputs.lint }}
@@ -156,6 +173,7 @@ jobs:
           BASE: ${{ inputs.base }}
           FILES: ${{ inputs.files }}
           WORKFLOW_SHA: ${{ github.workflow_sha }}
+          REUSE_BASE: ${{ inputs.reuse_base }}
         run: |
           python3 - <<'PLAN'
           import hashlib
@@ -255,8 +273,25 @@ jobs:
           expect("unit", *[f"unit-{k}" for k in unit_shards])
           expect("windows", "engine-windows", *[f"unit-windows-{k}" for k in windows_shards])
 
+          def reused_run():
+              if not whole or head == base:
+                  return 0
+              try:
+                  proposal = json.loads(os.environ.get("REUSE_BASE") or "{}")
+                  run, covered = proposal["run"], proposal["legs"]
+                  if (type(run) is int and run > 0 and proposal["workflow"] == os.environ["WORKFLOW_SHA"]
+                          and isinstance(covered, list) and set(legs["base"]).issubset(covered)):
+                      return run
+              except (ValueError, KeyError, TypeError):
+                  pass
+              return 0
+
+
+          reused = reused_run()
           scope = "whole" if whole else "files-" + hashlib.sha256("\n".join(files).encode()).hexdigest()[:16]
           plan = {"head": head, "base": base, "whole": whole, "files": files, "scope": scope,
+                  "base_engine": next(s["engine"] for s in sides if s["name"] == "base"),
+                  "workflow_sha": os.environ["WORKFLOW_SHA"], "reused_base": reused,
                   "kept_key": f"fork-ci-base-{base}-{scope}-{os.environ['WORKFLOW_SHA'][:12]}",
                   "sides": names, "matrices": matrices, "unit_shards": unit_shards,
                   "windows_shards": windows_shards, "legs": legs}
@@ -265,8 +300,11 @@ jobs:
           with open(os.path.join(out, "plan.json"), "w", encoding="utf-8") as handle:
               json.dump(plan, handle, indent=1)
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
-              handle.write(f"head={head}\nbase={base}\nwhole={'true' if whole else 'false'}\nkept-key={plan['kept_key']}\n")
+              handle.write(f"head={head}\nbase={base}\nwhole={'true' if whole else 'false'}\nkept-key={plan['kept_key']}\n"
+                           f"reused-base={reused or ''}\n")
           print(f"head {head}, base {base}, {'whole' if whole else 'narrow: ' + ' '.join(files)}; engines differ: {engines_differ}")
+          if reused:
+              print(f"main's results supplied by fork-ci.py from run {reused}; checking head only")
           PLAN
 
       # Main's results from an earlier run against the same base, files and workflow, when one kept them. They are
@@ -274,6 +312,7 @@ jobs:
       # restores it, since a repository's caches share 10 GB and the least recently used go first.
       - id: kept
         name: Take main's kept results
+        if: steps.commits.outputs.reused-base == ''
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: fork-ci-kept
@@ -306,9 +345,9 @@ jobs:
               plan = json.load(handle)
           plan["kept"] = os.environ["KEPT"] == "true"
           matrices = plan["matrices"]
-          if plan["kept"]:
+          if plan["kept"] or plan["reused_base"]:
               for kind in matrices:
-                  if kind != "rust-windows":
+                  if plan["reused_base"] or kind != "rust-windows":
                       matrices[kind] = [s for s in matrices[kind] if s["name"] != "base"]
           engines = []
           for kind, runner, label in (("build", "ubuntu-24.04", "linux"), ("windows", "windows-2025", "windows")):
@@ -1109,7 +1148,22 @@ jobs:
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
-        run: npx vitest run integration/claude-hook-rules.test.ts --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/fork-ci/check-hook.vitest.json"
+          ROUNDS: ${{ inputs.rounds }}
+          ROUNDS_ON: ${{ inputs.rounds_on }}
+          WHOLE: ${{ needs.plan.outputs.whole }}
+        run: |
+          hook=integration/claude-hook-rules.test.ts
+          if [ "$WHOLE" = true ] || [ "${ROUNDS_ON:-both}" = linux ] || ! [[ ${ROUNDS:-1} =~ ^[0-9]+$ ]] || [ "$ROUNDS" -lt 2 ] || [ "$ROUNDS" -gt 60 ]; then
+            npx vitest run "$hook" --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/fork-ci/check-hook.vitest.json"
+            exit $?
+          fi
+          failed=0
+          for ((r = 1; r <= ROUNDS; r++)); do
+            echo "::group::hook round $r of $ROUNDS"
+            npx vitest run "$hook" --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/fork-ci/check-hook.r$r.vitest.json" || failed=$((failed + 1))
+            echo "::endgroup::"
+          done
+          [ "$failed" = 0 ]
 
       - name: Record the result
         if: always()
@@ -1325,13 +1379,72 @@ jobs:
           retention-days: 14
           overwrite: true
 
+  # A proof script needs no engine, baseline or comparison jobs.
+  proof-macos:
+    name: proof-macos
+    if: inputs.proof_script != ''
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - id: checkout
+        name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.proof_commit }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - id: verify
+        name: Verify the proof checkout
+        env:
+          PROOF_COMMIT: ${{ inputs.proof_commit }}
+          CHECKED_COMMIT: ${{ steps.checkout.outputs.commit }}
+          PROOF_SCRIPT: ${{ inputs.proof_script }}
+        run: |
+          [[ "$PROOF_COMMIT" =~ ^[0-9a-f]{40}$ && "$PROOF_COMMIT" == "$CHECKED_COMMIT" ]]
+          case "$PROOF_SCRIPT" in
+            ''|.|..|*[!a-zA-Z0-9_.+-]*) exit 1 ;;
+          esac
+          test ! -L .fork-proof && test ! -L ".fork-proof/$PROOF_SCRIPT" && test -f ".fork-proof/$PROOF_SCRIPT"
+
+      - id: deps
+        uses: ./.github/actions/node-deps
+
+      - id: check-proof
+        name: Run the proof script
+        env:
+          PROOF_SCRIPT: ${{ inputs.proof_script }}
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/fork-ci"
+          bash ".fork-proof/$PROOF_SCRIPT" 2>&1 | tee "$RUNNER_TEMP/fork-ci/proof.log"
+
+      - name: Record the result
+        if: always()
+        env:
+          LEG: proof-macos
+          SIDES: head
+          SHA: ${{ steps.checkout.outputs.commit }}
+          STEPS: ${{ toJSON(steps) }}
+        run: node -e "$FORK_CI_RECORD"
+
+      - name: Upload the result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fork-ci--proof-macos--head
+          path: ${{ runner.temp }}/fork-ci/
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
   # Saves main's side in the cache under the plan's key, once every check there gave a result: a check whose set-up
   # failed or that was cancelled gave none, and then nothing is kept. The Windows Rust tests are never kept: they run
   # at main only beside a head whose engine tree differs.
   keep:
     name: Keep main's results
     needs: [plan, engine, build, lint, licenses, audit, rust, rust-macos, rust-windows, unit, unit-windows, ui-e2e, integration, tools]
-    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.kept != 'true' }}
+    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.kept != 'true' && needs.plan.outputs.reused-base == '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
