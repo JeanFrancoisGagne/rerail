@@ -29,7 +29,7 @@ import { ENTRY_POINTS, PACKAGE_ROOT } from "../engine/package-root.js";
 import { ensureSqlite, type SqliteRepairResult } from "./sqlite-repair.js";
 import { BUSY_DAEMON_WAIT_MS, HOOK_DAEMON_WAIT_MS, PROBE_TIMEOUT_MS, START_TIMEOUT_MS } from "./daemon/daemon-waits.js";
 import { engineCapabilityProof, type EngineProofAnswer, type EngineProofOptions } from "./daemon/engine-proof.js";
-import { TLS_START_CHANNEL, watchTlsStartup, type TlsStartupChild } from "./daemon/tls-startup.js";
+import { TLS_START_CHANNEL, watchTlsStartup, type TlsStartupChild, type TlsStartupTiming } from "./daemon/tls-startup.js";
 import { untakenFor } from "../engine/storage/hook-records/untaken-events.js";
 import { schemaUpgradeUnderway, type SchemaUpgrade } from "../engine/storage/schema-upgrade.js";
 import { formatDuration } from "../engine/storage/duration.js";
@@ -1998,11 +1998,8 @@ export interface LaunchedDaemon {
    * once it is gone with no code: ended by a signal, never started, or gone where no handle kept its code.
    */
   exitCode: () => number | null | undefined;
-  /**
-   * For a TLS start on macOS and Linux: the deadline (epoch ms) by which the daemon said its TLS reads settle or it
-   * refuses them and exits, while they are under way (`watchTlsStartup`).
-   */
-  tlsReadingUntil?: (() => number | undefined) | undefined;
+  /** For a TLS start on macOS and Linux: the latest TLS read timing from the child's launch channel. */
+  tlsStartup?: ReturnType<typeof watchTlsStartup> | undefined;
 }
 
 /** How a launched process ended: its exit code, null where it has none, and why, as {@link LaunchedDaemon} says it. */
@@ -2090,10 +2087,15 @@ export function launchDetached(launch: DetachedLaunch, machine: DaemonMachine = 
     exited = { code: null, reason: `could not start: ${error.message}` };
   });
   child.once("exit", (code, signal) => {
-    exited = { code, reason: code === null ? `was ended by ${signal ?? "a signal"}` : `exited with code ${code}` };
+    exited = { code, reason: detachedExitReason(code, signal, launch.watchTls) };
   });
   child.unref();
-  return { pid: child.pid, exitReason: () => exited?.reason, exitCode: () => exited?.code, tlsReadingUntil: launch.watchTls ? watchTlsStartup(child) : undefined };
+  return { pid: child.pid, exitReason: () => exited?.reason, exitCode: () => exited?.code, tlsStartup: launch.watchTls ? watchTlsStartup(child) : undefined };
+}
+
+function detachedExitReason(code: number | null, signal: NodeJS.Signals | null | undefined, watchTls: boolean | undefined): string {
+  if (code === null && watchTls) return `was ended by ${signal ?? "a signal"}`;
+  return `exited with code ${code ?? "signal"}`;
 }
 
 function detachedOptions(launch: DetachedLaunch, log: number): SpawnOptions {
@@ -2257,49 +2259,52 @@ async function exitedLaunch(exit: string, { logFile, logOffset }: LaunchRecords)
 }
 
 /**
- * A launch still waiting on TLS at the ordinary deadline gets the rest of its read budget. If the reads settle, the
- * daemon gets a short window to answer its health probe. An exit reports the launch's log; a daemon still starting is
- * left running, with the time the start waited and what the daemon wrote so far.
+ * A launch still reading TLS gets the rest of its read budget. A late read gets the rest of its readiness window.
+ * An exit reports the launch's log; a daemon still starting is left running, with the time the start waited.
  */
 async function finishWaitingForLaunch(launched: LaunchedDaemon, records: LaunchRecords, machine: DaemonMachine, deadline: number): Promise<RunningDaemon> {
-  const tls = await waitForTlsReads(launched);
-  if (tls === "settled") {
-    const ready = await readyAfterTls(launched, records, machine.platform);
+  const tls = await waitForTlsReads(launched, deadline);
+  if (tls?.kind === "settled") {
+    const ready = await readyAfterTls(launched, records, machine.platform, tls.at + TLS_READY_MS);
     if (ready !== undefined) return ready;
   }
   const exit = launched.exitReason();
   if (exit !== undefined) throw await exitedLaunch(exit, records);
-  const waitedMs = START_TIMEOUT_MS + (tls === "not-reading" ? 0 : Math.max(0, Date.now() - deadline));
+  const waitedMs = START_TIMEOUT_MS + (tls === undefined ? 0 : Math.max(0, Date.now() - deadline));
   const output = await tailFile(records.logFile, records.logOffset, 20);
   throw new DaemonStillStartingError(`${mayStillStart(launched.pid, records, machine, waitedMs)}${output === "" ? "" : `:\n${output}`}`, launched.pid);
 }
 
+/** How long the daemon has after its TLS reads settle to publish its ready state. */
+const TLS_READY_MS = 2_000;
+
 /** Polls the daemon after a late TLS read while it publishes its ready state. */
-async function readyAfterTls(launched: LaunchedDaemon, records: LaunchRecords, platform: NodeJS.Platform): Promise<RunningDaemon | undefined> {
-  const deadline = Date.now() + 2_000;
-  do {
+async function readyAfterTls(launched: LaunchedDaemon, records: LaunchRecords, platform: NodeJS.Platform, deadline: number): Promise<RunningDaemon | undefined> {
+  while (Date.now() < deadline) {
     const ready = await answeredLaunch(launched, records, platform);
     if (ready !== undefined) return ready;
-    await sleep(POLL_INTERVAL_MS);
-  } while (Date.now() < deadline);
+    await sleep(Math.min(POLL_INTERVAL_MS, Math.max(0, deadline - Date.now())));
+  }
   return undefined;
 }
 
-/**
- * How long past the deadline a daemon gave for its TLS reads (`tlsReadingUntil`) a start waits for it to log its refusal
- * and exit: its own timer may fire late on a busy machine, and its exit takes milliseconds.
- */
+/** Time past the child's TLS read deadline for it to log its refusal and exit, even if its timer fired late. */
 const TLS_REFUSAL_EXIT_MS = 2_000;
 
-/**
- * Waits while the daemon `launched` says its TLS reads are under way: until it says they settled, or it exits, or its
- * own deadline for them and {@link TLS_REFUSAL_EXIT_MS} have passed. It never signals the daemon.
- */
-async function waitForTlsReads(launched: LaunchedDaemon): Promise<"not-reading" | "settled" | "not-settled"> {
-  const until = launched.tlsReadingUntil?.();
-  if (until === undefined) return "not-reading";
-  await goneWithin(() => launched.exitReason() === undefined && launched.tlsReadingUntil?.() !== undefined, until + TLS_REFUSAL_EXIT_MS - Date.now());
-  return launched.exitReason() === undefined && launched.tlsReadingUntil?.() === undefined ? "settled" : "not-settled";
+/** Whether the child is still running and has not settled its TLS reads. */
+function stillReadingTls(launched: LaunchedDaemon): boolean {
+  return launched.exitReason() === undefined && launched.tlsStartup?.()?.kind === "reading";
+}
+
+/** Wait for the child's reads if needed. Reads that already had their readiness window do not extend the start. */
+async function waitForTlsReads(launched: LaunchedDaemon, ordinaryDeadline: number): Promise<TlsStartupTiming | undefined> {
+  const tls = launched.tlsStartup?.();
+  if (tls?.kind === "reading") {
+    await goneWithin(() => stillReadingTls(launched), tls.until + TLS_REFUSAL_EXIT_MS - Date.now());
+  }
+  const timing = launched.tlsStartup?.();
+  if (timing?.kind === "settled" && timing.at + TLS_READY_MS <= ordinaryDeadline) return undefined;
+  return timing;
 }
 
 /**

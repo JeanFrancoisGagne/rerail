@@ -467,8 +467,8 @@ describe("Rerail daemon control", () => {
 
   const ORDINARY_START_MS = 100;
 
-  async function launchReadingTls(certFile: string, recorded: boolean, readingMs: number) {
-    waits.startMs = ORDINARY_START_MS;
+  async function launchReadingTls(certFile: string, recorded: boolean, readingMs: number, ordinaryMs = ORDINARY_START_MS) {
+    waits.startMs = ordinaryMs;
     tlsStateFile = join(home, DAEMON_STATE_FILE);
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     const reading = Promise.withResolvers<number>();
@@ -538,11 +538,14 @@ describe("Rerail daemon control", () => {
     expect(signal).not.toHaveBeenCalled();
   });
 
-  it("stops waiting after the TLS exit grace and leaves the live daemon running", async () => {
-    const readingMs = 15_000;
+  it.each([3_000, 9_000])("stops waiting after the advertised %d ms TLS window and exit grace", async readingMs => {
     const { child, result, signal, until } = await launchReadingTls(join(home, "cert.fifo"), false, readingMs);
-    // The launcher must give its answer without waiting through a second full TLS read window.
-    const answer = await answerBy(result, until + readingMs);
+    const answered = vi.fn();
+    void result.then(answered);
+    const graceEnds = until + 2_000;
+    await vi.advanceTimersByTimeAsync(graceEnds - Date.now() - ORDINARY_START_MS);
+    expect(answered).not.toHaveBeenCalled();
+    const answer = await answerBy(result, graceEnds + ORDINARY_START_MS);
     expect(answer).toBeInstanceOf(DaemonStillStartingError);
     expect(answer).toMatchObject({ pid: child.pid });
     expect(signal).not.toHaveBeenCalled();
@@ -563,14 +566,42 @@ describe("Rerail daemon control", () => {
     }
   });
 
-  it("reports the longer wait if a TLS daemon still does not answer after its reads settle", async () => {
-    const { child, result, signal } = await launchReadingTls(join(home, "cert.pem"), false, 15_000);
-    await vi.advanceTimersByTimeAsync(5 * ORDINARY_START_MS);
+  it.each([true, false])("reports a successful launch when TLS settles between the last ordinary poll and the next wake (holder recorded: %s)", async recorded => {
+    // The last ordinary poll is at 100 ms, the deadline is at 130 ms, and the next wake is at 200 ms.
+    const { child, result, signal } = await launchReadingTls(join(home, "cert.fifo"), recorded, 15_000, 130);
+    const health = await answeringHealth(child.pid);
+    try {
+      await vi.advanceTimersByTimeAsync(recorded ? 120 : 150);
+      child.emit("message", TLS_SETTLED_NOTICE);
+      // The daemon is not ready at the first wake past the deadline either.
+      setTimeout(health.record, 150);
+      expect(await answerBy(result, Date.now() + 2_000)).toBe("started");
+      expect(signal).not.toHaveBeenCalled();
+    } finally {
+      health.close();
+    }
+  });
+
+  it("reports only the ordinary wait when TLS settled early and the daemon still has not answered", async () => {
+    const { child, result, signal } = await launchReadingTls(join(home, "cert.pem"), false, 15_000, 15_000);
+    const deadline = Date.now() + 15_000;
     child.emit("message", TLS_SETTLED_NOTICE);
-    // The launcher gives up well before the advertised read deadline, but its message counts the extra wait.
-    const answer = await answerBy(result, Date.now() + 3_000);
+    const answer = await answerBy(result, deadline + ORDINARY_START_MS);
     expect(answer).toBeInstanceOf(DaemonStillStartingError);
-    expect(answer).toMatchObject({ pid: child.pid, message: expect.stringMatching(/has not answered within [1-9]\d*s/u) });
+    expect(answer).toMatchObject({ pid: child.pid, message: expect.stringContaining("has not answered within 15s") });
+    expect(signal).not.toHaveBeenCalled();
+  });
+
+  it("reports the actual time waited when a TLS daemon does not answer by two seconds after settlement", async () => {
+    const { child, result, signal } = await launchReadingTls(join(home, "cert.pem"), false, 15_000, 5_000);
+    const began = Date.now();
+    await vi.advanceTimersByTimeAsync(5_050);
+    child.emit("message", TLS_SETTLED_NOTICE);
+    // The launcher does not look again for a second. The readiness window still began at 5.05s, not at that look.
+    vi.setSystemTime(Date.now() + 1_000);
+    const answer = await answerBy(result, began + 7_250);
+    expect(answer).toBeInstanceOf(DaemonStillStartingError);
+    expect(answer).toMatchObject({ pid: child.pid, message: expect.stringContaining("has not answered within 7s") });
     expect(signal).not.toHaveBeenCalled();
   });
 

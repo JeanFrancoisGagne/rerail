@@ -24,21 +24,26 @@ export interface TlsStartupChild {
   on?(event: "message", listener: (notice: unknown) => void): unknown;
 }
 
-/**
- * The deadline (epoch ms) by which the child said its TLS reads settle or it exits: undefined before it said so and once
- * it said they settled. Only the daemon enforces it; a start waits for it.
- */
-export function watchTlsStartup(child: TlsStartupChild): () => number | undefined {
-  let until: number | undefined;
-  child.on?.("message", notice => {
-    if (typeof notice !== "object" || notice === null || !("tls" in notice)) return;
-    if (notice.tls === "settled") until = undefined;
-    if (notice.tls === "reading" && "until" in notice && typeof notice.until === "number" && Number.isFinite(notice.until)) {
-      until = notice.until;
-    }
-  });
+/** The read deadline the child sent, or when the launcher received the notice that the reads settled (epoch ms). */
+export type TlsStartupTiming = { readonly kind: "reading"; readonly until: number } | { readonly kind: "settled"; readonly at: number };
+
+function readingTiming(notice: object): TlsStartupTiming | undefined {
+  if (!("until" in notice) || typeof notice.until !== "number" || !Number.isFinite(notice.until)) return undefined;
+  return { kind: "reading", until: notice.until };
+}
+
+function timingOf(notice: unknown): TlsStartupTiming | undefined {
+  if (typeof notice !== "object" || notice === null || !("tls" in notice)) return undefined;
+  if (notice.tls === "settled") return { kind: "settled", at: Date.now() };
+  return notice.tls === "reading" ? readingTiming(notice) : undefined;
+}
+
+/** The child's latest TLS timing, or undefined if it has not sent a valid notice. Only the child enforces its read deadline. */
+export function watchTlsStartup(child: TlsStartupChild): () => TlsStartupTiming | undefined {
+  let timing: TlsStartupTiming | undefined;
+  child.on?.("message", notice => { timing = timingOf(notice) ?? timing; });
   child.channel?.unref();
-  return () => until;
+  return () => timing;
 }
 
 export type TlsStartupReporter = (notice: TlsStartupNotice) => void;

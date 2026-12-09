@@ -14,11 +14,7 @@ const cli = join(process.cwd(), "dist", "cli", "cli.js");
 const TLS_STARTUP_MODULE = pathToFileURL(join(process.cwd(), "dist", "runtime", "daemon", "tls-startup.js")).href;
 /** How long the daemon gives its TLS reads, and a start its daemon, as their messages say it ("within 15s"). */
 const START_TIMEOUT_MS = 15_000;
-/**
- * How much of its read deadline a daemon that refuses on open has left when it exits: one that waits out the deadline
- * has none left. Both times are the daemon's, so only a daemon held for half its budget before it exits could fail a
- * prompt refusal; a slow test worker or launcher cannot.
- */
+/** A prompt refusal leaves half the read budget. The clock starts after the permission check, not at CLI launch. */
 const PROMPT_REFUSAL_MARGIN_MS = START_TIMEOUT_MS / 2;
 /** A test guard, not part of the startup contract: allow for loading the CLI and the daemon. */
 const CHILD_TIMEOUT_MS = 40_000;
@@ -229,14 +225,16 @@ async function timeRefusal(fixture: TlsHome): Promise<TlsHome> {
   return await withPreload(fixture, "record-refusal-time.mjs", RECORD_REFUSAL_TIME);
 }
 
-/**
- * The daemon exited with at least the stated margin of its read deadline still to run. The deadline is the one it
- * announced as its TLS reads began, so time spent loading or checking the key before them counts against no case.
- */
-async function expectPromptRefusal(place: TlsHome): Promise<void> {
-  const times: { until: number | null; exitedAt: number } = JSON.parse(await readFile(join(place.home, "refusal-time.json"), "utf8"));
+async function refusalTiming(place: TlsHome): Promise<{ until: number; exitedAt: number }> {
+  const times: { until: number; exitedAt: number } = JSON.parse(await readFile(join(place.home, "refusal-time.json"), "utf8"));
   expect(times.until).toEqual(expect.any(Number));
-  expect((times.until ?? 0) - times.exitedAt).toBeGreaterThanOrEqual(PROMPT_REFUSAL_MARGIN_MS);
+  return times;
+}
+
+/** A CLI caller gets the refusal before half the read budget is gone. A restart has only the child exit to observe. */
+async function expectPromptRefusal(place: TlsHome, returnedAt?: number): Promise<void> {
+  const { until, exitedAt } = await refusalTiming(place);
+  expect(until - Math.max(exitedAt, returnedAt ?? exitedAt)).toBeGreaterThanOrEqual(PROMPT_REFUSAL_MARGIN_MS);
 }
 
 /**
@@ -307,6 +305,32 @@ if (basename(process.argv[1] ?? "") === "cli.js") {
 }
 `;
 
+// Keep the launcher's ordinary wait open until the real reads finish. Move its clock before it receives the notice,
+// so both the notice and the next poll see a clock just past the ordinary deadline.
+const CROSS_DEADLINE_AT_SETTLEMENT = `
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import { basename } from "node:path";
+if (basename(process.argv[1] ?? "") === "cli.js") {
+  const spawn = childProcess.spawn;
+  childProcess.spawn = function (program, args, options) {
+    if (!Array.isArray(args) || !args.some(arg => basename(arg) === "daemon-entry.js")) return spawn.apply(this, arguments);
+    const now = Date.now;
+    const begun = now();
+    Date.now = () => begun;
+    const child = spawn.call(this, program, args, options);
+    child.prependListener("message", notice => {
+      if (notice?.tls !== "settled") return;
+      const moved = begun + ${START_TIMEOUT_MS} + 20 - now();
+      Date.now = () => now() + moved;
+    });
+    child.once("exit", () => { Date.now = now; });
+    return child;
+  };
+  syncBuiltinESMExports();
+}
+`;
+
 /** `fixture`'s environment with `preload` imported first by every Node process it starts. */
 async function withPreload(fixture: TlsHome, name: string, preload: string): Promise<TlsHome> {
   const file = join(fixture.home, name);
@@ -326,8 +350,9 @@ describe.skipIf(process.platform === "win32")("TLS material delivered through a 
     try {
       const timed = await timeRefusal(place);
       const failure = await failedStart(tlsStart(timed, input === "certificate" ? place.pipe : place.cert, input === "private key" ? place.pipe : place.key));
+      const returnedAt = Date.now();
       expectRefusal(failure, [place.pipe, NO_WRITER]);
-      await expectPromptRefusal(timed);
+      await expectPromptRefusal(timed, returnedAt);
       await expectHomeFree(place);
     } finally {
       await cleanup(place);
@@ -352,10 +377,13 @@ describe.skipIf(process.platform === "win32")("TLS material delivered through a 
   }, 55_000);
 
   test("refuses a pipe whose writer stays silent at the daemon's deadline, by name, and frees the home", async () => {
-    const place = await tlsHome();
+    const place = await timeRefusal(await tlsHome());
     const writer = await silentWriter(place);
     try {
       expectRefusal(await failedStart(tlsStart(place, place.cert, place.pipe)), [place.pipe, ...STALLED]);
+      const { until, exitedAt } = await refusalTiming(place);
+      // Allow for the system clock's granularity, not a shorter wait for the first byte.
+      expect(exitedAt).toBeGreaterThanOrEqual(until - 100);
       await expectHomeFree(place);
     } finally {
       await writer.close();
@@ -409,8 +437,10 @@ describe.skipIf(process.platform === "win32")("TLS material delivered through a 
     const writer = await silentWriter(place);
     const missing = join(place.home, "missing-cert.pem");
     try {
-      expectRefusal(await failedStart(tlsStart(place, missing, place.pipe)), ["ENOENT", missing]);
-      await expectPromptRefusal(place);
+      const failure = await failedStart(tlsStart(place, missing, place.pipe));
+      const returnedAt = Date.now();
+      expectRefusal(failure, ["ENOENT", missing]);
+      await expectPromptRefusal(place, returnedAt);
       await expectHomeFree(place);
     } finally {
       await writer.close();
@@ -448,6 +478,28 @@ describe.skipIf(process.platform === "win32")("TLS material delivered through a 
         await started.catch(() => undefined);
       }
       expect((await started).stdout).toContain("https://");
+    } finally {
+      await cleanup(place);
+    }
+  }, 60_000);
+
+  test("reports the HTTPS address when TLS settles across the ordinary start deadline", async () => {
+    const place = await tlsHome();
+    try {
+      const timed = await withPreload(place, "settle-at-deadline.mjs", CROSS_DEADLINE_AT_SETTLEMENT);
+      const writer = await readyWriter(place.pipe);
+      const started = tlsStart(timed, place.pipe, place.key);
+      const waiting = new AbortController();
+      try {
+        await Promise.race([waitForReader(place.pipe, waiting.signal), started]);
+        await writer.writeFile(await readFile(place.cert));
+      } finally {
+        waiting.abort();
+        await writer.close();
+        await started.catch(() => undefined);
+      }
+      const answer = await started.then(({ stdout }) => ({ code: 0, stdout }), (error: unknown) => error);
+      expect(answer).toMatchObject({ code: 0, stdout: expect.stringContaining("https://") });
     } finally {
       await cleanup(place);
     }

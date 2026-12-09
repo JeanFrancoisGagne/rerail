@@ -71,28 +71,35 @@ function bounds(waitMs: number, open: TlsReadBounds["open"] = file => openFile(f
   return { waitMs, open, end: vi.fn<(line: string) => void>() };
 }
 
-/**
- * The start that launched the daemon, as it reads the daemon's notices: `deadline()` is what it waits for, a time while
- * the reads are under way and undefined once they settled, however many notices said so.
- */
+/** The launcher that observes the daemon's TLS notices. */
 function launchingStart() {
   const listeners: ((notice: unknown) => void)[] = [];
-  const deadline = watchTlsStartup({ on: (_event, listener) => listeners.push(listener) });
+  const timing = watchTlsStartup({ on: (_event, listener) => listeners.push(listener) });
   const report = (notice: unknown): void => {
     for (const listener of listeners) listener(notice);
   };
-  return { report, deadline };
+  const deadline = (): number | undefined => {
+    const current = timing();
+    return current?.kind === "reading" ? current.until : undefined;
+  };
+  return { report, timing, deadline };
 }
 
-it("keeps the advertised TLS deadline through unrelated or invalid child messages", () => {
+it("keeps the advertised TLS deadline through unrelated or invalid child messages, then records settlement", () => {
   const start = launchingStart();
+  expect(start.timing()).toBeUndefined();
   start.report(tlsReadingNotice(15_000));
   for (const notice of [{ status: "starting" }, { status: "starting", until: 2 }, tlsReadingNotice(Infinity)]) {
     start.report(notice);
-    expect(start.deadline()).toBe(15_000);
+    expect(start.timing()).toEqual({ kind: "reading", until: 15_000 });
   }
-  start.report(TLS_SETTLED_NOTICE);
-  expect(start.deadline()).toBeUndefined();
+  const now = vi.spyOn(Date, "now").mockReturnValue(12_345);
+  try {
+    start.report(TLS_SETTLED_NOTICE);
+    expect(start.timing()).toEqual({ kind: "settled", at: 12_345 });
+  } finally {
+    now.mockRestore();
+  }
 });
 
 /** That `failure` is an error whose message holds each of `facts`. */
@@ -273,9 +280,8 @@ describe.skipIf(process.platform === "win32")("the daemon's TLS reads on macOS a
     expect(certificate.endsWith("\nlast certificate bytes")).toBe(true);
     expect(certificate === contents).toBe(true);
     expect(privateKey).toBe("key text");
-    // The start waited on a deadline while the pipe was read, and waits on none once the reads settled.
     expect(waitedFor).toEqual(expect.any(Number));
-    expect(start.deadline()).toBeUndefined();
+    expect(start.timing()).toMatchObject({ kind: "settled" });
   });
 
   it("refuses at once, with the other input's error, while a pipe's writer stays silent", async () => {
@@ -290,7 +296,8 @@ describe.skipIf(process.platform === "win32")("the daemon's TLS reads on macOS a
   it("refuses an input that is no regular file or pipe, by name", async () => {
     const folder = join(root, "folder.pem");
     await mkdir(folder);
-    const failure = await within(2_000, readTlsPem([cert, { file: folder, kind: PRIVATE_KEY }], undefined, bounds(60_000)));
+    const failure = await readTlsPem([cert, { file: folder, kind: PRIVATE_KEY }], undefined, bounds(60_000))
+      .catch((error: unknown) => error);
     expectFacts(failure, [`TLS private key ${folder}`, "not a regular file"]);
   });
 
