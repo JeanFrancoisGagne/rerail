@@ -1383,7 +1383,9 @@ jobs:
   proof-macos:
     name: proof-macos
     if: inputs.proof_script != ''
-    runs-on: macos-15
+    # The Intel image: on 9 December 2026 GitHub gave the arm64 image no runner three times in a row ("capacity
+    # constraints"). The pipe code a proof exercises is the same on both.
+    runs-on: macos-15-intel
     timeout-minutes: 20
     steps:
       - id: checkout
