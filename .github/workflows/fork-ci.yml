@@ -7,10 +7,10 @@
 #
 # Inputs: `ref`, a branch or commit of this repository; `base`, the full id of the commit of main it is compared with;
 # `files`, test files under test/, integration/ or e2e/ for a narrow run (commas or spaces between them), or empty for
-# every job whole; `rounds`, how many times a narrow run's unit test files run, one after the other, in each unit
-# job (1 unless given): every round runs and keeps a report of its own, and the job fails when any round failed. It
-# shows whether a test file fails by chance on these runners; `rounds_on`, the system whose unit job repeats them
-# (linux, windows or both: the other runs one round), for a file that takes minutes a round on one system.
+# every job whole; `rounds`, how many times the unit and dashboard browser jobs run their narrow file lists
+# (1 unless given). Every round runs and keeps a report of its own. Any failed round fails the job.
+# `rounds_on` selects which systems repeat (linux, windows or both). A repeat on one system omits the other
+# system's engine and tests. The browser job runs on Linux only.
 #
 # What differs from ci.yml, and why:
 # - The pack test data is not here. The rule packs' test data reaches ci.yml from S3 under the repository's OIDC role,
@@ -58,12 +58,12 @@ on:
         default: ""
         type: string
       rounds:
-        description: How many times a narrow run's unit test files run in each unit job (a whole number, 1 to 60)
+        description: How many times a narrow run's unit and dashboard browser jobs run their files (1 to 60)
         required: false
         default: "1"
         type: string
       rounds_on:
-        description: The system whose unit job repeats the rounds (linux, windows or both); the other runs one round
+        description: Where to repeat tests (linux, windows or both); omit the other system when repeating
         required: false
         default: "both"
         type: string
@@ -158,6 +158,8 @@ jobs:
       windows-total: ${{ steps.jobs.outputs.windows-total }}
       integration: ${{ steps.jobs.outputs.integration }}
       e2e: ${{ steps.jobs.outputs.e2e }}
+      browser-rounds: ${{ steps.commits.outputs.browser-rounds }}
+      browser-timeout: ${{ steps.commits.outputs.browser-timeout }}
     steps:
       - name: Check out the commit under test
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -172,6 +174,8 @@ jobs:
         env:
           BASE: ${{ inputs.base }}
           FILES: ${{ inputs.files }}
+          ROUNDS: ${{ inputs.rounds }}
+          ROUNDS_ON: ${{ inputs.rounds_on }}
           WORKFLOW_SHA: ${{ github.workflow_sha }}
           REUSE_BASE: ${{ inputs.reuse_base }}
         run: |
@@ -225,6 +229,13 @@ jobs:
           if missing:
               fail(f"not in {head[:12]}: {', '.join(missing)}")
           whole = not files
+          raw_rounds = os.environ.get("ROUNDS", "1").lstrip("0")
+          rounds = int(raw_rounds) if re.fullmatch(r"[0-9]{1,2}", raw_rounds) else 1
+          repeating = not whole and 2 <= rounds <= 60
+          system = (os.environ.get("ROUNDS_ON") or "both") if repeating else "both"
+          linux, windows = system != "windows", system != "linux"
+          if not linux and any(not f.startswith("test/") and f != HOOK_TEST for f in files):
+              fail("Windows-only rounds take test/ files and the Claude hook rules test")
 
           names = ["base"] if head == base else ["head", "base"]
           commit = {"head": head, "base": base}
@@ -248,13 +259,14 @@ jobs:
 
           engines_differ = len({s["engine"] for s in sides}) > 1
           matrices = {
-              "build": having("unit", "integration", "e2e"),
+              "build": having("unit", "integration", "e2e") if linux else [],
               "lint": having() if whole else [], "licenses": having() if whole else [],
               "audit": having() if whole else [], "tools": having() if whole else [],
               "rust": having() if whole else [], "rust-macos": having() if whole else [],
               "rust-windows": list(sides) if whole and engines_differ else [],
-              "unit": having("unit"), "windows": [s for s in sides if windows_side(s)],
-              "integration": having("integration"), "e2e": having("e2e"),
+              "unit": having("unit") if linux else [],
+              "windows": [s for s in sides if windows_side(s)] if windows else [],
+              "integration": having("integration") if linux else [], "e2e": having("e2e") if linux else [],
           }
           unit_shards, windows_shards = (UNIT_SHARDS, WINDOWS_SHARDS) if whole else ([1], [1])
           legs = {name: [] for name in names}
@@ -289,6 +301,11 @@ jobs:
 
           reused = reused_run()
           scope = "whole" if whole else "files-" + hashlib.sha256("\n".join(files).encode()).hexdigest()[:16]
+          browser_rounds = rounds if repeating and matrices["e2e"] else 1
+          browser_timeout = 20 + 5 * browser_rounds if browser_rounds > 1 else 20
+          # Main's kept results must cover the same systems and number of rounds.
+          if not (linux and windows) or browser_rounds > 1:
+              scope += f"-{system}-{rounds}"
           plan = {"head": head, "base": base, "whole": whole, "files": files, "scope": scope,
                   "base_engine": next(s["engine"] for s in sides if s["name"] == "base"),
                   "workflow_sha": os.environ["WORKFLOW_SHA"], "reused_base": reused,
@@ -301,7 +318,7 @@ jobs:
               json.dump(plan, handle, indent=1)
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
               handle.write(f"head={head}\nbase={base}\nwhole={'true' if whole else 'false'}\nkept-key={plan['kept_key']}\n"
-                           f"reused-base={reused or ''}\n")
+                           f"reused-base={reused or ''}\nbrowser-rounds={browser_rounds}\nbrowser-timeout={browser_timeout}\n")
           print(f"head {head}, base {base}, {'whole' if whole else 'narrow: ' + ' '.join(files)}; engines differ: {engines_differ}")
           if reused:
               print(f"main's results supplied by fork-ci.py from run {reused}; checking head only")
@@ -1190,7 +1207,7 @@ jobs:
     needs: [plan, build]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.e2e != '[]' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: ${{ fromJSON(needs.plan.outputs.browser-timeout) }}
     strategy:
       fail-fast: false
       matrix:
@@ -1225,9 +1242,31 @@ jobs:
         env:
           PLAYWRIGHT_JSON_OUTPUT_NAME: ${{ runner.temp }}/fork-ci/check-tests.playwright.json
           FILES: ${{ matrix.side.e2e }}
+          ROUNDS: ${{ needs.plan.outputs.browser-rounds }}
         run: |
-          # shellcheck disable=SC2086
-          npm run test:ui:e2e -- --reporter=list,json $FILES
+          if [ "$ROUNDS" = 1 ]; then
+            # shellcheck disable=SC2086
+            npm run test:ui:e2e -- --reporter=list,json $FILES
+            exit $?
+          fi
+          out="$RUNNER_TEMP/fork-ci"
+          mkdir -p "$out"
+          : > "$out/round-status.tsv"
+          read -r -a files <<< "$FILES"
+          failed=0
+          for ((r = 1; r <= ROUNDS; r++)); do
+            echo "::group::round $r of $ROUNDS"
+            status=0
+            # Keep traces from an early failure when later rounds start.
+            PLAYWRIGHT_JSON_OUTPUT_NAME="$out/check-tests.r$r.playwright.json" \
+              npm run test:ui:e2e -- --reporter=list,json --retries=0 --output ".rerail/e2e/test-results/r$r" "${files[@]}" || status=$?
+            # A process can fail after writing a report of passing cases.
+            printf '%s\t%s\n' "$r" "$status" >> "$out/round-status.tsv"
+            if [ "$status" != 0 ]; then failed=$((failed + 1)); fi
+            echo "::endgroup::"
+          done
+          echo "rounds $ROUNDS failed $failed" | tee "$out/rounds.txt"
+          [ "$failed" = 0 ]
 
       - name: Upload the Playwright results and traces
         if: failure()
