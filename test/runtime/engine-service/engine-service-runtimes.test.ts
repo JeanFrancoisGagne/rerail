@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, realpath, rename, rm, stat, writeFile, type FileHandle } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rename, rm, writeFile, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -17,7 +17,7 @@ import { SqliteSessionStore } from "../../../src/runtime/session-store.js";
 import { testEmbedder } from "../../support/hook-events.js";
 import { setUpTestRepository, type TestRepositoryRules } from "../../support/repository-rules.js";
 import { startTestRepository, stopTestRepository } from "../../support/started-repository.js";
-import { removeFolder } from "../../support/platform/remove-folder.js";
+import { removeFolder, runningIn } from "../../support/platform/remove-folder.js";
 import { effectOf } from "../../support/engine/tool-effects.js";
 import { gitRepository } from "../../support/repository-setup.js";
 import { runProgram } from "../../support/processes/run-program.js";
@@ -38,7 +38,7 @@ vi.mock("../../../src/engine/no-follow.js", async importOriginal => {
 });
 
 /** The folder looks a test holds (`holdLook`), by path: each runs before the look's stat and after it answers. */
-const heldLooks = vi.hoisted(() => new Map<string, { before: () => Promise<void>; after: () => void }>());
+const heldLooks = vi.hoisted(() => new Map<string, { before: () => Promise<void>; after: () => void; failed?: (error: unknown) => void }>());
 vi.mock("node:fs/promises", async importOriginal => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
   return {
@@ -48,6 +48,9 @@ vi.mock("node:fs/promises", async importOriginal => {
       await held?.before();
       try {
         return await actual.stat(...args);
+      } catch (error) {
+        held?.failed?.(error);
+        throw error;
       } finally {
         held?.after();
       }
@@ -1848,17 +1851,36 @@ describe("the engine service's idle close", () => {
       toolCallId: "t1", toolName: "Read", input, effect: effectOf("Read", input),
     });
     await fixture.steer("a", "Fix app.ts.");
+    // A Git read that the open started can still hold the checkout on Windows.
+    await vi.waitFor(() => expect(runningIn(worktree)).toEqual([]), { timeout: 5_000 });
     return { ...fixture, repo, worktree };
   }
 
   it("ends an owing session at the next sweep after git worktree remove, without recreating the folder", async () => {
     const { repo, worktree, clock, service, ended } = await owingWorktree();
+    // A session can still owe a steer its previous suspension wrote to the ledger.
+    clock.now += 24 * 60 * MINUTE;
+    await service.closeIdleSessions();
+    await service.resumeSession("a");
+    await vi.waitFor(() => expect(runningIn(worktree)).toEqual([]), { timeout: 5_000 });
     const lastAt = clock.now;
     runProgram("git", ["worktree", "remove", "--force", worktree], { cwd: repo });
-    await expect(stat(worktree)).rejects.toMatchObject({ code: "ENOENT" });
-    clock.now += 60_000;
-    await service.closeIdleSessions();
+    const errors: unknown[] = [];
+    clock.now += MINUTE;
+    try {
+      heldLooks.set(worktree, {
+        before: async () => { throw Object.assign(new Error("folder cannot be read"), { code: "EPERM" }); },
+        after: () => undefined,
+      });
+      await service.closeIdleSessions();
+      expect(ended("a")).toBeNull();
+      heldLooks.set(worktree, { before: async () => undefined, after: () => undefined, failed: error => errors.push(error) });
+      await service.closeIdleSessions();
+    } finally {
+      heldLooks.delete(worktree);
+    }
     expect(ended("a")).toBe(lastAt);
+    expect(errors).toContainEqual(expect.objectContaining({ code: "ENOENT" }));
     expect(existsSync(worktree)).toBe(false);
     expect(service.openRuntimes()).toBe(1);
     clock.now += 15 * MINUTE;
