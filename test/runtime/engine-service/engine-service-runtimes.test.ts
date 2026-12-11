@@ -1910,6 +1910,23 @@ describe("the engine service's idle close", () => {
     expect(service.openRuntimes()).toBe(1);
   });
 
+  it("keeps a replacement worktree session when its own Git entry remains", async () => {
+    const { repo, worktree, clock, service, ended, start, steer, databasePath } = await owingWorktree();
+    const moved = `${worktree}-moved`;
+    runProgram("git", ["worktree", "move", worktree, moved], { cwd: repo });
+    runProgram("git", ["worktree", "add", "--quiet", "--detach", worktree], { cwd: repo });
+    startTestRepository(worktree, databasePath);
+    await start("b", worktree);
+    await steer("b", "Keep this steer.");
+    expect(service.openRuntimes()).toBe(1);
+    await vi.waitFor(() => expect(runningIn(worktree)).toEqual([]), { timeout: 5_000 });
+    runProgram("git", ["worktree", "remove", "--force", moved], { cwd: repo });
+    await removeFolder(worktree);
+    clock.now += MINUTE;
+    await service.closeIdleSessions();
+    expect(ended("b")).toBeNull();
+  });
+
   it("gives the agent the steer a session quiet for a day still owed, with the session's next event", async () => {
     const { clock, service, session, send, start, prompt, ended, steer } = await steeringService();
     await start("a");
