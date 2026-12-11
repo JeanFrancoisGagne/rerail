@@ -34,13 +34,24 @@ function worker() {
 
 it("sends two output paths over repeated file-local checks across checkouts", async () => {
   const child = worker();
-  const session = new RrSession(rrBudgets(), undefined, child);
+  const removals: string[] = [];
+  const session = new RrSession(rrBudgets(), undefined, {
+    start: child.start,
+    removeOutput: async out => {
+      removals.push(out);
+      await child.removeOutput(out);
+    },
+  });
   try {
     for (let i = 0; i < 8; i++) {
       const answer = await session.run(`checkout-${i % 2}`, { policies: [], inputFiles: ["edit.py"] }, 1_000);
       expect(answer.status).toBe("completed");
     }
     expect(new Set(child.paths).size).toBe(2);
+    const beforeForget = removals.length;
+    session.forget("checkout-1");
+    await setImmediate();
+    expect(removals.slice(beforeForget)).toEqual([child.paths.at(-1)]);
   } finally {
     await session.close();
   }

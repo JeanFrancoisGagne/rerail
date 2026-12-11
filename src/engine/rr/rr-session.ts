@@ -60,7 +60,7 @@ export class RrSession {
   /** The last run asked for, settled once it has ended: the next is sent after it. */
   #tail: Promise<unknown> = Promise.resolve();
   readonly #outputs = new Map<string, CheckoutOutput>();
-  #localOutput: string | undefined;
+  #localOutput: { readonly root: string; readonly directory: string } | undefined;
   readonly #cleanOutputs: string[] = [];
   #outputsMade = 0;
   /** Settled once the child has ended, or failed to start. */
@@ -111,14 +111,17 @@ export class RrSession {
   }
 
   /**
-   * The checkout at `root` runs here no more: its outputs are removed once the runs asked for before now have ended,
-   * and a later run over it writes in a new directory.
+   * Retire the outputs for `root` after earlier runs end. Later runs use only clean directories.
    */
   forget(root: string): void {
     this.#tail = this.#tail.then(() => {
       const output = this.#outputs.get(root);
       this.#outputs.delete(root);
       this.#retireOutput(output?.directory);
+      if (this.#localOutput?.root === root) {
+        this.#retireOutput(this.#localOutput.directory);
+        this.#localOutput = undefined;
+      }
     });
   }
 
@@ -148,9 +151,10 @@ export class RrSession {
 
   #outputsFor(root: string, run: RrSessionRun): string {
     if (run.inputFiles !== undefined) {
-      this.#retireOutput(this.#localOutput);
-      this.#localOutput = this.#takeCleanOutput();
-      return this.#localOutput;
+      this.#retireOutput(this.#localOutput?.directory);
+      const directory = this.#takeCleanOutput();
+      this.#localOutput = { root, directory };
+      return directory;
     }
     const rules = JSON.stringify([run.policies, run.options ?? {}]);
     const output = this.#outputs.get(root);
