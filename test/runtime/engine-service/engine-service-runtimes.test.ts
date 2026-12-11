@@ -585,7 +585,7 @@ describe("the engine service's idle close", () => {
    */
   async function idleService(
     options: Partial<Parameters<typeof startEngineService>[0]> = {},
-    { gitFirst = false, host = "claude-code", noLock = false }: { gitFirst?: boolean; host?: "claude-code" | "omp"; noLock?: boolean } = {},
+    { gitFirst = false, host = "claude-code", noLock = false, storageUnder = "" }: { gitFirst?: boolean; host?: "claude-code" | "omp"; noLock?: boolean; storageUnder?: string } = {},
   ) {
     // Resolved: on macOS the run folder is under `/tmp`, a link, and the service records the paths it resolves.
     const root = await realpath(await mkdtemp(join(tmpdir(), "rerail-idle-")));
@@ -605,7 +605,7 @@ describe("the engine service's idle close", () => {
     const needsRoom = options.needsRoom ?? (() => true);
     const engine = await startEngineService({
       socketPath,
-      storageRoot: join(root, "state"),
+      storageRoot: join(root, storageUnder, "state"),
       databasePath,
       embedder: testEmbedder,
       idleSessionMs: 60_000,
@@ -1818,7 +1818,7 @@ describe("the engine service's idle close", () => {
   });
 
   /** `idleService` whose sessions' rule checks steer only when the test calls `steer`, as a scan finishing late does. */
-  async function steeringService({ noLock, needsRoom }: { noLock?: boolean; needsRoom?: () => boolean } = {}) {
+  async function steeringService({ noLock, needsRoom, storageUnder = "" }: { noLock?: boolean; needsRoom?: () => boolean; storageUnder?: string } = {}) {
     let delivery: RuleSteerDelivery | undefined;
     const service = await idleService({
       ...(needsRoom === undefined ? {} : { needsRoom }),
@@ -1831,7 +1831,7 @@ describe("the engine service's idle close", () => {
           close: async () => undefined,
         };
       },
-    }, { noLock: noLock ?? false });
+    }, { noLock: noLock ?? false, storageUnder });
     const steer = async (sessionId: string, content: string) => await delivery!.requestSteer(sessionId, "steer", content, {
       revision: 0, scope: [], ruleIds: ["test:owed"], rules: [{ id: "test:owed", state: "steered" }],
     });
@@ -1839,9 +1839,10 @@ describe("the engine service's idle close", () => {
   }
 
   async function owingWorktree() {
-    const fixture = await steeringService({ needsRoom: () => false });
+    const name = "linked";
+    const fixture = await steeringService({ needsRoom: () => false, storageUnder: name });
     const repo = gitRepository(join(dirname(fixture.first), "main"));
-    const worktree = join(dirname(repo), "linked");
+    const worktree = join(dirname(repo), name);
     runProgram("git", ["worktree", "add", "--quiet", "--detach", worktree], { cwd: repo });
     startTestRepository(worktree, fixture.databasePath);
     await fixture.start("a", worktree);
