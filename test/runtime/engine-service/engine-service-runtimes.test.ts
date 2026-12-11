@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, realpath, rename, rm, writeFile, type FileHandle } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rename, rm, stat, writeFile, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -19,6 +19,8 @@ import { setUpTestRepository, type TestRepositoryRules } from "../../support/rep
 import { startTestRepository, stopTestRepository } from "../../support/started-repository.js";
 import { removeFolder } from "../../support/platform/remove-folder.js";
 import { effectOf } from "../../support/engine/tool-effects.js";
+import { gitRepository } from "../../support/repository-setup.js";
+import { runProgram } from "../../support/processes/run-program.js";
 
 type CodeRuleEditBatch = Parameters<CodeRuleAuditor["auditGeneratedEdits"]>[1];
 
@@ -1813,9 +1815,10 @@ describe("the engine service's idle close", () => {
   });
 
   /** `idleService` whose sessions' rule checks steer only when the test calls `steer`, as a scan finishing late does. */
-  async function steeringService(setUp: { noLock?: boolean } = {}) {
+  async function steeringService({ noLock, needsRoom }: { noLock?: boolean; needsRoom?: () => boolean } = {}) {
     let delivery: RuleSteerDelivery | undefined;
     const service = await idleService({
+      ...(needsRoom === undefined ? {} : { needsRoom }),
       createAuditor: ({ steerDelivery }) => {
         delivery = steerDelivery;
         return {
@@ -1825,12 +1828,64 @@ describe("the engine service's idle close", () => {
           close: async () => undefined,
         };
       },
-    }, setUp);
+    }, { noLock: noLock ?? false });
     const steer = async (sessionId: string, content: string) => await delivery!.requestSteer(sessionId, "steer", content, {
       revision: 0, scope: [], ruleIds: ["test:owed"], rules: [{ id: "test:owed", state: "steered" }],
     });
     return { ...service, steer };
   }
+
+  async function owingWorktree() {
+    const fixture = await steeringService({ needsRoom: () => false });
+    const repo = gitRepository(join(dirname(fixture.first), "main"));
+    const worktree = join(dirname(repo), "linked");
+    runProgram("git", ["worktree", "add", "--quiet", "--detach", worktree], { cwd: repo });
+    startTestRepository(worktree, fixture.databasePath);
+    await fixture.start("a", worktree);
+    const input = { file_path: join(worktree, "app.ts") };
+    await fixture.send({
+      kind: "call", eventId: "a:call", sessionId: "a", session: fixture.session("a", worktree),
+      toolCallId: "t1", toolName: "Read", input, effect: effectOf("Read", input),
+    });
+    await fixture.steer("a", "Fix app.ts.");
+    return { ...fixture, repo, worktree };
+  }
+
+  it("ends an owing session at the next sweep after git worktree remove, without recreating the folder", async () => {
+    const { repo, worktree, clock, service, ended } = await owingWorktree();
+    const lastAt = clock.now;
+    runProgram("git", ["worktree", "remove", "--force", worktree], { cwd: repo });
+    await expect(stat(worktree)).rejects.toMatchObject({ code: "ENOENT" });
+    clock.now += 60_000;
+    await service.closeIdleSessions();
+    expect(ended("a")).toBe(lastAt);
+    expect(existsSync(worktree)).toBe(false);
+    expect(service.openRuntimes()).toBe(1);
+    clock.now += 15 * MINUTE;
+    await service.closeIdleSessions();
+    expect(service.openRuntimes()).toBe(0);
+  });
+
+  it("keeps the session and its steer when a linked worktree comes back after the sweep", async () => {
+    const { worktree, clock, service, ended, prompt } = await owingWorktree();
+    const moved = `${worktree}-moved`;
+    await rename(worktree, moved);
+    clock.now += 60_000;
+    await service.closeIdleSessions();
+    expect(ended("a")).toBeNull();
+    await rename(moved, worktree);
+    expect((await prompt("a", "back", worktree)).map(delivery => delivery.content)).toEqual(["Fix app.ts."]);
+  });
+
+  it.each(["worktree", "worktree and repository"])("keeps the owing session when the %s disappear without Git", async missing => {
+    const { repo, worktree, clock, service, ended } = await owingWorktree();
+    await removeFolder(worktree);
+    if (missing === "worktree and repository") await rename(repo, `${repo}-off-disk`);
+    clock.now += 60_000;
+    await service.closeIdleSessions();
+    expect(ended("a")).toBeNull();
+    expect(service.openRuntimes()).toBe(1);
+  });
 
   it("gives the agent the steer a session quiet for a day still owed, with the session's next event", async () => {
     const { clock, service, session, send, start, prompt, ended, steer } = await steeringService();

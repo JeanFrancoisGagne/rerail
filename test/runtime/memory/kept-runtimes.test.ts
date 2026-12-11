@@ -263,6 +263,15 @@ describe("the look for a kept runtime's removed checkout", () => {
     expect({ looked, closed }).toEqual({ looked: ["a", "b"], closed: ["b"] });
   });
 
+  it("collects once when a sweep closes several runtimes whose folders were removed", async () => {
+    const { runtimes, closed, clock, counts } = kept(["a", "b", "c"], { removed: async () => true });
+    for (const key of ["a", "b", "c"]) runtimes.left(key);
+    clock.now += 15 * MINUTE;
+    await runtimes.sweep();
+    expect(closed).toEqual(["a", "b", "c"]);
+    expect(counts.collections).toBe(1);
+  });
+
   // A checkout on a share that stops answering: a look on the event loop held every hook for as long as the share did.
   it("looks off the sweep's own path, one look at a time, so a folder that never answers holds no sweep", async () => {
     let looks = 0;
