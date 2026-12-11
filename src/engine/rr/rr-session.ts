@@ -46,9 +46,15 @@ function isMemoryReport(message: unknown): message is RrMemoryReport {
   return typeof message === "object" && message !== null && "rssBytes" in message;
 }
 
+interface RrSessionIo {
+  start?: typeof startSessionChild;
+  removeOutput?: (path: string) => Promise<void>;
+}
+
 export class RrSession {
   readonly #budgets: RrBudgets;
   readonly #started: StartedSessionChild;
+  readonly #removeOutput: (path: string) => Promise<void>;
   readonly #asked = new Map<number, Asked>();
   #next = 1;
   #peakRssBytes = 0;
@@ -76,10 +82,11 @@ export class RrSession {
    * A session, its child started now with `budgets`' threads, memory and store; each of its memory reports within
    * `budgets` goes to `reported`.
    */
-  constructor(budgets: RrBudgets, reported?: (rssBytes: number) => void) {
+  constructor(budgets: RrBudgets, reported?: (rssBytes: number) => void, io: RrSessionIo = {}) {
     this.#budgets = budgets;
     this.#reported = reported;
-    this.#started = startSessionChild(budgets);
+    this.#started = (io.start ?? startSessionChild)(budgets);
+    this.#removeOutput = io.removeOutput ?? removeScratch;
     const { child } = this.#started;
     const { promise: exited, resolve: exit } = Promise.withResolvers<void>();
     this.#exited = exited;
@@ -121,7 +128,7 @@ export class RrSession {
     const outputs = this.#outputs.get(root);
     if (outputs === undefined) return;
     this.#outputs.delete(root);
-    void this.#tail.then(() => removeScratch(outputs.checkout));
+    void this.#tail.then(() => this.#removeOutput(outputs.checkout)).catch(() => {});
   }
 
   /**
