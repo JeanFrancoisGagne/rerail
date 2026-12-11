@@ -1010,11 +1010,8 @@ interface RuntimeSessionState {
   /** Generated-edit findings no boundary waited for, in the order they arrived, until the session's next yield. */
   missedFindings: MissedFinding[];
   owed: OwedState;
-  /**
-   * Whether closing the session keeps what it owes its agent in its ledger: set for a close without its end, as when it
-   * has gone quiet or its runtime closes. Its end drops what it owes, as it always has.
-   */
-  keepsOwed: boolean;
+  /** Preserve what a quiet session owes, clear an ended session's ledger, or discard without a ledger write. */
+  owedOnClose: "keep" | "clear" | "discard";
   /**
    * The calls the ledger held open as the session opened, by id. One whose result arrives while the evaluator opens is
    * checked against what the call captured once the evaluator is open (`#checkWhenOpen`).
@@ -2604,7 +2601,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
 
   /**
    * What the session owes its agent as it closes, taken from it: the steers and held findings no newer revision has
-   * overtaken, when the close keeps them (`keepsOwed`); none at its end. A Merge Assist note waits with Merge Assist
+   * overtaken, when the close keeps them (`owedOnClose`); none at its end. A Merge Assist note waits with Merge Assist
    * instead (`ownSteers`).
    */
   #owedAtClose(state: RuntimeSessionState): Owing {
@@ -2617,7 +2614,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     state.owed.findings = [];
     state.pendingSteers = [];
     state.missedFindings = [];
-    return state.keepsOwed ? owing : { kept: { steers: [], findings: [] }, found: { steers: [], findings: [] } };
+    return state.owedOnClose === "keep" ? owing : { kept: { steers: [], findings: [] }, found: { steers: [], findings: [] } };
   }
 
   #owedEntry(state: RuntimeSessionState, steers: readonly Kept<PendingSteer>[], findings: readonly Kept<MissedFinding>[]): OwedEntry {
@@ -2637,6 +2634,8 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
    * before the session's evaluator closes, which says what the files held as the session last saw them.
    */
   async #keepOwed(state: RuntimeSessionState, owed: Owing): Promise<void> {
+    // A confirmed removal must not recreate the ledger even to clear an old entry.
+    if (state.owedOnClose === "discard") return;
     const steers = [...owed.kept.steers, ...await this.#withDigests(state, owed.found.steers)];
     const findings = [...owed.kept.findings, ...await this.#withDigests(state, owed.found.findings)];
     if (steers.length + findings.length > 0 || state.owed.recorded > 0) await this.#recordOwed(state, this.#owedEntry(state, steers, findings));
@@ -2979,7 +2978,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     this.#mergeAssistUnlisten?.();
     // The sessions still open did not end: what each owes its agent waits in its ledger for its next event, as across
     // the daemon's own restart at its heap ceiling.
-    for (const state of this.#sessions.values()) state.keepsOwed = true;
+    for (const state of this.#sessions.values()) state.owedOnClose = "keep";
     await Promise.all([...this.#sessions.keys()].map(sessionId => this.closeSession(sessionId)));
     await Promise.allSettled(this.#evaluatorOpens);
     await Promise.allSettled(this.#steersInFlight);
@@ -3475,7 +3474,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
       yieldRevision: 0,
       missedFindings: [],
       owed: restoredOwed(ledger.entries),
-      keepsOwed: false,
+      owedOnClose: "clear",
       restoredCalls: new Map(openCalls.map(call => [call.toolCallId, call])),
       secretCalls: secrets.calls,
       withheldResults: secrets.results,
@@ -3593,7 +3592,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
       const owing = (): boolean => options.evenIfOwing !== true && this.#owesAgent(state);
       if (owing()) return { kind: "owing" };
       const at = options.at ?? Date.now();
-      if (options.end === true) return await this.#endIdle(state, at, true);
+      if (options.end === true) return await this.#endIdle(state, at, "keep");
       const suspension = await this.#suspension(state, at);
       // Asked again: the control timer may have claimed a scan while the walks were read, which the session now runs.
       if (owing()) return { kind: "owing" };
@@ -3607,9 +3606,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     return this.#ingestLanes.run(sessionId, async () => {
       const state = this.#sessions.get(sessionId);
       if (state === undefined) return;
-      // Even an empty owed entry would write a ledger if the old ledger recorded something owed.
-      state.owed.recorded = 0;
-      await this.#endIdle(state, at, false);
+      await this.#endIdle(state, at, "discard");
     });
   }
 
@@ -3617,11 +3614,10 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
    * Ends a quiet session as its end would: its memory freed, its record ended, its scans interrupted and its owner
    * released, so it reads as ended until its next event opens it again. For a runtime whose owner rows name no lock
    * (`end` of `closeIdleSession`): after a kill, a later start judges such a row only by its pid, which another process
-   * can hold, so a session kept open would read as live and owned for good. With `keepOwed`, what the session owes
-   * waits in its ledger for the next event. The record ends at `at`.
+   * can hold, so a session kept open would read as live and owned for good. The record ends at `at`.
    */
-  async #endIdle(state: RuntimeSessionState, at: number, keepOwed: boolean): Promise<IdleClose> {
-    state.keepsOwed = keepOwed;
+  async #endIdle(state: RuntimeSessionState, at: number, owedOnClose: "keep" | "discard"): Promise<IdleClose> {
+    state.owedOnClose = owedOnClose;
     state.endsAt = at;
     await this.#router(state.descriptor.host).stop(state.descriptor.sessionId);
     return { kind: "ended" };
@@ -3634,7 +3630,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
    */
   async #suspend(state: RuntimeSessionState, suspension: SessionSuspension): Promise<void> {
     state.suspending = true;
-    state.keepsOwed = true;
+    state.owedOnClose = "keep";
     this.#suspendedSessions?.keep(suspension);
     // Suspended, the session keeps in its ledger what audits of other sessions' evaluators find for its agents.
     if (this.#suspendedSessions !== undefined) this.#worktreeWalks.readers.own(state.descriptor.sessionId, suspension.steerOwner);
