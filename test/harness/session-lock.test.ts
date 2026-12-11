@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, constants, existsSync, lstatSync, openSync, readFileSync, renameSync, rmSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, constants, existsSync, openSync, readFileSync, renameSync, rmSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
 import { appendFile, mkdir, mkdtemp, open, readFile, rename, rm, truncate, unlink, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
@@ -8,7 +8,7 @@ import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { pendingPath, persistPending, routeDeliveries, sessionFilesMayExist, withSessionLock } from "../../src/harness/hook-adapter.js";
+import { pendingPath, persistPending, routeDeliveries, withSessionLock } from "../../src/harness/hook-adapter.js";
 import * as hookHost from "../../src/harness/hook-host.js";
 import { runClaudeHook } from "../../src/hosts/claude/index.js";
 import { runCodexHook } from "../../src/hosts/codex/index.js";
@@ -225,16 +225,16 @@ function removalPaths(): string[] {
   return [...REMOVALS, ...RENAMES].flatMap(operation => vi.mocked(operation).mock.calls.map(([path]) => nativePath(path)));
 }
 
-async function answerToolCall(request: IncomingMessage, response: ServerResponse, answer: (eventId: string) => Promise<void>): Promise<void> {
+async function answerHookEvent(request: IncomingMessage, response: ServerResponse, answer: (eventId: string) => Promise<void>): Promise<void> {
   const chunks: Buffer[] = [];
   for await (const chunk of request) chunks.push(chunk);
   const { event } = parseEngineRequest(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-  if (event.kind !== "call") throw new Error(`Expected a tool call, got ${event.kind}`);
+  if (event.kind !== "call" && event.kind !== "session-end") throw new Error(`Unexpected event: ${event.kind}`);
   await answer(event.eventId);
   response.end(encodeRerailEventResult({ eventId: event.eventId, deliveries: [] }));
 }
 
-async function toolHookEngine(root: string, answer: (eventId: string) => Promise<void>) {
+async function hookEngine(root: string, answer: (eventId: string) => Promise<void>) {
   const options = { databasePath: join(root, "rerail.sqlite"), storageRoot: join(root, "sessions"), kernelSocketPath: testEngineEndpoint(root) };
   const home = join(root, "home");
   const accessToken = "test-engine-capability";
@@ -246,7 +246,7 @@ async function toolHookEngine(root: string, answer: (eventId: string) => Promise
       request.resume();
       response.end(JSON.stringify({ proof: engineProof(accessToken, challenge) }));
     } else if (request.method === "POST" && request.url === "/events") {
-      void answerToolCall(request, response, answer).catch(() => response.writeHead(400).end());
+      void answerHookEvent(request, response, answer).catch(() => response.writeHead(400).end());
     } else {
       request.resume();
       response.writeHead(404).end();
@@ -291,23 +291,16 @@ describe("session file operations on idle hooks", () => {
     expect(writePaths()).not.toContain(lockPath(root));
   });
 
-  it("takes the lock after an idle reply when Windows refuses to stat the lock file", async () => {
+  it("retries the lock folder after a failed creation in the same hook", async () => {
     const root = await lockRoot();
     const file = lockPath(root);
-    const pending = pendingPath(root, "claude-code", "session-1");
-    const fs = await vi.importActual<typeof import("node:fs")>("node:fs");
-    const stat = vi.mocked(lstatSync).mockImplementation((path, options) => {
-      if (path === file) throw Object.assign(new Error("The lock file is busy"), { code: "EPERM" });
-      return fs.lstatSync(path, options);
-    });
-    try {
-      await expect(withSessionLock(root, "claude-code", "session-1", async lock => {
-        await lock.released(async () => "idle", () => sessionFilesMayExist(lock, pending));
-        return existsSync(file);
-      }, { lazy: true, platform: "win32" })).resolves.toBe(true);
-    } finally {
-      stat.mockReset();
-    }
+    await writeFile(dirname(file), "not a folder");
+    await withSessionLock(root, "claude-code", "session-1", async lock => {
+      const take = () => lock.kept(async () => existsSync(file));
+      await expect(take()).rejects.toMatchObject({ path: dirname(file) });
+      await rm(dirname(file));
+      await expect(take()).resolves.toBe(true);
+    }, { lazy: true });
   });
 
   it("does not remove a missing pending file when the hook carries its steer directly", async () => {
@@ -321,10 +314,29 @@ describe("session file operations on idle hooks", () => {
     expect(removalPaths()).not.toContain(pending);
   });
 
+  it("keeps the lock through Claude Code's SessionEnd wrapper to clear a background mark", async () => {
+    const root = await lockRoot();
+    const engine = await hookEngine(root, async () => {});
+    const { storageRoot, databasePath } = engine.options;
+    try {
+      startTestRepository(root, databasePath);
+      // No pending steer: only the adapter knows the mark needs removing under the lock.
+      const mark = `${pendingPath(storageRoot, "claude-code", "session-1")}.background`;
+      await mkdir(dirname(mark), { recursive: true });
+      await writeFile(mark, "");
+      clearSessionCalls();
+      await runClaudeHook({ hook_event_name: "SessionEnd", session_id: "session-1", cwd: root, reason: "exit" }, engine.options);
+      expect(writePaths()).toContain(lockPath(storageRoot));
+      expect(existsSync(mark)).toBe(false);
+    } finally {
+      await engine.close();
+    }
+  });
+
   it.each(HOSTS)("writes no session files for an idle %s tool hook", async (host, runHook) => {
     const root = await lockRoot();
     const events: string[] = [];
-    const engine = await toolHookEngine(root, async eventId => { events.push(eventId); });
+    const engine = await hookEngine(root, async eventId => { events.push(eventId); });
     const { options } = engine;
     try {
       startTestRepository(root, options.databasePath);
@@ -386,11 +398,32 @@ async function parsedToolReply(runHook: typeof runClaudeHook, input: ReturnType<
   return JSON.parse(stdout);
 }
 
+it("an idle answer waits for a hook still writing the session's first steer", async () => {
+  const root = await lockRoot();
+  const engine = await hookEngine(root, async () => {});
+  const { storageRoot, databasePath } = engine.options;
+  const sawOwner = Promise.withResolvers<void>();
+  const stopWatching = await watchLockContest(lockPath(storageRoot), sawOwner.resolve);
+  try {
+    startTestRepository(root, databasePath);
+    const { reply } = await withSessionLock(storageRoot, "claude-code", "session-1", async () => {
+      const reply = parsedToolReply(runClaudeHook, toolInput(root, "read"), engine.options);
+      await waitForHook(Promise.race([sawOwner.promise, reply]), "the owner read or reply");
+      await persistPending(pendingPath(storageRoot, "claude-code", "session-1"), [STEER]);
+      return { reply };
+    });
+    expect(await reply).toStrictEqual({ hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: "Split the function." } });
+  } finally {
+    stopWatching();
+    await engine.close();
+  }
+});
+
 it.each(HOSTS)("the first ingest to return carries the held %s steer even if another reply arrives before routing", async (host, runHook) => {
   const root = await lockRoot();
   const bAtDaemon = Promise.withResolvers<void>();
   const answerB = Promise.withResolvers<void>();
-  const engine = await toolHookEngine(root, async eventId => {
+  const engine = await hookEngine(root, async eventId => {
     if (eventId === FIRST_CALL) return await bAtDaemon.promise;
     bAtDaemon.resolve();
     await answerB.promise;
