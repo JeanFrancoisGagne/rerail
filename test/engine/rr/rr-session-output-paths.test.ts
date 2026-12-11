@@ -9,6 +9,7 @@ import { RrSession } from "../../../src/engine/rr/rr-session.js";
 import { holdRemovals } from "../../support/platform/held-removal.js";
 
 vi.mock("node:fs/promises", { spy: true });
+vi.mock("node:timers/promises", { spy: true });
 
 // Only the failed removals leave a finding. Reading that path again would report it for a clean checkout.
 function worker() {
@@ -87,17 +88,17 @@ it("keeps a dirty output out of use after the default removal exhausts its retri
   const session = new RrSession(rrBudgets(), undefined, { start: child.start });
   const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
   const refused = holdRemovals(vi.mocked(rm), actual.rm, Infinity);
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  // Skip only the backoff. Let the default callback decide when to stop retrying.
+  vi.mocked(setTimeout).mockResolvedValue(undefined);
   try {
     const run = (root: string) => session.run(root, { policies: [] }, 1_000);
     expect(await run("bad")).toMatchObject({ status: "completed", findings: [{ path: "bad.py" }] });
     session.forget("bad");
     await setImmediate();
-    await vi.runAllTimersAsync();
     expect(refused).toEqual(Array(FOLDER_REMOVAL_RETRIES.maxRetries + 1).fill(child.paths[0]));
     expect(await run("clean")).toMatchObject({ status: "completed", findings: [], failures: [] });
   } finally {
-    vi.useRealTimers();
+    vi.mocked(setTimeout).mockRestore();
     vi.mocked(rm).mockRestore();
     await session.close();
   }
