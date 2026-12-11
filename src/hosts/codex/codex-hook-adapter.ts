@@ -127,10 +127,10 @@ export async function handleCodexEvent(
   const sessionId = requiredText(input, "session_id");
   const deliveries: AdapterDelivery[] = [];
   const path = pendingPath(storageRoot, "codex", sessionId);
-  // The session's shell patches wait for their result beside its held steers (`<digest>.patches`), read and written
-  // under its lock: a hook the daemon answers holds it but while its events go out; one that leaves its events takes it
-  // for these reads and writes alone (`RerailEventLoop.untaken`). They end before this hook's own event: taken first, so
-  // no other hook ends them again, and put back when their results could not go out.
+  // Shell patch calls wait beside held steers in `<digest>.patches`. A hook the daemon answers takes the session
+  // lock on demand. A hook that leaves its events (`untaken`) takes it only to read or update this file.
+  // Take waiting calls so no other hook reports them too. Send their results before this hook's own events.
+  // Put the calls back if sending fails.
   const locked = patchFileLock(storageRoot, sessionId, lock, eventLoop.untaken);
   const patches = join(dirname(path), `${basename(path, ".json")}.patches`);
   const open = await openHookPatches(patches, hook, locked, { lock, untaken: eventLoop.untaken });
@@ -140,7 +140,9 @@ export async function handleCodexEvent(
     await savePatches(patches, open, hook, locked);
     throw error;
   }
-  // Read again: a hook of the session may have written the file while this one's events went out without the lock.
+  // Read again: another hook may have written the file while this one's events went out without the lock.
+  // With no steer to route, an overlapping Read can report before this hook saves its patch id. The first hook
+  // to take the id after the save then reports the result.
   await savePatches(patches, [shellPatchCall(input)], hook, locked);
   // Left for a daemon that is not reading: the session's held steers wait in their file for the next hook it answers.
   if (eventLoop.untaken === true) return {};

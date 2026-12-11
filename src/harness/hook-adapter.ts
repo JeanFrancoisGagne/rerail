@@ -393,16 +393,6 @@ function filePresent(path: string): boolean {
   return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
 }
 
-function lockFilePresent(path: string, platform: NodeJS.Platform): boolean {
-  try {
-    return filePresent(path);
-  } catch (error) {
-    // A Windows scanner can still hold the lock file while its owner is deleting it.
-    if (heldOnWindows(error, platform)) return true;
-    throw error;
-  }
-}
-
 /** Check for a writer before checking its files, in case it is about to publish one. */
 export function sessionFilesMayExist(lock: SessionLock | undefined, ...paths: readonly string[]): boolean {
   return lock?.contended?.() === true || paths.some(filePresent);
@@ -463,11 +453,14 @@ async function withLockFile<T>(
   timing: LockTiming,
 ): Promise<T> {
   const owner = JSON.stringify({ pid: process.pid, token: randomUUID() } satisfies LockOwner);
-  let folderReady: Promise<void> | undefined;
+  let folderReady = false;
   let stopHolding: (() => void) | undefined;
   let taking: Promise<void> | undefined;
   const acquire = async (): Promise<void> => {
-    await (folderReady ??= makeLedgerFolder(dirname(path)));
+    if (!folderReady) {
+      await makeLedgerFolder(dirname(path));
+      folderReady = true;
+    }
     stopHolding = await acquireLock(path, owner, label, timing);
   };
   const take = async (): Promise<void> => {
@@ -490,7 +483,7 @@ async function withLockFile<T>(
   let keeping = 0;
   let needsRoutingAtAnswer: boolean | undefined;
   const lock: SessionLock = {
-    contended: () => stopHolding === undefined && lockFilePresent(path, timing.platform),
+    contended: () => stopHolding === undefined && filePresent(path),
     routingNeededAtAnswer: () => needsRoutingAtAnswer,
     async kept(work) {
       await take();
