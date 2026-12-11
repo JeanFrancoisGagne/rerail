@@ -5,7 +5,7 @@ import { setTimeout } from "node:timers/promises";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { removeWithRetry } from "../../../src/engine/file-replace.js";
 import { rrBudgets } from "../../../src/engine/rr/rr-budgets.js";
-import { RR_CHILDREN_FOLDER, startSessionChild } from "../../../src/engine/rr/rr-child-process.js";
+import { RR_CHILDREN_FOLDER } from "../../../src/engine/rr/rr-child-process.js";
 import type { RrRunOutcome } from "../../../src/engine/rr/rr-runner.js";
 import { RrSession } from "../../../src/engine/rr/rr-session.js";
 import { defaultRerailHome } from "../../../src/engine/storage/rerail-home.js";
@@ -265,46 +265,45 @@ describe("a checkout's resident .rerail session", () => {
     }
   });
 
-  it.runIf(process.platform === "win32")("checks while Windows holds an old output open, then reuses the folder once removed", { timeout: 60_000 }, async () => {
+  it("checks another file while removal is pending and reuses the cleaned output on the third check", { timeout: 60_000 }, async () => {
     const checkout = join(temporary, "held-output");
     mkdirSync(checkout);
-    const file = join(checkout, "edit.py");
-    writeFileSync(file, "shout(1)\n");
-    const budgets = rrBudgets();
-    const child = startSessionChild(budgets);
-    const outputs = join(child.directory, "out");
-    const retry = Promise.withResolvers<void>();
+    writeFileSync(join(checkout, "bad.py"), "shout(1)\n");
+    writeFileSync(join(checkout, "clean.py"), "x = 1\n");
+    const held = Promise.withResolvers<string>();
     const unlocked = Promise.withResolvers<void>();
     let removal: Promise<void> | undefined;
-    const session = new RrSession(budgets, undefined, {
-      start: () => child,
-      removeOutput: path => removal = removeWithRetry(path, { sleep: () => {
-        retry.resolve();
-        return unlocked.promise;
-      } }),
+    let fd: number | undefined;
+    const session = new RrSession(rrBudgets(), undefined, {
+      removeOutput: path => {
+        if (removal !== undefined) return removal = removeWithRetry(path);
+        const wait = () => {
+          held.resolve(path);
+          return unlocked.promise;
+        };
+        // Unix can unlink an open file. Pause before removal there, and at the first real retry on Windows.
+        if (process.platform !== "win32") return removal = wait().then(() => removeWithRetry(path));
+        fd = openSync(join(path, "held"), constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | 0x10000000);
+        return removal = removeWithRetry(path, { sleep: wait });
+      },
     });
-    const run = () => session.run(checkout, { policies: [policy] }, 20_000);
+    const run = (file: string) => session.run(checkout, { policies: [policy], inputFiles: [file] }, 20_000);
+    const clean = { status: "completed", paths: ["clean.py"], findings: [], failures: [] };
     try {
-      expect(await run()).toMatchObject({ status: "completed", findings: [{ path: "edit.py" }] });
-      const [old] = readdirSync(outputs);
-      if (old === undefined) throw new Error("the worker wrote no outputs");
-      // Libuv's exclusive open denies delete sharing. Keep the retry parked until the next check answers.
-      const fd = openSync(join(outputs, old, "held"), constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | 0x10000000);
+      expect(await run("bad.py")).toMatchObject({ status: "completed", findings: [{ path: "bad.py" }], failures: [] });
       try {
-        session.forget(checkout);
-        writeFileSync(file, "x = 1\n");
-        const checked = Promise.all([retry.promise, run()]).then(([, result]) => result);
+        const checked = Promise.all([held.promise, run("clean.py")]);
         expect(await Promise.race([checked, setTimeout(10_000, "waiting for removal", { ref: false })]))
-          .toMatchObject({ status: "completed", findings: [] });
+          .toMatchObject([expect.any(String), clean]);
       } finally {
-        closeSync(fd);
+        if (fd !== undefined) closeSync(fd);
         unlocked.resolve();
       }
+      const old = await held.promise;
       await removal;
-      expect(readdirSync(outputs)).not.toContain(old);
-      expect(await session.run(checkout, { policies: [policy], inputFiles: ["edit.py"] }, 20_000))
-        .toMatchObject({ status: "completed", findings: [] });
-      expect(readdirSync(outputs)).toContain(old);
+      expect(existsSync(old)).toBe(false);
+      expect(await run("clean.py")).toMatchObject(clean);
+      expect(existsSync(old)).toBe(true);
     } finally {
       await session.close();
     }
