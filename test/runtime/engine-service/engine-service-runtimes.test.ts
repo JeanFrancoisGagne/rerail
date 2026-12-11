@@ -662,8 +662,8 @@ describe("the engine service's idle close", () => {
         await send({ kind: "result", eventId: `${sessionId}:${toolCallId}:result`, ...tool, output: "ok" });
       },
       /** The end of a turn of `sessionId`, which waits for the session's walks and their checks. */
-      turnEnd: (sessionId: string, turn: string) =>
-        send({ kind: "turn-end", eventId: `${sessionId}:${turn}`, sessionId, session: session(sessionId), text: "done" }),
+      turnEnd: (sessionId: string, turn: string, cwd = first) =>
+        send({ kind: "turn-end", eventId: `${sessionId}:${turn}`, sessionId, session: session(sessionId, cwd), text: "done" }),
     };
   }
 
@@ -1846,14 +1846,14 @@ describe("the engine service's idle close", () => {
     runProgram("git", ["worktree", "add", "--quiet", "--detach", worktree], { cwd: repo });
     startTestRepository(worktree, fixture.databasePath);
     await fixture.start("a", worktree);
+    // Finish the opening walk before leaving a call pending. Between Git reads the checkout can look idle on Windows.
+    await fixture.turnEnd("a", "baseline", worktree);
     const input = { file_path: join(worktree, "app.ts") };
     await fixture.send({
       kind: "call", eventId: "a:call", sessionId: "a", session: fixture.session("a", worktree),
       toolCallId: "t1", toolName: "Read", input, effect: effectOf("Read", input),
     });
     await fixture.steer("a", "Fix app.ts.");
-    // A Git read that the open started can still hold the checkout on Windows.
-    await vi.waitFor(() => expect(runningIn(worktree)).toEqual([]), { timeout: 5_000 });
     return { ...fixture, repo, worktree };
   }
 
