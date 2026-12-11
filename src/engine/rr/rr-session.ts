@@ -10,7 +10,7 @@
  * `killed` or `failed`, and it runs nothing more (`lost` says why). Its owner falls back to runs with nothing kept.
  */
 import { join } from "node:path";
-import { removeScratch } from "../file-replace.js";
+import { removeWithRetry } from "../file-replace.js";
 import type { RrRunRequest, RrRunResult } from "../native/native.js";
 import type { RrBudgets } from "./rr-budgets.js";
 import { type RrKillReason, startSessionChild, type StartedSessionChild } from "./rr-child-process.js";
@@ -20,12 +20,8 @@ import type { RrRunOutcome } from "./rr-runner.js";
 /** A run of the session: the request less its checkout, which the run names, and its outputs, which are the session's own. */
 export type RrSessionRun = Omit<RrRunRequest, "root" | "out">;
 
-/**
- * Where a checkout's runs write their outputs: the checkout's own directory (`out/<n>`), and in it the directory of
- * the rule set (`rules`) its last run carried (`out/<n>/<m>`).
- */
-interface Outputs {
-  readonly checkout: string;
+/** A whole-checkout run can keep its outputs while the rules and options stay the same. */
+interface CheckoutOutput {
   readonly rules: string;
   readonly directory: string;
 }
@@ -63,15 +59,9 @@ export class RrSession {
   #lost: string | undefined;
   /** The last run asked for, settled once it has ended: the next is sent after it. */
   #tail: Promise<unknown> = Promise.resolve();
-  /**
-   * Each checkout's outputs, by its root. The engine reads every outputs directory below the one a run is given, and a
-   * run of other rules may fill fewer places than an earlier one did, whose outputs would then place its findings and
-   * fixes by files as they were: a run of another rule set over a checkout writes in a directory of its own, and the
-   * child removes the checkout's earlier ones, never another checkout's. A run of the same rules writes in the same
-   * directory, over the outputs the checkout's last run left, as the engine does best. No two checkouts share one: each
-   * one's outputs place its own files.
-   */
-  readonly #outputs = new Map<string, Outputs>();
+  readonly #outputs = new Map<string, CheckoutOutput>();
+  #localOutput: string | undefined;
+  readonly #cleanOutputs: string[] = [];
   #outputsMade = 0;
   /** Settled once the child has ended, or failed to start. */
   readonly #exited: Promise<void>;
@@ -86,7 +76,7 @@ export class RrSession {
     this.#budgets = budgets;
     this.#reported = reported;
     this.#started = (io.start ?? startSessionChild)(budgets);
-    this.#removeOutput = io.removeOutput ?? removeScratch;
+    this.#removeOutput = io.removeOutput ?? removeWithRetry;
     const { child } = this.#started;
     const { promise: exited, resolve: exit } = Promise.withResolvers<void>();
     this.#exited = exited;
@@ -125,10 +115,11 @@ export class RrSession {
    * and a later run over it writes in a new directory.
    */
   forget(root: string): void {
-    const outputs = this.#outputs.get(root);
-    if (outputs === undefined) return;
-    this.#outputs.delete(root);
-    void this.#tail.then(() => this.#removeOutput(outputs.checkout)).catch(() => {});
+    this.#tail = this.#tail.then(() => {
+      const output = this.#outputs.get(root);
+      this.#outputs.delete(root);
+      this.#retireOutput(output?.directory);
+    });
   }
 
   /**
@@ -155,20 +146,33 @@ export class RrSession {
     return promise;
   }
 
-  /**
-   * The outputs directory of a run of `run`'s rules over the checkout at `root`: its last run's where they are the
-   * same whole-checkout rule set, else a new one in the checkout's directory. Runs carrying `inputFiles` always get a
-   * fresh directory (the child removes the previous one), so a check over fewer files never reads stale output files
-   * an earlier single-file check left behind.
-   */
   #outputsFor(root: string, run: RrSessionRun): string {
+    if (run.inputFiles !== undefined) {
+      this.#retireOutput(this.#localOutput);
+      this.#localOutput = this.#takeCleanOutput();
+      return this.#localOutput;
+    }
     const rules = JSON.stringify([run.policies, run.options ?? {}]);
-    const outputs = this.#outputs.get(root);
-    if (run.inputFiles === undefined && outputs?.rules === rules) return outputs.directory;
-    const checkout = outputs?.checkout ?? join(this.#started.directory, "out", String(++this.#outputsMade));
-    const directory = join(checkout, String(++this.#outputsMade));
-    this.#outputs.set(root, { checkout, rules, directory });
+    const output = this.#outputs.get(root);
+    if (output?.rules === rules) return output.directory;
+    this.#retireOutput(output?.directory);
+    const directory = this.#takeCleanOutput();
+    this.#outputs.set(root, { rules, directory });
     return directory;
+  }
+
+  /** A check never waits for a slot. If none is clean yet, give it a path the worker has never used. */
+  #takeCleanOutput(): string {
+    return this.#cleanOutputs.pop() ?? join(this.#started.directory, "out", String(++this.#outputsMade));
+  }
+
+  #retireOutput(directory: string | undefined): void {
+    if (directory === undefined) return;
+    void this.#removeOutput(directory).then(() => {
+      this.#cleanOutputs.push(directory);
+    }, () => {
+      // The old findings may still be there. Leave this path for session cleanup, not another check.
+    });
   }
 
   /** A message from the child: a memory report, or the answer to a run. */
