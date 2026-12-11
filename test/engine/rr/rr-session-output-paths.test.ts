@@ -60,10 +60,12 @@ it("checks while a folder removal is pending, then reuses only the slot whose re
     session.forget("bad");
     expect(await Promise.race([run("clean"), setImmediate("still waiting")])).toMatchObject({ status: "completed", findings: [] });
     held.reject(new Error("folder is held"));
-    session.forget("clean");
     await setImmediate();
     expect(await run("another")).toMatchObject({ status: "completed", findings: [] });
-    expect(child.paths[2]).toBe(child.paths[1]);
+    session.forget("clean");
+    await setImmediate();
+    expect(await run("last")).toMatchObject({ status: "completed", findings: [] });
+    expect(child.paths[3]).toBe(child.paths[1]);
   } finally {
     held.resolve();
     await session.close();
