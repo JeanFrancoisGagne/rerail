@@ -22,7 +22,7 @@
  */
 import { constants } from "node:fs";
 import { type FileHandle, lstat, open, realpath, stat } from "node:fs/promises";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileStamp } from "./file-stamp.js";
 import { gitHead, gitHome, type GitReadOptions, type GitResult, runGitAsync } from "./git.js";
 import { openNoFollow } from "./no-follow.js";
@@ -139,6 +139,58 @@ async function folderAt(path: string): Promise<string | undefined> {
     return (await stat(path)).isDirectory() ? path : undefined;
   } catch {
     return undefined;
+  }
+}
+
+export interface RegisteredWorktree extends Layout {
+  readonly repository: string;
+}
+
+/** The files that still identify a linked worktree after its checkout folder is gone. */
+export async function registeredWorktree(cwd: string): Promise<RegisteredWorktree | undefined> {
+  const gitDir = await namedGitDir(cwd, await fileText(join(cwd, ".git")));
+  if (gitDir === undefined) return undefined;
+  const commonDir = await commonDirOf(gitDir);
+  if (commonDir === undefined || !worktreeEntry(commonDir, gitDir) || !(await linksBack(gitDir, cwd))) return undefined;
+  const repository = await directoryIdentity(commonDir);
+  return repository === undefined ? undefined : { gitDir, commonDir, repository };
+}
+
+async function linksBack(gitDir: string, cwd: string): Promise<boolean> {
+  const backlink = await fileText(join(gitDir, "gitdir"));
+  if (backlink === undefined || backlink === "absent") return false;
+  const target = await asGitResolves(gitDir, backlink.trimEnd());
+  const dotGit = await asGitResolves(cwd, ".git");
+  return target !== undefined && dotGit !== undefined && relative(target, dotGit) === "";
+}
+
+async function directoryIdentity(path: string): Promise<string | undefined> {
+  try {
+    const info = await stat(path, { bigint: true });
+    return info.isDirectory() ? `${info.dev}:${info.ino}` : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The linked worktree must own one entry directly under the common repository's `worktrees` folder. */
+function worktreeEntry(commonDir: string, gitDir: string): boolean {
+  const entry = relative(join(commonDir, "worktrees"), gitDir);
+  return entry !== "" && entry !== ".." && dirname(entry) === ".";
+}
+
+/** Both paths must be absent, and the repository that held the Git entry must still answer. */
+export async function worktreeWasRemoved(cwd: string, { gitDir, commonDir, repository }: RegisteredWorktree): Promise<boolean> {
+  if (!(await missingPath(cwd, stat)) || !(await missingPath(gitDir, lstat))) return false;
+  return await directoryIdentity(commonDir) === repository && headTarget(await fileText(join(commonDir, "HEAD"))) !== undefined;
+}
+
+async function missingPath(path: string, look: typeof stat | typeof lstat): Promise<boolean> {
+  try {
+    await look(path);
+    return false;
+  } catch (error) {
+    return error instanceof Error && "code" in error && error.code === "ENOENT";
   }
 }
 

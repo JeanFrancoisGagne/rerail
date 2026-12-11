@@ -92,10 +92,11 @@ export class KeptRuntimes {
    * what it closed has been collected.
    */
   async sweep(): Promise<void> {
-    const due = this.#keptSince(this.#options.now() - UNUSED_KEEP_MS);
+    const cutoff = this.#options.now() - UNUSED_KEEP_MS;
+    const due = this.#keptSince(cutoff);
     if (due.length === 0) return;
     if (this.#options.needsRoom()) await this.#close(due);
-    else await this.#lookForRemoved(due);
+    else await this.#lookForRemoved(due, cutoff);
   }
 
   /** Closes every kept runtime, however recently left, and settles once each has closed and been collected. */
@@ -121,10 +122,16 @@ export class KeptRuntimes {
 
   /** Closes each of `keys` still kept and closable, then collects once for them all. */
   async #close(keys: readonly string[]): Promise<void> {
-    const closing = keys.filter(key => this.#kept.delete(key) && this.#closable(key)).map(key => this.#options.close(key));
+    const closing = keys.map(key => this.#startClose(key)).filter(work => work !== undefined);
     if (closing.length === 0) return;
     await Promise.allSettled(closing);
     this.#options.collect();
+  }
+
+  #startClose(key: string, cutoff = Infinity): Promise<void> | undefined {
+    // An event can take the runtime and leave it again while the folder check is in progress.
+    if ((this.#kept.get(key) ?? Infinity) > cutoff) return undefined;
+    return this.#kept.delete(key) && this.#closable(key) ? this.#options.close(key) : undefined;
   }
 
   /**
@@ -132,22 +139,34 @@ export class KeptRuntimes {
    * event loop and one folder at a time, so a share that does not answer holds one of libuv's threads and no hook; while
    * a look runs, the next sweep starts none.
    */
-  async #lookForRemoved(keys: readonly string[]): Promise<void> {
+  async #lookForRemoved(keys: readonly string[], cutoff: number): Promise<void> {
     if (this.#looking) return;
     this.#looking = true;
     try {
-      await this.#closeRemoved(keys);
+      await this.#closeRemoved(keys, cutoff);
     } finally {
       this.#looking = false;
     }
   }
 
-  async #closeRemoved(keys: readonly string[]): Promise<void> {
-    const removed = this.#options.removed ?? folderRemoved;
-    for (const key of keys) {
-      const folder = this.#options.folderOf(key);
-      if (folder !== undefined && await removed(folder)) await this.#close([key]);
+  async #closeRemoved(keys: readonly string[], cutoff: number): Promise<void> {
+    let closedAny = false;
+    try {
+      for (const key of keys) {
+        if (!(await this.#checkoutRemoved(key))) continue;
+        const closing = this.#startClose(key, cutoff);
+        if (closing === undefined) continue;
+        closedAny = true;
+        await Promise.allSettled([closing]);
+      }
+    } finally {
+      if (closedAny) this.#options.collect();
     }
+  }
+
+  async #checkoutRemoved(key: string): Promise<boolean> {
+    const folder = this.#options.folderOf(key);
+    return folder !== undefined && await (this.#options.removed ?? folderRemoved)(folder);
   }
 }
 

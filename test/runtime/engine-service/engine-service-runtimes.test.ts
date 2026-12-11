@@ -1877,10 +1877,10 @@ describe("the engine service's idle close", () => {
     expect((await prompt("a", "back", worktree)).map(delivery => delivery.content)).toEqual(["Fix app.ts."]);
   });
 
-  it.each(["worktree", "worktree and repository"])("keeps the owing session when the %s disappear without Git", async missing => {
+  it.each([false, true])("keeps the owing session after manual deletion (repository also gone: %s)", async repoGone => {
     const { repo, worktree, clock, service, ended } = await owingWorktree();
     await removeFolder(worktree);
-    if (missing === "worktree and repository") await rename(repo, `${repo}-off-disk`);
+    if (repoGone) await rename(repo, `${repo}-off-disk`);
     clock.now += 60_000;
     await service.closeIdleSessions();
     expect(ended("a")).toBeNull();

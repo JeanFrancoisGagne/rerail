@@ -3593,7 +3593,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
       const owing = (): boolean => options.evenIfOwing !== true && this.#owesAgent(state);
       if (owing()) return { kind: "owing" };
       const at = options.at ?? Date.now();
-      if (options.end === true) return await this.#endIdle(state, at);
+      if (options.end === true) return await this.#endIdle(state, at, true);
       const suspension = await this.#suspension(state, at);
       // Asked again: the control timer may have claimed a scan while the walks were read, which the session now runs.
       if (owing()) return { kind: "owing" };
@@ -3602,15 +3602,26 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     });
   }
 
+  /** Ends the session of a confirmed removed worktree without recreating its ledger. */
+  endRemovedWorktreeSession(sessionId: string, at: number): Promise<void> {
+    return this.#ingestLanes.run(sessionId, async () => {
+      const state = this.#sessions.get(sessionId);
+      if (state === undefined) return;
+      // Even an empty owed entry would write a ledger if the old ledger recorded something owed.
+      state.owed.recorded = 0;
+      await this.#endIdle(state, at, false);
+    });
+  }
+
   /**
    * Ends a quiet session as its end would: its memory freed, its record ended, its scans interrupted and its owner
    * released, so it reads as ended until its next event opens it again. For a runtime whose owner rows name no lock
    * (`end` of `closeIdleSession`): after a kill, a later start judges such a row only by its pid, which another process
-   * can hold, so a session kept open would read as live and owned for good. What the session owes its agent waits in
-   * its ledger for that next event, as across its daemon's stop. Its record ends at `at`, the idle close's time.
+   * can hold, so a session kept open would read as live and owned for good. With `keepOwed`, what the session owes
+   * waits in its ledger for the next event. The record ends at `at`.
    */
-  async #endIdle(state: RuntimeSessionState, at: number): Promise<IdleClose> {
-    state.keepsOwed = true;
+  async #endIdle(state: RuntimeSessionState, at: number, keepOwed: boolean): Promise<IdleClose> {
+    state.keepsOwed = keepOwed;
     state.endsAt = at;
     await this.#router(state.descriptor.host).stop(state.descriptor.sessionId);
     return { kind: "ended" };

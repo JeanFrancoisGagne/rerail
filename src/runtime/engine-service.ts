@@ -32,6 +32,7 @@ import { DAEMON_ACCESS_HEADER, ENGINE_ANSWER_WAIT_MS, sameSecret, type EngineEnd
 import { ENGINE_CHALLENGE_HEADER, ENGINE_PROOF_PATH, engineHoldsCapability, engineProof, isEngineChallenge } from "./daemon/engine-proof.js";
 import { isNamedPipe } from "./daemon/engine-pipe.js";
 import { KeptRuntimes } from "./memory/kept-runtimes.js";
+import { registeredWorktree, type RegisteredWorktree, worktreeWasRemoved } from "../engine/git-head-reader.js";
 import { memoryRoom } from "./memory/memory-room.js";
 import { checkoutStatus } from "./repository-start.js";
 import { nativeTreeWatch, type TreeWatch } from "../engine/code-rule/tree-watch.js";
@@ -375,6 +376,9 @@ interface EngineRoutingState {
   kept: KeptRuntimes;
   /** What each open runtime was made with, by its key: a suspended session's runtime is made again from it. */
   runtimeOptions: Map<string, RerailRuntimeOptions>;
+  /** Git's entry for each runtime's checkout, read at open while the checkout can still name it. */
+  registeredWorktrees: WeakMap<RerailRuntime, Promise<RegisteredWorktree | undefined>>;
+  worktreeSweep: "idle" | "checking" | "stopped";
   /** The sessions the idle close suspended, by session id, until a runtime opens one again or the service closes. */
   suspended: Map<string, SuspendedEntry>;
   /** The wait of each suspended session whose open for a scan met another process's write lock (`retryResume`). */
@@ -681,6 +685,8 @@ function runtimeFor(
   });
   state.runtimes.set(runtimeKey, runtime);
   state.runtimeOptions.set(runtimeKey, runtimeOptions);
+  // Start the read now. The hook need not wait for a checkout on a slow share.
+  state.registeredWorktrees.set(runtime, registeredWorktree(runtimeOptions.workspaceRoot).catch(() => undefined));
   return runtime;
 }
 
@@ -782,9 +788,68 @@ function reportIdleSweepFailure(error: unknown): void {
  * start then, or by a sweep a free lock brings.
  */
 async function sweepSessions(state: EngineRoutingState, idleMs: number, now: () => number, databasePath: string): Promise<void> {
+  if (state.worktreeSweep === "idle") await endRemovedWorktreeSessions(state);
   await closeIdleSessions(state, idleMs, now);
   await endUnopenableSessions(state);
   if (someOwnerLockFreed(databasePath)) endAbandonedSessions(databasePath, idleMs, now);
+}
+
+interface RemovedWorkspace {
+  readonly runtime: RerailRuntime;
+  readonly folder: string;
+  readonly entry: RegisteredWorktree;
+}
+
+async function removedWorkspace(state: EngineRoutingState, runtimeKey: string): Promise<RemovedWorkspace | undefined> {
+  const runtime = state.runtimes.get(runtimeKey);
+  const folder = openFolder(state, runtimeKey);
+  if (runtime === undefined || folder === undefined) return undefined;
+  const entry = await state.registeredWorktrees.get(runtime);
+  if (entry === undefined || !(await worktreeWasRemoved(folder, entry))) return undefined;
+  return { runtime, folder, entry };
+}
+
+/** Look off the event loop, one checkout at a time. A stalled look does not start more looks on later sweeps. */
+async function endRemovedWorktreeSessions(state: EngineRoutingState): Promise<void> {
+  state.worktreeSweep = "checking";
+  const checked = new Map<string, RemovedWorkspace | undefined>();
+  try {
+    for (const lane of [...state.lastEventAt.keys()]) {
+      const [runtimeKey, sessionId] = JSON.parse(lane) as [string, string];
+      if (!checked.has(runtimeKey)) checked.set(runtimeKey, await removedWorkspace(state, runtimeKey));
+      const removed = checked.get(runtimeKey);
+      if (removed !== undefined) await endRemovedSession(state, { lane, runtimeKey, sessionId, removed });
+    }
+  } finally {
+    finishWorktreeSweep(state);
+  }
+}
+
+function finishWorktreeSweep(state: EngineRoutingState): void {
+  if (state.worktreeSweep === "checking") state.worktreeSweep = "idle";
+}
+
+interface RemovedSession {
+  readonly lane: string;
+  readonly runtimeKey: string;
+  readonly sessionId: string;
+  readonly removed: RemovedWorkspace;
+}
+
+/** Recheck in the session's lane so a folder that came back while the close waited keeps its session. */
+async function endRemovedSession(state: EngineRoutingState, { lane, runtimeKey, sessionId, removed }: RemovedSession): Promise<void> {
+  if (state.worktreeSweep === "stopped") return;
+  const work = state.lanes.run(lane, async () => {
+    const seenAt = state.lastEventAt.get(lane);
+    if (seenAt === undefined || state.runtimes.get(runtimeKey) !== removed.runtime) return;
+    if (!(await worktreeWasRemoved(removed.folder, removed.entry))) return;
+    await removed.runtime.endRemovedWorktreeSession(sessionId, seenAt);
+    afterSessionEnd(state, sessionId, runtimeKey);
+  });
+  track(state, work);
+  await work.catch(error => {
+    process.stderr.write(`rerail: closing session ${sessionId} of removed worktree failed: ${error instanceof Error ? error.message : String(error)}\n`);
+  });
 }
 
 /**
@@ -1510,6 +1575,8 @@ export async function startEngineService(options: EngineServiceOptions): Promise
     pending: new Set(),
     kept: keptRuntimes(() => routing, options.needsRoom ?? memoryRoom(), options.now ?? (() => performance.now())),
     runtimeOptions: new Map(),
+    registeredWorktrees: new WeakMap(),
+    worktreeSweep: "idle",
     suspended: new Map(),
     resumeRetries: new Map(),
     receiptWriters: new Map(),
@@ -1555,6 +1622,7 @@ export async function startEngineService(options: EngineServiceOptions): Promise
     async close() {
       untaken.close();
       clearInterval(idleSweep);
+      routing.worktreeSweep = "stopped";
       for (const wait of routing.resumeRetries.values()) wait.abort();
       routing.resumeRetries.clear();
       try {
