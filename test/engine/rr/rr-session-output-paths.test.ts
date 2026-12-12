@@ -28,7 +28,7 @@ function worker() {
   const release = vi.fn(() => true);
   child.send = (message: unknown) => {
     if (typeof message !== "object" || message === null || !("id" in message)) throw new Error("expected a request");
-    if (releasing) throw new Error("next request before the worker released the output");
+    expect(releasing, "the worker must finish releasing the output before the next request").toBe(false);
     if ("retireOutput" in message && typeof message.retireOutput === "string") {
       retired.push(message.retireOutput);
       releasing = true;

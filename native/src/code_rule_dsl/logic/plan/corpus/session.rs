@@ -428,9 +428,14 @@ fn retiring_outputs_drops_their_stacks_and_relations_only() {
             session.written.get_mut().unwrap().insert(path.join("violation"), ([1; 32], 1));
         }
     }
+    // Close the file observer here. Joining its writer from a thread-local destructor can hang on Windows.
+    let cache = dir.path().join("store.sqlite");
+    let previous = super::TEST_TAPE_CACHE.replace(Some(cache.clone()));
     for n in 1..=6 {
         handle.retire_output(&out.join(n.to_string()));
     }
+    super::TEST_TAPE_CACHE.set(previous);
+    crate::content_store::observe::forget(&crate::content_store::observe::store_beside(&cache));
     let mut session = handle.session.lock();
     let stacks = session.stacks.get_mut().unwrap().keys().cloned().collect::<Vec<_>>();
     let written = session.written.get_mut().unwrap().keys().cloned().collect::<Vec<_>>();
