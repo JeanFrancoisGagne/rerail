@@ -1838,24 +1838,36 @@ describe("the engine service's idle close", () => {
     return { ...service, steer };
   }
 
-  async function owingWorktree() {
+  async function owingWorktree(subfolder = "") {
     const name = "linked";
     const fixture = await steeringService({ needsRoom: () => false, storageUnder: name });
     const repo = gitRepository(join(dirname(fixture.first), "main"));
     const worktree = join(dirname(repo), name);
     runProgram("git", ["worktree", "add", "--quiet", "--detach", worktree], { cwd: repo });
     startTestRepository(worktree, fixture.databasePath);
-    await fixture.start("a", worktree);
+    const cwd = join(worktree, subfolder);
+    await mkdir(cwd, { recursive: true });
+    await fixture.start("a", cwd);
     // Finish the opening walk before leaving a call pending. Between Git reads the checkout can look idle on Windows.
-    await fixture.turnEnd("a", "baseline", worktree);
-    const input = { file_path: join(worktree, "app.ts") };
+    await fixture.turnEnd("a", "baseline", cwd);
+    const input = { file_path: join(cwd, "app.ts") };
     await fixture.send({
-      kind: "call", eventId: "a:call", sessionId: "a", session: fixture.session("a", worktree),
+      kind: "call", eventId: "a:call", sessionId: "a", session: fixture.session("a", cwd),
       toolCallId: "t1", toolName: "Read", input, effect: effectOf("Read", input),
     });
     await fixture.steer("a", "Fix app.ts.");
     return { ...fixture, repo, worktree };
   }
+
+  it("ends a session started below the root of a removed worktree", async () => {
+    const { repo, worktree, clock, service, ended } = await owingWorktree("packages/api");
+    const lastAt = clock.now;
+    runProgram("git", ["worktree", "remove", "--force", worktree], { cwd: repo });
+    clock.now += MINUTE;
+    await service.closeIdleSessions();
+    expect(ended("a")).toBe(lastAt);
+    expect(existsSync(worktree)).toBe(false);
+  });
 
   it("ends an owing session at the next sweep after git worktree remove, without recreating the folder", async () => {
     const { repo, worktree, clock, service, ended } = await owingWorktree();
