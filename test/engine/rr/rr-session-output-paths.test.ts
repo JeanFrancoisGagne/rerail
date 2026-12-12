@@ -47,8 +47,9 @@ function worker() {
   };
   const closed = vi.fn();
   child.once("close", closed);
-  child.kill = () => child.emit("close", 0, null);
-  return { paths, retired, release, closed, start: () => ({ child, directory: join("scratch", "worker"), removed: Promise.resolve() }) };
+  const exit = () => child.emit("close", 0, null);
+  child.kill = exit;
+  return { paths, retired, release, closed, exit, start: () => ({ child, directory: join("scratch", "worker"), removed: Promise.resolve() }) };
 }
 
 it("uses at most two output paths over file-local checks in four checkouts and retires the last on forget", async () => {
@@ -115,6 +116,8 @@ it("ends the worker holding unreleased records when it refuses to retire an outp
     expect(child.closed).toHaveBeenCalledOnce();
     expect(next).toEqual({ status: "failed", message: "the run did not start: the .rerail session could not release an output: release refused" });
   } finally {
+    // Let close finish even if the session marked itself lost but left the child running.
+    child.exit();
     await session.close();
   }
 });
