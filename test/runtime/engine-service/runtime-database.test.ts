@@ -1,11 +1,14 @@
+import { realpathSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import { join } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import type Database from "better-sqlite3";
 import { afterEach, expect, it, vi } from "vitest";
-import { CheckoutCatalogs } from "../../../src/engine/index.js";
+import { CheckoutCatalogs, SqliteAuditStore } from "../../../src/engine/index.js";
 import { ingestEngineEvent, startEngineService } from "../../../src/runtime/engine-service.js";
+import { RepositoryStartWatch } from "../../../src/runtime/repository-start.js";
 import { RerailRuntime } from "../../../src/runtime/runtime.js";
-import * as stores from "../../../src/runtime/session-store.js";
+import { openRuntimeDatabase, SqliteSessionStore } from "../../../src/runtime/session-store.js";
 import { temporaryDirectories, testEmbedder } from "../../support/hook-events.js";
 import { testEngineEndpoint } from "../../support/platform/engine-endpoint.js";
 import { startTestRepository } from "../../support/started-repository.js";
@@ -32,55 +35,74 @@ afterEach(() => {
 });
 
 function live(databasePath: string): number {
-  return [...clients].filter(client => client.name === databasePath && client.open).length;
+  const file = realpathSync.native(databasePath);
+  return [...clients].filter(client => client.open && !client.memory && realpathSync.native(client.name) === file).length;
 }
 
 function failCatalogClose() {
-  return vi.spyOn(CheckoutCatalogs.prototype, "close").mockImplementationOnce(() => { throw new Error("catalog close failed"); });
+  const close = CheckoutCatalogs.prototype.close;
+  const openAtClose: boolean[] = [];
+  vi.spyOn(CheckoutCatalogs.prototype, "close").mockImplementationOnce(function (this: CheckoutCatalogs) {
+    close.call(this);
+    openAtClose.push(this.database.$client.open);
+    throw new Error("catalog close failed");
+  });
+  return openAtClose;
 }
 
 it("releases the database when runtime construction fails even if a store close throws", async () => {
   const root = await temporaryDirectory({ started: false });
   const databasePath = join(root, "rerail.sqlite");
-  failCatalogClose();
+  // Fail the last store so the earlier stores already hold the queued writer as well as the runtime client.
+  const controls = await vi.importActual<typeof import("../../../src/engine/audit/audit-control.js")>("../../../src/engine/audit/audit-control.js");
+  const failure = new Error("controls unavailable");
+  vi.spyOn(controls, "SqliteAuditControlStore").mockImplementationOnce(function () { throw failure; });
+  const openAtClose = failCatalogClose();
+  const watch = vi.spyOn(RepositoryStartWatch.prototype, "close");
+  const sessions = vi.spyOn(SqliteSessionStore.prototype, "close");
+  const audits = vi.spyOn(SqliteAuditStore.prototype, "close");
   expect(() => new RerailRuntime({
-    databasePath, workspaceRoot: root, storageRoot: join(root, "sessions"), embedder: testEmbedder,
-    get startGate(): boolean { throw new Error("start gate unavailable"); },
-  })).toThrow("start gate unavailable");
+    databasePath, workspaceRoot: root, storageRoot: join(root, "sessions"), embedder: testEmbedder, startGate: true,
+  })).toThrow(failure);
+  expect(openAtClose).toEqual([true]);
+  for (const close of [watch, sessions, audits]) expect(close).toHaveBeenCalledOnce();
   expect(live(databasePath)).toBe(0);
 });
 
 it("releases the database after the stores close when a session rejects during disposal", async () => {
   const root = await temporaryDirectory();
   const databasePath = join(root, "rerail.sqlite");
-  const options = { databasePath, workspaceRoot: root, storageRoot: join(root, "sessions"), embedder: testEmbedder };
-  const other = new RerailRuntime(options);
-  const loan = stores.openRuntimeDatabase(databasePath);
-  // The loan ignores a second close, so the driver's open flag alone cannot show a double release.
-  const release = vi.spyOn(loan, "close");
-  vi.spyOn(stores, "openRuntimeDatabase").mockReturnValueOnce(loan);
   const failure = new Error("auditor close failed");
-  const runtime = new RerailRuntime({ ...options, createAuditor: () => ({
-    openWorkspace: async () => undefined,
-    acceptsPath: () => true,
-    auditGeneratedEdits: async () => { throw new Error("unexpected edit"); },
-    close: async () => { throw failure; },
-  }) });
-  await other.dispose();
-  expect(loan.database.$client.open).toBe(true);
-  await runtime.openSession({ host: "claude-code", sessionId: "a", cwd: root });
-  await runtime.codeRulesOpened("a");
-  const closeStore = failCatalogClose();
+  let openWhileClosing: number | undefined;
+  const close = vi.fn<() => Promise<void>>().mockRejectedValueOnce(failure).mockImplementationOnce(async () => {
+    // Let the first rejection reach dispose while the other session still needs both clients.
+    await setImmediate();
+    openWhileClosing = live(databasePath);
+  });
+  const runtime = new RerailRuntime({
+    databasePath, workspaceRoot: root, storageRoot: join(root, "sessions"), embedder: testEmbedder,
+    createAuditor: () => ({
+      openWorkspace: async () => undefined,
+      acceptsPath: () => true,
+      auditGeneratedEdits: async () => { throw new Error("unexpected edit"); },
+      close,
+    }),
+  });
+  for (const sessionId of ["a", "b"]) {
+    await runtime.openSession({ host: "claude-code", sessionId, cwd: root });
+    await runtime.codeRulesOpened(sessionId);
+  }
+  const openAtClose = failCatalogClose();
   await expect(runtime.dispose()).rejects.toBe(failure);
+  expect(openWhileClosing).toBe(2);
+  expect(openAtClose).toEqual([true]);
   expect(live(databasePath)).toBe(0);
-  expect(closeStore).toHaveBeenCalledBefore(release);
-  expect(release).toHaveBeenCalledTimes(1);
 });
 
 it("keeps the other borrower's connection open after a duplicate release", async () => {
   const path = join(await temporaryDirectory({ started: false }), "rerail.sqlite");
-  const first = stores.openRuntimeDatabase(path);
-  const second = stores.openRuntimeDatabase(path);
+  const first = openRuntimeDatabase(path);
+  const second = openRuntimeDatabase(path);
   try {
     first.close();
     first.close();
@@ -91,11 +113,11 @@ it("keeps the other borrower's connection open after a duplicate release", async
 });
 
 it("keeps databases with the same filename in different folders separate", async () => {
-  const first = stores.openRuntimeDatabase(join(await temporaryDirectory({ started: false }), "rerail.sqlite"));
+  const first = openRuntimeDatabase(join(await temporaryDirectory({ started: false }), "rerail.sqlite"));
   const otherPath = join(await temporaryDirectory({ started: false }), "rerail.sqlite");
-  const second = stores.openRuntimeDatabase(otherPath);
+  const second = openRuntimeDatabase(otherPath);
   try {
-    expect(second.database.$client.name).toBe(otherPath);
+    expect(realpathSync.native(second.database.$client.name)).toBe(realpathSync.native(otherPath));
   } finally {
     second.close();
     first.close();
@@ -116,20 +138,23 @@ it("shares one SQLite connection across six runtimes alongside the queued writer
     await ingestEngineEvent({ socketPath }, { kind: "session-start", eventId: `start-${sessionId}`, session });
     return () => ingestEngineEvent({ socketPath }, { kind: "session-end", eventId: `end-${sessionId}`, sessionId, session });
   }
+  function expectOpen(runtimes: number, connections: number) {
+    expect(service.openRuntimes()).toBe(runtimes);
+    expect(live(databasePath)).toBe(connections);
+  }
   try {
     const endFirst = await start("first");
     const others = [];
     for (let i = 0; i < 5; i += 1) others.push(await start(String(i)));
-    expect(service.openRuntimes()).toBe(6);
-    expect(live(databasePath)).toBe(2);
+    expectOpen(6, 2);
     for (const end of others) await end();
+    expectOpen(6, 2);
     await service.closeUnusedRuntimes();
-    expect(service.openRuntimes()).toBe(1);
-    expect(live(databasePath)).toBe(2);
+    expectOpen(1, 2);
     await endFirst();
+    expectOpen(1, 2);
     await service.closeUnusedRuntimes();
-    expect(service.openRuntimes()).toBe(0);
-    expect(live(databasePath)).toBe(0);
+    expectOpen(0, 0);
   } finally {
     await service.close();
   }
