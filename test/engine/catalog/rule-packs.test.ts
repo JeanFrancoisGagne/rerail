@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createRerailApi,
   createRerailMcpHandler,
@@ -273,17 +273,26 @@ describe("globPattern", () => {
   });
 
   it("reuses a compiled pattern only for the same list of globs", () => {
+    using compile = vi.spyOn(globalThis, "RegExp");
     const pair = globPattern(["a", "b"]);
-    expect(globPattern(["a", "b"])).toBe(pair);
+    const repeated = globPattern(["a", "b"]);
+    expect(compile).toHaveBeenCalledTimes(1);
+    expect(repeated).toBe(pair);
     expect(pair.test("a")).toBe(true);
-    for (const literal of ["a,b", "a\0b", "ab"]) expect(globPattern([literal]).test("a")).toBe(false);
+    for (const literal of ["a,b", "a\0b", "ab"]) {
+      const pattern = globPattern([literal]);
+      expect(pattern.test(literal)).toBe(true);
+      expect(pattern.test("a")).toBe(false);
+    }
   });
 
   it("keeps the last 512 compiled patterns and gives a malformed glob no slot", () => {
     const first = globPattern(["file-0"]);
     for (let i = 1; i < 512; i++) globPattern([`file-${i}`]);
-    for (let i = 0; i < 2; i++) expect(() => globPattern(["{bad"])).toThrow(new Error('Unclosed { in glob "{bad"'));
-    expect(globPattern(["file-0"])).toBe(first);
+    for (let i = 0; i < 2; i++) {
+      expect(() => globPattern(["{bad"])).toThrow(/unclosed.*\{bad\b/iu);
+      expect(globPattern(["file-0"])).toBe(first);
+    }
     globPattern(["file-512"]);
     expect(globPattern(["file-0"])).not.toBe(first);
   });
