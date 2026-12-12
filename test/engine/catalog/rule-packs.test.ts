@@ -279,22 +279,29 @@ describe("globPattern", () => {
     expect(compile).toHaveBeenCalledTimes(1);
     expect(repeated).toBe(pair);
     expect(pair.test("a")).toBe(true);
-    for (const literal of ["a,b", "a\0b", "ab"]) {
+    for (const literal of ["a,b", "a\0b", "a|b", "ab"]) {
       const pattern = globPattern([literal]);
       expect(pattern.test(literal)).toBe(true);
       expect(pattern.test("a")).toBe(false);
     }
   });
 
-  it("keeps the last 512 compiled patterns and gives a malformed glob no slot", () => {
+  it("keeps compiled patterns up to the limit and gives a malformed glob no slot", () => {
     const first = globPattern(["file-0"]);
-    for (let i = 1; i < 512; i++) globPattern([`file-${i}`]);
+    expect(globPattern(["file-0"])).toBe(first);
+    const source = readFileSync(repositoryPath("src", "engine", "catalog", "rule-pack-matcher.ts"), "utf8");
+    const limit = Number(source.match(/\bMAX_GLOB_PATTERNS\s*=\s*(\d+)\b/u)?.[1]);
+    if (!limit) throw new Error("Missing glob pattern limit");
+    for (let i = 1; i < limit; i++) globPattern([`file-${i}`]);
     for (let i = 0; i < 2; i++) {
       expect(() => globPattern(["{bad"])).toThrow(/unclosed.*\{bad\b/iu);
-      expect(globPattern(["file-0"])).toBe(first);
     }
-    globPattern(["file-512"]);
-    expect(globPattern(["file-0"])).not.toBe(first);
+    expect(globPattern(["file-0"])).toBe(first);
+    // Visit the other lists before overflowing so file-0 is oldest by both insertion and use.
+    for (let i = 1; i <= limit; i++) globPattern([`file-${i}`]);
+    const rebuilt = globPattern(["file-0"]);
+    expect(rebuilt).not.toBe(first);
+    expect(rebuilt.test("file-0")).toBe(true);
   });
 });
 
