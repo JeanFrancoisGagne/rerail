@@ -47,7 +47,7 @@ import { SqliteAuditControlStore, type PolicyOwnerClaim } from "../engine/audit/
 import { DEFAULT_AUDIT_SETTINGS } from "../engine/audit/audit-control-schema.js";
 import { CheckoutCatalogs, configurationSignatureOf, startingCheckout } from "../engine/code-rule/code-rule-dsl-catalog.js";
 import { CheckoutOwners } from "../engine/catalog/checkout-owner.js";
-import { checkoutRealpath, physicalPath } from "../engine/catalog/checkout-control.js";
+import { checkoutRealpath, physicalPath, withinCheckout } from "../engine/catalog/checkout-control.js";
 import { CheckoutCodeRuleRouter } from "../engine/code-rule/checkout-code-rule-router.js";
 import { defaultRerailDatabasePath, failWhileWriteLocked } from "../engine/storage/database.js";
 import { makeLedgerFolder, readLedgerFile, readLedgerLines } from "../engine/storage/ledger-paths.js";
@@ -2636,8 +2636,8 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
    * before the session's evaluator closes, which says what the files held as the session last saw them.
    */
   async #keepOwed(state: RuntimeSessionState, owed: Owing): Promise<void> {
-    // A confirmed removal must not recreate the ledger even to clear an old entry.
-    if (state.owedOnClose === "discard") return;
+    // Appending creates the parent folders. Clear a recorded steer or finding only outside the removed checkout.
+    if (state.owedOnClose === "discard" && withinCheckout(state.checkout.root, state.ledgerPath)) return;
     const steers = [...owed.kept.steers, ...await this.#withDigests(state, owed.found.steers)];
     const findings = [...owed.kept.findings, ...await this.#withDigests(state, owed.found.findings)];
     if (steers.length + findings.length > 0 || state.owed.recorded > 0) await this.#recordOwed(state, this.#owedEntry(state, steers, findings));
