@@ -541,13 +541,17 @@ function answeringAgent(pending: readonly PendingCodeRuleCall[], event: AdapterE
  * bridge names files (`withCheckoutPreimages`).
  */
 function unresolvedCodeRuleCalls(ledger: readonly LedgerEntry[], checkout: StartingCheckout): Extract<LedgerEntry, { type: "policy-call" }>[] {
+  const folder = folderBelowCheckout(checkout);
+  return [...openLedgerCalls(ledger).values()].map(call => withCheckoutPreimages(call, folder));
+}
+
+function openLedgerCalls(ledger: readonly LedgerEntry[]): Map<string, Extract<LedgerEntry, { type: "policy-call" }>> {
   const pending = new Map<string, Extract<LedgerEntry, { type: "policy-call" }>>();
   for (const entry of ledger) {
     if (entry.type === "policy-call") pending.set(entry.toolCallId, entry);
     else if (entry.type === "policy-result") pending.delete(entry.toolCallId);
   }
-  const folder = folderBelowCheckout(checkout);
-  return [...pending.values()].map(call => withCheckoutPreimages(call, folder));
+  return pending;
 }
 
 /** The session's folder below the top of its checkout (`/`-separated); empty at the top, or outside it. */
@@ -1144,13 +1148,23 @@ const ledgerWrites = new Map<string, Promise<void>>();
 export async function dropSuspendedOwed({ descriptor, ledgerPath, worktree }: SessionSuspension): Promise<void> {
   if (worktree === undefined || withinCheckout(worktree.folder, ledgerPath)) return;
   await ledgerWrites.get(ledgerPath);
-  await dropLedgerOwed(descriptor.sessionId, ledgerPath);
+  await dropLedgerOwed(descriptor.sessionId, ledgerPath, "removed");
 }
 
-/** Writes an emptied `owed` entry to the ledger of a session not open here, when its last one owes something. */
-async function dropLedgerOwed(sessionId: string, path: string): Promise<void> {
+/** End every call in the ledger, even while the evaluator opens. There are no files left for it to check. */
+async function settleRemovedCalls(path: string, state: JsonlAppendState, calls: Iterable<string>): Promise<void> {
+  try {
+    for (const toolCallId of calls) await appendLedgerEntry(path, { type: "policy-result", toolCallId }, state);
+  } catch (error) {
+    process.stderr.write(`rerail: could not close calls of removed worktree: ${error instanceof Error ? error.message : String(error)}\n`);
+  }
+}
+
+/** Clears the pending work of a session not open here. A removed checkout cannot supply any more tool results. */
+async function dropLedgerOwed(sessionId: string, path: string, checkout?: "removed"): Promise<void> {
   try {
     const { entries, appendState } = await readSessionLedger(path, { sampleText: false });
+    if (checkout === "removed") await settleRemovedCalls(path, appendState, openLedgerCalls(entries).keys());
     if (restoredOwed(entries).recorded === 0) return;
     await appendLedgerEntry(path, { type: "owed", steers: [], findings: [] } satisfies OwedEntry, appendState);
   } catch (error) {
@@ -2670,8 +2684,11 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
    * before the session's evaluator closes, which says what the files held as the session last saw them.
    */
   async #keepOwed(state: RuntimeSessionState, owed: Owing): Promise<void> {
-    // Appending creates the parent folders. Clear a recorded steer or finding only outside the removed checkout.
-    if (state.owedOnClose === "discard" && withinCheckout(state.checkout.root, state.ledgerPath)) return;
+    if (state.owedOnClose === "discard") {
+      // Appending creates the parent folders. Only an external ledger can survive the removal.
+      if (withinCheckout(state.checkout.root, state.ledgerPath)) return;
+      await settleRemovedCalls(state.ledgerPath, state.ledgerAppendState, state.pendingCodeRuleCalls.map(call => call.id));
+    }
     const steers = [...owed.kept.steers, ...await this.#withDigests(state, owed.found.steers)];
     const findings = [...owed.kept.findings, ...await this.#withDigests(state, owed.found.findings)];
     if (steers.length + findings.length > 0 || state.owed.recorded > 0) await this.#recordOwed(state, this.#owedEntry(state, steers, findings));

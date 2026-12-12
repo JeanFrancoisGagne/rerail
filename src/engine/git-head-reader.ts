@@ -183,7 +183,10 @@ function worktreeEntry(commonDir: string, gitDir: string): boolean {
 /** Both paths must be absent, and the repository that held the Git entry must still answer. */
 export async function worktreeWasRemoved({ folder, gitDir, commonDir, repository }: RegisteredWorktree): Promise<boolean> {
   if (!(await missingPath(folder, stat)) || !(await missingPath(gitDir, lstat))) return false;
-  return await directoryIdentity(commonDir) === repository && headTarget(await fileText(join(commonDir, "HEAD"))) !== undefined;
+  if (await directoryIdentity(commonDir) !== repository) return false;
+  const head = await fileText(join(commonDir, "HEAD"));
+  // Git leaves this placeholder with reftables. It shows the repository answers, but it never names a branch to read.
+  return head?.replace(/\n$/u, "") === "ref: refs/heads/.invalid" || headTarget(head) !== undefined;
 }
 
 async function missingPath(path: string, look: typeof stat | typeof lstat): Promise<boolean> {

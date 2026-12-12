@@ -848,8 +848,11 @@ async function endRemovedSession(state: EngineRoutingState, { lane, use, removed
     const runtime = state.runtimes.get(runtimeKey);
     if (runtime === undefined || state.sessionUses.get(lane) !== use) return;
     if (!(await worktreeWasRemoved(removed))) return;
-    await runtime.endRemovedWorktreeSession(sessionId);
-    afterSessionEnd(state, sessionId, runtimeKey);
+    try {
+      await runtime.endRemovedWorktreeSession(sessionId);
+    } finally {
+      afterSessionEnd(state, sessionId, runtimeKey);
+    }
   });
   track(state, work);
   await work.catch(error => {

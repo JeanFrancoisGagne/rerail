@@ -1,1 +1,1 @@
-After `git worktree remove`, Rerail ends the worktree's sessions at their last recorded event on the next minute's check. A killed agent no longer keeps the checkout in use for up to a day. Reusing the ID of a suspended session no longer brings back an old steer.
+After `git worktree remove`, Rerail ends the worktree's sessions at their last recorded event on the next minute's check. A killed agent no longer keeps the checkout in use for up to a day. Reusing the session ID no longer brings back an old edit, steer or finding.
