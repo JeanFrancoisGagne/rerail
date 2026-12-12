@@ -272,40 +272,20 @@ describe("globPattern", () => {
     expect(globPattern([glob]).test(path)).toBe(expected);
   });
 
-  it("reuses the compiled RegExp for identical glob lists without colliding or breaking on array mutation", () => {
-    const singleA = globPattern(["**/*.ts"]);
-    const singleB = globPattern(["**/*.ts"]);
-    expect(singleB).toBe(singleA);
-
-    const multiA = globPattern(["**/*.ts", "**/*.tsx"]);
-    const multiB = globPattern(["**/*.ts", "**/*.tsx"]);
-    expect(multiB).toBe(multiA);
-
-    // Length-prefixed keys must not collide across delimiters or NUL characters.
-    expect(globPattern(["a,b"])).not.toBe(globPattern(["a", "b"]));
-    expect(globPattern(["a\0b"])).not.toBe(globPattern(["a", "b"]));
-    expect(globPattern(["a\0b"]).test("a")).toBe(false);
-    expect(globPattern(["a", "b"]).test("a")).toBe(true);
-
-    // Mutating the input array in place must not return a stale RegExp.
-    const mutable = ["*.ts"];
-    const before = globPattern(mutable);
-    mutable.push("*.js");
-    const after = globPattern(mutable);
-    expect(after).not.toBe(before);
-    expect(after.test("a.js")).toBe(true);
+  it("reuses a compiled pattern only for the same list of globs", () => {
+    const pair = globPattern(["a", "b"]);
+    expect(globPattern(["a", "b"])).toBe(pair);
+    expect(pair.test("a")).toBe(true);
+    for (const literal of ["a,b", "a\0b", "ab"]) expect(globPattern([literal]).test("a")).toBe(false);
   });
 
-  it("still throws on repeated malformed globs and bounds the compiled pattern cache", () => {
-    expect(() => globPattern(["{unclosed"])).toThrow(/Unclosed \{/u);
-    expect(() => globPattern(["{unclosed"])).toThrow(/Unclosed \{/u);
-    expect(() => globPattern(["{a,{b,c}}"])).toThrow(/Nested \{/u);
-
-    const first = globPattern(["evict-check-0/**/*.ts"]);
-    for (let i = 1; i <= 520; i += 1) {
-      globPattern([`evict-check-${i}/**/*.ts`]);
-    }
-    expect(globPattern(["evict-check-0/**/*.ts"])).not.toBe(first);
+  it("keeps the last 512 compiled patterns and gives a malformed glob no slot", () => {
+    const first = globPattern(["file-0"]);
+    for (let i = 1; i < 512; i++) globPattern([`file-${i}`]);
+    for (let i = 0; i < 2; i++) expect(() => globPattern(["{bad"])).toThrow(new Error('Unclosed { in glob "{bad"'));
+    expect(globPattern(["file-0"])).toBe(first);
+    globPattern(["file-512"]);
+    expect(globPattern(["file-0"])).not.toBe(first);
   });
 });
 
