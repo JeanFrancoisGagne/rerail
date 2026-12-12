@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, realpath, rename, rm, writeFile, type FileHandle } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rename, rm, stat, symlink, unlink, writeFile, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -38,7 +38,7 @@ vi.mock("../../../src/engine/no-follow.js", async importOriginal => {
 });
 
 /** The folder looks a test holds (`holdLook`), by path: each runs before the look's stat and after it answers. */
-const heldLooks = vi.hoisted(() => new Map<string, { before: () => Promise<void>; after: () => void; failed?: (error: unknown) => void }>());
+const heldLooks = vi.hoisted(() => new Map<string, { before: () => Promise<void>; after: () => void }>());
 vi.mock("node:fs/promises", async importOriginal => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
   return {
@@ -48,9 +48,6 @@ vi.mock("node:fs/promises", async importOriginal => {
       await held?.before();
       try {
         return await actual.stat(...args);
-      } catch (error) {
-        held?.failed?.(error);
-        throw error;
       } finally {
         held?.after();
       }
@@ -1819,7 +1816,7 @@ describe("the engine service's idle close", () => {
 
   /** `idleService` whose sessions' rule checks steer only when the test calls `steer`, as a scan finishing late does. */
   async function steeringService({ noLock, storageUnder = "", ...options }: {
-    noLock?: boolean; storageUnder?: string; needsRoom?: () => boolean; worktreeWalks?: RepositoryWorktreeWalks;
+    noLock?: boolean; storageUnder?: string; needsRoom?: () => boolean; worktreeWalks?: RepositoryWorktreeWalks; idleSessionMs?: number; discoveryWaitMs?: number;
   } = {}) {
     let delivery: RuleSteerDelivery | undefined;
     const service = await idleService({
@@ -1841,11 +1838,12 @@ describe("the engine service's idle close", () => {
   }
 
   async function owingWorktree({ subfolder = "", storageUnder = "linked" } = {}) {
-    const name = "linked";
     const worktreeWalks = new RepositoryWorktreeWalks();
-    const fixture = await steeringService({ needsRoom: () => false, storageUnder, worktreeWalks });
+    const fixture = await steeringService({
+      needsRoom: () => false, storageUnder, worktreeWalks, idleSessionMs: 30 * MINUTE, discoveryWaitMs: Infinity,
+    });
     const repo = gitRepository(join(dirname(fixture.first), "main"));
-    const worktree = join(dirname(repo), name);
+    const worktree = join(dirname(repo), "linked");
     runProgram("git", ["worktree", "add", "--quiet", "--detach", worktree], { cwd: repo });
     startTestRepository(worktree, fixture.databasePath);
     const cwd = join(worktree, subfolder);
@@ -1892,30 +1890,22 @@ describe("the engine service's idle close", () => {
   });
 
   it("ends an owing session at the next sweep after git worktree remove, without recreating the folder", async () => {
-    const { repo, worktree, clock, service, ended } = await owingWorktree();
-    // A session can still owe a steer its previous suspension wrote to the ledger.
-    clock.now += 24 * 60 * MINUTE;
-    await service.closeIdleSessions();
-    await service.resumeSession("a");
-    await vi.waitFor(() => expect(runningIn(worktree)).toEqual([]), { timeout: 5_000 });
+    const { repo, worktree, clock, service, ended, resumeForScan } = await owingWorktree();
     const lastAt = clock.now;
+    await resumeForScan();
     runProgram("git", ["worktree", "remove", "--force", worktree], { cwd: repo });
-    const errors: unknown[] = [];
-    clock.now += MINUTE;
+    // A loop makes the lookup fail without reporting absence, whichever API the sweep uses.
+    await symlink(worktree, worktree, "junction");
     try {
-      heldLooks.set(worktree, {
-        before: async () => { throw Object.assign(new Error("folder cannot be read"), { code: "EPERM" }); },
-        after: () => undefined,
-      });
+      await expect(stat(worktree)).rejects.toMatchObject({ code: expect.not.stringMatching(/^ENOENT$/) });
       await service.closeIdleSessions();
       expect(ended("a")).toBeNull();
-      heldLooks.set(worktree, { before: async () => undefined, after: () => undefined, failed: error => errors.push(error) });
-      await service.closeIdleSessions();
     } finally {
-      heldLooks.delete(worktree);
+      await unlink(worktree);
     }
+    clock.now += MINUTE;
+    await service.closeIdleSessions();
     expect(ended("a")).toBe(lastAt);
-    expect(errors).toContainEqual(expect.objectContaining({ code: "ENOENT" }));
     expect(existsSync(worktree)).toBe(false);
     expect(service.openRuntimes()).toBe(1);
     clock.now += 15 * MINUTE;

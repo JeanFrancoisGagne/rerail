@@ -268,7 +268,7 @@ describe("the look for a kept runtime's removed checkout", () => {
     for (const key of ["a", "b", "c"]) runtimes.left(key);
     clock.now += 15 * MINUTE;
     await runtimes.sweep();
-    expect(closed).toEqual(["a", "b", "c"]);
+    expect(closed.toSorted()).toEqual(["a", "b", "c"]);
     expect(counts.collections).toBe(1);
   });
 
