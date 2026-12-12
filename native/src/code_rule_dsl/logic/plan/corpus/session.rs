@@ -184,8 +184,13 @@ impl Handle {
         Ok(Handle { generation, session: Arc::new(parking_lot::Mutex::new(session)), phase_exports: Default::default(), groupings: Default::default(), phases: Default::default(), memo })
     }
 
-    #[cfg(test)]
-    fn retire_output(&self, _directory: &Path) {}
+    /// A worker retires the whole output, including every group, attempt and policy below it.
+    pub fn retire_output(&self, directory: &Path) {
+        let mut session = self.session.lock();
+        session.stacks.get_mut().expect("the session's stacks").retain(|path, _| !path.starts_with(directory));
+        session.written.get_mut().expect("the session's written outputs").retain(|path, _| !path.starts_with(directory));
+        super::observe(|o| o.retire_output(directory));
+    }
 
     /// A check of this session begins where none is under way (`PhaseExports::begin`): its memo and the process count it.
     fn begin(&self, exports: &mut PhaseExports) {
