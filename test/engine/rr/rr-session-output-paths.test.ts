@@ -96,6 +96,7 @@ it("checks while a folder removal is pending, then reuses only the slot whose re
     expect(await Promise.race([checked, setTimeout(2_000, "waiting for removal", { ref: false })]))
       .toMatchObject([child.paths[0], { status: "completed", findings: [], failures: [] }]);
     held.reject(new Error("folder is held"));
+    await Promise.allSettled([held.promise]);
     expect(await run("another")).toMatchObject({ status: "completed", findings: [], failures: [] });
     session.forget("clean");
     expect(await run("last")).toMatchObject({ status: "completed", findings: [], failures: [] });
