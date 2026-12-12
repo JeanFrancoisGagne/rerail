@@ -11,15 +11,34 @@ import { holdRemovals } from "../../support/platform/held-removal.js";
 vi.mock("node:fs/promises", { spy: true });
 vi.mock("node:timers/promises", { spy: true });
 
+function outputOf(message: object) {
+  if (!("run" in message)) throw new Error("expected a run");
+  const run = message.run;
+  if (typeof run !== "object" || run === null || !("out" in run) || typeof run.out !== "string") throw new Error("expected an output path");
+  return { ...run, out: run.out };
+}
+
 // Only the failed removals leave a finding. Reading that path again would report it for a clean checkout.
 function worker() {
   const child = new ChildProcess();
   const paths: string[] = [];
+  const retired: string[] = [];
   let dirty: string | undefined;
+  let releasing = false;
+  const release = vi.fn(() => true);
   child.send = (message: unknown) => {
-    if (typeof message !== "object" || message === null || !("run" in message) || !("id" in message)) throw new Error("expected a run");
-    const run = message.run;
-    if (typeof run !== "object" || run === null || !("out" in run) || typeof run.out !== "string") throw new Error("expected an output path");
+    if (typeof message !== "object" || message === null || !("id" in message)) throw new Error("expected a request");
+    if (releasing) throw new Error("next request before the worker released the output");
+    if ("retireOutput" in message && typeof message.retireOutput === "string") {
+      retired.push(message.retireOutput);
+      releasing = true;
+      void setImmediate().then(() => {
+        releasing = false;
+        child.emit("message", { id: message.id, ok: release(), value: null });
+      });
+      return true;
+    }
+    const run = outputOf(message);
     paths.push(run.out);
     if ("root" in run && run.root === "bad") dirty = run.out;
     const findings = run.out === dirty ? [{ path: "bad.py", message: "shout() is called here" }] : [];
@@ -27,10 +46,10 @@ function worker() {
     return true;
   };
   child.kill = () => child.emit("close", 0, null);
-  return { paths, start: () => ({ child, directory: join("scratch", "worker"), removed: Promise.resolve() }) };
+  return { paths, retired, release, start: () => ({ child, directory: join("scratch", "worker"), removed: Promise.resolve() }) };
 }
 
-it("sends two output paths over file-local checks in four checkouts and retires the last on close", async () => {
+it("sends two output paths over file-local checks in four checkouts and retires the last on forget", async () => {
   const child = worker();
   const removals: string[] = [];
   const session = new RrSession(rrBudgets(), undefined, {
@@ -46,6 +65,7 @@ it("sends two output paths over file-local checks in four checkouts and retires 
     session.forget("four");
     await setImmediate();
     expect(removals).toEqual(child.paths);
+    expect(child.retired).toEqual(child.paths);
   } finally {
     await session.close();
   }
@@ -77,6 +97,10 @@ it("checks while a folder removal is pending, then reuses only the slot whose re
     await setImmediate();
     expect(await run("last")).toMatchObject({ status: "completed", findings: [], failures: [] });
     expect(child.paths[3]).toBe(child.paths[1]);
+    child.release.mockReturnValueOnce(false);
+    session.forget("last");
+    expect(await run("next")).toMatchObject({ status: "completed", findings: [], failures: [] });
+    expect(child.paths[4]).not.toBe(child.paths[3]);
   } finally {
     held.resolve();
     await session.close();

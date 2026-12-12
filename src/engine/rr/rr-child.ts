@@ -106,9 +106,12 @@ function messageOf(error: unknown): string {
 
 /** The child creates the folder it writes to. Only the parent knows which other folders are free to remove. */
 async function sessionAnswer(session: NativeRrSession, request: RrSessionRequest): Promise<RrSessionAnswer> {
-  const { out } = request.run;
   try {
-    mkdirSync(out, { recursive: true });
+    if ("retireOutput" in request) {
+      await session.retireOutput(request.retireOutput);
+      return { id: request.id, ok: true, value: null };
+    }
+    mkdirSync(request.run.out, { recursive: true });
     return { id: request.id, ok: true, value: JSON.parse(await session.run(engineRequest(request.run))) as unknown };
   } catch (error) {
     return { id: request.id, ok: false, message: messageOf(error) };
