@@ -2,9 +2,10 @@ import { mkdtemp } from "node:fs/promises";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
 import { afterEach, expect, it, vi } from "vitest";
+import { CheckoutCatalogs } from "../../../src/engine/index.js";
 import { ingestEngineEvent, startEngineService } from "../../../src/runtime/engine-service.js";
 import { RerailRuntime } from "../../../src/runtime/runtime.js";
-import { openRuntimeDatabase } from "../../../src/runtime/session-store.js";
+import * as stores from "../../../src/runtime/session-store.js";
 import { temporaryDirectories, testEmbedder } from "../../support/hook-events.js";
 import { testEngineEndpoint } from "../../support/platform/engine-endpoint.js";
 import { startTestRepository } from "../../support/started-repository.js";
@@ -25,6 +26,7 @@ vi.mock("better-sqlite3", async importOriginal => {
 const temporaryDirectory = temporaryDirectories("rerail-runtime-db-");
 
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const client of clients) if (client.open) client.close();
   clients.clear();
 });
@@ -33,9 +35,14 @@ function live(databasePath: string): number {
   return [...clients].filter(client => client.name === databasePath && client.open).length;
 }
 
-it("releases the database when runtime construction fails", async () => {
+function failCatalogClose() {
+  return vi.spyOn(CheckoutCatalogs.prototype, "close").mockImplementationOnce(() => { throw new Error("catalog close failed"); });
+}
+
+it("releases the database when runtime construction fails even if a store close throws", async () => {
   const root = await temporaryDirectory({ started: false });
   const databasePath = join(root, "rerail.sqlite");
+  failCatalogClose();
   expect(() => new RerailRuntime({
     databasePath, workspaceRoot: root, storageRoot: join(root, "sessions"), embedder: testEmbedder,
     get startGate(): boolean { throw new Error("start gate unavailable"); },
@@ -43,10 +50,37 @@ it("releases the database when runtime construction fails", async () => {
   expect(live(databasePath)).toBe(0);
 });
 
+it("releases the database after the stores close when a session rejects during disposal", async () => {
+  const root = await temporaryDirectory();
+  const databasePath = join(root, "rerail.sqlite");
+  const options = { databasePath, workspaceRoot: root, storageRoot: join(root, "sessions"), embedder: testEmbedder };
+  const other = new RerailRuntime(options);
+  const loan = stores.openRuntimeDatabase(databasePath);
+  // The loan ignores a second close, so the driver's open flag alone cannot show a double release.
+  const release = vi.spyOn(loan, "close");
+  vi.spyOn(stores, "openRuntimeDatabase").mockReturnValueOnce(loan);
+  const failure = new Error("auditor close failed");
+  const runtime = new RerailRuntime({ ...options, createAuditor: () => ({
+    openWorkspace: async () => undefined,
+    acceptsPath: () => true,
+    auditGeneratedEdits: async () => { throw new Error("unexpected edit"); },
+    close: async () => { throw failure; },
+  }) });
+  await other.dispose();
+  expect(loan.database.$client.open).toBe(true);
+  await runtime.openSession({ host: "claude-code", sessionId: "a", cwd: root });
+  await runtime.codeRulesOpened("a");
+  const closeStore = failCatalogClose();
+  await expect(runtime.dispose()).rejects.toBe(failure);
+  expect(live(databasePath)).toBe(0);
+  expect(closeStore).toHaveBeenCalledBefore(release);
+  expect(release).toHaveBeenCalledTimes(1);
+});
+
 it("keeps the other borrower's connection open after a duplicate release", async () => {
   const path = join(await temporaryDirectory({ started: false }), "rerail.sqlite");
-  const first = openRuntimeDatabase(path);
-  const second = openRuntimeDatabase(path);
+  const first = stores.openRuntimeDatabase(path);
+  const second = stores.openRuntimeDatabase(path);
   try {
     first.close();
     first.close();
@@ -57,9 +91,9 @@ it("keeps the other borrower's connection open after a duplicate release", async
 });
 
 it("keeps databases with the same filename in different folders separate", async () => {
-  const first = openRuntimeDatabase(join(await temporaryDirectory({ started: false }), "rerail.sqlite"));
+  const first = stores.openRuntimeDatabase(join(await temporaryDirectory({ started: false }), "rerail.sqlite"));
   const otherPath = join(await temporaryDirectory({ started: false }), "rerail.sqlite");
-  const second = openRuntimeDatabase(otherPath);
+  const second = stores.openRuntimeDatabase(otherPath);
   try {
     expect(second.database.$client.name).toBe(otherPath);
   } finally {
