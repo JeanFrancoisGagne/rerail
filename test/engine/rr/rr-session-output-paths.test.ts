@@ -64,6 +64,7 @@ it("uses at most two output paths over file-local checks in four checkouts and r
       const answer = await session.run(root, { policies: [], inputFiles: ["edit.py"] }, 1_000);
       expect(answer.status).toBe("completed");
     }
+    expect(child.paths).toHaveLength(4);
     expect(new Set(child.paths).size).toBeLessThanOrEqual(2);
     session.forget("four");
     await vi.waitFor(() => {
