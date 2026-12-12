@@ -264,12 +264,19 @@ describe("the look for a kept runtime's removed checkout", () => {
   });
 
   it("collects once when a sweep closes several runtimes whose folders were removed", async () => {
-    const { runtimes, closed, clock, counts } = kept(["a", "b", "c"], { removed: async () => true });
+    const closedAtCollection: string[][] = [];
+    const { runtimes, closed, clock } = kept(["a", "b", "c"], {
+      removed: async () => true,
+      close: async key => {
+        await new Promise(resolve => setImmediate(resolve));
+        closed.push(key);
+      },
+      collect: () => { closedAtCollection.push(closed.toSorted()); },
+    });
     for (const key of ["a", "b", "c"]) runtimes.left(key);
     clock.now += 15 * MINUTE;
     await runtimes.sweep();
-    expect(closed.toSorted()).toEqual(["a", "b", "c"]);
-    expect(counts.collections).toBe(1);
+    expect(closedAtCollection).toEqual([["a", "b", "c"]]);
   });
 
   // A checkout on a share that stops answering: a look on the event loop held every hook for as long as the share did.

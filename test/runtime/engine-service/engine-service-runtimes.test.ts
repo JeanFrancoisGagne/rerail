@@ -1857,22 +1857,27 @@ describe("the engine service's idle close", () => {
       toolCallId: "t1", toolName: "Read", input, effect: effectOf("Read", input),
     });
     await fixture.steer("a", "Fix app.ts.");
-    const resumeForScan = async () => {
+    const suspend = async () => {
       fixture.clock.now += 24 * 60 * MINUTE;
       await fixture.service.closeIdleSessions();
-      await fixture.service.resumeSession("a");
-      // Wait for the reader without sending an event that takes the steer.
-      await worktreeWalks.readers.session("a")!.awaitWalks();
     };
-    return { ...fixture, repo, worktree, resumeForScan };
+    const resumeForScan = async () => {
+      await fixture.service.resumeSession("a");
+      // Wait for registration and the walk without sending an event that takes the steer.
+      const reader = await vi.waitUntil(() => worktreeWalks.readers.session("a"), { timeout: 10_000 });
+      await reader.awaitWalks();
+    };
+    return { ...fixture, repo, worktree, suspend, resumeForScan, lastAt: fixture.heardAt("a") };
   }
 
-  it("drops the steer in an external ledger when Git removes the worktree", async () => {
-    const { repo, worktree, clock, service, resumeForScan, databasePath, prompt } = await owingWorktree({ storageUnder: "" });
-    await resumeForScan();
+  it.each(["suspended", "resumed"])("drops the steer in an external ledger when Git removes the worktree (%s)", async state => {
+    const { repo, worktree, clock, service, suspend, resumeForScan, databasePath, prompt, ended, lastAt } = await owingWorktree({ storageUnder: "" });
+    await suspend();
+    if (state === "resumed") await resumeForScan();
     runProgram("git", ["worktree", "remove", "--force", worktree], { cwd: repo });
     clock.now += MINUTE;
     await service.closeIdleSessions();
+    expect.soft(ended("a")).toBe(lastAt);
     expect(existsSync(worktree)).toBe(false);
     runProgram("git", ["worktree", "add", "--quiet", "--detach", worktree], { cwd: repo });
     startTestRepository(worktree, databasePath);
@@ -1880,8 +1885,7 @@ describe("the engine service's idle close", () => {
   });
 
   it("ends a session started below the root of a removed worktree", async () => {
-    const { repo, worktree, clock, service, ended } = await owingWorktree({ subfolder: "packages/api" });
-    const lastAt = clock.now;
+    const { repo, worktree, clock, service, ended, lastAt } = await owingWorktree({ subfolder: "packages/api" });
     runProgram("git", ["worktree", "remove", "--force", worktree], { cwd: repo });
     clock.now += MINUTE;
     await service.closeIdleSessions();
@@ -1890,8 +1894,8 @@ describe("the engine service's idle close", () => {
   });
 
   it("ends an owing session at the next sweep after git worktree remove, without recreating the folder", async () => {
-    const { repo, worktree, clock, service, ended, resumeForScan } = await owingWorktree();
-    const lastAt = clock.now;
+    const { repo, worktree, clock, service, ended, lastAt, suspend, resumeForScan } = await owingWorktree();
+    await suspend();
     await resumeForScan();
     runProgram("git", ["worktree", "remove", "--force", worktree], { cwd: repo });
     // A loop makes the lookup fail without reporting absence, whichever API the sweep uses.
@@ -1935,8 +1939,7 @@ describe("the engine service's idle close", () => {
   });
 
   it("keeps a replacement worktree session when its own Git entry remains", async () => {
-    const { repo, worktree, clock, service, ended, start, turnEnd, steer, databasePath } = await owingWorktree();
-    const lastAt = clock.now;
+    const { repo, worktree, clock, service, ended, lastAt, start, turnEnd, steer, databasePath } = await owingWorktree();
     const moved = `${worktree}-moved`;
     runProgram("git", ["worktree", "move", worktree, moved], { cwd: repo });
     runProgram("git", ["worktree", "add", "--quiet", "--detach", worktree], { cwd: repo });
