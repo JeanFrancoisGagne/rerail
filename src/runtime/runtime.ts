@@ -920,7 +920,7 @@ interface RuntimeSessionState {
   descriptor: AdapterSession;
   /** Decides the session's conversation rules, coverage and repository attribution. */
   checkout: StartingCheckout;
-  worktree?: RegisteredWorktree;
+  readonly worktree: RegisteredWorktree | undefined;
   startedAt: number;
   processed: Set<string>;
   source: MutableContentSource;
@@ -1012,7 +1012,7 @@ interface RuntimeSessionState {
   /** Generated-edit findings no boundary waited for, in the order they arrived, until the session's next yield. */
   missedFindings: MissedFinding[];
   owed: OwedState;
-  /** Preserve what a quiet session owes, clear an ended session's ledger, or discard without a ledger write. */
+  /** Keep what a quiet session owes, clear it at the end, or discard it without writing inside a removed checkout. */
   owedOnClose: "keep" | "clear" | "discard";
   /**
    * The calls the ledger held open as the session opened, by id. One whose result arrives while the evaluator opens is
@@ -1266,6 +1266,7 @@ interface PlacedSteer {
 interface SessionStart {
   readonly session: AdapterSession;
   readonly checkout: StartingCheckout;
+  readonly worktree: RegisteredWorktree | undefined;
   readonly startedAt: number;
   readonly ledger: OpenedLedger;
   readonly restored: RestoredRegistry;
@@ -3190,9 +3191,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     // Saved settings win over the runtime's defaults; `#scheduleAuditRequests` keeps the strategy current.
     const auditSettings = this.#controls.getWorkspaceSettings(checkout.cwd);
     const steerStrategy = effectiveSteerStrategy(auditSettings ?? this.#auditSettings);
-    const opened = this.#initialSessionState({ session, checkout, startedAt, ledger, restored, watermarks, steerStrategy });
-    const worktree = await registration;
-    if (worktree !== undefined) opened.worktree = worktree;
+    const opened = this.#initialSessionState({ session, checkout, worktree: await registration, startedAt, ledger, restored, watermarks, steerStrategy });
     return { ledger, startedAt, checkout, auditSettings, opened };
   }
 
@@ -3429,7 +3428,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
   }
 
   /** A session's state as its ledger restores it, before anything of the session is live. */
-  #initialSessionState({ session, checkout, startedAt, ledger, restored, watermarks, steerStrategy }: SessionStart): RuntimeSessionState {
+  #initialSessionState({ session, checkout, worktree, startedAt, ledger, restored, watermarks, steerStrategy }: SessionStart): RuntimeSessionState {
     const { registry, turn, ruleSync } = restored;
     const items = ledger.entries.flatMap((entry) => (entry.type === "sample" ? [entry.item] : []));
     const source = new MutableContentSource(items, keepsSamples(session.host));
@@ -3438,6 +3437,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     return {
       descriptor: session,
       checkout,
+      worktree,
       startedAt,
       processed: processedEventIds(ledger.entries),
       source,

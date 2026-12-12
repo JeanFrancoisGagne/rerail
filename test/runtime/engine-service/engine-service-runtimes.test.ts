@@ -17,7 +17,7 @@ import { SqliteSessionStore } from "../../../src/runtime/session-store.js";
 import { testEmbedder } from "../../support/hook-events.js";
 import { setUpTestRepository, type TestRepositoryRules } from "../../support/repository-rules.js";
 import { startTestRepository, stopTestRepository } from "../../support/started-repository.js";
-import { removeFolder, runningIn } from "../../support/platform/remove-folder.js";
+import { removeFolder } from "../../support/platform/remove-folder.js";
 import { effectOf } from "../../support/engine/tool-effects.js";
 import { gitRepository } from "../../support/repository-setup.js";
 import { runProgram } from "../../support/processes/run-program.js";
@@ -1935,19 +1935,21 @@ describe("the engine service's idle close", () => {
   });
 
   it("keeps a replacement worktree session when its own Git entry remains", async () => {
-    const { repo, worktree, clock, service, ended, start, steer, databasePath } = await owingWorktree();
+    const { repo, worktree, clock, service, ended, start, turnEnd, steer, databasePath } = await owingWorktree();
+    const lastAt = clock.now;
     const moved = `${worktree}-moved`;
     runProgram("git", ["worktree", "move", worktree, moved], { cwd: repo });
     runProgram("git", ["worktree", "add", "--quiet", "--detach", worktree], { cwd: repo });
     startTestRepository(worktree, databasePath);
     await start("b", worktree);
+    await turnEnd("b", "baseline", worktree);
     await steer("b", "Keep this steer.");
     expect(service.openRuntimes()).toBe(1);
-    await vi.waitFor(() => expect(runningIn(worktree)).toEqual([]), { timeout: 5_000 });
     runProgram("git", ["worktree", "remove", "--force", moved], { cwd: repo });
     await removeFolder(worktree);
     clock.now += MINUTE;
     await service.closeIdleSessions();
+    expect(ended("a")).toBe(lastAt);
     expect(ended("b")).toBeNull();
   });
 
