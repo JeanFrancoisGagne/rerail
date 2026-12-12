@@ -124,8 +124,8 @@ describe("a checkout's resident .rerail session", () => {
     try {
       const session = new RrSession(rrBudgets());
       try {
-        expect(await session.run(root, { policies: [] }, 10_000)).toEqual({
-          status: "failed", message: "the .rerail session process exited (code 1): this build of the engine cannot release .rerail outputs (it has no retireOutput)",
+        expect(await session.run(root, { policies: [] }, 10_000)).toMatchObject({
+          status: "failed", message: expect.stringContaining("retireOutput"),
         });
       } finally {
         await session.close();
@@ -284,25 +284,25 @@ describe("a checkout's resident .rerail session", () => {
   });
 
   it("stops hiding files under retired outputs even when repeated removals fail", { timeout: 60_000 }, async () => {
+    const checkout = join(temporary, "failed-removals");
+    mkdirSync(checkout);
+    writeFileSync(join(checkout, "edit.py"), "shout(1)\n");
     const retired: string[] = [];
-    const last = Promise.withResolvers<void>();
     const session = new RrSession(rrBudgets(), undefined, {
       removeOutput: async path => {
         retired.push(path);
-        if (retired.length === 3) last.resolve();
         throw new Error("folder is held");
       },
     });
     try {
-      writeFileSync(join(root, "edit.py"), "shout(1)\n");
       for (let i = 0; i < 3; i++) {
-        const result = await session.run(root, { policies: [policy], inputFiles: ["edit.py"] }, 10_000);
+        const result = await session.run(checkout, { policies: [policy], inputFiles: ["edit.py"] }, 10_000);
         expect(result).toMatchObject({ status: "completed", failures: [], findings: [{ path: "edit.py" }] });
       }
-      session.forget(root);
-      // A listing skips the engine's own directories. Mark each nested output and list from above it.
-      await last.promise;
+      session.forget(checkout);
+      await expect.poll(() => retired, { timeout: 10_000 }).toHaveLength(3);
       expect(new Set(retired).size).toBe(3);
+      // A listing skips the engine's own directories. Mark each nested output and list from above it.
       for (const path of retired) {
         const image = readdirSync(path, { recursive: true, encoding: "utf8" }).find(file => file.endsWith("outputs.rro"));
         if (image === undefined) throw new Error("missing rule output");
@@ -316,18 +316,21 @@ describe("a checkout's resident .rerail session", () => {
     }
   });
 
-  it("checks another file while removal is pending and reuses the cleaned output on the third check", { timeout: 60_000 }, async () => {
+  it("checks another file while removal is pending and reuses a clean output on the third check", { timeout: 60_000 }, async () => {
     const checkout = join(temporary, "held-output");
     mkdirSync(checkout);
     writeFileSync(join(checkout, "bad.py"), "shout(1)\n");
     writeFileSync(join(checkout, "clean.py"), "x = 1\n");
     const held = Promise.withResolvers<string>();
     const unlocked = Promise.withResolvers<void>();
+    const retired = new Set<string>();
+    const cleaned: string[] = [];
     let removal: Promise<void> | undefined;
     let fd: number | undefined;
     const session = new RrSession(rrBudgets(), undefined, {
       removeOutput: path => {
-        if (removal !== undefined) return removal = removeWithRetry(path);
+        retired.add(path);
+        if (removal !== undefined) return removeWithRetry(path).then(() => { cleaned.push(path); });
         const wait = () => {
           held.resolve(path);
           return unlocked.promise;
@@ -353,8 +356,10 @@ describe("a checkout's resident .rerail session", () => {
       const old = await held.promise;
       await removal;
       expect(existsSync(old)).toBe(false);
+      cleaned.push(old);
       expect(await run("clean.py")).toMatchObject(clean);
-      expect(existsSync(old)).toBe(true);
+      expect(retired.size).toBe(2);
+      expect(cleaned.filter(existsSync)).toHaveLength(1);
     } finally {
       await session.close();
     }

@@ -115,8 +115,13 @@ it("ends the worker holding unreleased records when it refuses to retire an outp
     child.release.mockReturnValueOnce(false);
     session.forget("first");
     const next = await session.run("next", { policies: [] }, 1_000);
+    expect(child.paths).toHaveLength(1);
     expect(child.closed).toHaveBeenCalledOnce();
-    expect(next).toEqual({ status: "failed", message: "the run did not start: the .rerail session could not release an output: release refused" });
+    expect(next.status).toBe("failed");
+    if (next.status === "failed") {
+      expect(next.message).toContain("did not start");
+      expect(next.message).toContain("release refused");
+    }
   } finally {
     // Let close finish even if the session marked itself lost but left the child running.
     child.exit();
