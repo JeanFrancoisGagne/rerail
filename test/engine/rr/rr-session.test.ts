@@ -2,7 +2,7 @@ import { chmodSync, closeSync, constants, existsSync, mkdirSync, mkdtempSync, op
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout } from "node:timers/promises";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { removeWithRetry } from "../../../src/engine/file-replace.js";
 import { rrBudgets } from "../../../src/engine/rr/rr-budgets.js";
 import { RR_CHILDREN_FOLDER } from "../../../src/engine/rr/rr-child-process.js";
@@ -114,6 +114,24 @@ describe("a checkout's resident .rerail session", () => {
       expect(sessionDirectories()).toEqual([]);
     } finally {
       await session.close();
+    }
+  });
+
+  it("rejects an older engine without retireOutput before it takes a run", async () => {
+    const engine = join(temporary, "older.cjs");
+    writeFileSync(engine, 'exports.RrSession = class { run() { throw new Error("took a run"); } };\n');
+    vi.stubEnv("RERAIL_ENGINE_PATH", engine);
+    try {
+      const session = new RrSession(rrBudgets());
+      try {
+        expect(await session.run(root, { policies: [] }, 10_000)).toEqual({
+          status: "failed", message: "the .rerail session process exited (code 1): this build of the engine cannot release .rerail outputs (it has no retireOutput)",
+        });
+      } finally {
+        await session.close();
+      }
+    } finally {
+      vi.unstubAllEnvs();
     }
   });
 

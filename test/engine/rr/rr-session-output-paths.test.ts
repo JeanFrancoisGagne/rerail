@@ -34,7 +34,7 @@ function worker() {
       releasing = true;
       void setImmediate().then(() => {
         releasing = false;
-        child.emit("message", { id: message.id, ok: release(), value: null });
+        child.emit("message", release() ? { id: message.id, ok: true, value: null } : { id: message.id, ok: false, message: "release refused" });
       });
       return true;
     }
@@ -45,8 +45,10 @@ function worker() {
     child.emit("message", { id: message.id, ok: true, value: { findings, failures: [], files: 1 } });
     return true;
   };
+  const closed = vi.fn();
+  child.once("close", closed);
   child.kill = () => child.emit("close", 0, null);
-  return { paths, retired, release, start: () => ({ child, directory: join("scratch", "worker"), removed: Promise.resolve() }) };
+  return { paths, retired, release, closed, start: () => ({ child, directory: join("scratch", "worker"), removed: Promise.resolve() }) };
 }
 
 it("sends two output paths over file-local checks in four checkouts and retires the last on forget", async () => {
@@ -97,12 +99,23 @@ it("checks while a folder removal is pending, then reuses only the slot whose re
     await setImmediate();
     expect(await run("last")).toMatchObject({ status: "completed", findings: [], failures: [] });
     expect(child.paths[3]).toBe(child.paths[1]);
-    child.release.mockReturnValueOnce(false);
-    session.forget("last");
-    expect(await run("next")).toMatchObject({ status: "completed", findings: [], failures: [] });
-    expect(child.paths[4]).not.toBe(child.paths[3]);
   } finally {
     held.resolve();
+    await session.close();
+  }
+});
+
+it("ends the worker holding unreleased records when it refuses to retire an output", async () => {
+  const child = worker();
+  const session = new RrSession(rrBudgets(), undefined, { start: child.start, removeOutput: async () => {} });
+  try {
+    expect((await session.run("first", { policies: [] }, 1_000)).status).toBe("completed");
+    child.release.mockReturnValueOnce(false);
+    session.forget("first");
+    const next = await session.run("next", { policies: [] }, 1_000);
+    expect(child.closed).toHaveBeenCalledOnce();
+    expect(next).toEqual({ status: "failed", message: "the run did not start: the .rerail session could not release an output: release refused" });
+  } finally {
     await session.close();
   }
 });
