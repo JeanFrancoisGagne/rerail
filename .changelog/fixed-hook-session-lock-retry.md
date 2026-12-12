@@ -1,0 +1,1 @@
+If a Claude Code or Codex hook cannot create its session lock folder, it can now try again the next time it needs the lock. Any hook the daemon answers for either agent, not just a tool hook, can skip the lock when there are no steers to deliver, no session updates and no competing writer.

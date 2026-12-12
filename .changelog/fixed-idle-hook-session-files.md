@@ -1,1 +1,0 @@
-When the daemon answers a Claude Code or Codex hook, the hook skips its session lock if there are no steers to route, no session files to update and no competing writer. It skips removing a missing pending-steer file. If creating the lock folder fails, the hook tries again when it next needs the lock.
