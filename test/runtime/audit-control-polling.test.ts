@@ -125,6 +125,23 @@ function refuseClaimWrites(databasePath: string): () => void {
 }
 
 describe("The runtime's audit control polling", () => {
+  it("sees settings saved by another store on the same connection", async () => {
+    const root = await temporaryDirectory();
+    const path = join(root, "rerail.sqlite");
+    const database = openRerailDatabase(path);
+    const reader = new SqliteAuditControlStore(path, database);
+    const writer = new SqliteAuditControlStore(path, database);
+    try {
+      const before = reader.dataVersion();
+      writer.updateWorkspaceSettings(root, { mode: "log" });
+      expect(reader.dataVersion()).not.toBe(before);
+    } finally {
+      writer.close();
+      reader.close();
+      database.$client.close();
+    }
+  });
+
   // The daemon holds every open session of the machine; reading each one's settings and queue four times a second
   // kept an idle daemon at about 1.5% of a core with three sessions open, and more with each session.
   it("reads no idle session's settings or audit requests until another connection commits", async () => {
