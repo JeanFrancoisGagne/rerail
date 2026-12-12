@@ -1767,15 +1767,17 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
       this.#controls = controls;
       this.#startWatch = startWatch;
     } catch (error) {
-      checkoutRecords?.close();
-      sessionStore?.close();
-      audits?.close();
-      controls?.close();
-      startWatch?.close();
-      catalogs?.close();
-      this.#releaseDatabase();
+      this.#closeStores([checkoutRecords, sessionStore, audits, controls, startWatch, catalogs], () => { /* Keep the startup error. */ });
       throw error;
     }
+  }
+
+  /** A failed close must not strand another store's writer or the runtime's share of the connection. */
+  #closeStores(stores: ({ close(): void } | undefined)[], failed: (error: unknown) => void): void {
+    for (const store of stores) {
+      try { store?.close(); } catch (error) { failed(error); }
+    }
+    try { this.#releaseDatabase(); } catch (error) { failed(error); }
   }
 
   /**
@@ -2993,27 +2995,25 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
 
   async dispose(): Promise<void> {
     this.#disposing = true;
-    this.#pollControlsWhileSessionsOpen();
-    const placingEnded = this.#placing.stop();
+    let first: { error: unknown } | undefined;
+    const failed = (error: unknown): void => { first ??= { error }; };
+    try { this.#pollControlsWhileSessionsOpen(); } catch (error) { failed(error); }
+    const placingEnded = this.#placing.stop().catch(failed);
     // No conflict change is offered to a session that is closing.
-    this.#mergeAssistUnlisten?.();
+    try { this.#mergeAssistUnlisten?.(); } catch (error) { failed(error); }
     // The sessions still open did not end: what each owes its agent waits in its ledger for its next event, as across
     // the daemon's own restart at its heap ceiling.
     for (const state of this.#sessions.values()) state.keepsOwed = true;
-    await Promise.all([...this.#sessions.keys()].map(sessionId => this.closeSession(sessionId)));
+    // Catch each rejection so the other sessions finish using the stores before we close them.
+    await Promise.all([...this.#sessions.keys()].map(sessionId => this.closeSession(sessionId).catch(failed)));
     await Promise.allSettled(this.#evaluatorOpens);
     await Promise.allSettled(this.#steersInFlight);
     await placingEnded;
     // A Merge Assist this runtime made works over its database: its hook's late answers stop before that closes.
-    if (this.#ownsMergeAssist) await this.#mergeAssist?.stop();
-    this.#controls.close();
-    this.#audits.close();
-    this.#checkoutRecords.close();
-    this.#sessionStore.close();
+    if (this.#ownsMergeAssist) await this.#mergeAssist?.stop().catch(failed);
     this.#sessionStoreClosed = true;
-    this.#catalogs.close();
-    this.#startWatch?.close();
-    this.#releaseDatabase();
+    this.#closeStores([this.#controls, this.#audits, this.#checkoutRecords, this.#sessionStore, this.#catalogs, this.#startWatch], failed);
+    if (first !== undefined) throw first.error;
   }
 
   async openSession(session: AdapterSession): Promise<HostRuntimeSessionState> {
