@@ -127,13 +127,18 @@ function refuseClaimWrites(databasePath: string): () => void {
 describe("The runtime's audit control polling", () => {
   it("applies the mode saved on the runtime's shared connection at the next poll", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
-    const { runtime, databasePath, root } = await idleRuntime(["a"]);
+    const applied = vi.fn<NativeCodeRuleEnforcer["updateSettings"]>();
+    const { runtime, databasePath, root } = await idleRuntime(["a"], { createAuditor: options => {
+      const evaluator = new NativeCodeRuleEnforcer(catalog(), options);
+      evaluator.updateSettings = applied.mockImplementation(evaluator.updateSettings.bind(evaluator));
+      return evaluator;
+    } });
     const loan = openRuntimeDatabase(databasePath);
     const writer = new SqliteAuditControlStore(databasePath, loan.database, "borrowed");
     try {
       // Let the runtime read the initial settings before the same connection writes again.
       vi.advanceTimersByTime(250);
-      const applied = vi.spyOn(NativeCodeRuleEnforcer.prototype, "updateSettings");
+      applied.mockClear();
       writer.updateWorkspaceSettings(root, { mode: "log" });
       vi.advanceTimersByTime(250);
       expect(applied.mock.lastCall?.[0].mode).toBe("log");

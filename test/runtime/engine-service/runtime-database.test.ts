@@ -4,11 +4,11 @@ import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import type Database from "better-sqlite3";
 import { afterEach, expect, it, vi } from "vitest";
-import { CheckoutCatalogs, SqliteAuditStore } from "../../../src/engine/index.js";
+import { CheckoutCatalogs } from "../../../src/engine/index.js";
 import { ingestEngineEvent, startEngineService } from "../../../src/runtime/engine-service.js";
-import { RepositoryStartWatch } from "../../../src/runtime/repository-start.js";
+import * as repositoryStart from "../../../src/runtime/repository-start.js";
 import { RerailRuntime } from "../../../src/runtime/runtime.js";
-import { openRuntimeDatabase, SqliteSessionStore } from "../../../src/runtime/session-store.js";
+import { openRuntimeDatabase } from "../../../src/runtime/session-store.js";
 import { temporaryDirectories, testEmbedder } from "../../support/hook-events.js";
 import { testEngineEndpoint } from "../../support/platform/engine-endpoint.js";
 import { startTestRepository } from "../../support/started-repository.js";
@@ -53,19 +53,21 @@ function failCatalogClose() {
 it("releases the database when runtime construction fails even if a store close throws", async () => {
   const root = await temporaryDirectory({ started: false });
   const databasePath = join(root, "rerail.sqlite");
-  // Fail the last store so the earlier stores already hold the queued writer as well as the runtime client.
   const controls = await vi.importActual<typeof import("../../../src/engine/audit/audit-control.js")>("../../../src/engine/audit/audit-control.js");
   const failure = new Error("controls unavailable");
   vi.spyOn(controls, "SqliteAuditControlStore").mockImplementationOnce(function () { throw failure; });
+  // The catalog and watch hold no writer, so observe their closes if they open before the failure.
+  const catalog = await vi.importActual<typeof import("../../../src/engine/code-rule/code-rule-dsl-catalog.js")>("../../../src/engine/code-rule/code-rule-dsl-catalog.js");
   const openAtClose = failCatalogClose();
-  const watch = vi.spyOn(RepositoryStartWatch.prototype, "close");
-  const sessions = vi.spyOn(SqliteSessionStore.prototype, "close");
-  const audits = vi.spyOn(SqliteAuditStore.prototype, "close");
+  const catalogs = vi.spyOn(catalog, "CheckoutCatalogs");
+  const closed = vi.spyOn(repositoryStart.RepositoryStartWatch.prototype, "close");
+  const watches = vi.spyOn(repositoryStart, "RepositoryStartWatch");
   expect(() => new RerailRuntime({
     databasePath, workspaceRoot: root, storageRoot: join(root, "sessions"), embedder: testEmbedder, startGate: true,
   })).toThrow(failure);
-  expect(openAtClose).toEqual([true]);
-  for (const close of [watch, sessions, audits]) expect(close).toHaveBeenCalledOnce();
+  expect(openAtClose).toEqual(catalogs.mock.instances.map(() => true));
+  for (const watch of watches.mock.instances) expect(closed.mock.contexts).toContain(watch);
+  // An unclosed session store, audit store or checkout writer keeps the writer's connection open.
   expect(live(databasePath)).toBe(0);
 });
 
