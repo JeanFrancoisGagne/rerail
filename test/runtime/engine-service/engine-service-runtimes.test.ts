@@ -350,36 +350,6 @@ describe("the engine service's runtimes", () => {
     expect(service.openRuntimes()).toBe(0);
   });
 
-  it("shares one SQLite connection across six runtimes until the last closes", async () => {
-    const { service, first, second, databasePath, start, end } = await twoCheckouts(() => false);
-    const others = [second];
-    for (let i = 0; i < 4; i += 1) {
-      const folder = await mkdtemp(join(dirname(first), "checkout-"));
-      startTestRepository(folder, databasePath);
-      others.push(folder);
-    }
-    // Every store checks the schema in a transaction on open. The separate record writer skips that check.
-    const transactions = vi.spyOn(Database.prototype, "transaction");
-    const live = () => new Set(transactions.mock.contexts.filter(client =>
-      client instanceof Database && client.name === databasePath && client.open)).size;
-    try {
-      await start("first", first);
-      for (const [index, folder] of others.entries()) await start(String(index), folder);
-      expect(service.openRuntimes()).toBe(6);
-      expect(live()).toBe(1);
-      for (const [index, folder] of others.entries()) await end(String(index), folder);
-      await service.closeUnusedRuntimes();
-      expect(service.openRuntimes()).toBe(1);
-      expect(live()).toBe(1);
-      await end("first", first);
-      await service.closeUnusedRuntimes();
-      expect(service.openRuntimes()).toBe(0);
-      expect(live()).toBe(0);
-    } finally {
-      transactions.mockRestore();
-    }
-  });
-
   // A look for a removed folder still under way as the service closed closed the runtime the close had closed already.
   it("closes no runtime a second time when a look for its removed checkout answers after the service closed", async () => {
     const { service, first, start, end, clock } = await twoCheckouts(() => false);

@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { auditSettings, audits, codeRuleSchema, NativeCodeRuleEnforcer, openRerailDatabase, recordCheckout, SqliteAuditControlStore } from "../../src/engine/index.js";
 import { RerailRuntime, type RerailRuntimeOptions } from "../../src/runtime/runtime.js";
-import { SqliteSessionStore } from "../../src/runtime/session-store.js";
+import { openRuntimeDatabase, SqliteSessionStore } from "../../src/runtime/session-store.js";
 import { temporaryDirectories, testEmbedder } from "../support/hook-events.js";
 import { testCodeRuleCatalog } from "../support/repository-rules.js";
 
@@ -125,20 +125,22 @@ function refuseClaimWrites(databasePath: string): () => void {
 }
 
 describe("The runtime's audit control polling", () => {
-  it("sees settings saved by another store on the same connection", async () => {
-    const root = await temporaryDirectory();
-    const path = join(root, "rerail.sqlite");
-    const database = openRerailDatabase(path);
-    const reader = new SqliteAuditControlStore(path, database);
-    const writer = new SqliteAuditControlStore(path, database);
+  it("applies the mode saved on the runtime's shared connection at the next poll", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const { runtime, databasePath, root } = await idleRuntime(["a"]);
+    const loan = openRuntimeDatabase(databasePath);
+    const writer = new SqliteAuditControlStore(databasePath, loan.database, "borrowed");
     try {
-      const before = reader.dataVersion();
+      // Let the runtime read the initial settings before the same connection writes again.
+      vi.advanceTimersByTime(250);
+      const applied = vi.spyOn(NativeCodeRuleEnforcer.prototype, "updateSettings");
       writer.updateWorkspaceSettings(root, { mode: "log" });
-      expect(reader.dataVersion()).not.toBe(before);
+      vi.advanceTimersByTime(250);
+      expect(applied.mock.lastCall?.[0].mode).toBe("log");
     } finally {
       writer.close();
-      reader.close();
-      database.$client.close();
+      loan.close();
+      await runtime.dispose();
     }
   });
 
