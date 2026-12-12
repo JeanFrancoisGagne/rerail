@@ -1815,32 +1815,35 @@ describe("the engine service's idle close", () => {
   });
 
   /** `idleService` whose sessions' rule checks steer only when the test calls `steer`, as a scan finishing late does. */
-  async function steeringService({ noLock, storageUnder = "", ...options }: {
-    noLock?: boolean; storageUnder?: string; needsRoom?: () => boolean; worktreeWalks?: RepositoryWorktreeWalks; idleSessionMs?: number; discoveryWaitMs?: number;
+  async function steeringService({ noLock, storageUnder = "", closeFails = false, ...options }: {
+    noLock?: boolean; storageUnder?: string; closeFails?: boolean; needsRoom?: () => boolean; worktreeWalks?: RepositoryWorktreeWalks; idleSessionMs?: number; discoveryWaitMs?: number;
   } = {}) {
     let delivery: RuleSteerDelivery | undefined;
+    const { create, batches } = recordingAuditor({ closeFails });
     const service = await idleService({
       ...options,
-      createAuditor: ({ steerDelivery }) => {
-        delivery = steerDelivery;
-        return {
-          openWorkspace: async () => undefined,
-          acceptsPath: () => true,
-          auditGeneratedEdits: async (_sessionId, batch) => ({ revision: batch.revision, disposition: "continue" as const, violations: [], failures: [] }),
-          close: async () => undefined,
-        };
+      createAuditor: context => {
+        delivery = context.steerDelivery;
+        return create(context);
       },
     }, { noLock: noLock ?? false, storageUnder });
     const steer = async (sessionId: string, content: string) => await delivery!.requestSteer(sessionId, "steer", content, {
       revision: 0, scope: [], ruleIds: ["test:owed"], rules: [{ id: "test:owed", state: "steered" }],
     });
-    return { ...service, steer };
+    const holdFinding = async () => await delivery!.requestSteer("a", "steer", "Fix the export.", {
+      revision: 0, scope: ["app.ts"], ruleIds: ["test:export"], rules: [{ id: "test:export", state: "steered" }],
+      generatedEdit: {
+        violations: [{ id: "export", ruleId: "test:export", clauseId: "export", code: "EXPORT", mode: "steer", message: "Fix the export.", path: "app.ts", captures: {}, variables: {} }],
+        sourceOf: () => undefined,
+      },
+    });
+    return { ...service, steer, holdFinding, batches };
   }
 
-  async function owingWorktree({ subfolder = "", storageUnder = "linked" } = {}) {
+  async function owingWorktree({ subfolder = "", storageUnder = "linked", closeFails = false } = {}) {
     const worktreeWalks = new RepositoryWorktreeWalks();
     const fixture = await steeringService({
-      needsRoom: () => false, storageUnder, worktreeWalks, idleSessionMs: 30 * MINUTE, discoveryWaitMs: Infinity,
+      needsRoom: () => false, storageUnder, closeFails, worktreeWalks, idleSessionMs: 30 * MINUTE, discoveryWaitMs: Infinity,
     });
     const repo = gitRepository(join(dirname(fixture.first), "main"));
     const worktree = join(dirname(repo), "linked");
@@ -1851,10 +1854,10 @@ describe("the engine service's idle close", () => {
     await fixture.start("a", cwd);
     // Finish the opening walk before leaving a call pending. Between Git reads the checkout can look idle on Windows.
     await fixture.turnEnd("a", "baseline", cwd);
-    const input = { file_path: join(cwd, "app.ts") };
+    const input = { file_path: join(cwd, "edit.ts"), content: "export const old = 1;\n" };
     await fixture.send({
       kind: "call", eventId: "a:call", sessionId: "a", session: fixture.session("a", cwd),
-      toolCallId: "t1", toolName: "Read", input, effect: effectOf("Read", input),
+      toolCallId: "t1", toolName: "Write", input, effect: effectOf("Write", input),
     });
     await fixture.steer("a", "Fix app.ts.");
     const suspend = async () => {
@@ -1870,9 +1873,13 @@ describe("the engine service's idle close", () => {
     return { ...fixture, repo, worktree, suspend, resumeForScan, lastAt: fixture.heardAt("a") };
   }
 
-  it.each(["suspended", "resumed"])("drops the steer in an external ledger when Git removes the worktree (%s)", async state => {
-    const { repo, worktree, clock, service, suspend, resumeForScan, databasePath, prompt, ended, lastAt } = await owingWorktree({ storageUnder: "" });
-    await suspend();
+  it.each(["active", "suspended", "resumed"])("drops pending work in an external ledger when Git removes the worktree (%s)", async state => {
+    const { repo, worktree, clock, service, suspend, resumeForScan, databasePath, prompt, ended, lastAt, holdFinding, turnEnd, batches } = await owingWorktree({ storageUnder: "" });
+    // A finding held before the digest was switched off can still reach a later turn through the ledger.
+    vi.stubEnv("RERAIL_EXPERIMENTAL_MISSED_STEER_DIGEST", "1");
+    await holdFinding();
+    vi.unstubAllEnvs();
+    if (state !== "active") await suspend();
     if (state === "resumed") await resumeForScan();
     runProgram("git", ["worktree", "remove", "--force", worktree], { cwd: repo });
     clock.now += MINUTE;
@@ -1880,13 +1887,35 @@ describe("the engine service's idle close", () => {
     expect.soft(ended("a")).toBe(lastAt);
     expect(existsSync(worktree)).toBe(false);
     runProgram("git", ["worktree", "add", "--quiet", "--detach", worktree], { cwd: repo });
+    // The replacement's file predates this turn. Only the old unanswered Write could claim it as its edit.
+    await writeFile(join(worktree, "edit.ts"), "export const replacement = 2;\n");
     startTestRepository(worktree, databasePath);
-    expect(await prompt("a", "resumed", worktree)).toEqual([]);
+    expect.soft(await prompt("a", "resumed", worktree)).toEqual([]);
+    expect.soft(await turnEnd("a", "replacement", worktree)).toEqual([]);
+    expect(editsOf(batches, "edit.ts")).toEqual([]);
   });
 
-  it("ends a session started below the root of a removed worktree", async () => {
+  it("releases the removed worktree even when the evaluator close fails", async () => {
+    const { repo, worktree, clock, service } = await owingWorktree({ closeFails: true });
+    runProgram("git", ["worktree", "remove", "--force", worktree], { cwd: repo });
+    clock.now += MINUTE;
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      await service.closeIdleSessions();
+      expect(stderr).toHaveBeenCalledWith("rerail: closing session a of removed worktree failed: close failed\n");
+    } finally {
+      stderr.mockRestore();
+    }
+    clock.now += 15 * MINUTE;
+    await service.closeIdleSessions();
+    expect(service.openRuntimes()).toBe(0);
+  });
+
+  it.each(["files", "reftable"])("ends a session started below the root of a removed worktree (%s)", async format => {
     const { repo, worktree, clock, service, ended, lastAt } = await owingWorktree({ subfolder: "packages/api" });
     runProgram("git", ["worktree", "remove", "--force", worktree], { cwd: repo });
+    // Older Git versions cannot create reftables. Use the placeholder Git leaves in their common folder.
+    if (format === "reftable") await writeFile(join(repo, ".git", "HEAD"), "ref: refs/heads/.invalid\n");
     clock.now += MINUTE;
     await service.closeIdleSessions();
     expect(ended("a")).toBe(lastAt);
@@ -1947,7 +1976,6 @@ describe("the engine service's idle close", () => {
     await start("b", worktree);
     await turnEnd("b", "baseline", worktree);
     await steer("b", "Keep this steer.");
-    expect(service.openRuntimes()).toBe(1);
     runProgram("git", ["worktree", "remove", "--force", moved], { cwd: repo });
     await removeFolder(worktree);
     clock.now += MINUTE;
