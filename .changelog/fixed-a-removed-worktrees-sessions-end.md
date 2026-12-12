@@ -1,1 +1,1 @@
-Rerail ends sessions from a worktree removed with `git worktree remove` at the next minute's check, so a killed agent no longer keeps that checkout in use for up to a day. Temporarily unavailable worktrees, or folders deleted by hand and still registered with Git, keep their usual idle limits.
+After `git worktree remove`, Rerail ends the worktree's sessions at their last recorded event on the next minute's check. A killed agent no longer keeps the checkout in use for up to a day. Reusing the ID of a suspended session no longer brings back an old steer.

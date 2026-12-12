@@ -41,7 +41,8 @@ import { NO_UNTAKEN_EVENTS, untakenEventTaker, type UntakenEventTaker, type Unta
 import { GitIgnoreMatchers } from "../engine/native/git-ignore-matchers.js";
 import { askGitWithoutBlocking, gitAsksEnded } from "../engine/native/git-access.js";
 import {
-  endSuspendedSessions, failQueuedScans, type IngestOptions, RerailRuntime, type RerailRuntimeOptions, type SessionSuspension, type SuspendedSessions,
+  dropSuspendedOwed, endSuspendedSessions, failQueuedScans, type IngestOptions, RerailRuntime, type RerailRuntimeOptions,
+  type SessionSuspension, type SuspendedSessions,
 } from "./runtime.js";
 import { type EventWaits, HookEventTiming, waitingFor } from "./daemon/hook-event-timing.js";
 import { SessionLanes } from "./session-lanes.js";
@@ -370,7 +371,6 @@ interface AnswerFate {
 interface SessionUse {
   /** A scan can restart the idle wait without sending an agent event. */
   readonly at: number;
-  readonly eventAt: number;
 }
 
 interface EngineRoutingState {
@@ -433,7 +433,6 @@ interface SuspendedEntry {
   readonly runtimeKey: string;
   readonly runtimeOptions: RerailRuntimeOptions | undefined;
   readonly suspension: SessionSuspension;
-  readonly eventAt: number;
 }
 
 /**
@@ -589,7 +588,7 @@ async function routeEngineEvent(
     const execution = state.lanes.run(lane, async () => {
       queued?.();
       // Every event, not only a start: a session whose start was lost still uses this runtime until it ends.
-      if (event.kind !== "session-end") noteSessionUse(state, sessionId, runtimeKey, { at: (options.now ?? Date.now)(), eventAt: observedAt });
+      if (event.kind !== "session-end") noteSessionUse(state, sessionId, runtimeKey, (options.now ?? Date.now)());
       const deliveries = await runtime.ingest(event, { signal, observedAt, waits });
       // Read in the session's lane, so the facts are this event's and not those of the session's next one.
       const routed = { deliveries, facts: readFacts === undefined ? undefined : guardedFacts(() => readFacts(runtime, deliveries)) };
@@ -705,11 +704,9 @@ function runtimeFor(
 }
 
 /** A new use also invalidates any removal check still waiting for the session's lane. */
-function noteSessionUse(
-  state: EngineRoutingState, sessionId: string, runtimeKey: string, { at, eventAt = at }: { at: number; eventAt: number | undefined },
-): void {
+function noteSessionUse(state: EngineRoutingState, sessionId: string, runtimeKey: string, at: number): void {
   holdSessionRuntime(state, sessionId, runtimeKey);
-  state.sessionUses.set(laneOf(runtimeKey, sessionId), { at, eventAt });
+  state.sessionUses.set(laneOf(runtimeKey, sessionId), { at });
 }
 
 /** `sessionId`'s work goes to the runtime at `runtimeKey` (`checkoutRoute`) until the session lets it go (`releaseSessionRuntime`). */
@@ -851,7 +848,7 @@ async function endRemovedSession(state: EngineRoutingState, { lane, use, removed
     const runtime = state.runtimes.get(runtimeKey);
     if (runtime === undefined || state.sessionUses.get(lane) !== use) return;
     if (!(await worktreeWasRemoved(removed))) return;
-    await runtime.endRemovedWorktreeSession(sessionId, use.eventAt);
+    await runtime.endRemovedWorktreeSession(sessionId);
     afterSessionEnd(state, sessionId, runtimeKey);
   });
   track(state, work);
@@ -861,9 +858,9 @@ async function endRemovedSession(state: EngineRoutingState, { lane, use, removed
 }
 
 /**
- * Ends, at the time each went quiet, every suspended session that can no longer open again (`unopenable`), as the idle
- * close ended it before sessions were suspended: kept, it would read as live and owned until its daemon stops. Each
- * ends in its lane, once an open already under way there has taken it or not. The start states are read over one
+ * Ends every suspended session that can no longer open again (`unopenable`). Kept, it would read as live and owned
+ * until its daemon stops. Each ends in its lane, once an open already under way there has taken it or not.
+ * The start states are read over one
  * read-only connection per database, only while some session is suspended; another process's write lock holds up no
  * reader.
  */
@@ -880,7 +877,7 @@ async function endUnopenableSessions(state: EngineRoutingState): Promise<void> {
   await Promise.all(ending.map(({ entry, reason }) => {
     const { runtimeKey, suspension: { descriptor: { sessionId } } } = entry;
     const work = state.lanes.run(laneOf(runtimeKey, sessionId), async () => {
-      if (state.suspended.get(sessionId) === entry) endUnopened(state, entry, reason);
+      if (state.suspended.get(sessionId) === entry) await endUnopened(state, entry, reason);
     });
     track(state, work);
     return work;
@@ -919,9 +916,7 @@ function readingStartStates<T>(databasePath: string, read: (database: RerailData
  * lane, and a close that fails leaves it here to end at the service's close.
  */
 function keepSuspended(state: EngineRoutingState, runtimeKey: string, suspension: SessionSuspension): void {
-  const { sessionId } = suspension.descriptor;
-  const eventAt = state.sessionUses.get(laneOf(runtimeKey, sessionId))?.eventAt ?? suspension.suspendedAt;
-  state.suspended.set(sessionId, { runtimeKey, runtimeOptions: state.runtimeOptions.get(runtimeKey), suspension, eventAt });
+  state.suspended.set(suspension.descriptor.sessionId, { runtimeKey, runtimeOptions: state.runtimeOptions.get(runtimeKey), suspension });
 }
 
 /**
@@ -959,7 +954,7 @@ async function resumeInLane(state: EngineRoutingState, sessionId: string, entry:
   if (state.suspended.get(sessionId) !== entry) return;
   const reason = readingStartStates(entry.suspension.databasePath, database => unopenable(entry, database));
   if (reason === undefined) await openSuspended(state, sessionId, entry, now);
-  else endUnopened(state, entry, reason);
+  else await endUnopened(state, entry, reason);
 }
 
 /**
@@ -974,7 +969,7 @@ async function openSuspended(state: EngineRoutingState, sessionId: string, entry
     // A runtime made again opens its stores, each of which writes.
     if (!state.runtimes.has(runtimeKey)) failWhileWriteLocked(suspension.databasePath);
     const runtime = runtimeFor(state, runtimeKey, runtimeOptions, sessionId);
-    noteSessionUse(state, sessionId, runtimeKey, { at: now(), eventAt: entry.eventAt });
+    noteSessionUse(state, sessionId, runtimeKey, now());
     await runtime.resumeSession(suspension.descriptor);
   } catch (error) {
     if (!isBusy(error) || state.suspended.get(sessionId) !== entry) throw error;
@@ -1002,16 +997,16 @@ function retryResume(state: EngineRoutingState, sessionId: string, now: () => nu
   );
 }
 
-/**
- * Ends the suspended session of `entry`, which can no longer open again for `reason` (`unopenable`), at the time it went
- * quiet, as an idle close that ends it would have, once its queued scans have failed, saying why. Its next event, should
- * one come, opens it again.
- */
-function endUnopened(state: EngineRoutingState, entry: SuspendedEntry, reason: string): void {
+/** A confirmed removal ends the session at its last agent event. Other unopenable sessions end when they went quiet. */
+async function endUnopened(state: EngineRoutingState, entry: SuspendedEntry, reason: string): Promise<void> {
   const { suspension } = entry;
-  takeSuspended(state, suspension.descriptor.sessionId);
+  const { descriptor: { sessionId }, worktree } = suspension;
+  const removed = worktree !== undefined && await worktreeWasRemoved(worktree);
+  if (state.suspended.get(sessionId) !== entry) return;
+  takeSuspended(state, sessionId);
   failScans(suspension, reason);
-  endEntries([entry]);
+  if (removed) await dropSuspendedOwed(suspension);
+  endEntries([entry], removed ? suspension.lastEventAt : undefined);
 }
 
 /** Fails the scans queued for a suspended session that could not be opened again (`failQueuedScans`); a failure is reported. */

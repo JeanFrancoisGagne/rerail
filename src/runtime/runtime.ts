@@ -924,6 +924,8 @@ interface RuntimeSessionState {
   /** Decides the session's conversation rules, coverage and repository attribution. */
   checkout: StartingCheckout;
   readonly worktree: RegisteredWorktree | undefined;
+  /** The time written with the last agent event, independent of the service's idle clock. */
+  lastEventAt: number;
   startedAt: number;
   processed: Set<string>;
   source: MutableContentSource;
@@ -1055,6 +1057,9 @@ export interface SessionSuspension {
    * (`endSuspendedSessions`), not at the stop, which can come days after the session went quiet.
    */
   readonly suspendedAt: number;
+  /** Git can remove the checkout after this session has released its runtime. */
+  readonly worktree: RegisteredWorktree | undefined;
+  readonly lastEventAt: number;
   /**
    * The checkout whose start state gates the session's runtime, as its start watch found it at the suspension: the
    * engine service ends a suspended session once Rerail is stopped there. Undefined where the runtime has no start gate,
@@ -1134,6 +1139,24 @@ function unheldDeliveries(descriptor: AdapterSession, steer: UnheldSteer): Adapt
  * opens again reads its ledger once they are done (`RerailRuntime.#restoredState`).
  */
 const ledgerWrites = new Map<string, Promise<void>>();
+
+/** The service has disowned the suspended session. Finish earlier writes before clearing an external ledger. */
+export async function dropSuspendedOwed({ descriptor, ledgerPath, worktree }: SessionSuspension): Promise<void> {
+  if (worktree === undefined || withinCheckout(worktree.folder, ledgerPath)) return;
+  await ledgerWrites.get(ledgerPath);
+  await dropLedgerOwed(descriptor.sessionId, ledgerPath);
+}
+
+/** Writes an emptied `owed` entry to the ledger of a session not open here, when its last one owes something. */
+async function dropLedgerOwed(sessionId: string, path: string): Promise<void> {
+  try {
+    const { entries, appendState } = await readSessionLedger(path, { sampleText: false });
+    if (restoredOwed(entries).recorded === 0) return;
+    await appendLedgerEntry(path, { type: "owed", steers: [], findings: [] } satisfies OwedEntry, appendState);
+  } catch (error) {
+    process.stderr.write(`rerail: could not drop what session ${sessionId} owed its agent: ${error instanceof Error ? error.message : String(error)}\n`);
+  }
+}
 
 /**
  * Keeps `steer` for the session `suspension` holds in its ledger's `owed` entry, beside what it owed already, which its
@@ -1929,16 +1952,8 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     }
   }
 
-  /** Writes an emptied `owed` entry to the ledger of a session not open here, when its last one owes something. */
-  async #dropLedgerOwed(sessionId: string): Promise<void> {
-    const path = join(sessionDirectory(this.#storageRoot, sessionId), "events.jsonl");
-    try {
-      const { entries, appendState } = await readSessionLedger(path, { sampleText: false });
-      if (restoredOwed(entries).recorded === 0) return;
-      await appendLedgerEntry(path, { type: "owed", steers: [], findings: [] } satisfies OwedEntry, appendState);
-    } catch (error) {
-      process.stderr.write(`rerail: could not drop what session ${sessionId} owed its agent: ${error instanceof Error ? error.message : String(error)}\n`);
-    }
+  #dropLedgerOwed(sessionId: string): Promise<void> {
+    return dropLedgerOwed(sessionId, join(sessionDirectory(this.#storageRoot, sessionId), "events.jsonl"));
   }
 
   /**
@@ -3462,6 +3477,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
       checkout,
       worktree,
       startedAt,
+      lastEventAt: ledger.entries.findLast(entry => entry.type === "event")?.observedAt ?? startedAt,
       processed: processedEventIds(ledger.entries),
       source,
       workspace: new SemanticWorkspace({ sources: [source], watermarks, embedder: this.#embedder }),
@@ -3637,11 +3653,11 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
   }
 
   /** Ends the session of a confirmed removed worktree without recreating its ledger. */
-  endRemovedWorktreeSession(sessionId: string, at: number): Promise<void> {
+  endRemovedWorktreeSession(sessionId: string): Promise<void> {
     return this.#ingestLanes.run(sessionId, async () => {
       const state = this.#sessions.get(sessionId);
       if (state === undefined) return;
-      await this.#endIdle(state, at, "discard");
+      await this.#endIdle(state, state.lastEventAt, "discard");
     });
   }
 
@@ -3683,6 +3699,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     const suspended = this.#suspendedSessions;
     const suspension: SessionSuspension = {
       descriptor: state.descriptor, ownerClaim: state.ownerClaim, walk, databasePath: this.#sessionStore.path, ledgerPath: state.ledgerPath, suspendedAt,
+      worktree: state.worktree, lastEventAt: state.lastEventAt,
       startGate: this.#startWatch?.checkout(),
       // Only while the session is still suspended: once a runtime took it back, or its service ended it, it is not.
       steerOwner: async steer => {
@@ -3864,6 +3881,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     // When the event happened: for one that reaches the runtime later, its own time (`happenedAt`), else now.
     const observedAt = happenedAt(state).observedAt ?? Date.now();
     this.#sessionStore.append({ sessionId, eventId: event.eventId, kind: event.kind, observedAt, payload: storedPayload(event, withheld) }, state.descriptor);
+    state.lastEventAt = observedAt;
     if (withheld) await this.#noteWithheldResult(state, event);
     // The row's kind and time go with the line, so the session's next open can record which events a power cut took
     // (`lostEvents`).
