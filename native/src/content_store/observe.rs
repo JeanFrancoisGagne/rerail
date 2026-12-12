@@ -373,6 +373,9 @@ impl Observer {
         self.record_own(dir);
     }
 
+    #[cfg(test)]
+    fn retire_output(&mut self, _directory: &Path) {}
+
     /// Whether a later run's journal reports changes under `dir`: it is under a root the store has a cursor for.
     fn reported(&self, dir: &Path) -> bool {
         spellings(dir).iter().any(|d| self.stored_roots.iter().any(|r| d.starts_with(r)))
@@ -2083,6 +2086,35 @@ mod tests {
         o.written();
         drop(o);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn retiring_outputs_releases_spelling_pending_and_watched_records() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(temp.path()).unwrap();
+        let store = base.join("store.files");
+        let mut o = Observer::open(Some(&store));
+        let out = base.join("alias/../out");
+        let old = out.join("1");
+        let live = out.join("10/group");
+        std::fs::create_dir_all(base.join("alias")).unwrap();
+        std::fs::create_dir_all(old.join("group")).unwrap();
+        o.own_output(&old.join("pending"));
+        o.stored_roots.push(out.clone());
+        o.own_output(&old.join("group/attempt"));
+        o.own_output(&live);
+        let real = base.join("out/1/group/attempt");
+        assert!(o.is_own(&real));
+        std::fs::remove_dir_all(&old).unwrap();
+        o.retire_output(&old);
+        o.retire_output(&old);
+        assert!(!o.is_own(&real) && !o.is_own(&old.join("group/attempt")) && !o.is_own(&old.join("pending")));
+        assert!(o.unreported.is_empty() && o.is_own(&live));
+        let keys = o.db.as_ref().unwrap().meta.keys().filter(|k| k.starts_with(OWN_OUTPUT)).collect::<Vec<_>>();
+        assert_eq!(keys, [&format!("{OWN_OUTPUT}{}", live.display())]);
+        drop(o);
+        let reopened = Observer::open(Some(&store));
+        assert!(!reopened.is_own(&old.join("group/attempt")) && reopened.is_own(&live));
     }
 
     /// Decision 0284: an output directory is recorded once, and only where a later run's journal reports from: under a

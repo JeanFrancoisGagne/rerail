@@ -1,6 +1,6 @@
 import { chmodSync, closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { removeWithRetry } from "../../../src/engine/file-replace.js";
@@ -262,6 +262,39 @@ describe("a checkout's resident .rerail session", () => {
       await expect.poll(() => outputs()).toHaveLength(1);
     } finally {
       await Promise.all([session.close(), ...fresh.map(each => each.close())]);
+    }
+  });
+
+  it("stops hiding files under retired outputs even when repeated removals fail", { timeout: 60_000 }, async () => {
+    const retired: string[] = [];
+    const last = Promise.withResolvers<void>();
+    const session = new RrSession(rrBudgets(), undefined, {
+      removeOutput: async path => {
+        retired.push(path);
+        if (retired.length === 3) last.resolve();
+        throw new Error("folder is held");
+      },
+    });
+    try {
+      writeFileSync(join(root, "edit.py"), "shout(1)\n");
+      for (let i = 0; i < 3; i++) {
+        const result = await session.run(root, { policies: [policy], inputFiles: ["edit.py"] }, 10_000);
+        expect(result).toMatchObject({ status: "completed", failures: [], findings: [{ path: "edit.py" }] });
+      }
+      session.forget(root);
+      // A listing skips the engine's own directories. Mark each nested output and list from above it.
+      await last.promise;
+      expect(new Set(retired).size).toBe(3);
+      for (const path of retired) {
+        const image = readdirSync(path, { recursive: true, encoding: "utf8" }).find(file => file.endsWith("outputs.rro"));
+        if (image === undefined) throw new Error("missing rule output");
+        const marker = join(dirname(image), "visible.py");
+        writeFileSync(join(path, marker), "x = 1\n");
+        const listed = await session.run(path, { policies: [] }, 10_000);
+        expect(listed).toMatchObject({ status: "completed", failures: [], paths: expect.arrayContaining([marker.replaceAll("\\", "/")]) });
+      }
+    } finally {
+      await session.close();
     }
   });
 
