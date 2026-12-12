@@ -271,6 +271,10 @@ function toolInput(root: string, id: string) {
   };
 }
 
+function sessionEndInput(root: string) {
+  return { hook_event_name: "SessionEnd", session_id: "session-1", cwd: root, reason: "exit" };
+}
+
 async function waitForHook<T>(work: Promise<T>, checkpoint: string): Promise<T> {
   const stop = new AbortController();
   try {
@@ -293,13 +297,14 @@ describe("session file operations on idle hooks", () => {
     expect(writePaths()).not.toContain(lockPath(root));
   });
 
-  it("reports a failed Windows lock lookup without trying to take the lock", async () => {
+  it.each(["EPERM", "EACCES", "EBUSY"])("reports a failed Windows lock lookup (%s) without trying to take the lock", async code => {
     const root = await lockRoot();
     const file = lockPath(root);
-    const refusal = Object.assign(new Error("Lock lookup refused"), { code: "EPERM", path: file });
-    vi.mocked(lstatSync).mockImplementationOnce(path => {
-      expect(path).toBe(file);
-      throw refusal;
+    const refusal = Object.assign(new Error("Lock lookup refused"), { code, path: file });
+    const fs = await vi.importActual<typeof import("node:fs")>("node:fs");
+    vi.mocked(lstatSync).mockImplementation((path, options) => {
+      if (nativePath(path) === file) throw refusal;
+      return fs.lstatSync(path, options);
     });
     await expect(withSessionLock(root, "claude-code", "session-1", lock =>
       lock.released(async () => "idle", () => sessionFilesMayExist(lock)), { lazy: true, platform: "win32" }))
@@ -315,7 +320,7 @@ describe("session file operations on idle hooks", () => {
       const take = () => lock.kept(async () => existsSync(file));
       const attempt = () => take().catch((error: unknown) => error);
       const [first, second] = await Promise.all([attempt(), attempt()]);
-      expect(first).toMatchObject({ path: dirname(file) });
+      expect(first).toMatchObject({ code: "EEXIST", path: dirname(file) });
       expect(second).toBe(first);
       await rm(dirname(file));
       await expect(take()).resolves.toBe(true);
@@ -344,16 +349,19 @@ describe("session file operations on idle hooks", () => {
       await mkdir(dirname(mark), { recursive: true });
       await writeFile(mark, "");
       const file = lockPath(storageRoot);
-      const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
       let atRemoval: unknown;
-      vi.mocked(rm).mockImplementation(async (path, options) => {
-        if (nativePath(path) === mark && existsSync(mark)) {
-          const lock = lstatSync(file, { throwIfNoEntry: false });
-          if (lock?.isFile()) atRemoval = { owner: JSON.parse(readFileSync(file, "utf8")), mode: lock.mode & 0o777 };
-        }
-        await fs.rm(path, options);
+      observeHook((_, lock) => {
+        const kept = lock.kept.bind(lock);
+        lock.kept = work => kept(async () => {
+          if (!existsSync(mark)) return work();
+          const owner = readFileSync(file, "utf8");
+          const mode = lstatSync(file).mode & 0o777;
+          const result = await work();
+          if (!existsSync(mark) && readFileSync(file, "utf8") === owner) atRemoval = { owner: JSON.parse(owner), mode };
+          return result;
+        });
       });
-      await runClaudeHook({ hook_event_name: "SessionEnd", session_id: "session-1", cwd: root, reason: "exit" }, engine.options);
+      await runClaudeHook(sessionEndInput(root), engine.options);
       expect(atRemoval).toStrictEqual({
         owner: { pid: process.pid, token: expect.stringMatching(/\S/) },
         // Windows reports the file's read/write bits for all three permission classes.
@@ -365,7 +373,12 @@ describe("session file operations on idle hooks", () => {
     }
   });
 
-  it.each(HOSTS)("writes no session files for an idle %s tool hook", async (host, runHook) => {
+  it.each([
+    ...HOSTS.map(([host, runHook]) => ({
+      host, runHook, input: (root: string) => toolInput(root, "read-1"), event: "session-1:tool-call:read-1",
+    })),
+    { host: "claude-code", runHook: runClaudeHook, input: sessionEndInput, event: "session-1:SessionEnd" },
+  ] as const)("writes no session files for an idle $host hook ($event)", async ({ host, runHook, input, event }) => {
     const root = await lockRoot();
     const events: string[] = [];
     const engine = await hookEngine(root, async eventId => { events.push(eventId); });
@@ -373,10 +386,10 @@ describe("session file operations on idle hooks", () => {
     try {
       startTestRepository(root, options.databasePath);
       clearSessionCalls();
-      const output = await runHook(toolInput(root, "read-1"), options);
+      const output = await runHook(input(root), options);
 
       expect(JSON.stringify(output)).toBe("{}");
-      expect(events).toEqual(["session-1:tool-call:read-1"]);
+      expect(events).toEqual([event]);
       const folders = [join(options.storageRoot, `${host}-locks`), dirname(pendingPath(options.storageRoot, host, "session-1"))];
       expect({ writes: writePaths().filter(path => folders.includes(dirname(path))).length,
         removals: removalPaths().filter(path => folders.includes(dirname(path))).length }).toEqual({ writes: 0, removals: 0 });
@@ -388,30 +401,35 @@ describe("session file operations on idle hooks", () => {
 
 const FIRST_CALL = "session-1:tool-call:read-a";
 
-function pauseAfterIngest(eventId: string, ingested: () => void, resume: Promise<void>) {
+function observeHook(observe: (runtime: hookHost.HookEventLoop, lock: hookHost.SessionLock) => void) {
   const run = hookHost.runHostHook;
   return vi.spyOn(hookHost, "runHostHook").mockImplementation((host, workspace, id, starts, options, handle, eventName) =>
-    run(host, workspace, id, starts, options, (runtime, storage, lock) => handle({
-      ...runtime,
-      async ingest(event, handover) {
-        const deliveries = await runtime.ingest(event, handover);
-        if (event.eventId === eventId) {
-          ingested();
-          await resume;
-        }
-        return deliveries;
-      },
-    }, storage, lock), eventName));
+    run(host, workspace, id, starts, options, (runtime, storage, lock) => {
+      observe(runtime, lock);
+      return handle(runtime, storage, lock);
+    }, eventName));
 }
 
-/** Arm only after daemon discovery: the test daemon and the lock owner share this pid. */
-function watchOwnerCheck(sawOwner: () => void): void {
-  const kill = process.kill.bind(process);
-  vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
-    const alive = kill(pid, signal);
-    if (pid === process.pid && signal === 0) sawOwner();
-    return alive;
-  });
+function pauseAfterIngest(runtime: hookHost.HookEventLoop, eventId: string, ingested: () => void, resume: Promise<void>) {
+  const ingest = runtime.ingest.bind(runtime);
+  runtime.ingest = async (event, handover) => {
+    const deliveries = await ingest(event, handover);
+    if (event.eventId === eventId) {
+      ingested();
+      await resume;
+    }
+    return deliveries;
+  };
+}
+
+/** Let the writer proceed once the answer needs routing while the writer still holds the lock. */
+function watchContention(lock: hookHost.SessionLock, file: string, waiting: () => void): void {
+  const released = lock.released.bind(lock);
+  lock.released = (work, needsRouting) => released(work, needsRouting && (answer => {
+    const needed = needsRouting(answer);
+    if (needed && existsSync(file)) waiting();
+    return needed;
+  }));
 }
 
 async function parsedToolReply(runHook: typeof runClaudeHook, input: ReturnType<typeof toolInput>, options: Parameters<typeof runClaudeHook>[1]): Promise<unknown> {
@@ -422,14 +440,15 @@ async function parsedToolReply(runHook: typeof runClaudeHook, input: ReturnType<
 
 it("an idle answer waits for a hook still writing the session's first steer", async () => {
   const root = await lockRoot();
-  const sawOwner = Promise.withResolvers<void>();
-  const engine = await hookEngine(root, async () => watchOwnerCheck(sawOwner.resolve));
+  const waiting = Promise.withResolvers<void>();
+  const engine = await hookEngine(root, async () => {});
   const { storageRoot, databasePath } = engine.options;
   try {
     startTestRepository(root, databasePath);
+    observeHook((_, lock) => watchContention(lock, lockPath(storageRoot), waiting.resolve));
     const { reply } = await withSessionLock(storageRoot, "claude-code", "session-1", async () => {
       const reply = parsedToolReply(runClaudeHook, toolInput(root, "read"), engine.options);
-      await waitForHook(Promise.race([sawOwner.promise, reply]), "the owner check or reply");
+      await waitForHook(Promise.race([waiting.promise, reply]), "contention or reply");
       await persistPending(pendingPath(storageRoot, "claude-code", "session-1"), [STEER]);
       return { reply };
     });
@@ -445,7 +464,7 @@ it("a Codex Read can finish before the patch id is saved and the next Read repor
   const engine = await hookEngine(root, async id => { events.push(id); });
   const answered = Promise.withResolvers<void>();
   const save = Promise.withResolvers<void>();
-  const pause = pauseAfterIngest("session-1:tool-call:patch", answered.resolve, save.promise);
+  const pause = observeHook(runtime => pauseAfterIngest(runtime, "session-1:tool-call:patch", answered.resolve, save.promise));
   const command = "apply_patch <<'PATCH'\n*** Begin Patch\n*** Update File: file.ts\n@@\n-a\n+b\n*** End Patch\nPATCH";
   let patch: Promise<unknown> | undefined;
   let read: Promise<unknown> | undefined;
@@ -458,6 +477,7 @@ it("a Codex Read can finish before the patch id is saved and the next Read repor
     expect(events).toEqual(["session-1:tool-call:patch", "session-1:tool-call:during"]);
     save.resolve();
     await patch;
+    expect(events.slice(2)).toEqual([]);
     await runCodexHook(toolInput(root, "after"), engine.options);
     expect(events.slice(2)).toEqual(["session-1:tool-result:patch", "session-1:tool-call:after"]);
   } finally {
@@ -480,18 +500,20 @@ it.each(HOSTS)("the first ingest to return carries the held %s steer even if ano
   const { options } = engine;
   const aIngested = Promise.withResolvers<void>();
   const routeA = Promise.withResolvers<void>();
-  const bSawOwner = Promise.withResolvers<void>();
+  const bWaiting = Promise.withResolvers<void>();
   startTestRepository(root, options.databasePath);
   await persistPending(pendingPath(options.storageRoot, host, "session-1"), [STEER]);
-  const pause = pauseAfterIngest(FIRST_CALL, aIngested.resolve, routeA.promise);
+  const pause = observeHook((runtime, lock) => {
+    pauseAfterIngest(runtime, FIRST_CALL, aIngested.resolve, routeA.promise);
+    watchContention(lock, lockPath(options.storageRoot, host), bWaiting.resolve);
+  });
   const first = parsedToolReply(runHook, toolInput(root, "read-a"), options);
   const second = parsedToolReply(runHook, toolInput(root, "read-b"), options);
   const replies = Promise.all([first, second]);
   try {
     await waitForHook(Promise.race([aIngested.promise, replies]), "A's ingest");
-    watchOwnerCheck(bSawOwner.resolve);
     answerB.resolve();
-    await waitForHook(Promise.race([bSawOwner.promise, second, replies]), "B seeing the lock owner or replying");
+    await waitForHook(Promise.race([bWaiting.promise, second, replies]), "B waiting for the lock or replying");
     routeA.resolve();
     expect(await replies).toStrictEqual([
       { hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: "Split the function." } },
