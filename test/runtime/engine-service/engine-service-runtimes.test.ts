@@ -1818,10 +1818,12 @@ describe("the engine service's idle close", () => {
   });
 
   /** `idleService` whose sessions' rule checks steer only when the test calls `steer`, as a scan finishing late does. */
-  async function steeringService({ noLock, needsRoom, storageUnder = "" }: { noLock?: boolean; needsRoom?: () => boolean; storageUnder?: string } = {}) {
+  async function steeringService({ noLock, storageUnder = "", ...options }: {
+    noLock?: boolean; storageUnder?: string; needsRoom?: () => boolean; worktreeWalks?: RepositoryWorktreeWalks;
+  } = {}) {
     let delivery: RuleSteerDelivery | undefined;
     const service = await idleService({
-      ...(needsRoom === undefined ? {} : { needsRoom }),
+      ...options,
       createAuditor: ({ steerDelivery }) => {
         delivery = steerDelivery;
         return {
@@ -1838,9 +1840,10 @@ describe("the engine service's idle close", () => {
     return { ...service, steer };
   }
 
-  async function owingWorktree(subfolder = "") {
+  async function owingWorktree({ subfolder = "", storageUnder = "linked" } = {}) {
     const name = "linked";
-    const fixture = await steeringService({ needsRoom: () => false, storageUnder: name });
+    const worktreeWalks = new RepositoryWorktreeWalks();
+    const fixture = await steeringService({ needsRoom: () => false, storageUnder, worktreeWalks });
     const repo = gitRepository(join(dirname(fixture.first), "main"));
     const worktree = join(dirname(repo), name);
     runProgram("git", ["worktree", "add", "--quiet", "--detach", worktree], { cwd: repo });
@@ -1856,11 +1859,30 @@ describe("the engine service's idle close", () => {
       toolCallId: "t1", toolName: "Read", input, effect: effectOf("Read", input),
     });
     await fixture.steer("a", "Fix app.ts.");
-    return { ...fixture, repo, worktree };
+    const resumeForScan = async () => {
+      fixture.clock.now += 24 * 60 * MINUTE;
+      await fixture.service.closeIdleSessions();
+      await fixture.service.resumeSession("a");
+      // Wait for the reader without sending an event that takes the steer.
+      await worktreeWalks.readers.session("a")!.awaitWalks();
+    };
+    return { ...fixture, repo, worktree, resumeForScan };
   }
 
+  it("drops the steer in an external ledger when Git removes the worktree", async () => {
+    const { repo, worktree, clock, service, resumeForScan, databasePath, prompt } = await owingWorktree({ storageUnder: "" });
+    await resumeForScan();
+    runProgram("git", ["worktree", "remove", "--force", worktree], { cwd: repo });
+    clock.now += MINUTE;
+    await service.closeIdleSessions();
+    expect(existsSync(worktree)).toBe(false);
+    runProgram("git", ["worktree", "add", "--quiet", "--detach", worktree], { cwd: repo });
+    startTestRepository(worktree, databasePath);
+    expect(await prompt("a", "resumed", worktree)).toEqual([]);
+  });
+
   it("ends a session started below the root of a removed worktree", async () => {
-    const { repo, worktree, clock, service, ended } = await owingWorktree("packages/api");
+    const { repo, worktree, clock, service, ended } = await owingWorktree({ subfolder: "packages/api" });
     const lastAt = clock.now;
     runProgram("git", ["worktree", "remove", "--force", worktree], { cwd: repo });
     clock.now += MINUTE;
