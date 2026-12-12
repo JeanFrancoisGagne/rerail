@@ -29,8 +29,14 @@ interface CheckoutOutput {
 /** The most of the child's stderr kept for why it ended. */
 const STDERR_TAIL = 4096;
 
-/** A pending request. Losing the child ends it without an answer. */
+/** A run sent to the child and not answered yet, and the deadline it was given. */
 interface Asked {
+  readonly startedAt: number;
+  readonly deadlineMs: number;
+}
+
+/** Losing the child ends either kind of request without an answer. */
+interface Pending {
   readonly resolve: (answer: RrSessionAnswer | undefined) => void;
   readonly deadline: NodeJS.Timeout;
 }
@@ -49,7 +55,7 @@ export class RrSession {
   readonly #budgets: RrBudgets;
   readonly #started: StartedSessionChild;
   readonly #removeOutput: (path: string) => Promise<void>;
-  readonly #asked = new Map<number, Asked>();
+  readonly #asked = new Map<number, Pending>();
   #next = 1;
   #peakRssBytes = 0;
   #stderr = "";
@@ -138,10 +144,10 @@ export class RrSession {
     if (this.#lost !== undefined) return this.#unsent(deadlineMs);
     const out = await this.#outputsFor(root, run);
     if (this.#lost !== undefined) return this.#unsent(deadlineMs);
-    const startedAt = performance.now();
+    const asked = { startedAt: performance.now(), deadlineMs };
     const answer = await this.#ask({ id: this.#next++, run: { ...run, root, out } }, deadlineMs);
-    if (answer === undefined) return this.#lostOutcome(startedAt, deadlineMs);
-    return this.#outcome(answer, startedAt);
+    if (answer === undefined) return this.#lostOutcome(asked);
+    return this.#outcome(answer, asked);
   }
 
   #ask(request: RrSessionRequest, deadlineMs: number): Promise<RrSessionAnswer | undefined> {
@@ -205,10 +211,10 @@ export class RrSession {
   }
 
   /** The outcome of a run the child answered. */
-  #outcome(answer: RrSessionAnswer, startedAt: number): RrRunOutcome {
+  #outcome(answer: RrSessionAnswer, asked: Asked): RrRunOutcome {
     if (!answer.ok) return { status: "failed", message: answer.message };
     const { findings, failures, files, paths } = answer.value as RrRunResult;
-    const wallMs = Math.round(performance.now() - startedAt);
+    const wallMs = Math.round(performance.now() - asked.startedAt);
     return { status: "completed", findings, failures, files, wallMs, peakRssBytes: this.#peakRssBytes, ...(paths === undefined ? {} : { paths }) };
   }
 
@@ -236,11 +242,14 @@ export class RrSession {
     this.#asked.clear();
   }
 
-  /** A run the child did not answer keeps its own deadline in the outcome. */
-  #lostOutcome(startedAt: number, deadlineMs: number): RrRunOutcome {
-    const wallMs = Math.round(performance.now() - startedAt);
+  /**
+   * The outcome of `asked`, a run the lost session gives none: `killed` where it was killed, with the budgets it was
+   * given (its own deadline), else `failed`.
+   */
+  #lostOutcome(asked: Asked): RrRunOutcome {
+    const wallMs = Math.round(performance.now() - asked.startedAt);
     if (this.#killed === undefined) return { status: "failed", message: this.#lost! };
-    return { status: "killed", reason: this.#killed, wallMs, peakRssBytes: this.#peakRssBytes, budgets: { ...this.#budgets, deadlineMs } };
+    return { status: "killed", reason: this.#killed, wallMs, peakRssBytes: this.#peakRssBytes, budgets: { ...this.#budgets, deadlineMs: asked.deadlineMs } };
   }
 
   /**
