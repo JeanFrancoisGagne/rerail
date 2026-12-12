@@ -76,7 +76,7 @@ import { SessionLanes } from "./session-lanes.js";
 import { asLateSteer, rewoundSteer, steerBlock, steerRules, steerShell, subagentSteer, type SteerShell } from "../engine/code-rule/rerail-steer.js";
 import { steerOrigin, steerTitle } from "../engine/code-rule/steer-origin.js";
 import { checkoutPathBoundary } from "../engine/path-boundary.js";
-import { SqliteSessionStore, type RuleCoverage, type SessionAttribution } from "./session-store.js";
+import { openRuntimeDatabase, SqliteSessionStore, type RuleCoverage, type SessionAttribution } from "./session-store.js";
 import { isDefaultStorageRoot, sessionDirectory } from "./session-paths.js";
 import { appendRecordLine, RECORDS_GITIGNORE, SESSION_LEDGER, WATERMARKS, writeFixedRecord, type JsonlAppendState } from "./session-records.js";
 import type {
@@ -971,7 +971,7 @@ interface RuntimeSessionState {
    * place reads nothing to find out.
    */
   claimOwed?: true;
-  /** The database's `data_version` this session's settings and audit queue were last read at; undefined to read on the next tick. */
+  /** The version at the last read of this session's settings and audit queue; undefined to read on the next tick. */
   controlsVersion: number | undefined;
   auditRequestWork: Promise<void> | undefined;
   /** The marks of the Merge Assist notes queued for a delivery that has not taken them yet; none is queued twice. */
@@ -1631,6 +1631,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
   readonly #storageRootIsDefault: boolean;
   readonly #embedder: SemanticEmbedder;
   readonly #modelPath: string | undefined;
+  readonly #releaseDatabase: () => void;
   readonly #sessionStore: SqliteSessionStore;
   readonly #audits: SqliteAuditStore;
   /** The database's record writer, for the seen time of the checkout a session starts in (`#startingCheckout`). */
@@ -1744,6 +1745,8 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     const databasePath = options.databasePath ?? defaultRerailDatabasePath();
     const workspaceRoot = resolve(options.workspaceRoot);
     this.#workspaceRoot = workspaceRoot;
+    const { database, close } = openRuntimeDatabase(databasePath);
+    this.#releaseDatabase = close;
     let catalogs: CheckoutCatalogs | undefined;
     let sessionStore: SqliteSessionStore | undefined;
     let audits: SqliteAuditStore | undefined;
@@ -1751,12 +1754,12 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     let startWatch: RepositoryStartWatch | undefined;
     let checkoutRecords: RecordWriter | undefined;
     try {
-      catalogs = new CheckoutCatalogs(databasePath);
-      startWatch = options.startGate === true ? new RepositoryStartWatch(databasePath, workspaceRoot) : undefined;
-      sessionStore = new SqliteSessionStore(databasePath, { onRowPutBack: sessionId => this.#claimAgain(sessionId) });
+      catalogs = new CheckoutCatalogs(databasePath, { database });
+      startWatch = options.startGate === true ? new RepositoryStartWatch(databasePath, workspaceRoot, database) : undefined;
+      sessionStore = new SqliteSessionStore(databasePath, { onRowPutBack: sessionId => this.#claimAgain(sessionId), database });
       checkoutRecords = openRecordWriter(databasePath);
-      audits = new SqliteAuditStore(databasePath);
-      controls = new SqliteAuditControlStore(databasePath);
+      audits = new SqliteAuditStore(databasePath, database, "borrowed");
+      controls = new SqliteAuditControlStore(databasePath, database, "borrowed");
       this.#catalogs = catalogs;
       this.#checkoutRecords = checkoutRecords;
       this.#sessionStore = sessionStore;
@@ -1770,13 +1773,14 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
       controls?.close();
       startWatch?.close();
       catalogs?.close();
+      this.#releaseDatabase();
       throw error;
     }
   }
 
   /**
    * Runs the control timer (`#pollAuditControls`, every 250 ms) while some session is open in this runtime, and stops it
-   * once none is: each tick reads the database's `data_version` to find a session whose settings or scans changed, and a
+   * once none is: each tick reads the database version to find a session whose settings or scans changed, and a
    * runtime with no session, which the engine service keeps open for its checkout's next session, has none to find.
    * Asked each time a session enters or leaves the runtime.
    */
@@ -1792,10 +1796,8 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
   }
 
   /**
-   * One tick of the control timer. A session's saved settings and its queued audit requests change only through a
-   * commit by another connection (`rerail settings`, `rerail scan`, the daemon's API), so a session read at the
-   * database's current `data_version` is not read again until it moves: an idle daemon then makes one pragma call per
-   * tick, however many sessions it holds open.
+   * One tick of the control timer. Skip sessions read at the current version. One query per runtime detects writes
+   * through its shared connection as well as commits from other connections, however many sessions are open.
    *
    * An error thrown from a timer reaches Node uncaught and ends the daemon, with every session it holds. A read that
    * throws here (a damaged page, say) goes to the daemon's log instead, and the tick goes on with the next session. That
@@ -3011,6 +3013,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     this.#sessionStoreClosed = true;
     this.#catalogs.close();
     this.#startWatch?.close();
+    this.#releaseDatabase();
   }
 
   async openSession(session: AdapterSession): Promise<HostRuntimeSessionState> {
@@ -3969,7 +3972,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
   }
 
   /**
-   * Hands `settings` to the session and starts its queued audit requests. `version` is the database's `data_version` the
+   * Hands `settings` to the session and starts its queued audit requests. `version` is the database version the
    * control timer read; the session counts as read at it once its queue is claimed from, and a session busy with a
    * request is read again on the next tick.
    */
