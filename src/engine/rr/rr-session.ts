@@ -190,7 +190,12 @@ export class RrSession {
     }, () => {
       // The old findings may still be there. Leave this path for session cleanup, not another check.
     });
-    await release;
+    const answer = await release;
+    if (answer?.ok === false) {
+      // Only ending the child can free the records the engine kept.
+      this.#end(`the .rerail session could not release an output: ${answer.message}`);
+      this.#started.child.kill("SIGKILL");
+    }
   }
 
   /** A message from the child: a memory report, or the answer to a run. */

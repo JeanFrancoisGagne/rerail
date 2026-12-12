@@ -129,6 +129,7 @@ async function serveSession(directory: string | undefined): Promise<never> {
   const Session = loadNativeBinding().RrSession;
   if (Session === undefined) throw new Error("this build of the engine keeps no .rerail session (it has no RrSession)");
   const session = new Session(directory);
+  if (typeof session.retireOutput !== "function") throw new Error("this build of the engine cannot release .rerail outputs (it has no retireOutput)");
   process.on("message", (request: RrSessionRequest) => {
     void sessionAnswer(session, request).then(answer => process.send?.(answer));
   });
