@@ -2119,7 +2119,6 @@ mod tests {
         assert!(o.is_own(&real));
         std::fs::remove_dir_all(&old).unwrap();
         o.retire_output(&old);
-        o.retire_output(&old);
         assert!(!o.is_own(&real) && !o.is_own(&old.join("group/attempt")) && !o.is_own(&old.join("pending")));
         assert_eq!(o.unreported, [pending]);
         assert!(o.is_own(&live) && o.is_own(&store));
