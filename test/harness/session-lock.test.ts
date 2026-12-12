@@ -1,7 +1,9 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, constants, existsSync, lstatSync, openSync, readFileSync, renameSync, rmSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
-import { appendFile, mkdir, mkdtemp, open, rename, rm, truncate, unlink, writeFile } from "node:fs/promises";
+import * as fs from "node:fs";
+import { constants, existsSync, lstatSync, readFileSync } from "node:fs";
+import * as files from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -27,7 +29,7 @@ const DEAD_PID = 2 ** 22 - 1;
 const roots: string[] = [];
 afterEach(async () => {
   vi.mocked(writeFile).mockReset();
-  vi.mocked(rm).mockReset();
+  for (const operation of [...REMOVALS, ...RENAMES]) vi.mocked(operation).mockReset();
   vi.mocked(lstatSync).mockReset();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
@@ -194,10 +196,12 @@ const STEER = {
   ruleIds: [], rules: [],
 } as const;
 
-const WRITES = [writeFile, writeFileSync, appendFile, appendFileSync, truncate, truncateSync];
-const REMOVALS = [rm, rmSync, unlink, unlinkSync];
-const OPENS = [open, openSync];
-const RENAMES = [rename, renameSync];
+/** Count attempts, including failed ones. A file that stays absent does not rule out a needless write or removal. */
+const WRITES = [writeFile, fs.writeFile, fs.writeFileSync, files.appendFile, fs.appendFile, fs.appendFileSync,
+  files.truncate, fs.truncate, fs.truncateSync];
+const REMOVALS = [rm, fs.rm, fs.rmSync, files.unlink, fs.unlink, fs.unlinkSync];
+const OPENS = [files.open, fs.open, fs.openSync];
+const RENAMES = [files.rename, fs.rename, fs.renameSync];
 
 function clearSessionCalls(): void {
   for (const operation of [...WRITES, ...REMOVALS, ...OPENS, ...RENAMES]) vi.mocked(operation).mockClear();
@@ -218,13 +222,28 @@ function writePaths(): string[] {
     ...WRITES.flatMap(operation => vi.mocked(operation).mock.calls.map(([path]) => nativePath(path))),
     // A writable open also covers writes through the returned descriptor or handle.
     ...OPENS.flatMap(operation => vi.mocked(operation).mock.calls
-      .filter(([, flags]) => opensForWriting(flags)).map(([path]) => nativePath(path))),
+      .filter(([, flags]) => typeof flags !== "function" && opensForWriting(flags)).map(([path]) => nativePath(path))),
     ...RENAMES.flatMap(operation => vi.mocked(operation).mock.calls.map(([, to]) => nativePath(to))),
   ];
 }
 
 function removalPaths(): string[] {
   return [...REMOVALS, ...RENAMES].flatMap(operation => vi.mocked(operation).mock.calls.map(([path]) => nativePath(path)));
+}
+
+/** Sample the files at the start of each removal, leaving the real operation and its completion to Node. */
+async function beforeRemoval(observe: (path: string) => void): Promise<void> {
+  const real = await vi.importActual<typeof fs>("node:fs");
+  for (const name of ["rm", "unlink", "rename"] as const) {
+    const sync = `${name}Sync` as const;
+    for (const [spy, remove] of [[files[name], real.promises[name]], [fs[name], real[name]], [fs[sync], real[sync]]] as const) {
+      if (!vi.isMockFunction(spy)) throw new Error(`Missing ${name} spy`);
+      spy.mockImplementation((path: unknown, ...args: unknown[]) => {
+        observe(nativePath(path));
+        return Reflect.apply(remove, undefined, [path, ...args]);
+      });
+    }
+  }
 }
 
 async function answerHookEvent(request: IncomingMessage, response: ServerResponse, answer: (eventId: string) => Promise<void>): Promise<void> {
@@ -275,10 +294,12 @@ function sessionEndInput(root: string) {
   return { hook_event_name: "SessionEnd", session_id: "session-1", cwd: root, reason: "exit" };
 }
 
+const HOOK_TIMEOUT_MS = 3_000;
+
 async function waitForHook<T>(work: Promise<T>, checkpoint: string): Promise<T> {
   const stop = new AbortController();
   try {
-    return await Promise.race([work, delay(3_000, undefined, { signal: stop.signal }).then(() => {
+    return await Promise.race([work, delay(HOOK_TIMEOUT_MS, undefined, { signal: stop.signal }).then(() => {
       throw new Error(`Tool hook did not reach ${checkpoint}`);
     })]);
   } finally {
@@ -300,16 +321,18 @@ describe("session file operations on idle hooks", () => {
   it.each(["EPERM", "EACCES", "EBUSY"])("reports a failed Windows lock lookup (%s) without trying to take the lock", async code => {
     const root = await lockRoot();
     const file = lockPath(root);
+    await mkdir(dirname(file));
+    clearSessionCalls();
     const refusal = Object.assign(new Error("Lock lookup refused"), { code, path: file });
-    const fs = await vi.importActual<typeof import("node:fs")>("node:fs");
+    const real = await vi.importActual<typeof fs>("node:fs");
     vi.mocked(lstatSync).mockImplementation((path, options) => {
       if (nativePath(path) === file) throw refusal;
-      return fs.lstatSync(path, options);
+      return real.lstatSync(path, options);
     });
     await expect(withSessionLock(root, "claude-code", "session-1", lock =>
       lock.released(async () => "idle", () => sessionFilesMayExist(lock)), { lazy: true, platform: "win32" }))
       .rejects.toBe(refusal);
-    expect(existsSync(dirname(file))).toBe(false);
+    expect(writePaths()).not.toContain(file);
   });
 
   it("shares a failed lock folder creation between concurrent requests and retries in the same hook", async () => {
@@ -349,17 +372,15 @@ describe("session file operations on idle hooks", () => {
       await mkdir(dirname(mark), { recursive: true });
       await writeFile(mark, "");
       const file = lockPath(storageRoot);
+      let owner: string | undefined;
       let atRemoval: unknown;
-      observeHook((_, lock) => {
-        const kept = lock.kept.bind(lock);
-        lock.kept = work => kept(async () => {
-          if (!existsSync(mark)) return work();
-          const owner = readFileSync(file, "utf8");
-          const mode = lstatSync(file).mode & 0o777;
-          const result = await work();
-          if (!existsSync(mark) && readFileSync(file, "utf8") === owner) atRemoval = { owner: JSON.parse(owner), mode };
-          return result;
-        });
+      let atRelease: string | undefined;
+      await beforeRemoval(path => {
+        if (path === mark && existsSync(mark) && existsSync(file)) {
+          owner = readFileSync(file, "utf8");
+          atRemoval = { owner: JSON.parse(owner), mode: lstatSync(file).mode & 0o777 };
+        }
+        if (path === file && !existsSync(mark)) atRelease = readFileSync(file, "utf8");
       });
       await runClaudeHook(sessionEndInput(root), engine.options);
       expect(atRemoval).toStrictEqual({
@@ -367,6 +388,7 @@ describe("session file operations on idle hooks", () => {
         // Windows reports the file's read/write bits for all three permission classes.
         mode: process.platform === "win32" ? 0o666 : 0o600,
       });
+      expect(atRelease).toBe(owner);
       expect(existsSync(mark)).toBe(false);
     } finally {
       await engine.close();
@@ -381,7 +403,11 @@ describe("session file operations on idle hooks", () => {
   ] as const)("writes no session files for an idle $host hook ($event)", async ({ host, runHook, input, event }) => {
     const root = await lockRoot();
     const events: string[] = [];
-    const engine = await hookEngine(root, async eventId => { events.push(eventId); });
+    const received = Promise.withResolvers<void>();
+    const engine = await hookEngine(root, async eventId => {
+      events.push(eventId);
+      received.resolve();
+    });
     const { options } = engine;
     try {
       startTestRepository(root, options.databasePath);
@@ -389,6 +415,8 @@ describe("session file operations on idle hooks", () => {
       const output = await runHook(input(root), options);
 
       expect(JSON.stringify(output)).toBe("{}");
+      // SessionEnd can return once the request is written, before the server reads it.
+      await waitForHook(received.promise, "the server's receipt of the event");
       expect(events).toEqual([event]);
       const folders = [join(options.storageRoot, `${host}-locks`), dirname(pendingPath(options.storageRoot, host, "session-1"))];
       expect({ writes: writePaths().filter(path => folders.includes(dirname(path))).length,
@@ -422,14 +450,13 @@ function pauseAfterIngest(runtime: hookHost.HookEventLoop, eventId: string, inge
   };
 }
 
-/** Let the writer proceed once the answer needs routing while the writer still holds the lock. */
-function watchContention(lock: hookHost.SessionLock, file: string, waiting: () => void): void {
-  const released = lock.released.bind(lock);
-  lock.released = (work, needsRouting) => released(work, needsRouting && (answer => {
-    const needed = needsRouting(answer);
-    if (needed && existsSync(file)) waiting();
-    return needed;
-  }));
+/** The writer holds the lock until another hook needs it for routing or replies without waiting. */
+async function waitForContention(locks: readonly hookHost.SessionLock[], reply: Promise<unknown>): Promise<void> {
+  let replied = false;
+  const done = () => { replied = true; };
+  void reply.then(done, done);
+  await vi.waitUntil(() => replied || locks.some(lock => lock.routingNeededAtAnswer?.() && lock.contended?.()),
+    { timeout: HOOK_TIMEOUT_MS, message: "Waiting for the session lock or the hook's reply" });
 }
 
 async function parsedToolReply(runHook: typeof runClaudeHook, input: ReturnType<typeof toolInput>, options: Parameters<typeof runClaudeHook>[1]): Promise<unknown> {
@@ -440,15 +467,15 @@ async function parsedToolReply(runHook: typeof runClaudeHook, input: ReturnType<
 
 it("an idle answer waits for a hook still writing the session's first steer", async () => {
   const root = await lockRoot();
-  const waiting = Promise.withResolvers<void>();
+  const locks: hookHost.SessionLock[] = [];
   const engine = await hookEngine(root, async () => {});
   const { storageRoot, databasePath } = engine.options;
   try {
     startTestRepository(root, databasePath);
-    observeHook((_, lock) => watchContention(lock, lockPath(storageRoot), waiting.resolve));
+    observeHook((_, lock) => locks.push(lock));
     const { reply } = await withSessionLock(storageRoot, "claude-code", "session-1", async () => {
       const reply = parsedToolReply(runClaudeHook, toolInput(root, "read"), engine.options);
-      await waitForHook(Promise.race([waiting.promise, reply]), "contention or reply");
+      await waitForContention(locks, reply);
       await persistPending(pendingPath(storageRoot, "claude-code", "session-1"), [STEER]);
       return { reply };
     });
@@ -500,12 +527,12 @@ it.each(HOSTS)("the first ingest to return carries the held %s steer even if ano
   const { options } = engine;
   const aIngested = Promise.withResolvers<void>();
   const routeA = Promise.withResolvers<void>();
-  const bWaiting = Promise.withResolvers<void>();
+  const locks: hookHost.SessionLock[] = [];
   startTestRepository(root, options.databasePath);
   await persistPending(pendingPath(options.storageRoot, host, "session-1"), [STEER]);
   const pause = observeHook((runtime, lock) => {
     pauseAfterIngest(runtime, FIRST_CALL, aIngested.resolve, routeA.promise);
-    watchContention(lock, lockPath(options.storageRoot, host), bWaiting.resolve);
+    locks.push(lock);
   });
   const first = parsedToolReply(runHook, toolInput(root, "read-a"), options);
   const second = parsedToolReply(runHook, toolInput(root, "read-b"), options);
@@ -513,7 +540,7 @@ it.each(HOSTS)("the first ingest to return carries the held %s steer even if ano
   try {
     await waitForHook(Promise.race([aIngested.promise, replies]), "A's ingest");
     answerB.resolve();
-    await waitForHook(Promise.race([bWaiting.promise, second, replies]), "B waiting for the lock or replying");
+    await waitForContention(locks, Promise.race([second, replies]));
     routeA.resolve();
     expect(await replies).toStrictEqual([
       { hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: "Split the function." } },
