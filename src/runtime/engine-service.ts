@@ -365,7 +365,9 @@ interface AnswerFate {
 }
 
 interface SessionUse {
-  at: number;
+  /** A scan can restart the idle wait without sending an agent event. */
+  readonly at: number;
+  readonly eventAt: number;
 }
 
 interface EngineRoutingState {
@@ -423,6 +425,7 @@ interface SuspendedEntry {
   readonly runtimeKey: string;
   readonly runtimeOptions: RerailRuntimeOptions | undefined;
   readonly suspension: SessionSuspension;
+  readonly eventAt: number;
 }
 
 /**
@@ -576,7 +579,7 @@ async function routeEngineEvent(
     const release = state.kept.claim(runtimeKey);
     const execution = state.lanes.run(lane, async () => {
       // Every event, not only a start: a session whose start was lost still uses this runtime until it ends.
-      if (event.kind !== "session-end") noteSessionUse(state, sessionId, runtimeKey, (options.now ?? Date.now)());
+      if (event.kind !== "session-end") noteSessionUse(state, sessionId, runtimeKey, { at: (options.now ?? Date.now)(), eventAt: observedAt });
       const deliveries = await runtime.ingest(event, { signal, observedAt });
       // Read in the session's lane, so the facts are this event's and not those of the session's next one.
       const routed = { deliveries, facts: readFacts === undefined ? undefined : guardedFacts(() => readFacts(runtime, deliveries)) };
@@ -690,16 +693,12 @@ function runtimeFor(
   return runtime;
 }
 
-/** `sessionId` uses the runtime at `runtimeKey` from now on, and was last heard from `at`. */
-function noteSessionUse(state: EngineRoutingState, sessionId: string, runtimeKey: string, at: number): void {
+/** A new use also invalidates any removal check still waiting for the session's lane. */
+function noteSessionUse(
+  state: EngineRoutingState, sessionId: string, runtimeKey: string, { at, eventAt = at }: { at: number; eventAt: number | undefined },
+): void {
   holdSessionRuntime(state, sessionId, runtimeKey);
-  const lane = laneOf(runtimeKey, sessionId);
-  const use = state.sessionUses.get(lane);
-  if (use !== undefined) {
-    use.at = at;
-    return;
-  }
-  state.sessionUses.set(lane, { at });
+  state.sessionUses.set(laneOf(runtimeKey, sessionId), { at, eventAt });
 }
 
 /** `sessionId`'s work goes to the runtime at `runtimeKey` (`checkoutRoute`) until the session lets it go (`releaseSessionRuntime`). */
@@ -841,7 +840,7 @@ async function endRemovedSession(state: EngineRoutingState, { lane, use, removed
     const runtime = state.runtimes.get(runtimeKey);
     if (runtime === undefined || state.sessionUses.get(lane) !== use) return;
     if (!(await worktreeWasRemoved(removed))) return;
-    await runtime.endRemovedWorktreeSession(sessionId, use.at);
+    await runtime.endRemovedWorktreeSession(sessionId, use.eventAt);
     afterSessionEnd(state, sessionId, runtimeKey);
   });
   track(state, work);
@@ -909,7 +908,9 @@ function readingStartStates<T>(databasePath: string, read: (database: RerailData
  * lane, and a close that fails leaves it here to end at the service's close.
  */
 function keepSuspended(state: EngineRoutingState, runtimeKey: string, suspension: SessionSuspension): void {
-  state.suspended.set(suspension.descriptor.sessionId, { runtimeKey, runtimeOptions: state.runtimeOptions.get(runtimeKey), suspension });
+  const { sessionId } = suspension.descriptor;
+  const eventAt = state.sessionUses.get(laneOf(runtimeKey, sessionId))?.eventAt ?? suspension.suspendedAt;
+  state.suspended.set(sessionId, { runtimeKey, runtimeOptions: state.runtimeOptions.get(runtimeKey), suspension, eventAt });
 }
 
 /**
@@ -962,7 +963,7 @@ async function openSuspended(state: EngineRoutingState, sessionId: string, entry
     // A runtime made again opens its stores, each of which writes.
     if (!state.runtimes.has(runtimeKey)) failWhileWriteLocked(suspension.databasePath);
     const runtime = runtimeFor(state, runtimeKey, runtimeOptions, sessionId);
-    noteSessionUse(state, sessionId, runtimeKey, now());
+    noteSessionUse(state, sessionId, runtimeKey, { at: now(), eventAt: entry.eventAt });
     await runtime.resumeSession(suspension.descriptor);
   } catch (error) {
     if (!isBusy(error) || state.suspended.get(sessionId) !== entry) throw error;
