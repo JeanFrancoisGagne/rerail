@@ -32,7 +32,7 @@ import { DAEMON_ACCESS_HEADER, ENGINE_ANSWER_WAIT_MS, sameSecret, type EngineEnd
 import { ENGINE_CHALLENGE_HEADER, ENGINE_PROOF_PATH, engineHoldsCapability, engineProof, isEngineChallenge } from "./daemon/engine-proof.js";
 import { isNamedPipe } from "./daemon/engine-pipe.js";
 import { KeptRuntimes } from "./memory/kept-runtimes.js";
-import { registeredWorktree, type RegisteredWorktree, worktreeWasRemoved } from "../engine/git-head-reader.js";
+import { type RegisteredWorktree, worktreeWasRemoved } from "../engine/git-head-reader.js";
 import { memoryRoom } from "./memory/memory-room.js";
 import { checkoutStatus } from "./repository-start.js";
 import { nativeTreeWatch, type TreeWatch } from "../engine/code-rule/tree-watch.js";
@@ -366,14 +366,13 @@ interface AnswerFate {
 
 interface SessionUse {
   at: number;
-  readonly worktree: Promise<CheckoutWorktree | undefined>;
 }
 
 interface EngineRoutingState {
   runtimes: Map<string, RerailRuntime>;
   runtimeKeysBySession: Map<string, Set<string>>;
   runtimeKeysByConfiguration: Map<string, string>;
-  /** The last event and Git entry of each open session, by its lane (`laneOf`). */
+  /** The activity of each open session, by its lane (`laneOf`). */
   sessionUses: Map<string, SessionUse>;
   lanes: SessionLanes;
   pending: Set<Promise<readonly AdapterDelivery[]>>;
@@ -700,15 +699,7 @@ function noteSessionUse(state: EngineRoutingState, sessionId: string, runtimeKey
     use.at = at;
     return;
   }
-  // A new worktree at the same path can reuse a runtime. Read its Git entry for this session without holding its hook.
-  const worktree = sessionWorktree(openFolder(state, runtimeKey)).catch(() => undefined);
-  state.sessionUses.set(lane, { at, worktree });
-}
-
-async function sessionWorktree(folder: string | undefined): Promise<CheckoutWorktree | undefined> {
-  if (folder === undefined) return undefined;
-  const entry = await registeredWorktree(folder);
-  return entry === undefined ? undefined : { folder, entry };
+  state.sessionUses.set(lane, { at });
 }
 
 /** `sessionId`'s work goes to the runtime at `runtimeKey` (`checkoutRoute`) until the session lets it go (`releaseSessionRuntime`). */
@@ -809,17 +800,12 @@ async function sweepSessions(state: EngineRoutingState, idleMs: number, now: () 
   if (someOwnerLockFreed(databasePath)) endAbandonedSessions(databasePath, idleMs, now);
 }
 
-interface CheckoutWorktree {
-  readonly folder: string;
-  readonly entry: RegisteredWorktree;
-}
-
-async function removedWorktree(use: SessionUse, checked: Map<string, boolean>): Promise<CheckoutWorktree | undefined> {
-  const worktree = await use.worktree;
+async function removedWorktree(state: EngineRoutingState, lane: string, checked: Map<string, boolean>): Promise<RegisteredWorktree | undefined> {
+  const [runtimeKey, sessionId] = JSON.parse(lane) as [string, string];
+  const worktree = state.runtimes.get(runtimeKey)?.worktreeOf(sessionId);
   if (worktree === undefined) return undefined;
-  const { folder, entry } = worktree;
-  const key = JSON.stringify([folder, entry.gitDir, entry.commonDir, entry.repository]);
-  if (!checked.has(key)) checked.set(key, await worktreeWasRemoved(folder, entry));
+  const key = JSON.stringify(worktree);
+  if (!checked.has(key)) checked.set(key, await worktreeWasRemoved(worktree));
   return checked.get(key) === true ? worktree : undefined;
 }
 
@@ -829,7 +815,7 @@ async function endRemovedWorktreeSessions(state: EngineRoutingState): Promise<vo
   const checked = new Map<string, boolean>();
   try {
     for (const [lane, use] of [...state.sessionUses]) {
-      const removed = await removedWorktree(use, checked);
+      const removed = await removedWorktree(state, lane, checked);
       if (removed !== undefined) await endRemovedSession(state, { lane, use, removed });
     }
   } finally {
@@ -844,7 +830,7 @@ function finishWorktreeSweep(state: EngineRoutingState): void {
 interface RemovedSession {
   readonly lane: string;
   readonly use: SessionUse;
-  readonly removed: CheckoutWorktree;
+  readonly removed: RegisteredWorktree;
 }
 
 /** Recheck in the session's lane so a folder that came back while the close waited keeps its session. */
@@ -854,7 +840,7 @@ async function endRemovedSession(state: EngineRoutingState, { lane, use, removed
   const work = state.lanes.run(lane, async () => {
     const runtime = state.runtimes.get(runtimeKey);
     if (runtime === undefined || state.sessionUses.get(lane) !== use) return;
-    if (!(await worktreeWasRemoved(removed.folder, removed.entry))) return;
+    if (!(await worktreeWasRemoved(removed))) return;
     await runtime.endRemovedWorktreeSession(sessionId, use.at);
     afterSessionEnd(state, sessionId, runtimeKey);
   });

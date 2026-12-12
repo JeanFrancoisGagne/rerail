@@ -58,6 +58,7 @@ import { scrubValue } from "../engine/secret-scrub.js";
 import { AutomaticRecordingRefused, mergeAssistEnabled, recordCheckout } from "../engine/catalog/repository-registry.js";
 import { placeCheckout, placeReached } from "../engine/catalog/checkouts/checkout-placement.js";
 import { GitReads } from "../engine/git.js";
+import { registeredWorktree, type RegisteredWorktree } from "../engine/git-head-reader.js";
 import type { CheckoutContext } from "../engine/catalog/repository-model.js";
 import type { PendingNote } from "./merge-assist/notes.js";
 import { createMergeAssistService, type MergeAssistRuntime } from "./merge-assist/service.js";
@@ -919,6 +920,7 @@ interface RuntimeSessionState {
   descriptor: AdapterSession;
   /** Decides the session's conversation rules, coverage and repository attribution. */
   checkout: StartingCheckout;
+  worktree?: RegisteredWorktree;
   startedAt: number;
   processed: Set<string>;
   source: MutableContentSource;
@@ -3180,12 +3182,17 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     // started when its ledger's first dated event came, not now.
     const startedAt = recordedStart ?? firstDatedEvent(ledger.entries) ?? startTime;
     const checkout = this.#startingCheckout(session);
+    // Read the checkout's own entry during the open. The session may start below its root, and the next session
+    // in this runtime can start in a replacement worktree at the same path.
+    const registration = this.#suspendedSessions === undefined ? undefined : registeredWorktree(checkout.root).catch(() => undefined);
     const restored = await this.#restoreRegistry(session, ledger.entries, checkout);
     const watermarks = await JsonlWatermarkStore.open(join(ledger.directory, "watermarks.jsonl"));
     // Saved settings win over the runtime's defaults; `#scheduleAuditRequests` keeps the strategy current.
     const auditSettings = this.#controls.getWorkspaceSettings(checkout.cwd);
     const steerStrategy = effectiveSteerStrategy(auditSettings ?? this.#auditSettings);
     const opened = this.#initialSessionState({ session, checkout, startedAt, ledger, restored, watermarks, steerStrategy });
+    const worktree = await registration;
+    if (worktree !== undefined) opened.worktree = worktree;
     return { ledger, startedAt, checkout, auditSettings, opened };
   }
 
@@ -3599,6 +3606,11 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
       await this.#suspend(state, suspension);
       return { kind: "suspended", suspension };
     });
+  }
+
+  /** The linked checkout in which this session opened, if its Git entry could be verified. */
+  worktreeOf(sessionId: string): RegisteredWorktree | undefined {
+    return this.#sessions.get(sessionId)?.worktree;
   }
 
   /** Ends the session of a confirmed removed worktree without recreating its ledger. */

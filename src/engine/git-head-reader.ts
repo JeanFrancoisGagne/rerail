@@ -143,6 +143,7 @@ async function folderAt(path: string): Promise<string | undefined> {
 }
 
 export interface RegisteredWorktree extends Layout {
+  readonly folder: string;
   readonly repository: string;
 }
 
@@ -153,7 +154,7 @@ export async function registeredWorktree(cwd: string): Promise<RegisteredWorktre
   const commonDir = await commonDirOf(gitDir);
   if (commonDir === undefined || !worktreeEntry(commonDir, gitDir) || !(await linksBack(gitDir, cwd))) return undefined;
   const repository = await directoryIdentity(commonDir);
-  return repository === undefined ? undefined : { gitDir, commonDir, repository };
+  return repository === undefined ? undefined : { folder: cwd, gitDir, commonDir, repository };
 }
 
 async function linksBack(gitDir: string, cwd: string): Promise<boolean> {
@@ -180,8 +181,8 @@ function worktreeEntry(commonDir: string, gitDir: string): boolean {
 }
 
 /** Both paths must be absent, and the repository that held the Git entry must still answer. */
-export async function worktreeWasRemoved(cwd: string, { gitDir, commonDir, repository }: RegisteredWorktree): Promise<boolean> {
-  if (!(await missingPath(cwd, stat)) || !(await missingPath(gitDir, lstat))) return false;
+export async function worktreeWasRemoved({ folder, gitDir, commonDir, repository }: RegisteredWorktree): Promise<boolean> {
+  if (!(await missingPath(folder, stat)) || !(await missingPath(gitDir, lstat))) return false;
   return await directoryIdentity(commonDir) === repository && headTarget(await fileText(join(commonDir, "HEAD"))) !== undefined;
 }
 
