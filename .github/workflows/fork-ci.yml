@@ -13,10 +13,9 @@
 # system's engine and tests. The browser job runs on Linux only.
 #
 # What differs from ci.yml, and why:
-# - The pack test data is not here. The rule packs' test data reaches ci.yml from S3 under the repository's OIDC role,
-#   which this repository cannot assume, so tests that read it fail at both commits ("pack test data is not in git")
-#   and read as failing on main too. The jobs that only fetch or score that data (test-data, test-data-in-s3,
-#   conformance and the tools job's conformance step) do not run.
+# - Rust and unit tests read the locked archives that CI uploads on upstream main. This repository cannot assume
+#   the bucket role. Jobs that fetch from S3 or score the data (test-data, test-data-in-s3, conformance and the
+#   tools job's conformance step) do not run.
 # - Jobs that need a secret do not run: installed-packs (an npm token), real-sessions and provider-smoke (model
 #   providers' keys), conformance-report (posts a comment).
 # - Every job runs whole, as ci.yml runs on a push to main: the changes job's path filters are not applied. A job a pull
@@ -777,6 +776,9 @@ jobs:
   # Each test leg skips earlier groups because libtest matches substrings. The last takes every other test.
   # Keep the same two wave groups as ci.yml. Their parallel checks need the runner's cores to themselves.
   rust:
+    permissions: &read-packs
+      contents: read
+      actions: read
     name: Rust engine (${{ matrix.leg.name }}, ${{ matrix.side.name }})
     needs: plan
     if: needs.plan.outputs.rust != '[]'
@@ -872,6 +874,42 @@ jobs:
           key: rerail-${{ matrix.leg.task }}-${{ runner.os }}-${{ steps.rust-toolchain.outputs.channel }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             rerail-${{ matrix.leg.task }}-${{ runner.os }}-${{ steps.rust-toolchain.outputs.channel }}-
+
+      - id: pack-node
+        if: matrix.leg.task == 'test'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: &pack-node
+          node-version: "24"
+          package-manager-cache: false
+
+      # The two Python sets that CI always uploads can be in a different run from the other five.
+      # Select each by this checkout's locks. A missing archive fails setup, not a test on both sides.
+      - id: pack-data
+        name: Restore and verify the Rust test data
+        if: matrix.leg.task == 'test'
+        shell: node {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKS: >-
+            python/ruff sql/sqlfluff vue/eslint-plugin-vue data-layer/lint
+            next/next-practice python/python-practice python/python-security
+        run: &restore-packs |
+          const { execFileSync } = require('node:child_process');
+          const upstream = { ...process.env, GITHUB_REPOSITORY: 'neralabs/rerail' };
+          delete process.env.GH_TOKEN;
+          const fixtures = 'scripts/s3/pack-fixtures.mjs';
+          const archives = '.rerail/pack-data/archives';
+          const node = (args, env = process.env) => execFileSync(process.execPath, args, { env, encoding: 'utf8' });
+          for (const pair of process.env.PACKS.trim().split(/\s+/)) {
+            const [pack, tool] = pair.split('/');
+            const args = pair === 'all' ? [] : ['--pack', pack, '--tool', tool];
+            const { key } = JSON.parse(node([fixtures, 'cache', ...args]));
+            const found = node(['scripts/check/ci/trusted-artifact.mjs', key, 'main'], upstream);
+            const [id] = found.trim().split(/\s+/);
+            if (!/^\d+$/.test(id)) throw new Error(`No trusted main artifact for ${pair}: ${key}`);
+            node(['scripts/check/ci/download-artifact.mjs', '--id', id, '--only', archives, '--dest', archives], upstream);
+            process.stdout.write(node([fixtures, 'pull', ...args]));
+          }
 
       # The canonical Python AST facts (`value::python_ast`) run CPython 3.13 as `python3.13`; the runner has 3.12.
       - id: uv
@@ -1051,6 +1089,7 @@ jobs:
 
   # ci.yml's unit job, both shards (one in a narrow run), with its lint config coverage gate on the first shard.
   unit:
+    permissions: *read-packs
     name: Unit tests (${{ matrix.shard }}/${{ needs.plan.outputs.unit-total }}, ${{ matrix.side.name }})
     needs: [plan, build]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.unit != '[]' }}
@@ -1073,6 +1112,20 @@ jobs:
 
       - id: lfs
         uses: ./.github/actions/lfs
+
+      - &unit-pack-node
+        id: pack-node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: *pack-node
+
+      - &unit-pack-data
+        id: pack-data
+        name: Restore and verify all pack test data
+        shell: node {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKS: all
+        run: *restore-packs
 
       - id: deps
         uses: ./.github/actions/node-deps
@@ -1138,6 +1191,7 @@ jobs:
   # ci.yml's unit-windows job, five shards (one in a narrow run), with the Claude Code hook integration test on the
   # first. The Windows engine comes from the engine job of this run, as its artifact for this commit's engine tree.
   unit-windows:
+    permissions: *read-packs
     name: Unit tests (Windows, ${{ matrix.shard }}/${{ needs.plan.outputs.windows-total }}, ${{ matrix.side.name }})
     needs: [plan, engine]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.windows != '[]' }}
@@ -1171,6 +1225,9 @@ jobs:
         with:
           name: engine-${{ runner.os }}-${{ runner.arch }}-${{ matrix.side.engine }}
           path: native
+
+      - *unit-pack-node
+      - *unit-pack-data
 
       - id: deps
         uses: ./.github/actions/node-deps
