@@ -281,7 +281,8 @@ jobs:
           for kind in ("lint", "licenses", "audit", "tools", "rust-macos", "rust-windows", "integration"):
               expect(kind, kind)
           expect("e2e", "ui-e2e")
-          expect("rust", "rust-clippy", "rust-test-a", "rust-test-b")
+          expect("rust", "rust-clippy", "rust-test-a", "rust-test-logic", "rust-test-tools",
+                 "rust-test-waves-matches", "rust-test-waves", "rust-test-b")
           expect("unit", *[f"unit-{k}" for k in unit_shards])
           expect("windows", "engine-windows", *[f"unit-windows-{k}" for k in windows_shards])
 
@@ -773,7 +774,8 @@ jobs:
           retention-days: 14
           overwrite: true
 
-  # ci.yml's rust job, three legs per side. The test legs' three tool-packs' test data is not here.
+  # Each test leg skips earlier groups because libtest matches substrings. The last takes every other test.
+  # Keep the same two wave groups as ci.yml. Their parallel checks need the runner's cores to themselves.
   rust:
     name: Rust engine (${{ matrix.leg.name }}, ${{ matrix.side.name }})
     needs: plan
@@ -795,10 +797,44 @@ jobs:
             task: test
             name: tests, workspace and anchors
             run: "npm run test:native -- --no-fail-fast -- code_rule_dsl::workspace:: code_rule_dsl::matcher::anchors::"
+          - id: rust-test-logic
+            task: test
+            name: tests, logic
+            run: >-
+              npm run test:native -- --no-fail-fast -- code_rule_dsl::logic::
+              --skip code_rule_dsl::workspace:: --skip code_rule_dsl::matcher::anchors::
+          - id: rust-test-tools
+            task: test
+            name: tests, tools
+            run: >-
+              npm run test:native -- --no-fail-fast -- code_rule_dsl::tools::
+              --skip code_rule_dsl::workspace:: --skip code_rule_dsl::matcher::anchors::
+              --skip code_rule_dsl::logic::
+          - id: rust-test-waves-matches
+            task: test
+            name: tests, waves SQL fallback and chunks
+            run: >-
+              npm run test:native -- --no-fail-fast --
+              code_rule_dsl::waves::matches::tests::the_wave_finds_ws_matches_from_the_sql_fallback
+              code_rule_dsl::waves::matches::tests::the_wave_runs_chunk_by_chunk
+              --skip code_rule_dsl::workspace:: --skip code_rule_dsl::matcher::anchors::
+              --skip code_rule_dsl::logic:: --skip code_rule_dsl::tools:: --test-threads=1
+          - id: rust-test-waves
+            task: test
+            name: tests, waves
+            run: >-
+              npm run test:native -- --no-fail-fast -- code_rule_dsl::waves::
+              --skip code_rule_dsl::workspace:: --skip code_rule_dsl::matcher::anchors::
+              --skip code_rule_dsl::logic:: --skip code_rule_dsl::tools::
+              --skip code_rule_dsl::waves::matches::tests::the_wave_finds_ws_matches_from_the_sql_fallback
+              --skip code_rule_dsl::waves::matches::tests::the_wave_runs_chunk_by_chunk --test-threads=1
           - id: rust-test-b
             task: test
             name: tests, the rest
-            run: "npm run test:native -- --no-fail-fast -- --skip code_rule_dsl::workspace:: --skip code_rule_dsl::matcher::anchors::"
+            run: >-
+              npm run test:native -- --no-fail-fast --
+              --skip code_rule_dsl::workspace:: --skip code_rule_dsl::matcher::anchors::
+              --skip code_rule_dsl::logic:: --skip code_rule_dsl::tools:: --skip code_rule_dsl::waves::
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_INCREMENTAL: "0"
@@ -836,6 +872,21 @@ jobs:
           key: rerail-${{ matrix.leg.task }}-${{ runner.os }}-${{ steps.rust-toolchain.outputs.channel }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             rerail-${{ matrix.leg.task }}-${{ runner.os }}-${{ steps.rust-toolchain.outputs.channel }}-
+
+      # The canonical Python AST facts (`value::python_ast`) run CPython 3.13 as `python3.13`; the runner has 3.12.
+      - id: uv
+        name: Set up uv
+        if: matrix.leg.task == 'test'
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+      - id: cpython
+        name: Put CPython 3.13 on PATH
+        if: matrix.leg.task == 'test'
+        run: |
+          uv python install 3.13
+          dirname "$(uv python find 3.13)" >> "$GITHUB_PATH"
 
       - id: check
         name: Run ${{ matrix.leg.name }}
@@ -1123,6 +1174,11 @@ jobs:
 
       - id: deps
         uses: ./.github/actions/node-deps
+
+      # Keep a cold interpreter start out of the unit tests' time limits.
+      - id: python
+        name: Read Python in
+        run: python3 -B -c "import json, os, pathlib, shutil, subprocess, sys"
 
       - id: check-build
         name: Build the package
