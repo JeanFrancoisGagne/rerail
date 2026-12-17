@@ -145,13 +145,18 @@ struct MemoryParent {
 
 // Match process-liveness.ts: field 22 after the parenthesized command, in hundredths since boot.
 #[cfg(target_os = "linux")]
-fn process_start_ms() -> Option<u128> {
+fn start_ticks() -> Option<u128> {
     let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
-    let ticks: u128 = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()?;
+    stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn process_start_ms() -> Option<u128> {
     let uptime = std::fs::read_to_string("/proc/uptime").ok()?;
     let seconds: f64 = uptime.split_whitespace().next()?.parse().ok()?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
-    Some(now.as_millis().checked_sub((seconds * 1000.0) as u128)? + ticks * 10)
+    let boot = now.as_millis().checked_sub((seconds * 1000.0) as u128)?;
+    start_ticks().map(|ticks| boot + ticks * 10)
 }
 
 #[cfg(not(target_os = "linux"))]

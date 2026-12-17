@@ -1358,6 +1358,40 @@ impl Atoms {
         }
     }
 
+    fn open_lease(path: &Path) -> StoreResult<File> {
+        std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)
+            .map_err(StoreError::io("open", path))
+    }
+
+    fn lock_lease(path: &Path) -> StoreResult<File> {
+        let lock = suffixed(path, "-atoms.lock");
+        let file = Self::open_lease(&lock)?;
+        match try_lock(&file) {
+            Ok(()) => {}
+            Err(TryLockError::Error(error)) => return Err(StoreError::io("lock", &lock)(error)),
+            Err(TryLockError::WouldBlock) => Self::await_lease(&file, &lock, &suffixed(path, "-atoms.want"))?,
+        }
+        Ok(file)
+    }
+
+    fn await_lease(file: &File, lock: &Path, request: &Path) -> StoreResult<()> {
+        // Ask the holder to flush and give the lease back.
+        let want = Self::open_lease(request)?;
+        want.lock_shared().map_err(StoreError::io("lock", request))?;
+        let deadline = Instant::now() + LEASE_WAIT;
+        let mut pause = Duration::from_millis(1);
+        loop {
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_millis(20));
+            match try_lock(file) {
+                Ok(()) => return Ok(()),
+                Err(TryLockError::Error(error)) => return Err(StoreError::io("lock", lock)(error)),
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {}
+                Err(TryLockError::WouldBlock) => return Err(StoreError::Busy),
+            }
+        }
+    }
+
     /// Takes the lease if this process does not hold it, then learns where the database's ids end.
     fn acquire(&self, lease: &mut Option<File>) -> StoreResult<()> {
         let Some(path) = &self.path else { return Ok(()) };
@@ -1371,32 +1405,7 @@ impl Atoms {
         if lease.is_some() {
             return Ok(());
         }
-        let open = |suffix: &str| {
-            std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(suffixed(path, suffix))
-        };
-        let file = open("-atoms.lock")?;
-        match try_lock(&file) {
-            Ok(()) => {}
-            Err(TryLockError::Error(error)) => return Err(error.into()),
-            Err(TryLockError::WouldBlock) => {
-                // Asks the holder to flush and give the lease back.
-                let want = open("-atoms.want")?;
-                want.lock_shared()?;
-                let deadline = Instant::now() + LEASE_WAIT;
-                let mut pause = Duration::from_millis(1);
-                loop {
-                    std::thread::sleep(pause);
-                    pause = (pause * 2).min(Duration::from_millis(20));
-                    match try_lock(&file) {
-                        Ok(()) => break,
-                        Err(TryLockError::Error(error)) => return Err(error.into()),
-                        Err(TryLockError::WouldBlock) if Instant::now() < deadline => {}
-                        Err(TryLockError::WouldBlock) => return Err(StoreError::Busy),
-                    }
-                }
-            }
-        }
-        *lease = Some(file);
+        *lease = Some(Self::lock_lease(path)?);
         self.leased.store(true, Ordering::Release);
         // No other process gives out ids now: new ones continue from where the database's end.
         if let Err(error) = self.read_end() {

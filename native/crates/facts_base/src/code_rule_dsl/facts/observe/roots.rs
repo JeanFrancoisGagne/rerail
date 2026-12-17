@@ -47,37 +47,31 @@ pub fn buffered_root(store: &dyn FactStore, root: &Path, buffers: &std::collecti
     Ok(HashKey::git_sha1(id))
 }
 
-/// The tree of `dir` at `prefix` (`None`: a directory only buffers hold), with `buffers` over
-/// it, pushed onto `trees` after its subtrees; `None` when empty.
-fn directory_tree(
-    store: &dyn FactStore,
-    dir: Option<&Path>,
-    prefix: &str,
-    buffers: &std::collections::BTreeMap<String, Vec<u8>>,
-    trees: &mut Vec<GitTree>,
-) -> StoreResult<Option<[u8; 20]>> {
-    let mut children: Vec<(String, bool, Option<std::path::PathBuf>)> = Vec::new();
-    if let Some(dir) = dir {
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            let kind = entry.file_type()?;
-            if name == ".git" || kind.is_symlink() {
-                continue;
-            }
-            children.push((name, kind.is_dir(), Some(entry.path())));
+type Child = (String, bool, Option<std::path::PathBuf>);
+type Buffers = std::collections::BTreeMap<String, Vec<u8>>;
+
+fn disk_child(entry: std::fs::DirEntry) -> StoreResult<Option<Child>> {
+    let Ok(name) = entry.file_name().into_string() else { return Ok(None) };
+    let kind = entry.file_type().map_err(|e| StoreError::io("stat", &entry.path())(e))?;
+    Ok((name != ".git" && !kind.is_symlink()).then(|| (name, kind.is_dir(), Some(entry.path()))))
+}
+
+fn disk_children(dir: &Path) -> StoreResult<Vec<Child>> {
+    let mut children = Vec::new();
+    let list = StoreError::io("list", dir);
+    for entry in std::fs::read_dir(dir).map_err(list)? {
+        let entry = entry.map_err(list)?;
+        if let Some(child) = disk_child(entry)? {
+            children.push(child);
         }
     }
-    // Buffers below this tree that name an entry the disk does not have: a file, or a directory
-    // only buffers hold.
+    Ok(children)
+}
+
+fn include_buffers(children: &mut Vec<Child>, prefix: &str, buffers: &Buffers) {
     let below = if prefix.is_empty() { String::new() } else { format!("{prefix}/") };
     for path in buffers.keys().filter_map(|path| path.strip_prefix(below.as_str())) {
-        let (name, is_dir) = match path.split_once('/') {
-            Some((name, _)) => (name, true),
-            None => (path, false),
-        };
+        let (name, is_dir) = path.split_once('/').map_or((path, false), |(name, _)| (name, true));
         if !name.is_empty() && !children.iter().any(|(held, _, _)| held == name) {
             children.push((name.to_owned(), is_dir, None));
         }
@@ -87,36 +81,55 @@ fn directory_tree(
         let key = |name: &str, dir: bool| [name.as_bytes(), if dir { b"/" } else { b"" }].concat();
         key(a, *a_dir).cmp(&key(b, *b_dir))
     });
+}
+
+fn file_bytes(buffer: Option<&Vec<u8>>, path: Option<&Path>) -> StoreResult<Option<Vec<u8>>> {
+    match (buffer, path) {
+        (Some(bytes), _) => Ok(Some(bytes.clone())),
+        (None, Some(path)) => match std::fs::read(path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            // Gone since its folder was listed (or under a folder now a file): no entry.
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None),
+            Err(e) => Err(StoreError::io("read", path)(e)),
+        },
+        (None, None) => Ok(None),
+    }
+}
+
+fn file_entry(store: &dyn FactStore, child: &str, path: Option<&Path>, buffers: &Buffers) -> StoreResult<Option<(u16, [u8; 20])>> {
+    let Some(bytes) = file_bytes(buffers.get(child), path)? else { return Ok(None) };
+    let id = git_hash(gix::objs::Kind::Blob, &bytes)?;
+    if label_of_path(child).is_some() {
+        store_source(store, HashKey::git_sha1(id), &bytes)?;
+    }
+    Ok(Some((file_mode(path)?, id)))
+}
+
+fn file_mode(path: Option<&Path>) -> StoreResult<u16> {
+    Ok(if path.map(executable).transpose()?.unwrap_or(false) { EXECUTABLE } else { BLOB })
+}
+
+/// The tree of `dir` at `prefix` (`None`: a directory only buffers hold), with `buffers` over
+/// it, pushed onto `trees` after its subtrees; `None` when empty.
+fn directory_tree(
+    store: &dyn FactStore,
+    dir: Option<&Path>,
+    prefix: &str,
+    buffers: &Buffers,
+    trees: &mut Vec<GitTree>,
+) -> StoreResult<Option<[u8; 20]>> {
+    let mut children = dir.map(disk_children).transpose()?.unwrap_or_default();
+    include_buffers(&mut children, prefix, buffers);
     let mut entries = Vec::with_capacity(children.len());
     let mut encoded = Vec::new();
     for (name, is_dir, path) in children {
         let child = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
-        let (mode, id) = if is_dir {
-            match directory_tree(store, path.as_deref(), &child, buffers, trees)? {
-                Some(id) => (TREE, id),
-                None => continue,
-            }
+        let entry = if is_dir {
+            directory_tree(store, path.as_deref(), &child, buffers, trees)?.map(|id| (TREE, id))
         } else {
-            let bytes = match (buffers.get(&child), &path) {
-                (Some(buffer), _) => buffer.clone(),
-                (None, Some(path)) => match std::fs::read(path) {
-                    Ok(bytes) => bytes,
-                    // Gone since its folder was listed (or under a folder now a file): no entry (decision 0785).
-                    Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => continue,
-                    Err(e) => return Err(e.into()),
-                },
-                (None, None) => continue,
-            };
-            let id = git_hash(gix::objs::Kind::Blob, &bytes)?;
-            if label_of_path(&child).is_some() {
-                store_source(store, HashKey::git_sha1(id), &bytes)?;
-            }
-            let executable = match &path {
-                Some(path) => executable(path)?,
-                None => false,
-            };
-            (if executable { EXECUTABLE } else { BLOB }, id)
+            file_entry(store, &child, path.as_deref(), buffers)?
         };
+        let Some((mode, id)) = entry else { continue };
         encoded.extend_from_slice(format!("{mode:o} {name}\0").as_bytes());
         encoded.extend_from_slice(&id);
         entries.push(GitTreeEntry { name, mode, target: HashKey::git_sha1(id) });
@@ -132,7 +145,7 @@ fn directory_tree(
 #[cfg(unix)]
 fn executable(path: &Path) -> StoreResult<bool> {
     use std::os::unix::fs::PermissionsExt as _;
-    Ok(std::fs::metadata(path)?.permissions().mode() & 0o111 != 0)
+    Ok(std::fs::metadata(path).map_err(StoreError::io("stat", path))?.permissions().mode() & 0o111 != 0)
 }
 
 #[cfg(not(unix))]

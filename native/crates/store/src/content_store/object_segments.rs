@@ -643,6 +643,18 @@ mod tests {
     }
 
     #[test]
+    fn a_file_left_by_a_rollback_does_not_take_the_next_write() {
+        let store = ContentStore::open_ephemeral().unwrap();
+        let dir = object_dir(&store.database_path);
+        crate::content_store::prepare_cache_directory(&dir).unwrap();
+        let orphan = dir.join("1.seg");
+        std::fs::write(&orphan, b"old").unwrap();
+        store.put_source(&[1; 4000], &[]).unwrap();
+        assert_eq!(store.object_segment_use().unwrap().numbers, [2]);
+        assert_eq!(std::fs::read(orphan).unwrap(), b"old");
+    }
+
+    #[test]
     fn an_empty_compaction_does_not_free_the_last_segment_number() {
         let store = ContentStore::open_ephemeral().unwrap();
         let put = |byte| {
