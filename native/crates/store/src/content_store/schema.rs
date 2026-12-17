@@ -1148,7 +1148,7 @@ mod schema_object_tests {
                  INSERT INTO memo_packs(pack, bytes) VALUES (19, 0)",
             )
             .unwrap();
-            assert!(!missing_columns(&c).unwrap().is_empty());
+            assert_eq!(missing_columns(&c).unwrap().len(), 3);
         }
         drop(ContentStore::open(&path).unwrap());
         let c = Connection::open(&path).unwrap();
