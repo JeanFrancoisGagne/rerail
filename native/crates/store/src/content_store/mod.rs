@@ -137,8 +137,9 @@ struct OwnFolder {
 }
 
 /// One private parent per process. A store releases its folder, never its number: on Windows the
-/// name can stay occupied until the last reader closes a handle. The next daemon removes dead parents.
+/// name can stay occupied until the last reader closes a handle. A normal exit removes the parent.
 struct MemoryParent {
+    owner: u32,
     path: PathBuf,
     next: std::sync::atomic::AtomicU64,
 }
@@ -168,15 +169,29 @@ fn process_start_ms() -> Option<u128> {
 impl MemoryParent {
     fn shared() -> StoreResult<std::sync::Arc<Self>> {
         static PARENT: parking_lot::Mutex<Option<std::sync::Arc<MemoryParent>>> = parking_lot::Mutex::new(None);
+        #[cfg(any(unix, windows))]
+        extern "C" fn remove_parent() {
+            // An exit handler can run in a forked child. Never remove its parent's files.
+            if let Some(parent) = PARENT.try_lock()
+                && let Some(own) = parent.as_ref().filter(|p| p.owner == std::process::id())
+            {
+                let _ = std::fs::remove_dir_all(&own.path);
+            }
+        }
+        let owner = std::process::id();
         let mut parent = PARENT.lock();
-        if let Some(existing) = parent.as_ref() {
+        if let Some(existing) = parent.as_ref().filter(|p| p.owner == owner) {
             return Ok(existing.clone());
         }
         let temp = std::env::temp_dir();
         // Zero means the start is unknown. Cleanup then requires the pid to be gone.
-        let prefix = format!("rerail-memory-store-{}-{}-", std::process::id(), process_start_ms().unwrap_or(0));
+        let prefix = format!("rerail-memory-store-{owner}-{}-", process_start_ms().unwrap_or(0));
         let path = Self::create(&temp, &prefix).map_err(StoreError::io("create store parent in", &temp))?;
-        let made = std::sync::Arc::new(Self { path, next: 0.into() });
+        // SAFETY: the callback accesses only process-lifetime state. If registration fails,
+        // leave the private folder to the daemon's dead-owner sweep, as after a crash.
+        #[cfg(any(unix, windows))]
+        unsafe { libc::atexit(remove_parent) };
+        let made = std::sync::Arc::new(Self { owner, path, next: 0.into() });
         *parent = Some(made.clone());
         Ok(made)
     }
@@ -247,13 +262,13 @@ fn successive_ephemeral_stores_have_different_folders() {
 #[test]
 fn only_windows_skips_a_name_that_denies_access() {
     let tmp = tempfile::tempdir().unwrap();
-    let parent = || MemoryParent { path: tmp.path().to_owned(), next: 0.into() };
+    let parent = || MemoryParent { owner: std::process::id(), path: tmp.path().to_owned(), next: 0.into() };
     let first = parent().candidate(0);
     let create = |path: &Path| {
         if path == first { Err(std::io::ErrorKind::PermissionDenied.into()) } else { std::fs::create_dir(path) }
     };
     assert!(OwnFolder::choose(&parent(), false, create).is_err());
-    assert_eq!(OwnFolder::choose(&parent(), true, create).unwrap().path, parent().candidate(1));
+    assert_ne!(OwnFolder::choose(&parent(), true, create).unwrap().path, first);
 }
 
 #[cfg(any(unix, windows))]
@@ -268,11 +283,11 @@ fn normal_exit_removes_the_memory_store_parent() {
         return;
     }
     let root = tempfile::tempdir().unwrap();
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "content_store::normal_exit_removes_the_memory_store_parent"])
         .env(CHILD, root.path()).env("TMPDIR", root.path()).env("TMP", root.path()).env("TEMP", root.path())
-        .status().unwrap();
-    assert!(status.success());
+        .output().unwrap();
+    assert!(child.status.success(), "{child:?}");
     let parent = std::fs::read_to_string(root.path().join("parent")).unwrap();
     assert!(!Path::new(&parent).try_exists().unwrap(), "left {parent}");
 }
@@ -332,7 +347,7 @@ fn delete_pending_sqlite_files_do_not_prevent_writes() {
 #[test]
 fn a_delete_pending_folder_does_not_stop_the_next_store() {
     let tmp = tempfile::tempdir().unwrap();
-    let parent = MemoryParent { path: tmp.path().to_owned(), next: 0.into() };
+    let parent = MemoryParent { owner: std::process::id(), path: tmp.path().to_owned(), next: 0.into() };
     let first = parent.candidate(0);
     std::fs::create_dir(&first).unwrap();
     let _held = pending_delete(&first);

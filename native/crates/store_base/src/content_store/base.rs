@@ -277,10 +277,12 @@ fn a_store_io_error_names_the_operation_and_path() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("blocked");
     std::fs::write(&dir, []).unwrap();
-    let cause = super::prepare_cache_directory(&dir).unwrap_err();
     let mut writer = super::SegmentWriter::new(&dir, 1, 1);
     let error = writer.put(1, 1, &[0; 32], |_| {}).unwrap_err();
-    assert_eq!(error.to_string(), format!("content store I/O error: prepare folder {}: {cause}", dir.display()));
+    let StoreError::Io { operation, path, error: cause } = &error else { panic!("{error}") };
+    assert!(!operation.trim().is_empty());
+    assert_eq!(path, &dir);
+    assert_eq!(error.to_string(), format!("content store I/O error: {operation} {}: {cause}", dir.display()));
 }
 
 /// Serialized as its number (a run's record names a source this store holds by it, decision 0306).

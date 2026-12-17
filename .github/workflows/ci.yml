@@ -1906,10 +1906,20 @@ jobs:
         if: steps.checked.outputs.found != 'true'
         run: >-
           cargo test --manifest-path Cargo.toml -p rerail-engine -p rerail-tests-rr -p rerail-lang-ecma -p rerail-tree-watch
-          -p rerail-observe -p rerail-store -p rerail-store-base -p rerail-tests-workspace
+          -p rerail-observe -p rerail-store -p rerail-store-base -p rerail-atoms -p rerail-tests-workspace
           --lib -- process:: code_rule_dsl::import_target:: tree_watch:: path_owner:: main_instance:: pipe_server::
           content_store::successive_ephemeral_stores_have_different_folders
           content_store::a_delete_pending_folder_does_not_stop_the_next_store
+          content_store::normal_exit_removes_the_memory_store_parent
+          content_store::a_delete_pending_lease_does_not_stop_the_next_run
+          content_store::scope_lease::tests::
+          content_store::delete_pending_sqlite_files_do_not_prevent_writes
+          content_store::reclamation::only_windows_discounts_a_delete_pending_sqlite_side_file
+          content_store::schema::schema_object_tests::an_older_store_gains_the_added_columns
+          content_store::atoms_store::tests::a_retired_atom_block_keeps_its_number
+          content_store::atoms_store::tests::an_unreadable_atom_block_names_its_path
+          content_store::atoms_store::tests::an_append_not_committed_is_not_the_stores
+          stored::an_atom_block_cannot_replace_an_occupied_name
           content_store::segments::tests::a_mapped_segment_cannot_be_replaced
           content_store::object_segments::tests::an_empty_compaction_does_not_free_the_last_segment_number
           content_store::held::memo_pack::a_retired_memo_pack_keeps_its_number

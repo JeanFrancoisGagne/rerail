@@ -123,6 +123,26 @@ pub struct SegmentKind<'a> {
     pub dir: &'a Path,
 }
 
+/// A batch can publish before its outer transaction rolls back. Only when the next name is
+/// occupied, scan once for the highest orphan. Publication still refuses a racing destination.
+pub fn available_number(dir: &Path, next: i64, path: &Path, number: impl Fn(&str) -> Option<i64>) -> StoreResult<i64> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(next),
+        Err(e) if !cfg!(windows) || e.kind() != std::io::ErrorKind::PermissionDenied => Err(StoreError::io("stat", path)(e)),
+        _ => after_orphans(dir, next, number),
+    }
+}
+
+fn after_orphans(dir: &Path, mut last: i64, number: impl Fn(&str) -> Option<i64>) -> StoreResult<i64> {
+    let list = StoreError::io("list", dir);
+    for entry in std::fs::read_dir(dir).map_err(list)? {
+        if let Some(n) = entry.map_err(list)?.file_name().to_str().and_then(&number) {
+            last = last.max(n);
+        }
+    }
+    last.checked_add(1).ok_or_else(|| StoreError::Corrupt(format!("{}: file number overflow", dir.display())))
+}
+
 impl SegmentKind<'_> {
     /// Register each file in the writer's transaction. Its insert advances the sequence even
     /// for an older writer. Deleting a row never gives that number back to another file.
@@ -133,32 +153,10 @@ impl SegmentKind<'_> {
     pub fn register_one(&self, t: &rusqlite::Connection, bytes: i64) -> StoreResult<i64> {
         let select = format!("SELECT {} + 1 FROM store_state WHERE singleton = 1", self.sequence);
         let next: i64 = t.query_row_cached(&select, [], |r| r.get(0))?;
-        let seg = self.available(next)?;
+        let seg = available_number(self.dir, next, &segment_path(self.dir, next), |name| name.strip_suffix(".seg")?.parse().ok())?;
         let insert = format!("INSERT INTO {}({}, bytes) VALUES (?1, ?2)", self.table, self.column);
         t.execute_cached(&insert, [seg, bytes])?;
         Ok(seg)
-    }
-
-    // A batch can publish before its outer transaction rolls back. Only in that case scan
-    // once for the highest orphan. Never overwrite one, even if the database names none.
-    fn available(&self, next: i64) -> StoreResult<i64> {
-        let path = segment_path(self.dir, next);
-        match std::fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(next),
-            Err(e) if !cfg!(windows) || e.kind() != std::io::ErrorKind::PermissionDenied => Err(StoreError::io("stat", &path)(e)),
-            _ => self.after_orphans(next),
-        }
-    }
-
-    fn after_orphans(&self, mut last: i64) -> StoreResult<i64> {
-        let list = StoreError::io("list", self.dir);
-        for entry in std::fs::read_dir(self.dir).map_err(list)? {
-            let name = entry.map_err(list)?.file_name();
-            if let Some(n) = name.to_str().and_then(|s| s.strip_suffix(".seg")).and_then(|s| s.parse::<i64>().ok()) {
-                last = last.max(n);
-            }
-        }
-        last.checked_add(1).ok_or_else(|| StoreError::Corrupt("segment number overflow".into()))
     }
 
     /// Its segments' numbers, oldest first.
@@ -524,23 +522,26 @@ impl SealedSegments {
     /// which every compaction waits out (`try_collect`, `collect_corpus_pass`).
     pub fn name(&mut self, dir: &Path, numbers: &[i64]) -> StoreResult<()> {
         for (file, seg) in self.files().iter().zip(numbers) {
-            let dest = segment_path(dir, *seg);
-            publish(file, &dest).map_err(|error| {
-                let error = if error.kind() == std::io::ErrorKind::AlreadyExists {
-                    std::io::Error::new(error.kind(), "target already exists")
-                } else {
-                    error
-                };
-                StoreError::naming(file, &dest, error)
-            })?;
+            publish_block(file, &segment_path(dir, *seg))?;
         }
         self.named = true;
         Ok(())
     }
 }
 
-// A reader can still have the destination mapped. Check and move in one operation, without
-// changing either file's read-only attribute. A separate exists check would race another writer.
+/// A reader can still have the destination mapped. Check and move in one operation, without
+/// changing either file's read-only attribute. A separate exists check would race another writer.
+pub fn publish_block(file: &Path, dest: &Path) -> StoreResult<()> {
+    publish(file, dest).map_err(|error| {
+        let error = if error.kind() == std::io::ErrorKind::AlreadyExists {
+            std::io::Error::new(error.kind(), "target already exists")
+        } else {
+            error
+        };
+        StoreError::naming(file, dest, error)
+    })
+}
+
 #[cfg(windows)]
 fn move_path(path: &Path) -> std::io::Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;

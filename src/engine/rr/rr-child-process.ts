@@ -38,8 +38,8 @@ export const TEMP_CHILD_FOLDER_PREFIX = "rerail-rr-";
 
 /** A child's folder's name: its kind, then the pid of the process that made it and when that process started (`childFolder`). */
 const CHILD_FOLDER_NAME = /^(?:run|session)-(\d+)-(\d+)-/u;
-// The native store keeps one private parent per process in the system's temporary folder.
-const STORE_PARENT_NAME = /^rerail-memory-store-(\d+)-(\d+)-[a-zA-Z0-9]{6}$/u;
+// Older stores ended in a counter, not a start time. Leave that uncaptured so only a gone pid qualifies.
+const STORE_PARENT_NAME = /^rerail-memory-store-(\d+)-(?:(\d+)-[a-zA-Z0-9]{6}|\d+)$/u;
 
 function temporaryOwner(name: string): RegExpExecArray | null {
   return name.startsWith(TEMP_CHILD_FOLDER_PREFIX)
@@ -107,7 +107,7 @@ function ownerRuns(owner: number, started: number, startedAt: (pid: number) => n
 function folderOwner(named: RegExpExecArray | null): { owner: number; started: number } | undefined {
   if (!named) return undefined;
   const owner = Number(named[1]);
-  const started = Number(named[2]);
+  const started = Number(named[2] ?? 0);
   if (!Number.isSafeInteger(owner) || owner <= 0 || !Number.isSafeInteger(started)) return undefined;
   return { owner, started };
 }

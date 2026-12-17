@@ -12,8 +12,24 @@ use crate::content_store::Cached as _;
 use rusqlite::{Connection, OptionalExtension, Params, TransactionBehavior, params};
 use std::fs;
 
-fn absent(error: &std::io::Error, _suffix: &str, _windows: bool) -> bool {
+fn absent(error: &std::io::Error, suffix: &str, windows: bool) -> bool {
+    // SQLite removes its side files when the last connection closes. Windows may still hold
+    // the name (ERROR_ACCESS_DENIED or ERROR_DELETE_PENDING). Never discount the database.
     error.kind() == std::io::ErrorKind::NotFound
+        || (windows && matches!(suffix, "-wal" | "-shm") && matches!(error.raw_os_error(), Some(5 | 303)))
+}
+
+fn database_metadata(path: &std::path::Path, suffix: &str) -> std::io::Result<fs::Metadata> {
+    // Windows metadata can fall back to the directory entry even when the file cannot be opened.
+    #[cfg(windows)]
+    if !suffix.is_empty() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+        return fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).open(path)?.metadata();
+    }
+    #[cfg(not(windows))]
+    let _ = suffix;
+    fs::metadata(path)
 }
 
 #[test]
@@ -235,7 +251,7 @@ impl ContentStore {
             } else {
                 std::path::PathBuf::from(format!("{}{suffix}", self.database_path.display()))
             };
-            match fs::metadata(&path) {
+            match database_metadata(&path, suffix) {
                 Ok(metadata) => {
                     bytes = bytes.checked_add(metadata.len()).ok_or_else(|| {
                         StoreError::Corrupt("content store size overflow".to_owned())

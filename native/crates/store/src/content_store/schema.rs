@@ -343,7 +343,8 @@ CREATE TABLE IF NOT EXISTS store_state (
     generation INTEGER NOT NULL,
     analysis_acquisitions INTEGER NOT NULL DEFAULT 0,
     last_object_segment INTEGER NOT NULL DEFAULT 0,
-    last_memo_pack INTEGER NOT NULL DEFAULT 0
+    last_memo_pack INTEGER NOT NULL DEFAULT 0,
+    last_atom_block INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 INSERT OR IGNORE INTO store_state(singleton, generation) VALUES (1, 1);
 
@@ -530,10 +531,13 @@ CREATE TABLE IF NOT EXISTS memo_packs(pack INTEGER PRIMARY KEY, bytes INTEGER NO
 -- Keep each sequence above retired numbers, including when an older writer inserts a row.
 UPDATE store_state SET
     last_object_segment=max(last_object_segment, coalesce((SELECT max(seg) FROM object_segments), 0)),
-    last_memo_pack=max(last_memo_pack, coalesce((SELECT max(pack) FROM memo_packs), 0))
+    last_memo_pack=max(last_memo_pack, coalesce((SELECT max(pack) FROM memo_packs), 0)),
+    last_atom_block=max(last_atom_block, coalesce((SELECT max(seq) FROM atom_blocks), 0))
 WHERE singleton=1;
 CREATE TRIGGER IF NOT EXISTS object_segment_number AFTER INSERT ON object_segments BEGIN
     UPDATE store_state SET last_object_segment=max(last_object_segment, NEW.seg) WHERE singleton=1; END;
+CREATE TRIGGER IF NOT EXISTS atom_block_number AFTER INSERT ON atom_blocks BEGIN
+    UPDATE store_state SET last_atom_block=max(last_atom_block, NEW.seq) WHERE singleton=1; END;
 CREATE TRIGGER IF NOT EXISTS memo_pack_number AFTER INSERT ON memo_packs BEGIN
     UPDATE store_state SET last_memo_pack=max(last_memo_pack, NEW.pack) WHERE singleton=1; END;
 -- The bytes the store's files beside it take on the disk (decision 0295: the segments of `object_segments` and
@@ -917,6 +921,7 @@ fn retired_in(present: &HashSet<(String, String)>) -> bool {
 const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("store_state", "last_object_segment", "INTEGER NOT NULL DEFAULT 0"),
     ("store_state", "last_memo_pack", "INTEGER NOT NULL DEFAULT 0"),
+    ("store_state", "last_atom_block", "INTEGER NOT NULL DEFAULT 0"),
     (
         "store_state",
         "analysis_acquisitions",

@@ -6,7 +6,8 @@
 //! ```text
 //! store.sqlite.scopes/.gate      held by a run's start and by a deletion, one at a time: a start is wholly before
 //!                                a deletion (which then sees its lease) or wholly after it (which then reads the
-//!                                generation the deletion left), and two starts each see the other's lease
+//!                                generation the deletion left). Its eight bytes keep the last number issued,
+//!                                even when a run ends before its first write. Older stores have an empty gate.
 //! store.sqlite.scopes/17         run 17's lease: its scope, its control generation, the generation its first
 //!                                write creates (none there as it started); locked by the run, removed as it ends
 //! ```
@@ -213,49 +214,77 @@ pub fn live(store: &Path, acquisition: Option<i64>) -> bool {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn prepare_lease(temp: &Path, held: &Held) -> StoreResult<std::fs::File> {
-    std::fs::write(temp, held.text()).map_err(StoreError::io("write lease", temp))?;
-    let file = std::fs::File::open(temp).map_err(StoreError::io("open lease", temp))?;
-    hold(&file).map_err(StoreError::io("lock lease", temp))?;
-    Ok(file)
+fn last_issued(gate: &mut std::fs::File, dir: &Path) -> StoreResult<i64> {
+    use std::io::Read as _;
+    let path = dir.join(".gate");
+    let read = StoreError::io("read last lease", &path);
+    if gate.metadata().map_err(read)?.len() == 0 {
+        return Ok(0);
+    }
+    let mut bytes = [0; 8];
+    gate.read_exact(&mut bytes).map_err(read)?;
+    Ok(i64::from_le_bytes(bytes))
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn link_lease(dir: &Path, mut held: Held, shared: Option<i64>, _windows: bool, mut link: impl FnMut(&Path, &Path) -> std::io::Result<()>) -> StoreResult<(ScopeLease, Option<i64>)> {
-    let temp = dir.join(format!(".lease-{}-{}", std::process::id(), held.acquisition));
-    loop {
-        let n = held.acquisition;
+fn issue(gate: &mut std::fs::File, dir: &Path, number: i64) -> StoreResult<()> {
+    use std::io::{Seek as _, Write as _};
+    // The same exclusive gate covers reading and reserving. No write to SQLite at run start.
+    gate.rewind().and_then(|()| gate.write_all(&number.to_le_bytes())).map_err(StoreError::io("record last lease", &dir.join(".gate")))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn prepare_lease(dir: &Path, held: &Held) -> StoreResult<(std::fs::File, tempfile::TempPath)> {
+    use std::io::Write as _;
+    let temp = tempfile::Builder::new().prefix(".lease-").tempfile_in(dir).map_err(StoreError::io("create lease in", dir))?;
+    let (mut file, path) = temp.into_parts();
+    file.write_all(held.text().as_bytes()).map_err(StoreError::io("write lease", &path))?;
+    hold(&file).map_err(StoreError::io("lock lease", &path))?;
+    Ok((file, path))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn occupied(error: &std::io::Error, windows: bool) -> bool {
+    use std::io::ErrorKind;
+    // Windows can report either access denied or ERROR_DELETE_PENDING for a name being removed.
+    error.kind() == ErrorKind::AlreadyExists || (windows && (error.kind() == ErrorKind::PermissionDenied || error.raw_os_error() == Some(303)))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn link_lease(
+    dir: &Path, gate: &mut std::fs::File, mut held: Held, shared: Option<i64>, windows: bool,
+    mut link: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> StoreResult<(ScopeLease, Option<i64>)> {
+    // Each candidate has a different number. A denial on the folder itself must reach the caller.
+    const CANDIDATES: usize = 8;
+    for i in 1..=CANDIDATES {
+        let n = held.acquisition.checked_add(1).ok_or_else(|| StoreError::Corrupt("scope acquisition overflow".into()))?;
+        issue(gate, dir, n)?;
+        held.acquisition = n;
         held.generation = shared.unwrap_or(n);
-        let file = prepare_lease(&temp, &held)?;
+        let (file, temp) = prepare_lease(dir, &held)?;
         let path = dir.join(n.to_string());
         match link(&temp, &path) {
-            Ok(()) => {
-                let _ = std::fs::remove_file(&temp);
-                return Ok((ScopeLease { file: Some(file), path, acquisition: n }, held.create.then_some(held.generation)));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                // Another run took this number between the listing and the link.
-                let_go(&file);
-                held.acquisition += 1;
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&temp);
-                return Err(StoreError::naming(&temp, &path, e));
-            }
+            Ok(()) => return Ok((ScopeLease { file: Some(file), path, acquisition: n }, held.create.then_some(held.generation))),
+            Err(e) if i < CANDIDATES && occupied(&e, windows) => let_go(&file),
+            Err(e) => return Err(StoreError::naming(&temp, &path, e)),
         }
     }
+    unreachable!("the last candidate returns its result")
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn acquire(dir: &Path, scope: &str, acquired_at: i64, counter: impl FnOnce() -> StoreResult<i64>, plan: impl FnOnce() -> StoreResult<bool>) -> StoreResult<(ScopeLease, Option<i64>)> {
+fn acquire(
+    dir: &Path, gate: &mut std::fs::File, scope: &str, acquired_at: i64,
+    counter: impl FnOnce() -> StoreResult<i64>, plan: impl FnOnce() -> StoreResult<bool>,
+) -> StoreResult<(ScopeLease, Option<i64>)> {
     let live = leases(dir)?;
-    let n = counter()?.max(live.last().map_or(0, |h| h.acquisition)) + 1;
+    let last = last_issued(gate, dir)?.max(counter()?).max(live.last().map_or(0, |h| h.acquisition));
     let create = plan()?;
-    // A generation the store has not yet seen: a number of the acquisitions' sequence, above every earlier
-    // generation (a deleted scope's raises the counter). Two runs that create one create the same.
+    // Two runs that create one scope create the same generation.
     let shared = live.iter().filter(|h| h.create && h.scope == scope).map(|h| h.generation).min();
-    let held = Held { acquisition: n, scope: scope.to_owned(), acquired_at, create, generation: n };
-    link_lease(dir, held, shared, cfg!(windows), |a, b| std::fs::hard_link(a, b))
+    let held = Held { acquisition: last, scope: scope.to_owned(), acquired_at, create, generation: last };
+    link_lease(dir, gate, held, shared, cfg!(windows), |a, b| std::fs::hard_link(a, b))
 }
 
 /// Takes a lease on `scope` for a run of `store`: `counter` reads the store's last acquisition, `plan` whether the
@@ -272,9 +301,9 @@ pub fn take(
     #[cfg(not(target_family = "wasm"))]
     {
         let dir = directory(store)?;
-        let gate = gate(&dir)?;
+        let mut gate = gate(&dir)?;
         gate.lock().map_err(StoreError::io("lock", &dir.join(".gate")))?;
-        let result = acquire(&dir, scope, acquired_at, counter, plan);
+        let result = acquire(&dir, &mut gate, scope, acquired_at, counter, plan);
         let _ = gate.unlock();
         result
     }
@@ -308,9 +337,9 @@ mod tests {
         let link = |a: &Path, b: &Path| {
             if b == first { Err(std::io::ErrorKind::PermissionDenied.into()) } else { std::fs::hard_link(a, b) }
         };
-        let held = Held { acquisition: 1, scope: "run".into(), acquired_at: 0, create: true, generation: 1 };
-        assert!(link_lease(dir.path(), held.clone(), None, false, link).is_err());
-        let (lease, generation) = link_lease(dir.path(), held, None, true, link).unwrap();
+        let held = Held { acquisition: 0, scope: "run".into(), acquired_at: 0, create: true, generation: 1 };
+        assert!(link_lease(dir.path(), &mut gate(dir.path()).unwrap(), held.clone(), None, false, link).is_err());
+        let (lease, generation) = link_lease(dir.path(), &mut gate(dir.path()).unwrap(), held, None, true, link).unwrap();
         assert_ne!(lease.path, first);
         assert_eq!(generation, Some(lease.acquisition));
     }
@@ -318,11 +347,11 @@ mod tests {
     #[test]
     fn a_full_lease_range_returns_the_last_collision() {
         let dir = tempfile::tempdir().unwrap();
-        let held = Held { acquisition: 1, scope: "run".into(), acquired_at: 0, create: false, generation: 1 };
+        let held = Held { acquisition: 0, scope: "run".into(), acquired_at: 0, create: false, generation: 1 };
         for n in 1..=8 {
             std::fs::write(dir.path().join(n.to_string()), []).unwrap();
         }
-        let result = link_lease(dir.path(), held, None, false, |a, b| std::fs::hard_link(a, b));
+        let result = link_lease(dir.path(), &mut gate(dir.path()).unwrap(), held, None, false, |a, b| std::fs::hard_link(a, b));
         assert!(matches!(result, Err(StoreError::Io { path, .. }) if path == dir.path().join("8")));
     }
 }
