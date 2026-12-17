@@ -1906,8 +1906,14 @@ jobs:
         if: steps.checked.outputs.found != 'true'
         run: >-
           cargo test --manifest-path Cargo.toml -p rerail-engine -p rerail-tests-rr -p rerail-lang-ecma -p rerail-tree-watch
-          -p rerail-observe -p rerail-store -p rerail-tests-workspace
+          -p rerail-observe -p rerail-store -p rerail-store-base -p rerail-tests-workspace
           --lib -- process:: code_rule_dsl::import_target:: tree_watch:: path_owner:: main_instance:: pipe_server::
+          content_store::successive_ephemeral_stores_have_different_folders
+          content_store::a_delete_pending_folder_does_not_stop_the_next_store
+          content_store::segments::tests::a_mapped_segment_cannot_be_replaced
+          content_store::object_segments::tests::an_empty_compaction_does_not_free_the_last_segment_number
+          content_store::held::memo_pack::a_retired_memo_pack_keeps_its_number
+          content_store::base::a_store_io_error_names_the_operation_and_path
           code_rule_dsl::logic::rr::tests::the_canonical_library_joins_with_a_slash_as_bootstrap_joins_it
           git_workspace code_rule_dsl::module_graph::
           code_rule_dsl::workspace::context_tests::a_warm_index_reads_a_same_size_edit_that_keeps_its_mtime_before_discovery
