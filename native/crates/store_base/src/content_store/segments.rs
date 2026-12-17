@@ -119,10 +119,48 @@ pub fn retired(usage: &SegmentUse, floor: u64, budget: usize) -> Option<i64> {
 pub struct SegmentKind<'a> {
     pub table: &'static str,
     pub column: &'static str,
+    pub sequence: &'static str,
     pub dir: &'a Path,
 }
 
 impl SegmentKind<'_> {
+    /// Register each file in the writer's transaction. Its insert advances the sequence even
+    /// for an older writer. Deleting a row never gives that number back to another file.
+    pub fn register(&self, t: &rusqlite::Connection, files: &[PathBuf]) -> StoreResult<Vec<i64>> {
+        files.iter().map(|file| self.register_one(t, file_bytes(file) as i64)).collect()
+    }
+
+    pub fn register_one(&self, t: &rusqlite::Connection, bytes: i64) -> StoreResult<i64> {
+        let select = format!("SELECT {} + 1 FROM store_state WHERE singleton = 1", self.sequence);
+        let next: i64 = t.query_row_cached(&select, [], |r| r.get(0))?;
+        let seg = self.available(next)?;
+        let insert = format!("INSERT INTO {}({}, bytes) VALUES (?1, ?2)", self.table, self.column);
+        t.execute_cached(&insert, [seg, bytes])?;
+        Ok(seg)
+    }
+
+    // A batch can publish before its outer transaction rolls back. Only in that case scan
+    // once for the highest orphan. Never overwrite one, even if the database names none.
+    fn available(&self, next: i64) -> StoreResult<i64> {
+        let path = segment_path(self.dir, next);
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(next),
+            Err(e) if !cfg!(windows) || e.kind() != std::io::ErrorKind::PermissionDenied => Err(StoreError::io("stat", &path)(e)),
+            _ => self.after_orphans(next),
+        }
+    }
+
+    fn after_orphans(&self, mut last: i64) -> StoreResult<i64> {
+        let list = StoreError::io("list", self.dir);
+        for entry in std::fs::read_dir(self.dir).map_err(list)? {
+            let name = entry.map_err(list)?.file_name();
+            if let Some(n) = name.to_str().and_then(|s| s.strip_suffix(".seg")).and_then(|s| s.parse::<i64>().ok()) {
+                last = last.max(n);
+            }
+        }
+        last.checked_add(1).ok_or_else(|| StoreError::Corrupt("segment number overflow".into()))
+    }
+
     /// Its segments' numbers, oldest first.
     pub(super) fn numbers(&self, t: &rusqlite::Connection) -> rusqlite::Result<Vec<i64>> {
         let sql = format!("SELECT {c} FROM {t} ORDER BY {c}", c = self.column, t = self.table);
@@ -193,7 +231,7 @@ fn merge<K>(
     let kept = mapped(kind.dir, entries, lost)?;
     t.execute(&format!("DELETE FROM {} WHERE {} >= ?1", kind.table, kind.column), [from])?;
     if !kept.is_empty() {
-        install(t, kind, numbers.last().copied().unwrap_or(0) + 1, &kept, moved)?;
+        install(t, kind, &kept, moved)?;
     }
     Ok(numbers.into_iter().filter(|&n| n >= from).collect())
 }
@@ -211,9 +249,8 @@ fn mapped<K>(dir: &Path, entries: Vec<Moved<K>>, mut lost: impl FnMut(&K) -> rus
     Ok(kept)
 }
 
-/// `kept`'s bytes written as segment `seg` of `kind`, each row pointed there (`moved`), and the segment named. Bytes
-/// several rows name (one place) are written once, each row pointed at the copy.
-fn install<K>(t: &rusqlite::Connection, kind: &SegmentKind<'_>, seg: i64, kept: &[(Moved<K>, SegmentBytes)], mut moved: impl FnMut(&K, i64, i64) -> rusqlite::Result<()>) -> StoreResult<()> {
+/// Write the kept bytes once per place, register a fresh segment and point each row at its copy.
+fn install<K>(t: &rusqlite::Connection, kind: &SegmentKind<'_>, kept: &[(Moved<K>, SegmentBytes)], mut moved: impl FnMut(&K, i64, i64) -> rusqlite::Result<()>) -> StoreResult<()> {
     let mut entries: Vec<(&[u8], i64, &[u8; 32])> = Vec::with_capacity(kept.len());
     let mut entry_of: HashMap<(i64, u64, usize), usize> = HashMap::new();
     let entry: Vec<usize> = kept
@@ -230,7 +267,7 @@ fn install<K>(t: &rusqlite::Connection, kind: &SegmentKind<'_>, seg: i64, kept: 
         return Err(StoreError::Invalid(format!("the compaction of {} made more than one segment", kind.table)));
     }
     let bytes = placed.files().first().map_or(0, |f| file_bytes(f)) as i64;
-    t.execute(&format!("INSERT INTO {}({}, bytes) VALUES (?1, ?2)", kind.table, kind.column), [seg, bytes])?;
+    let seg = kind.register_one(t, bytes)?;
     for ((m, _), &i) in kept.iter().zip(&entry) {
         moved(&m.key, seg, placed.placed(i).1 as i64)?;
     }

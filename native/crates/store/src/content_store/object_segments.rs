@@ -98,10 +98,8 @@ impl Placing {
         if self.segments.is_none() {
             return Ok(None);
         }
-        let seg: i64 = t.query_row("SELECT coalesce(max(seg), 0) + 1 FROM object_segments", [], |r| r.get(0))?;
         let bytes = self.segments.as_ref().and_then(|s| s.files().first().map(|f| super::segments::file_bytes(f))).unwrap_or(0);
-        t.execute("INSERT INTO object_segments(seg, bytes) VALUES (?1, ?2)", [seg, bytes as i64])?;
-        Ok(Some(seg))
+        object_kind(&self.dir).register_one(t, bytes as i64).map(Some)
     }
     /// Entry `i`'s place, in the segment numbered `seg`.
     pub(super) fn place(&self, seg: i64, i: usize) -> Place {
@@ -312,15 +310,11 @@ impl ContentStore {
         self.require_write_capacity()?;
         segments.write_back(self.connection.flush())?;
         let files = segments.files();
+        let dir = object_dir(&self.database_path);
         let segs: &SealedSegments = segments;
         let (ids, numbers) = self.immediate_transaction(|t| {
             let created = generation(t)?;
-            let mut numbers: Vec<i64> = Vec::with_capacity(files.len());
-            for file in &files {
-                let seg: i64 = t.query_row("SELECT coalesce(max(seg), 0) + 1 FROM object_segments", [], |r| r.get(0))?;
-                t.execute("INSERT INTO object_segments(seg, bytes) VALUES (?1, ?2)", [seg, super::segments::file_bytes(file) as i64])?;
-                numbers.push(seg);
-            }
+            let numbers = object_kind(&dir).register(t, &files)?;
             let place = |i: usize| {
                 let (s, at, len) = segs.placed(i);
                 Place { seg: numbers[s], at: at as u64, len }
@@ -363,12 +357,7 @@ impl ContentStore {
         let segs = segments.as_ref();
         let (ids, numbers) = self.immediate_transaction(|t| {
             let created = generation(t)?;
-            let mut numbers: Vec<i64> = Vec::with_capacity(files.len());
-            for file in &files {
-                let seg: i64 = t.query_row("SELECT coalesce(max(seg), 0) + 1 FROM object_segments", [], |r| r.get(0))?;
-                t.execute("INSERT INTO object_segments(seg, bytes) VALUES (?1, ?2)", [seg, super::segments::file_bytes(file) as i64])?;
-                numbers.push(seg);
-            }
+            let numbers = object_kind(&dir).register(t, &files)?;
             let mut ids = Vec::with_capacity(sources.len());
             let mut k = 0;
             for (i, (bytes, canonical, aliases)) in sources.iter().enumerate() {
@@ -539,7 +528,7 @@ impl ContentStore {
 
 /// The object segments, as compaction finds and merges them.
 fn object_kind(dir: &Path) -> super::segments::SegmentKind<'_> {
-    super::segments::SegmentKind { table: "object_segments", column: "seg", dir }
+    super::segments::SegmentKind { table: "object_segments", column: "seg", sequence: "last_object_segment", dir }
 }
 
 /// The object segments' use, read in `t` (`segments::SegmentUse`): the bytes every table of `PLACED` names.

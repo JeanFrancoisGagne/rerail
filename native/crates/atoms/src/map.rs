@@ -537,7 +537,7 @@ pub const NOT_ATOMS: &[(&str, &[&str])] = &[
     ("analysis_scope_release", &["before", "legacy_acquisition"]),
     ("analysis_scope_snapshot", &["snapshot_id", "acquired_at"]),
     ("analysis_scope_workspace_snapshot", &["snapshot_id", "acquired_at", "acquisition"]),
-    ("store_state", &["singleton", "generation", "analysis_acquisitions"]),
+    ("store_state", &["singleton", "generation", "analysis_acquisitions", "last_object_segment", "last_memo_pack"]),
     ("strings", &["string_id", "domain_id", "content_hash_id", "collision_ordinal"]),
     ("tape_objects", &["tape_id", "source_id", "canonical_hash_id", "grammar_id", "grammar_version", "tape_format_version", "codec_id", "raw_length", "frame", "created_generation", "seg", "seg_at", "seg_len", "programs"]),
     ("workspace_overlay", &["workspace_id", "path_id", "state_id", "source_id", "tape_id"]),

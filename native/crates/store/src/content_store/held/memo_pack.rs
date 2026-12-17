@@ -82,11 +82,6 @@ fn a_retired_memo_pack_keeps_its_number() {
     assert!(put(2)[0] > before[0]);
 }
 
-/// The next segment's number.
-fn next_segment(t: &rusqlite::Connection) -> rusqlite::Result<i64> {
-    t.query_row_cached("SELECT coalesce(max(pack), 0) + 1 FROM memo_packs", [], |r| r.get(0))
-}
-
 /// An entry of a batch, as `put_memo_segments` records it: what finds it (its part, path, content and document
 /// key), and whether it is kept over the entry stored at its part (`MemoPut::over`).
 pub struct MemoRow {
@@ -265,12 +260,7 @@ impl ContentStore {
         segments.write_back(self.connection.flush())?;
         let files = segments.files();
         let done = self.immediate_transaction_once(|t| {
-            let mut numbers = Vec::with_capacity(files.len());
-            for file in &files {
-                let seg = next_segment(t)?;
-                t.execute_cached("INSERT INTO memo_packs(pack, bytes) VALUES (?1, ?2)", [seg, super::super::segments::file_bytes(file) as i64])?;
-                numbers.push(seg);
-            }
+            let numbers = memo_kind(&pack_dir(&database)).register(t, &files)?;
             // The parts whose entry took what is kept over it.
             let mut kept_over = HashSet::new();
             for (i, p) in rows.iter().enumerate() {
@@ -377,7 +367,7 @@ impl ContentStore {
 
 /// The memo's segments, as compaction finds and merges them.
 fn memo_kind(dir: &Path) -> SegmentKind<'_> {
-    SegmentKind { table: "memo_packs", column: "pack", dir }
+    SegmentKind { table: "memo_packs", column: "pack", sequence: "last_memo_pack", dir }
 }
 
 /// The memo's segments' use, read in `t` (`segments::SegmentUse`), the packs' of before (`old_pack_path`) held too.

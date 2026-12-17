@@ -341,7 +341,9 @@ CREATE INDEX IF NOT EXISTS object_pins_by_owner ON object_pins(owner_string_id);
 CREATE TABLE IF NOT EXISTS store_state (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     generation INTEGER NOT NULL,
-    analysis_acquisitions INTEGER NOT NULL DEFAULT 0
+    analysis_acquisitions INTEGER NOT NULL DEFAULT 0,
+    last_object_segment INTEGER NOT NULL DEFAULT 0,
+    last_memo_pack INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 INSERT OR IGNORE INTO store_state(singleton, generation) VALUES (1, 1);
 
@@ -525,6 +527,15 @@ CREATE TABLE IF NOT EXISTS memo_entries(space BLOB NOT NULL, part INTEGER NOT NU
 CREATE INDEX IF NOT EXISTS memo_entries_by_path ON memo_entries(space, path, pack, at);
 -- The segments (and packs before) the entries are in.
 CREATE TABLE IF NOT EXISTS memo_packs(pack INTEGER PRIMARY KEY, bytes INTEGER NOT NULL DEFAULT -1);
+-- Keep each sequence above retired numbers, including when an older writer inserts a row.
+UPDATE store_state SET
+    last_object_segment=max(last_object_segment, coalesce((SELECT max(seg) FROM object_segments), 0)),
+    last_memo_pack=max(last_memo_pack, coalesce((SELECT max(pack) FROM memo_packs), 0))
+WHERE singleton=1;
+CREATE TRIGGER IF NOT EXISTS object_segment_number AFTER INSERT ON object_segments BEGIN
+    UPDATE store_state SET last_object_segment=max(last_object_segment, NEW.seg) WHERE singleton=1; END;
+CREATE TRIGGER IF NOT EXISTS memo_pack_number AFTER INSERT ON memo_packs BEGIN
+    UPDATE store_state SET last_memo_pack=max(last_memo_pack, NEW.pack) WHERE singleton=1; END;
 -- The bytes the store's files beside it take on the disk (decision 0295: the segments of `object_segments` and
 -- `memo_packs`, the `atom_blocks`, the `facts_chain`'s files): the sum of their rows' `bytes`, kept by these
 -- triggers in each transaction that names, grows or drops a file, so the disk budget (`capacity`) reads one row,
@@ -904,6 +915,8 @@ fn retired_in(present: &HashSet<(String, String)>) -> bool {
 /// TABLE IF NOT EXISTS` leaves an older store's table as it was, so applying SCHEMA adds these (`ALTER TABLE`).
 /// Each has a default, so an older binary's inserts, which do not name it, still apply.
 const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
+    ("store_state", "last_object_segment", "INTEGER NOT NULL DEFAULT 0"),
+    ("store_state", "last_memo_pack", "INTEGER NOT NULL DEFAULT 0"),
     (
         "store_state",
         "analysis_acquisitions",
@@ -1126,7 +1139,9 @@ mod schema_object_tests {
             let c = Connection::open(&path).unwrap();
             // The table as an older binary made it.
             c.execute_batch(
-                "DROP TABLE store_state; \
+                "DROP TRIGGER IF EXISTS object_segment_number; \
+                 DROP TRIGGER IF EXISTS memo_pack_number; \
+                 DROP TABLE store_state; \
                  CREATE TABLE store_state (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), generation INTEGER NOT NULL) STRICT; \
                  INSERT INTO store_state VALUES (1, 7); \
                  INSERT INTO object_segments(seg, bytes) VALUES (11, 0); \
