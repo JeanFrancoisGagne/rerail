@@ -256,30 +256,86 @@ fn only_windows_skips_a_name_that_denies_access() {
     assert_eq!(OwnFolder::choose(&parent(), true, create).unwrap().path, parent().candidate(1));
 }
 
-#[cfg(windows)]
+#[cfg(any(unix, windows))]
 #[test]
-fn a_delete_pending_folder_does_not_stop_the_next_store() {
+fn normal_exit_removes_the_memory_store_parent() {
+    // Only process exit runs the cleanup. Use the same test binary and a private temporary root.
+    const CHILD: &str = "RERAIL_TEST_STORE_EXIT";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let parent = MemoryParent::shared().unwrap();
+        assert!(parent.path.is_dir());
+        std::fs::write(Path::new(&root).join("parent"), parent.path.to_str().unwrap()).unwrap();
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "content_store::normal_exit_removes_the_memory_store_parent"])
+        .env(CHILD, root.path()).env("TMPDIR", root.path()).env("TMP", root.path()).env("TEMP", root.path())
+        .status().unwrap();
+    assert!(status.success());
+    let parent = std::fs::read_to_string(root.path().join("parent")).unwrap();
+    assert!(!Path::new(&parent).try_exists().unwrap(), "left {parent}");
+}
+
+#[cfg(all(test, windows))]
+fn pending_delete(path: &Path) -> std::fs::File {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
         DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
         FILE_SHARE_WRITE, FileDispositionInfo, SetFileInformationByHandle,
     };
 
-    let tmp = tempfile::tempdir().unwrap();
-    let parent = MemoryParent { path: tmp.path().to_owned(), next: 0.into() };
-    let first = parent.candidate(0);
-    std::fs::create_dir(&first).unwrap();
     let held = std::fs::OpenOptions::new()
         .access_mode(DELETE)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(&first).unwrap();
+        .open(path).unwrap();
     let info = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: held owns the handle throughout the call and info has the requested disposition layout and size.
     let set = unsafe {
         SetFileInformationByHandle(held.as_raw_handle(), FileDispositionInfo, std::ptr::from_ref(&info).cast(), std::mem::size_of_val(&info) as u32)
     };
     assert_ne!(set, 0, "{}", std::io::Error::last_os_error());
+    held
+}
+
+#[cfg(windows)]
+#[test]
+fn a_delete_pending_lease_does_not_stop_the_next_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    std::fs::write(&store, []).unwrap();
+    let leases = dir.path().join("store.scopes");
+    std::fs::create_dir(&leases).unwrap();
+    let first = leases.join("1");
+    std::fs::write(&first, []).unwrap();
+    let _held = pending_delete(&first);
+    let (lease, _) = scope_lease::take(&store, "run", 0, || Ok(0), || Ok(true)).unwrap();
+    assert_ne!(lease.acquisition, 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn delete_pending_sqlite_files_do_not_prevent_writes() {
+    // An in-memory database has no actual side files: we control both names.
+    let store = ContentStore::open_ephemeral().unwrap();
+    let before = store.capacity().unwrap().bytes;
+    for suffix in ["-wal", "-shm"] {
+        let path = PathBuf::from(format!("{}{suffix}", store.database_path.display()));
+        std::fs::write(&path, b"log").unwrap();
+        let _held = pending_delete(&path);
+        assert_eq!(store.capacity().unwrap().bytes, before);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_delete_pending_folder_does_not_stop_the_next_store() {
+    let tmp = tempfile::tempdir().unwrap();
+    let parent = MemoryParent { path: tmp.path().to_owned(), next: 0.into() };
+    let first = parent.candidate(0);
+    std::fs::create_dir(&first).unwrap();
+    let _held = pending_delete(&first);
     let folder = OwnFolder::make_in(&parent).unwrap();
     assert_ne!(folder.path, first);
     assert!(folder.path.is_dir());

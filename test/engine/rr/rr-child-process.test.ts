@@ -163,15 +163,17 @@ describe("the .rerail children's folders", () => {
     const live = childFolder(`${TEMP_CHILD_FOLDER_PREFIX}run-${process.pid}-${started}-d4e5f6`, temp);
     const store = childFolder(`rerail-memory-store-${gone}-${started}-a1b2c3`, temp);
     const active = childFolder(`rerail-memory-store-${process.pid}-${started}-d4e5f6`, temp);
+    const oldStore = childFolder(`rerail-memory-store-${gone}-0`, temp);
+    const oldActive = childFolder(`rerail-memory-store-${process.pid}-1`, temp);
+    const unknownStart = childFolder(`rerail-memory-store-${process.pid}-0-g7h8i9`, temp);
     const notAChild = childFolder(`${TEMP_CHILD_FOLDER_PREFIX}tests-g7h8i9`, temp);
     const linked = join(temp, `${TEMP_CHILD_FOLDER_PREFIX}run-${endedPid()}-${started}-j1k2l3`);
     symlinkSync(notAChild, linked, process.platform === "win32" ? "junction" : "dir");
     const done = removeLeftoverChildFolders(home, temp);
-    expect(done.removed.sort()).toEqual([dead, store].sort());
-    expect(done.inUse).toEqual(expect.arrayContaining([{ folder: live, owner: process.pid }, { folder: active, owner: process.pid }]));
-    expect(done.inUse).toHaveLength(2);
+    expect(done.removed.sort()).toEqual([dead, store, oldStore].sort());
+    expect(done.inUse.map(({ folder }) => folder).sort()).toEqual([live, active, oldActive, unknownStart].sort());
     expect(done.failed).toEqual([]);
-    expect([store, active, live, notAChild, linked].map(path => existsSync(path))).toEqual([false, true, true, true, true]);
+    expect([store, oldStore, active, oldActive, live, notAChild, linked].map(path => existsSync(path))).toEqual([false, false, true, true, true, true, true]);
   });
 
   it("are not looked for where the home and the temporary folder have none", () => {

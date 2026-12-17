@@ -71,6 +71,26 @@ fn io(error: std::io::Error) -> StoreError {
     StoreError::Corrupt(format!("atoms blocks: {error}"))
 }
 
+fn publish_block(made: &Path, dest: &Path) -> StoreResult<()> {
+    clear_readonly(dest);
+    std::fs::rename(made, dest).map_err(io)
+}
+
+#[test]
+fn an_atom_block_cannot_replace_an_occupied_name() {
+    let dir = std::env::temp_dir().join(format!("rerail-atom-name-{:016x}", new_tag()));
+    private_dir(&dir).unwrap();
+    let made = dir.join("staged.new");
+    let dest = dir.join("d1.blk");
+    std::fs::write(&made, b"new").unwrap();
+    std::fs::write(&dest, b"old").unwrap();
+    let result = publish_block(&made, &dest);
+    let bytes = std::fs::read(&dest).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(result.unwrap_err().to_string(), format!("content store I/O error: name {} as {}: target already exists", made.display(), dest.display()));
+    assert_eq!(bytes, b"old");
+}
+
 /// A block this process knows of: its number, file name, first id and tag.
 struct Known {
     seq: i64,
@@ -310,8 +330,7 @@ impl Stored {
                 let made = dir.join(format!("{name}.{tag:016x}.new"));
                 let w = AtomsW::create(&made, id, tag, cap, bytes, rerail_store_base::content_store::flush_of(connection)).map_err(io)?;
                 let dest = dir.join(&name);
-                clear_readonly(&dest);
-                std::fs::rename(&made, &dest).map_err(io)?;
+                publish_block(&made, &dest)?;
                 sync_dir(&dir, rerail_store_base::content_store::flush_of(connection)).map_err(io)?;
                 connection
                     .prepare_cached("INSERT INTO main.atom_blocks(seq, name, first, upto, tag, bytes) VALUES (?1, ?2, ?3, ?3, ?4, ?5)")?
@@ -360,8 +379,7 @@ impl Stored {
         }
         w.freeze().map_err(io)?;
         let dest = dir.join(&name);
-        clear_readonly(&dest);
-        std::fs::rename(&made, &dest).map_err(io)?;
+        publish_block(&made, &dest)?;
         sync_dir(&dir, rerail_store_base::content_store::flush_of(connection)).map_err(io)?;
         connection.prepare_cached("DELETE FROM main.atom_blocks")?.execute([])?;
         connection

@@ -1141,24 +1141,26 @@ mod schema_object_tests {
             c.execute_batch(
                 "DROP TRIGGER IF EXISTS object_segment_number; \
                  DROP TRIGGER IF EXISTS memo_pack_number; \
+                 DROP TRIGGER IF EXISTS atom_block_number; \
                  DROP TABLE store_state; \
                  CREATE TABLE store_state (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), generation INTEGER NOT NULL) STRICT; \
                  INSERT INTO store_state VALUES (1, 7); \
                  INSERT INTO object_segments(seg, bytes) VALUES (11, 0); \
-                 INSERT INTO memo_packs(pack, bytes) VALUES (19, 0)",
+                 INSERT INTO memo_packs(pack, bytes) VALUES (19, 0); \
+                 INSERT INTO atom_blocks VALUES (23, 'b23.blk', 1, 1, 1, 0)",
             )
             .unwrap();
-            assert_eq!(missing_columns(&c).unwrap().len(), 3);
+            assert_eq!(missing_columns(&c).unwrap().len(), 4);
         }
         drop(ContentStore::open(&path).unwrap());
         let c = Connection::open(&path).unwrap();
         assert!(missing_columns(&c).unwrap().is_empty());
-        let state: (i64, i64, i64, i64) = c.query_row(
-            "SELECT generation, analysis_acquisitions, last_object_segment, last_memo_pack FROM store_state",
+        let state: (i64, i64, i64, i64, i64) = c.query_row(
+            "SELECT generation, analysis_acquisitions, last_object_segment, last_memo_pack, last_atom_block FROM store_state",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         ).unwrap();
-        assert_eq!(state, (7, 0, 11, 19));
+        assert_eq!(state, (7, 0, 11, 19, 23));
         drop(c);
         let _ = std::fs::remove_dir_all(&dir);
     }

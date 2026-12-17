@@ -12,6 +12,22 @@ use crate::content_store::Cached as _;
 use rusqlite::{Connection, OptionalExtension, Params, TransactionBehavior, params};
 use std::fs;
 
+fn absent(error: &std::io::Error, _suffix: &str, _windows: bool) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound
+}
+
+#[test]
+fn only_windows_discounts_a_delete_pending_sqlite_side_file() {
+    for code in [5, 303] {
+        let error = std::io::Error::from_raw_os_error(code);
+        assert!(!absent(&error, "", true));
+        for suffix in ["-wal", "-shm"] {
+            assert!(!absent(&error, suffix, false));
+            assert!(absent(&error, suffix, true));
+        }
+    }
+}
+
 pub(super) const OBJECT_TAPE: i64 = 1;
 /// A store session's kind (`store_sessions.kind`, decision 0450 §2): a workspace, keyed by its root's path.
 pub(super) const SESSION_WORKSPACE: i64 = 1;
@@ -225,7 +241,7 @@ impl ContentStore {
                         StoreError::Corrupt("content store size overflow".to_owned())
                     })?;
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) if absent(&error, suffix, cfg!(windows)) => {}
                 Err(error) => return Err(StoreError::io("stat", &path)(error)),
             }
         }

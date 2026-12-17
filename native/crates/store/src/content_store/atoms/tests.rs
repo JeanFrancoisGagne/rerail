@@ -354,6 +354,28 @@ fn the_stores_atoms_are_mapped_not_read() {
     assert_eq!(store.intern_atoms(&["word-7", "new"]).unwrap(), [ids[7], 100_001]);
 }
 
+#[test]
+fn a_retired_atom_block_keeps_its_number() {
+    let path = path("retired");
+    drop(ContentStore::open(&path).unwrap());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("INSERT INTO atom_blocks VALUES (17, 'b17.blk', 1, 2, 1, 0); DELETE FROM atom_blocks").unwrap();
+    another(&path, &["next"]);
+    let rows = super::super::atoms::stored::rows(&db).unwrap();
+    assert!(rows[0].seq > 17);
+}
+
+#[test]
+fn an_unreadable_atom_block_names_its_path() {
+    let path = path("missing");
+    drop(ContentStore::open(&path).unwrap());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("INSERT INTO atom_blocks VALUES (1, 'd1.blk', 1, 2, 1, 0)").unwrap();
+    let missing = super::super::atoms::stored::atoms_dir(&path).join("d1.blk");
+    let error = super::super::atoms::stored::every_stored(&db).unwrap_err();
+    assert!(matches!(error, StoreError::Corrupt(ref why) if why.contains(&*missing.to_string_lossy())), "{error}");
+}
+
 /// A-R4: atoms appended in a transaction that rolled back are not the store's. A new process reads none of them and
 /// gives their ids out again; this process stores them with its next write.
 #[test]
@@ -364,6 +386,7 @@ fn an_append_not_committed_is_not_the_stores() {
     let connection = store.open_connection().unwrap();
     connection.execute_batch("BEGIN IMMEDIATE").unwrap();
     assert_eq!(store.atoms.write_pending(&connection).unwrap(), 3);
+    let abandoned = super::super::atoms::stored::rows(&connection).unwrap()[0].name.clone();
     connection.execute_batch("ROLLBACK").unwrap();
     assert!(store.atoms.pending(), "still pending here");
     let copy = elsewhere(&path, "rolled-back-again");
@@ -371,7 +394,8 @@ fn an_append_not_committed_is_not_the_stores() {
     assert_eq!(other.atom("a").unwrap(), None, "past the committed end");
     assert_eq!(other.intern_atoms(&["c"]).unwrap(), [1]);
     drop(other);
-    assert_eq!(stored(&copy), ["", "c"], "appended over the rolled-back bytes");
+    assert_eq!(stored(&copy), ["", "c"]);
+    assert_ne!(blocks(&copy)[0].0, abandoned);
     store.flush_atoms().unwrap();
     assert_eq!(stored(&path), ["", "a", "b"]);
 }

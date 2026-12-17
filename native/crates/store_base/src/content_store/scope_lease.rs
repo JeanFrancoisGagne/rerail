@@ -221,22 +221,22 @@ fn prepare_lease(temp: &Path, held: &Held) -> StoreResult<std::fs::File> {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn link_lease(dir: &Path, scope: &str, acquired_at: i64, create: bool, shared: Option<i64>, mut n: i64) -> StoreResult<(ScopeLease, Option<i64>)> {
-    let temp = dir.join(format!(".lease-{}-{n}", std::process::id()));
+fn link_lease(dir: &Path, mut held: Held, shared: Option<i64>, _windows: bool, mut link: impl FnMut(&Path, &Path) -> std::io::Result<()>) -> StoreResult<(ScopeLease, Option<i64>)> {
+    let temp = dir.join(format!(".lease-{}-{}", std::process::id(), held.acquisition));
     loop {
-        let generation = shared.unwrap_or(n);
-        let held = Held { acquisition: n, scope: scope.to_owned(), acquired_at, create, generation };
+        let n = held.acquisition;
+        held.generation = shared.unwrap_or(n);
         let file = prepare_lease(&temp, &held)?;
         let path = dir.join(n.to_string());
-        match std::fs::hard_link(&temp, &path) {
+        match link(&temp, &path) {
             Ok(()) => {
                 let _ = std::fs::remove_file(&temp);
-                return Ok((ScopeLease { file: Some(file), path, acquisition: n }, create.then_some(generation)));
+                return Ok((ScopeLease { file: Some(file), path, acquisition: n }, held.create.then_some(held.generation)));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 // Another run took this number between the listing and the link.
                 let_go(&file);
-                n += 1;
+                held.acquisition += 1;
             }
             Err(e) => {
                 let _ = std::fs::remove_file(&temp);
@@ -254,7 +254,8 @@ fn acquire(dir: &Path, scope: &str, acquired_at: i64, counter: impl FnOnce() -> 
     // A generation the store has not yet seen: a number of the acquisitions' sequence, above every earlier
     // generation (a deleted scope's raises the counter). Two runs that create one create the same.
     let shared = live.iter().filter(|h| h.create && h.scope == scope).map(|h| h.generation).min();
-    link_lease(dir, scope, acquired_at, create, shared, n)
+    let held = Held { acquisition: n, scope: scope.to_owned(), acquired_at, create, generation: n };
+    link_lease(dir, held, shared, cfg!(windows), |a, b| std::fs::hard_link(a, b))
 }
 
 /// Takes a lease on `scope` for a run of `store`: `counter` reads the store's last acquisition, `plan` whether the
@@ -283,6 +284,46 @@ pub fn take(
         let n = counter()? + 1;
         let create = plan()?;
         Ok((ScopeLease { acquisition: n }, create.then_some(n)))
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unpublished_lease_keeps_its_number() {
+        let store = tempfile::NamedTempFile::new().unwrap();
+        let start = || take(store.path(), "run", 0, || Ok(0), || Ok(true)).unwrap().0.acquisition;
+        let first = start();
+        let next = start();
+        std::fs::remove_dir_all(directory(store.path()).unwrap()).unwrap();
+        assert!(next > first);
+    }
+
+    #[test]
+    fn only_windows_passes_over_a_denied_lease_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("1");
+        let link = |a: &Path, b: &Path| {
+            if b == first { Err(std::io::ErrorKind::PermissionDenied.into()) } else { std::fs::hard_link(a, b) }
+        };
+        let held = Held { acquisition: 1, scope: "run".into(), acquired_at: 0, create: true, generation: 1 };
+        assert!(link_lease(dir.path(), held.clone(), None, false, link).is_err());
+        let (lease, generation) = link_lease(dir.path(), held, None, true, link).unwrap();
+        assert_ne!(lease.path, first);
+        assert_eq!(generation, Some(lease.acquisition));
+    }
+
+    #[test]
+    fn a_full_lease_range_returns_the_last_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = Held { acquisition: 1, scope: "run".into(), acquired_at: 0, create: false, generation: 1 };
+        for n in 1..=8 {
+            std::fs::write(dir.path().join(n.to_string()), []).unwrap();
+        }
+        let result = link_lease(dir.path(), held, None, false, |a, b| std::fs::hard_link(a, b));
+        assert!(matches!(result, Err(StoreError::Io { path, .. }) if path == dir.path().join("8")));
     }
 }
 
