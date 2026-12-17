@@ -267,6 +267,17 @@ impl From<std::io::Error> for StoreError {
 
 pub type StoreResult<T> = std::result::Result<T, StoreError>;
 
+#[test]
+fn a_store_io_error_names_the_operation_and_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("blocked");
+    std::fs::write(&dir, []).unwrap();
+    let cause = super::prepare_cache_directory(&dir).unwrap_err();
+    let mut writer = super::SegmentWriter::new(&dir, 1, 1);
+    let error = writer.put(1, 1, &[0; 32], |_| {}).unwrap_err();
+    assert_eq!(error.to_string(), format!("content store I/O error: prepare folder {}: {cause}", dir.display()));
+}
+
 /// Serialized as its number (a run's record names a source this store holds by it, decision 0306).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]

@@ -642,6 +642,20 @@ mod tests {
         store.tape_frames_for(&[source], 7, 1, 1).unwrap().remove(0).map(|f| f.bytes().unwrap().to_vec())
     }
 
+    #[test]
+    fn an_empty_compaction_does_not_free_the_last_segment_number() {
+        let store = ContentStore::open_ephemeral().unwrap();
+        let put = |byte| {
+            store.put_source(&[byte; 4000], &[]).unwrap();
+            store.object_segment_use().unwrap().numbers
+        };
+        let before = put(1);
+        store.connection.lock().unwrap().execute("DELETE FROM source_objects", []).unwrap();
+        store.compact_object_segments(0).unwrap();
+        assert!(store.object_segment_use().unwrap().numbers.is_empty());
+        assert!(put(2)[0] > before[0]);
+    }
+
     /// Object segments past a budget are merged though their bytes are named: all but the oldest half of the budget,
     /// into one numbered after them, every source reading the same from it.
     #[test]

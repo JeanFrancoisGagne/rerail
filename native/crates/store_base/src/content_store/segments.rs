@@ -537,6 +537,25 @@ pub fn write_segments(dir: &Path, entries: &[(&[u8], i64, &[u8; 32])], flush: re
 mod tests {
     use super::*;
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_mapped_segment_cannot_be_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("private");
+        let batch = |bytes: &[u8]| write_segments(&dir, &[(bytes, 1, &[0; 32])], rerail_blocks::block::Flush::None).unwrap();
+        let mut first = batch(b"first");
+        let (_, at, len) = first.placed(0);
+        first.name(&dir, &[1]).unwrap();
+        let mut maps = SegmentMaps::new(dir.clone());
+        let held = maps.at(Place { seg: 1, at: at as u64, len }).unwrap();
+        let mut next = batch(b"second");
+        let source = next.files().remove(0);
+        let target = dir.join("1.seg");
+        let error = next.name(&dir, &[1]).unwrap_err();
+        assert_eq!(error.to_string(), format!("content store I/O error: name {} as {}: target already exists", source.display(), target.display()));
+        assert_eq!(held.bytes(), b"first");
+    }
+
     #[test]
     fn an_underestimated_batch_grows_segment_directories() {
         let tmp = tempfile::tempdir().unwrap();

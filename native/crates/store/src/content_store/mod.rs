@@ -136,17 +136,28 @@ struct OwnFolder {
     path: PathBuf,
 }
 
+struct MemoryParent {
+    path: PathBuf,
+}
+
+impl MemoryParent {
+    fn candidate(&self, n: u64) -> PathBuf {
+        self.path.join(format!("rerail-memory-store-{}-{n}", std::process::id()))
+    }
+}
+
 impl OwnFolder {
-    /// The first free `rerail-memory-store-<pid>-<n>`, made private: the file system's `create_dir` is what makes it
-    /// this store's alone.
     fn make() -> StoreResult<Self> {
-        let parent = std::env::temp_dir();
+        Self::make_in(&MemoryParent { path: std::env::temp_dir() })
+    }
+
+    fn make_in(parent: &MemoryParent) -> StoreResult<Self> {
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         for n in 0u64.. {
-            let path = parent.join(format!("rerail-memory-store-{}-{n}", std::process::id()));
+            let path = parent.candidate(n);
             match builder.create(&path) {
                 Ok(()) => return Ok(Self { path }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -155,6 +166,41 @@ impl OwnFolder {
         }
         unreachable!("a free name below u64::MAX")
     }
+}
+
+#[test]
+fn successive_ephemeral_stores_have_different_folders() {
+    let folder = || ContentStore::open_ephemeral().unwrap().database_path.parent().unwrap().to_owned();
+    assert_ne!(folder(), folder());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_delete_pending_folder_does_not_stop_the_next_store() {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FileDispositionInfo, SetFileInformationByHandle,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let parent = MemoryParent { path: tmp.path().to_owned() };
+    let first = parent.candidate(0);
+    std::fs::create_dir(&first).unwrap();
+    let held = std::fs::OpenOptions::new()
+        .access_mode(DELETE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&first).unwrap();
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: held owns the handle throughout the call and info has the requested disposition layout and size.
+    let set = unsafe {
+        SetFileInformationByHandle(held.as_raw_handle(), FileDispositionInfo, std::ptr::from_ref(&info).cast(), std::mem::size_of_val(&info) as u32)
+    };
+    assert_ne!(set, 0, "{}", std::io::Error::last_os_error());
+    let folder = OwnFolder::make_in(&parent).unwrap();
+    assert_ne!(folder.path, first);
+    assert!(folder.path.is_dir());
 }
 
 impl Drop for OwnFolder {

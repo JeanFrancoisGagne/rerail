@@ -68,6 +68,20 @@ fn old_pack_path(database: &Path, pack: i64) -> PathBuf {
     pack_dir(database).join(format!("{pack}.pack"))
 }
 
+#[test]
+fn a_retired_memo_pack_keeps_its_number() {
+    let store = ContentStore::open_ephemeral().unwrap();
+    let put = |part| {
+        let entry = MemoPut { part, path: "a.py".into(), digest: [0; 32], key: 1, bytes: vec![1], over: false };
+        store.put_memo_entries(&[1; 32], vec![entry], 0).unwrap();
+        store.memo_pack_use().unwrap().numbers
+    };
+    let before = put(1);
+    store.compact_memo_pack(0).unwrap();
+    assert!(store.memo_pack_use().unwrap().numbers.is_empty());
+    assert!(put(2)[0] > before[0]);
+}
+
 /// The next segment's number.
 fn next_segment(t: &rusqlite::Connection) -> rusqlite::Result<i64> {
     t.query_row_cached("SELECT coalesce(max(pack), 0) + 1 FROM memo_packs", [], |r| r.get(0))
