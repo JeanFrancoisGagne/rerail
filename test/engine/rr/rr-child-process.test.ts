@@ -168,7 +168,8 @@ describe("the .rerail children's folders", () => {
     symlinkSync(notAChild, linked, process.platform === "win32" ? "junction" : "dir");
     const done = removeLeftoverChildFolders(home, temp);
     expect(done.removed.sort()).toEqual([dead, store].sort());
-    expect(done.inUse.map(({ folder }) => folder).sort()).toEqual([live, active].sort());
+    expect(done.inUse).toEqual(expect.arrayContaining([{ folder: live, owner: process.pid }, { folder: active, owner: process.pid }]));
+    expect(done.inUse).toHaveLength(2);
     expect(done.failed).toEqual([]);
     expect([store, active, live, notAChild, linked].map(path => existsSync(path))).toEqual([false, true, true, true, true]);
   });

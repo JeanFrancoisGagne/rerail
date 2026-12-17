@@ -39,7 +39,7 @@ export const TEMP_CHILD_FOLDER_PREFIX = "rerail-rr-";
 /** A child's folder's name: its kind, then the pid of the process that made it and when that process started (`childFolder`). */
 const CHILD_FOLDER_NAME = /^(?:run|session)-(\d+)-(\d+)-/u;
 // The native store keeps one private parent per process in the system's temporary folder.
-const STORE_PARENT_NAME = /^rerail-memory-store-(\d+)-(\d+)-[a-zA-Z0-9]+$/u;
+const STORE_PARENT_NAME = /^rerail-memory-store-(\d+)-(\d+)-[a-zA-Z0-9]{6}$/u;
 
 function temporaryOwner(name: string): RegExpExecArray | null {
   return name.startsWith(TEMP_CHILD_FOLDER_PREFIX)
@@ -104,27 +104,33 @@ function ownerRuns(owner: number, started: number, startedAt: (pid: number) => n
   return now === undefined || Math.abs(now - started) <= START_CLOCK_SLACK_MS;
 }
 
-/**
- * Children and temporary store parents with their owner's pid and start. In the shared temporary folder,
- * only a real folder of this user's counts: never a link, nor another user's.
- */
+function folderOwner(named: RegExpExecArray | null): { owner: number; started: number } | undefined {
+  if (!named) return undefined;
+  const owner = Number(named[1]);
+  const started = Number(named[2]);
+  if (!Number.isSafeInteger(owner) || owner <= 0 || !Number.isSafeInteger(started)) return undefined;
+  return { owner, started };
+}
+
+function ourTemporaryFolder(folder: string): boolean {
+  try {
+    const info = lstatSync(folder);
+    return info.isDirectory() && (process.getuid === undefined || info.uid === process.getuid());
+  } catch {
+    return false;
+  }
+}
+
+/** Children and temporary store parents with their owner's pid and start. */
 function childFoldersIn(parent: string, shared: boolean): { folder: string; owner: number; started: number }[] {
   if (!existsSync(parent)) return [];
   return readdirSync(parent).flatMap(name => {
     const named = shared ? temporaryOwner(name) : CHILD_FOLDER_NAME.exec(name);
-    const owner = Number(named?.[1] ?? Number.NaN);
-    const started = Number(named?.[2] ?? Number.NaN);
-    if (!Number.isSafeInteger(owner) || owner <= 0 || !Number.isSafeInteger(started)) return [];
+    const owner = folderOwner(named);
+    if (!owner) return [];
     const folder = join(parent, name);
-    if (shared) {
-      try {
-        const info = lstatSync(folder);
-        if (!info.isDirectory() || (process.getuid !== undefined && info.uid !== process.getuid())) return [];
-      } catch {
-        return [];
-      }
-    }
-    return [{ folder, owner, started }];
+    if (shared && !ourTemporaryFolder(folder)) return [];
+    return [{ folder, ...owner }];
   });
 }
 

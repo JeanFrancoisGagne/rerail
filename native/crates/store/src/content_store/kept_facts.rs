@@ -1325,7 +1325,7 @@ fn collect_chain(t: &Connection, space: &[u8; 32], chain: &KeptChain<'_>, keep: 
         return Ok(Some(None));
     }
     if !newest.iter().any(|(k, n)| keep(k) && matches!(n, Newest::Kept(_))) {
-        t.execute("DELETE FROM main.facts_chain WHERE space = ?1", [&space[..]])?;
+        t.prepare_cached("DELETE FROM main.facts_chain WHERE space = ?1")?.execute([&space[..]])?;
         return Ok(Some(Some(Vec::new())));
     }
     Ok(None)

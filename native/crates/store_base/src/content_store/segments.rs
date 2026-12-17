@@ -542,10 +542,20 @@ impl SealedSegments {
 // A reader can still have the destination mapped. Check and move in one operation, without
 // changing either file's read-only attribute. A separate exists check would race another writer.
 #[cfg(windows)]
-fn publish(file: &Path, dest: &Path) -> std::io::Result<()> {
+fn move_path(path: &Path) -> std::io::Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
-    let wide = |path: &Path| path.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
-    let (from, to) = (wide(file), wide(dest));
+    let mut full = std::path::absolute(path)?;
+    // MoveFileW needs a verbatim path above MAX_PATH. Only the parent of a new name exists.
+    if full.as_os_str().len() >= 260 {
+        let dir = full.parent().expect("a segment has a folder");
+        full = std::fs::canonicalize(dir)?.join(full.file_name().expect("a segment has a name"));
+    }
+    Ok(full.as_os_str().encode_wide().chain([0]).collect())
+}
+
+#[cfg(windows)]
+fn publish(file: &Path, dest: &Path) -> std::io::Result<()> {
+    let (from, to) = (move_path(file)?, move_path(dest)?);
     // SAFETY: both paths are nul-terminated and live throughout the call. MoveFileW never replaces.
     if unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
         return Err(std::io::Error::last_os_error());

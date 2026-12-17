@@ -186,13 +186,14 @@ impl MemoryParent {
         let mut builder = tempfile::Builder::new();
         #[cfg(unix)]
         builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
-        Ok(builder.prefix(prefix).tempdir_in(temp)?.keep())
+        // Cleanup recognizes exactly six random characters after the owner's start.
+        Ok(builder.prefix(prefix).rand_bytes(6).tempdir_in(temp)?.keep())
     }
 
     #[cfg(target_family = "wasm")]
     fn create(temp: &Path, prefix: &str) -> std::io::Result<PathBuf> {
         let suffix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let path = temp.join(format!("{prefix}{suffix}"));
+        let path = temp.join(format!("{prefix}{:06x}", (suffix ^ (suffix >> 24)) & 0xff_ffff));
         std::fs::create_dir(&path)?;
         Ok(path)
     }
