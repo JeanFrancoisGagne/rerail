@@ -227,15 +227,20 @@ fn last_issued(gate: &mut std::fs::File, dir: &Path) -> StoreResult<i64> {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn issue(gate: &mut std::fs::File, dir: &Path, number: i64) -> StoreResult<()> {
+fn issue(gate: &mut std::fs::File, dir: &Path, held: &mut Held, shared: Option<i64>) -> StoreResult<()> {
     use std::io::{Seek as _, Write as _};
     // The same exclusive gate covers reading and reserving. No write to SQLite at run start.
-    gate.rewind().and_then(|()| gate.write_all(&number.to_le_bytes())).map_err(StoreError::io("record last lease", &dir.join(".gate")))
+    let number = held.acquisition.checked_add(1).ok_or_else(|| StoreError::Corrupt("scope acquisition overflow".into()))?;
+    gate.rewind().and_then(|()| gate.write_all(&number.to_le_bytes())).map_err(StoreError::io("record last lease", &dir.join(".gate")))?;
+    held.acquisition = number;
+    held.generation = shared.unwrap_or(number);
+    Ok(())
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn prepare_lease(dir: &Path, held: &Held) -> StoreResult<(std::fs::File, tempfile::TempPath)> {
+fn prepare_lease(dir: &Path, gate: &mut std::fs::File, held: &mut Held, shared: Option<i64>) -> StoreResult<(std::fs::File, tempfile::TempPath)> {
     use std::io::Write as _;
+    issue(gate, dir, held, shared)?;
     let temp = tempfile::Builder::new().prefix(".lease-").tempfile_in(dir).map_err(StoreError::io("create lease in", dir))?;
     let (mut file, path) = temp.into_parts();
     file.write_all(held.text().as_bytes()).map_err(StoreError::io("write lease", &path))?;
@@ -258,11 +263,8 @@ fn link_lease(
     // Each candidate has a different number. A denial on the folder itself must reach the caller.
     const CANDIDATES: usize = 8;
     for i in 1..=CANDIDATES {
-        let n = held.acquisition.checked_add(1).ok_or_else(|| StoreError::Corrupt("scope acquisition overflow".into()))?;
-        issue(gate, dir, n)?;
-        held.acquisition = n;
-        held.generation = shared.unwrap_or(n);
-        let (file, temp) = prepare_lease(dir, &held)?;
+        let (file, temp) = prepare_lease(dir, gate, &mut held, shared)?;
+        let n = held.acquisition;
         let path = dir.join(n.to_string());
         match link(&temp, &path) {
             Ok(()) => return Ok((ScopeLease { file: Some(file), path, acquisition: n }, held.create.then_some(held.generation))),
@@ -332,16 +334,19 @@ mod tests {
 
     #[test]
     fn only_windows_passes_over_a_denied_lease_name() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = dir.path().join("1");
-        let link = |a: &Path, b: &Path| {
-            if b == first { Err(std::io::ErrorKind::PermissionDenied.into()) } else { std::fs::hard_link(a, b) }
-        };
-        let held = Held { acquisition: 0, scope: "run".into(), acquired_at: 0, create: true, generation: 1 };
-        assert!(link_lease(dir.path(), &mut gate(dir.path()).unwrap(), held.clone(), None, false, link).is_err());
-        let (lease, generation) = link_lease(dir.path(), &mut gate(dir.path()).unwrap(), held, None, true, link).unwrap();
-        assert_ne!(lease.path, first);
-        assert_eq!(generation, Some(lease.acquisition));
+        for code in [None, Some(303)] {
+            let dir = tempfile::tempdir().unwrap();
+            let first = dir.path().join("1");
+            let link = |a: &Path, b: &Path| {
+                if b != first { return std::fs::hard_link(a, b); }
+                Err(code.map_or_else(|| std::io::ErrorKind::PermissionDenied.into(), std::io::Error::from_raw_os_error))
+            };
+            let held = Held { acquisition: 0, scope: "run".into(), acquired_at: 0, create: true, generation: 0 };
+            assert!(link_lease(dir.path(), &mut gate(dir.path()).unwrap(), held.clone(), None, false, link).is_err());
+            let (lease, generation) = link_lease(dir.path(), &mut gate(dir.path()).unwrap(), held, None, true, link).unwrap();
+            assert_ne!(lease.path, first);
+            assert_eq!(generation, Some(lease.acquisition));
+        }
     }
 
     #[test]
