@@ -208,9 +208,9 @@ impl OwnFolder {
         Self::make_in(MemoryParent::shared()?.as_ref())
     }
 
-    fn taken(error: &std::io::Error) -> bool {
+    fn taken(error: &std::io::Error, windows: bool) -> bool {
         use std::io::ErrorKind;
-        error.kind() == ErrorKind::AlreadyExists || (cfg!(windows) && error.kind() == ErrorKind::PermissionDenied)
+        error.kind() == ErrorKind::AlreadyExists || (windows && error.kind() == ErrorKind::PermissionDenied)
     }
 
     fn make_in(parent: &MemoryParent) -> StoreResult<Self> {
@@ -218,14 +218,18 @@ impl OwnFolder {
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        Self::choose(parent, cfg!(windows), |path| builder.create(path))
+    }
+
+    fn choose(parent: &MemoryParent, windows: bool, create: impl Fn(&Path) -> std::io::Result<()>) -> StoreResult<Self> {
         // Try distinct names only. A permission error on the parent must still reach the caller.
         const CANDIDATES: usize = 8;
         for i in 1..=CANDIDATES {
             let n = parent.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let path = parent.candidate(n);
-            match builder.create(&path) {
+            match create(&path) {
                 Ok(()) => return Ok(Self { path }),
-                Err(e) if i < CANDIDATES && Self::taken(&e) => continue,
+                Err(e) if i < CANDIDATES && Self::taken(&e, windows) => continue,
                 Err(e) => return Err(StoreError::io("create folder", &path)(e)),
             }
         }
@@ -237,6 +241,19 @@ impl OwnFolder {
 fn successive_ephemeral_stores_have_different_folders() {
     let folder = || ContentStore::open_ephemeral().unwrap().database_path.parent().unwrap().to_owned();
     assert_ne!(folder(), folder());
+}
+
+#[cfg(not(windows))]
+#[test]
+fn only_windows_skips_a_name_that_denies_access() {
+    let tmp = tempfile::tempdir().unwrap();
+    let parent = || MemoryParent { path: tmp.path().to_owned(), next: 0.into() };
+    let first = parent().candidate(0);
+    let create = |path: &Path| {
+        if path == first { Err(std::io::ErrorKind::PermissionDenied.into()) } else { std::fs::create_dir(path) }
+    };
+    assert!(OwnFolder::choose(&parent(), false, create).is_err());
+    assert_eq!(OwnFolder::choose(&parent(), true, create).unwrap().path, parent().candidate(1));
 }
 
 #[cfg(windows)]

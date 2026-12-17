@@ -175,6 +175,8 @@ const STATE: &[(&str, &str)] = &[
     // What registers at load: the world's files with the answerers installed, and the record's kinds' applies.
     ("code_rule_dsl/logic/rr/lower.rs", "ALL"),
     ("content_store/record.rs", "KINDS"),
+    // The process's private parent and next unused folder number, not a result of a check.
+    ("content_store/mod.rs", "PARENT"),
     // This thread's run's binding (CPU or Metal).
     ("code_rule_dsl/logic/device/binding.rs", "Device"),
     // This thread's run's frame keys while the run is under way, for its manifest to name: the run's binding.
