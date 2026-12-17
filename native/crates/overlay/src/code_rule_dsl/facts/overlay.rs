@@ -143,22 +143,17 @@ impl Runs {
     }
 
     fn encode(&self, path: &std::path::Path) -> StoreResult<()> {
-        let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
+        let mut file = std::io::BufWriter::new(std::fs::File::create(path).map_err(StoreError::io("create", path))?);
         for run in [&self.bindings, &self.derivations, &self.inputs, &self.readers] {
-            run.encode(&mut file)?;
+            run.encode(&mut file).map_err(StoreError::io("write", path))?;
         }
-        std::io::Write::flush(&mut file)?;
-        Ok(())
+        std::io::Write::flush(&mut file).map_err(StoreError::io("flush", path))
     }
 
     fn decode(path: &std::path::Path) -> StoreResult<Self> {
-        let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
-        Ok(Runs {
-            bindings: Run::decode(&mut file)?,
-            derivations: Run::decode(&mut file)?,
-            inputs: Run::decode(&mut file)?,
-            readers: Run::decode(&mut file)?,
-        })
+        let mut file = std::io::BufReader::new(std::fs::File::open(path).map_err(StoreError::io("open", path))?);
+        let mut read = || Run::decode(&mut file).map_err(StoreError::io("read", path));
+        Ok(Runs { bindings: read()?, derivations: read()?, inputs: read()?, readers: read()? })
     }
 
     /// The layer as the store's bulk write takes it (`write_derivation_layer`).
@@ -241,7 +236,7 @@ impl Overlay {
     }
 
     fn with(store: StoreHandle, limits: Limits) -> StoreResult<Self> {
-        crate::content_store::prepare_cache_directory(&limits.spill)?;
+        crate::content_store::prepare_cache_directory(&limits.spill).map_err(StoreError::io("prepare folder", &limits.spill))?;
         let background = limits.background;
         let shared = Arc::new(Shared {
             store,
@@ -562,7 +557,7 @@ impl Shared {
             Resident::Spilled(path) => {
                 let runs = match Runs::decode(&path) {
                     Ok(runs) => runs,
-                    Err(StoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(StoreError::Io { error, .. }) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                     Err(error) => return Err(error),
                 };
                 self.lock().counters.loaded += 1;

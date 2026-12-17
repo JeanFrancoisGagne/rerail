@@ -145,23 +145,24 @@ fn let_go(file: &std::fs::File) {
 #[cfg(not(target_family = "wasm"))]
 fn directory(store: &Path) -> StoreResult<PathBuf> {
     // Resolve aliases, as the collection lock does, so every handle and process of a store meets the same leases.
-    let mut path = dunce::canonicalize(store)?.into_os_string();
+    let mut path = dunce::canonicalize(store).map_err(StoreError::io("resolve", store))?.into_os_string();
     path.push(".scopes");
     let path = PathBuf::from(path);
-    std::fs::create_dir_all(&path)?;
+    std::fs::create_dir_all(&path).map_err(StoreError::io("create folder", &path))?;
     Ok(path)
 }
 
 #[cfg(not(target_family = "wasm"))]
 fn gate(dir: &Path) -> StoreResult<std::fs::File> {
-    Ok(std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join(".gate"))?)
+    let path = dir.join(".gate");
+    std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(StoreError::io("open", &path))
 }
 
 /// The leases in `dir`: each live one (its run holds it), and its number. A lease whose lock is free is removed.
 #[cfg(not(target_family = "wasm"))]
 fn leases(dir: &Path) -> StoreResult<Vec<Held>> {
     let mut out = Vec::new();
-    for entry in std::fs::read_dir(dir)?.flatten() {
+    for entry in std::fs::read_dir(dir).map_err(StoreError::io("list", dir))?.flatten() {
         let Some(n) = entry.file_name().to_str().and_then(|s| s.parse::<i64>().ok()) else { continue };
         let Ok(file) = std::fs::File::open(entry.path()) else { continue };
         match probe(&file) {
@@ -177,7 +178,7 @@ fn leases(dir: &Path) -> StoreResult<Vec<Held>> {
                     out.push(held);
                 }
             }
-            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+            Err(std::fs::TryLockError::Error(e)) => return Err(StoreError::io("probe lease", &entry.path())(e)),
         }
     }
     out.sort_by_key(|h| h.acquisition);
@@ -226,7 +227,7 @@ pub fn take(
     {
         let dir = directory(store)?;
         let gate = gate(&dir)?;
-        gate.lock()?;
+        gate.lock().map_err(StoreError::io("lock", &dir.join(".gate")))?;
         let result = (|| {
             let live = leases(&dir)?;
             let mut n = counter()?.max(live.last().map_or(0, |h| h.acquisition)) + 1;
@@ -238,9 +239,9 @@ pub fn take(
             loop {
                 let generation = shared.unwrap_or(n);
                 let held = Held { acquisition: n, scope: scope.to_owned(), acquired_at, create, generation };
-                std::fs::write(&temp, held.text())?;
-                let file = std::fs::File::open(&temp)?;
-                hold(&file)?;
+                std::fs::write(&temp, held.text()).map_err(StoreError::io("write lease", &temp))?;
+                let file = std::fs::File::open(&temp).map_err(StoreError::io("open lease", &temp))?;
+                hold(&file).map_err(StoreError::io("lock lease", &temp))?;
                 let path = dir.join(n.to_string());
                 match std::fs::hard_link(&temp, &path) {
                     Ok(()) => {
@@ -254,7 +255,7 @@ pub fn take(
                     }
                     Err(e) => {
                         let _ = std::fs::remove_file(&temp);
-                        return Err(e.into());
+                        return Err(StoreError::naming(&temp, &path, e));
                     }
                 }
             }
@@ -295,7 +296,7 @@ pub fn deleting(store: &Path, what: &str, touches: impl Fn(&Held) -> bool) -> St
         let dir = directory(store)?;
         let gate = gate(&dir)?;
         // A start holds the gate for a few reads and a link: the wait is short.
-        gate.lock()?;
+        gate.lock().map_err(StoreError::io("lock", &dir.join(".gate")))?;
         let live = match leases(&dir) {
             Ok(live) => live,
             Err(e) => {

@@ -38,6 +38,14 @@ export const TEMP_CHILD_FOLDER_PREFIX = "rerail-rr-";
 
 /** A child's folder's name: its kind, then the pid of the process that made it and when that process started (`childFolder`). */
 const CHILD_FOLDER_NAME = /^(?:run|session)-(\d+)-(\d+)-/u;
+// The native store keeps one private parent per process in the system's temporary folder.
+const STORE_PARENT_NAME = /^rerail-memory-store-(\d+)-(\d+)-[a-zA-Z0-9]+$/u;
+
+function temporaryOwner(name: string): RegExpExecArray | null {
+  return name.startsWith(TEMP_CHILD_FOLDER_PREFIX)
+    ? CHILD_FOLDER_NAME.exec(name.slice(TEMP_CHILD_FOLDER_PREFIX.length))
+    : STORE_PARENT_NAME.exec(name);
+}
 
 /** Whether `home` is a folder that is there and this process may write in. */
 function writableFolder(home: string): boolean {
@@ -89,6 +97,7 @@ export interface LeftoverChildFolders {
  * rather than one of a running child removed.
  */
 function ownerRuns(owner: number, started: number, startedAt: (pid: number) => number | undefined): boolean {
+  if (started === 0) return processState(owner) !== "gone";
   if (owner === process.pid) return Math.abs(started - performance.timeOrigin) <= START_CLOCK_SLACK_MS;
   if (processState(owner) === "gone") return false;
   const now = startedAt(owner);
@@ -96,15 +105,13 @@ function ownerRuns(owner: number, started: number, startedAt: (pid: number) => n
 }
 
 /**
- * The child's folders in `parent` whose names begin with `prefix` and then name a child's folder (`CHILD_FOLDER_NAME`),
- * each with its owner's pid and start. In a folder others share (`shared`: the system's temporary folder), only a real
- * folder of this user's is one: never a link, nor another user's.
+ * Children and temporary store parents with their owner's pid and start. In the shared temporary folder,
+ * only a real folder of this user's counts: never a link, nor another user's.
  */
-function childFoldersIn(parent: string, prefix: string, shared: boolean): { folder: string; owner: number; started: number }[] {
+function childFoldersIn(parent: string, shared: boolean): { folder: string; owner: number; started: number }[] {
   if (!existsSync(parent)) return [];
   return readdirSync(parent).flatMap(name => {
-    if (!name.startsWith(prefix)) return [];
-    const named = CHILD_FOLDER_NAME.exec(name.slice(prefix.length));
+    const named = shared ? temporaryOwner(name) : CHILD_FOLDER_NAME.exec(name);
     const owner = Number(named?.[1] ?? Number.NaN);
     const started = Number(named?.[2] ?? Number.NaN);
     if (!Number.isSafeInteger(owner) || owner <= 0 || !Number.isSafeInteger(started)) return [];
@@ -134,7 +141,7 @@ export function removeLeftoverChildFolders(
   startedAt: (pid: number) => number | undefined = pid => processStartedAtThroughEngine(pid),
 ): LeftoverChildFolders {
   const done: LeftoverChildFolders = { removed: [], inUse: [], failed: [] };
-  const found = [...childFoldersIn(join(home, RR_CHILDREN_FOLDER), "", false), ...childFoldersIn(temp, TEMP_CHILD_FOLDER_PREFIX, true)];
+  const found = [...childFoldersIn(join(home, RR_CHILDREN_FOLDER), false), ...childFoldersIn(temp, true)];
   for (const { folder, owner, started } of found) {
     if (ownerRuns(owner, started, startedAt)) {
       done.inUse.push({ folder, owner });

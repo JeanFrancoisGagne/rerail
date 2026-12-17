@@ -491,7 +491,8 @@ native/crates/sql_profile/src/code_rule_dsl/sql_profile/snapshot.rs::NEXT	stays	
 native/crates/store/src/content_store/connection.rs::CONNECTION_FUNCTIONS	stays	code a crate above registers at load
 native/crates/store/src/content_store/connection.rs::MADE	stays	process-unique numbers of the connection registries (a thread's connections are kept by them)
 native/crates/store/src/content_store/connection.rs::ONCE	stays	a hook registered once
-native/crates/store/src/content_store/kept_facts.rs::FILE	review	
+native/crates/store/src/content_store/kept_facts.rs::FILE	review
+native/crates/store/src/content_store/mod.rs::PARENT	stays	one process's private temporary folder and its counter, so no two stores take the same name
 native/crates/store/src/content_store/prefilter.rs::REJECT_TERM	stays	a test hook (`test-hooks`): a term the next write refuses, so a test sees the rollback
 native/crates/store/src/content_store/record.rs::KINDS	stays	code a crate above registers at load
 native/crates/store/src/content_store/record.rs::LOG	stays	a test's log

@@ -337,14 +337,14 @@ impl Done {
             #[cfg(any(unix, windows))]
             Done::Mapped(sealed, reader) => {
                 let path = sealed.path().to_owned();
-                let frozen = sealed.write_back(flush)?;
+                let frozen = sealed.write_back(flush).map_err(StoreError::io("write segment", &path))?;
                 drop(reader);
                 Ok(Done::Written(frozen, path))
             }
             #[cfg(not(any(unix, windows)))]
             Done::Memory(frozen, path) => {
                 let _ = flush;
-                std::fs::write(&path, frozen.bytes(0, frozen.used()))?;
+                std::fs::write(&path, frozen.bytes(0, frozen.used())).map_err(StoreError::io("write segment", &path))?;
                 Ok(Done::Written(frozen, path))
             }
             written @ Done::Written(..) => Ok(written),
@@ -383,13 +383,13 @@ impl SegmentWriter {
 
     fn lease(&self, bytes: usize) -> StoreResult<Open> {
         static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        super::prepare_cache_directory(&self.dir)?;
+        super::prepare_cache_directory(&self.dir).map_err(StoreError::io("prepare folder", &self.dir))?;
         let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let file = self.dir.join(format!("w-{}-{n}.seg", std::process::id()));
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         let open = Open::Mapped(rerail_accel::gpu::shared::lease_deferrable_host(kind::JOURNAL, bytes, &file).map_err(StoreError::Invalid)?);
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
-        let open = Open::Mapped(rerail_blocks::deferrable::Deferrable::create(&file, kind::JOURNAL, bytes, true)?);
+        let open = Open::Mapped(rerail_blocks::deferrable::Deferrable::create(&file, kind::JOURNAL, bytes, true).map_err(StoreError::io("create segment", &file))?);
         #[cfg(not(any(unix, windows)))]
         let open = Open::Memory(rerail_blocks::alloc::host(kind::JOURNAL, bytes.next_multiple_of(rerail_blocks::block::PAGE)), file);
         rerail_blocks::journal::init(open.block(), self.slots());
@@ -486,14 +486,46 @@ impl SealedSegments {
     /// with no writer (a handle that writes at once) is its run's, done while the run holds its collection lease,
     /// which every compaction waits out (`try_collect`, `collect_corpus_pass`).
     pub fn name(&mut self, dir: &Path, numbers: &[i64]) -> StoreResult<()> {
-        self.named = true;
         for (file, seg) in self.files().iter().zip(numbers) {
             let dest = segment_path(dir, *seg);
-            clear_readonly(&dest);
-            std::fs::rename(file, dest)?;
+            publish(file, &dest).map_err(|error| {
+                let error = if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    std::io::Error::new(error.kind(), "target already exists")
+                } else {
+                    error
+                };
+                StoreError::naming(file, &dest, error)
+            })?;
         }
+        self.named = true;
         Ok(())
     }
+}
+
+// A reader can still have the destination mapped. Check and move in one operation, without
+// changing either file's read-only attribute. A separate exists check would race another writer.
+#[cfg(windows)]
+fn publish(file: &Path, dest: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide = |path: &Path| path.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let (from, to) = (wide(file), wide(dest));
+    // SAFETY: both paths are nul-terminated and live throughout the call. MoveFileW never replaces.
+    if unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_family = "wasm")))]
+fn publish(file: &Path, dest: &Path) -> std::io::Result<()> {
+    tempfile::TempPath::try_from_path(file)?.persist_noclobber(dest)?;
+    Ok(())
+}
+
+#[cfg(target_family = "wasm")]
+fn publish(file: &Path, dest: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(file, dest)?;
+    std::fs::remove_file(file)
 }
 
 impl Drop for SealedSegments {
@@ -507,8 +539,7 @@ impl Drop for SealedSegments {
     }
 }
 
-/// Clears the read-only attribute on a frozen segment file on Windows so overwriting an orphaned segment (left by a
-/// rolled-back batch or crash) or removing a retired segment does not fail with `ERROR_ACCESS_DENIED` (os error 5).
+/// Windows requires clearing the read-only attribute before removing a staged or retired file.
 fn clear_readonly(path: &Path) {
     #[cfg(windows)]
     if let Ok(meta) = std::fs::metadata(path) {

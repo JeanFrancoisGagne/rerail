@@ -136,19 +136,75 @@ struct OwnFolder {
     path: PathBuf,
 }
 
+/// One private parent per process. A store releases its folder, never its number: on Windows the
+/// name can stay occupied until the last reader closes a handle. The next daemon removes dead parents.
 struct MemoryParent {
     path: PathBuf,
+    next: std::sync::atomic::AtomicU64,
+}
+
+// Match process-liveness.ts: field 22 after the parenthesized command, in hundredths since boot.
+#[cfg(target_os = "linux")]
+fn process_start_ms() -> Option<u128> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let ticks: u128 = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()?;
+    let uptime = std::fs::read_to_string("/proc/uptime").ok()?;
+    let seconds: f64 = uptime.split_whitespace().next()?.parse().ok()?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(now.as_millis().checked_sub((seconds * 1000.0) as u128)? + ticks * 10)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_start_ms() -> Option<u128> {
+    let start = rerail_prof::code_rule_dsl::logic::profile::life::started()?;
+    Some(start.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis())
 }
 
 impl MemoryParent {
+    fn shared() -> StoreResult<std::sync::Arc<Self>> {
+        static PARENT: parking_lot::Mutex<Option<std::sync::Arc<MemoryParent>>> = parking_lot::Mutex::new(None);
+        let mut parent = PARENT.lock();
+        if let Some(existing) = parent.as_ref() {
+            return Ok(existing.clone());
+        }
+        let temp = std::env::temp_dir();
+        // Zero means the start is unknown. Cleanup then requires the pid to be gone.
+        let prefix = format!("rerail-memory-store-{}-{}-", std::process::id(), process_start_ms().unwrap_or(0));
+        let path = Self::create(&temp, &prefix).map_err(StoreError::io("create store parent in", &temp))?;
+        let made = std::sync::Arc::new(Self { path, next: 0.into() });
+        *parent = Some(made.clone());
+        Ok(made)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn create(temp: &Path, prefix: &str) -> std::io::Result<PathBuf> {
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+        Ok(builder.prefix(prefix).tempdir_in(temp)?.keep())
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn create(temp: &Path, prefix: &str) -> std::io::Result<PathBuf> {
+        let suffix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let path = temp.join(format!("{prefix}{suffix}"));
+        std::fs::create_dir(&path)?;
+        Ok(path)
+    }
+
     fn candidate(&self, n: u64) -> PathBuf {
-        self.path.join(format!("rerail-memory-store-{}-{n}", std::process::id()))
+        self.path.join(n.to_string())
     }
 }
 
 impl OwnFolder {
     fn make() -> StoreResult<Self> {
-        Self::make_in(&MemoryParent { path: std::env::temp_dir() })
+        Self::make_in(MemoryParent::shared()?.as_ref())
+    }
+
+    fn taken(error: &std::io::Error) -> bool {
+        use std::io::ErrorKind;
+        error.kind() == ErrorKind::AlreadyExists || (cfg!(windows) && error.kind() == ErrorKind::PermissionDenied)
     }
 
     fn make_in(parent: &MemoryParent) -> StoreResult<Self> {
@@ -156,15 +212,18 @@ impl OwnFolder {
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        for n in 0u64.. {
+        // Try distinct names only. A permission error on the parent must still reach the caller.
+        const CANDIDATES: usize = 8;
+        for i in 1..=CANDIDATES {
+            let n = parent.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let path = parent.candidate(n);
             match builder.create(&path) {
                 Ok(()) => return Ok(Self { path }),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(StoreError::Io(e)),
+                Err(e) if i < CANDIDATES && Self::taken(&e) => continue,
+                Err(e) => return Err(StoreError::io("create folder", &path)(e)),
             }
         }
-        unreachable!("a free name below u64::MAX")
+        unreachable!("the last candidate returns its result")
     }
 }
 
@@ -184,7 +243,7 @@ fn a_delete_pending_folder_does_not_stop_the_next_store() {
     };
 
     let tmp = tempfile::tempdir().unwrap();
-    let parent = MemoryParent { path: tmp.path().to_owned() };
+    let parent = MemoryParent { path: tmp.path().to_owned(), next: 0.into() };
     let first = parent.candidate(0);
     std::fs::create_dir(&first).unwrap();
     let held = std::fs::OpenOptions::new()
@@ -344,7 +403,7 @@ impl ContentStore {
             ));
         }
         // Create the database with mode 0600 before SQLite copies its mode to the WAL.
-        private_files::prepare(path)?;
+        private_files::prepare(path).map_err(StoreError::io("prepare database", path))?;
         let before = connection::file_key(path);
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE

@@ -1128,23 +1128,22 @@ mod schema_object_tests {
             c.execute_batch(
                 "DROP TABLE store_state; \
                  CREATE TABLE store_state (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), generation INTEGER NOT NULL) STRICT; \
-                 INSERT INTO store_state VALUES (1, 7)",
+                 INSERT INTO store_state VALUES (1, 7); \
+                 INSERT INTO object_segments(seg, bytes) VALUES (11, 0); \
+                 INSERT INTO memo_packs(pack, bytes) VALUES (19, 0)",
             )
             .unwrap();
-            assert_eq!(missing_columns(&c).unwrap().len(), 1);
+            assert!(!missing_columns(&c).unwrap().is_empty());
         }
         drop(ContentStore::open(&path).unwrap());
         let c = Connection::open(&path).unwrap();
         assert!(missing_columns(&c).unwrap().is_empty());
-        assert_eq!(
-            c.query_row(
-                "SELECT generation, analysis_acquisitions FROM store_state",
-                [],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-            )
-            .unwrap(),
-            (7, 0)
-        );
+        let state: (i64, i64, i64, i64) = c.query_row(
+            "SELECT generation, analysis_acquisitions, last_object_segment, last_memo_pack FROM store_state",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ).unwrap();
+        assert_eq!(state, (7, 0, 11, 19));
         drop(c);
         let _ = std::fs::remove_dir_all(&dir);
     }

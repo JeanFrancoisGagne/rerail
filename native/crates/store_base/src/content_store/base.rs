@@ -211,7 +211,7 @@ pub struct GitTree {
 #[derive(Debug)]
 pub enum StoreError {
     Database(rusqlite::Error),
-    Io(std::io::Error),
+    Io { operation: String, path: std::path::PathBuf, error: std::io::Error },
     Invalid(String),
     Corrupt(String),
     /// Another writer holds the store. A write's attempts are retried until the write deadline
@@ -231,7 +231,7 @@ impl fmt::Display for StoreError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Database(error) => write!(formatter, "content store database error: {error}"),
-            Self::Io(error) => write!(formatter, "content store I/O error: {error}"),
+            Self::Io { operation, path, error } => write!(formatter, "content store I/O error: {operation} {}: {error}", path.display()),
             Self::Invalid(message) => write!(formatter, "invalid content store input: {message}"),
             Self::Corrupt(message) => write!(formatter, "corrupt content store: {message}"),
             Self::Busy => formatter.write_str("content store writer is busy"),
@@ -259,9 +259,14 @@ impl From<rusqlite::Error> for StoreError {
     }
 }
 
-impl From<std::io::Error> for StoreError {
-    fn from(error: std::io::Error) -> Self {
-        Self::Io(error)
+impl StoreError {
+    /// Keep the OS error intact and copy the path only on failure.
+    pub fn io<'a>(operation: &'static str, path: &'a std::path::Path) -> impl Fn(std::io::Error) -> Self + Copy + 'a {
+        move |error| Self::Io { operation: operation.into(), path: path.to_owned(), error }
+    }
+
+    pub fn naming(from: &std::path::Path, to: &std::path::Path, error: std::io::Error) -> Self {
+        Self::Io { operation: format!("name {} as", from.display()), path: to.to_owned(), error }
     }
 }
 
