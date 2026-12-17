@@ -7,6 +7,7 @@
 //! held as the run holds them (no copy); once it holds the gather's cap, or the run's wave is sealed, it is placed in
 //! one segment and queued as one job, its tapes read there meanwhile ([`QueuedTape`]).
 
+use super::Cached as _;
 use super::rows::{generation, intern_hash};
 use super::segments::{ALIGN, Place, SealedSegments, SegmentMaps, SegmentWriter};
 use super::write_back::{Closed, Gather, Held, Key, Kind, Syms, Work};
@@ -313,27 +314,11 @@ impl ContentStore {
         let dir = object_dir(&self.database_path);
         let segs: &SealedSegments = segments;
         let (ids, numbers) = self.immediate_transaction(|t| {
-            let created = generation(t)?;
             let numbers = object_kind(&dir).register(t, &files)?;
-            let place = |i: usize| {
-                let (s, at, len) = segs.placed(i);
-                Place { seg: numbers[s], at: at as u64, len }
-            };
-            let mut ids = Vec::with_capacity(rows.len());
-            for (i, row) in rows.iter().enumerate() {
-                let source = put_source_placed_tx(t, row.canonical, row.source_len, place(2 * i), created)?;
-                let tape = TapePayload { grammar_id: row.grammar_id, grammar_version: row.grammar_version, tape_format_version: row.tape_format_version, bytes: &[], documents: &[], whole: false };
-                let tape_id = put_tape_placed_tx(t, source, tape, row.tape_len, row.tape_identity, place(2 * i + 1), created)?;
-                // A file that holds no program records so with its tape (decision 0431 step 6), in this transaction;
-                // one that holds some has them written after (`put_programs`).
-                if row.documents.as_ref().is_some_and(|d| d.is_empty()) {
-                    t.prepare_cached("UPDATE tape_objects SET programs=0 WHERE tape_id=?1 AND programs<0")?.execute([tape_id.0])?;
-                }
-                ids.push(source);
-            }
+            let ids = register_objects(t, rows, segs, &numbers)?;
             Ok((ids, numbers))
         })?;
-        segments.name(&object_dir(&self.database_path), &numbers)?;
+        segments.name(&dir, &numbers)?;
         Ok(ids)
     }
 
@@ -345,40 +330,13 @@ impl ContentStore {
         self.require_write_capacity()?;
         let held = self.sources_placed(&sources.iter().map(|s| s.1).collect::<Vec<_>>())?;
         let new: Vec<usize> = (0..sources.len()).filter(|&i| held[i].is_none()).collect();
-        let digests: Vec<[u8; 32]> = new.iter().map(|&i| sources[i].1.sha256_bytes().ok_or_else(|| StoreError::Invalid("a placed source's hash is not a sha256".into()))).collect::<StoreResult<_>>()?;
         let dir = object_dir(&self.database_path);
-        let mut segments = if new.is_empty() {
-            None
-        } else {
-            let entries: Vec<(&[u8], i64, &[u8; 32])> = new.iter().zip(&digests).map(|(&i, d)| (sources[i].0, 0, d)).collect();
-            Some(super::segments::write_segments(&dir, &entries, self.connection.flush())?)
-        };
+        let mut segments = write_new_sources(&dir, sources, &new, self.connection.flush())?;
         let files = segments.as_ref().map_or_else(Vec::new, SealedSegments::files);
         let segs = segments.as_ref();
         let (ids, numbers) = self.immediate_transaction(|t| {
-            let created = generation(t)?;
             let numbers = object_kind(&dir).register(t, &files)?;
-            let mut ids = Vec::with_capacity(sources.len());
-            let mut k = 0;
-            for (i, (bytes, canonical, aliases)) in sources.iter().enumerate() {
-                let id = match held[i] {
-                    Some(id) => id,
-                    None => {
-                        let (s, at, len) = segs.expect("a segment for the new sources").placed(k);
-                        k += 1;
-                        put_source_placed_tx(t, *canonical, bytes.len(), Place { seg: numbers[s], at: at as u64, len }, created)?
-                    }
-                };
-                for alias in *aliases {
-                    let alias_id = intern_hash(t, *alias)?;
-                    let was: Option<i64> = t.prepare_cached("SELECT source_id FROM source_aliases WHERE alias_hash_id = ?1")?.query_row([alias_id], |r| r.get(0)).optional()?;
-                    if was.is_some_and(|was| was != id.0) {
-                        return Err(StoreError::Corrupt("an alias maps to different source bytes".to_owned()));
-                    }
-                    t.prepare_cached("INSERT INTO source_aliases(alias_hash_id, source_id) VALUES (?1, ?2) ON CONFLICT(alias_hash_id) DO NOTHING")?.execute(params![alias_id, id.0])?;
-                }
-                ids.push(id);
-            }
+            let ids = register_sources(t, sources, &held, segs, &numbers)?;
             Ok((ids, numbers))
         })?;
         if let Some(segments) = &mut segments {
@@ -526,7 +484,75 @@ impl ContentStore {
     }
 }
 
-/// The object segments, as compaction finds and merges them.
+/// Point each source and its tape at the numbers reserved by this transaction.
+fn register_objects(t: &Connection, rows: &[Row], segments: &SealedSegments, numbers: &[i64]) -> StoreResult<Vec<SourceId>> {
+    let created = generation(t)?;
+    let place = |i: usize| {
+        let (s, at, len) = segments.placed(i);
+        Place { seg: numbers[s], at: at as u64, len }
+    };
+    let mut ids = Vec::with_capacity(rows.len());
+    for (i, row) in rows.iter().enumerate() {
+        let source = register_pair(t, row, [place(2 * i), place(2 * i + 1)], created)?;
+        ids.push(source);
+    }
+    Ok(ids)
+}
+
+fn register_pair(t: &Connection, row: &Row, places: [Place; 2], created: i64) -> StoreResult<SourceId> {
+    let source = put_source_placed_tx(t, row.canonical, row.source_len, places[0], created)?;
+    let tape = TapePayload { grammar_id: row.grammar_id, grammar_version: row.grammar_version, tape_format_version: row.tape_format_version, bytes: &[], documents: &[], whole: false };
+    let tape_id = put_tape_placed_tx(t, source, tape, row.tape_len, row.tape_identity, places[1], created)?;
+    // A file that holds no program records so with its tape (decision 0431 step 6), in this transaction;
+    // one that holds some has them written after (`put_programs`).
+    if row.documents.as_ref().is_some_and(|d| d.is_empty()) {
+        t.prepare_cached("UPDATE tape_objects SET programs=0 WHERE tape_id=?1 AND programs<0")?.execute([tape_id.0])?;
+    }
+    Ok(source)
+}
+
+type SourceToPlace<'a> = (&'a [u8], HashKey, &'a [HashKey]);
+
+fn write_new_sources(dir: &Path, sources: &[SourceToPlace<'_>], new: &[usize], flush: rerail_blocks::block::Flush) -> StoreResult<Option<SealedSegments>> {
+    if new.is_empty() {
+        return Ok(None);
+    }
+    let digests: Vec<[u8; 32]> = new.iter().map(|&i| sources[i].1.sha256_bytes().ok_or_else(|| StoreError::Invalid("a placed source's hash is not a sha256".into()))).collect::<StoreResult<_>>()?;
+    let entries: Vec<(&[u8], i64, &[u8; 32])> = new.iter().zip(&digests).map(|(&i, d)| (sources[i].0, 0, d)).collect();
+    super::segments::write_segments(dir, &entries, flush).map(Some)
+}
+
+fn register_sources(t: &Connection, sources: &[SourceToPlace<'_>], held: &[Option<SourceId>], segs: Option<&SealedSegments>, numbers: &[i64]) -> StoreResult<Vec<SourceId>> {
+    let created = generation(t)?;
+    let mut ids = Vec::with_capacity(sources.len());
+    let mut k = 0;
+    for (i, (bytes, canonical, aliases)) in sources.iter().enumerate() {
+        let id = match held[i] {
+            Some(id) => id,
+            None => {
+                let (s, at, len) = segs.expect("a segment for the new sources").placed(k);
+                k += 1;
+                put_source_placed_tx(t, *canonical, bytes.len(), Place { seg: numbers[s], at: at as u64, len }, created)?
+            }
+        };
+        register_aliases(t, *aliases, id)?;
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+fn register_aliases(t: &Connection, aliases: &[HashKey], id: SourceId) -> StoreResult<()> {
+    for alias in aliases {
+        let alias_id = intern_hash(t, *alias)?;
+        let was: Option<i64> = t.query_row_cached("SELECT source_id FROM source_aliases WHERE alias_hash_id = ?1", [alias_id], |r| r.get(0)).optional()?;
+        if was.is_some_and(|was| was != id.0) {
+            return Err(StoreError::Corrupt("an alias maps to different source bytes".to_owned()));
+        }
+        t.execute_cached("INSERT INTO source_aliases(alias_hash_id, source_id) VALUES (?1, ?2) ON CONFLICT(alias_hash_id) DO NOTHING", params![alias_id, id.0])?;
+    }
+    Ok(())
+}
+
 fn object_kind(dir: &Path) -> super::segments::SegmentKind<'_> {
     super::segments::SegmentKind { table: "object_segments", column: "seg", sequence: "last_object_segment", dir }
 }

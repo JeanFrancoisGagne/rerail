@@ -212,6 +212,51 @@ pub fn live(store: &Path, acquisition: Option<i64>) -> bool {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+fn prepare_lease(temp: &Path, held: &Held) -> StoreResult<std::fs::File> {
+    std::fs::write(temp, held.text()).map_err(StoreError::io("write lease", temp))?;
+    let file = std::fs::File::open(temp).map_err(StoreError::io("open lease", temp))?;
+    hold(&file).map_err(StoreError::io("lock lease", temp))?;
+    Ok(file)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn link_lease(dir: &Path, scope: &str, acquired_at: i64, create: bool, shared: Option<i64>, mut n: i64) -> StoreResult<(ScopeLease, Option<i64>)> {
+    let temp = dir.join(format!(".lease-{}-{n}", std::process::id()));
+    loop {
+        let generation = shared.unwrap_or(n);
+        let held = Held { acquisition: n, scope: scope.to_owned(), acquired_at, create, generation };
+        let file = prepare_lease(&temp, &held)?;
+        let path = dir.join(n.to_string());
+        match std::fs::hard_link(&temp, &path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&temp);
+                return Ok((ScopeLease { file: Some(file), path, acquisition: n }, create.then_some(generation)));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Another run took this number between the listing and the link.
+                let_go(&file);
+                n += 1;
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&temp);
+                return Err(StoreError::naming(&temp, &path, e));
+            }
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn acquire(dir: &Path, scope: &str, acquired_at: i64, counter: impl FnOnce() -> StoreResult<i64>, plan: impl FnOnce() -> StoreResult<bool>) -> StoreResult<(ScopeLease, Option<i64>)> {
+    let live = leases(dir)?;
+    let n = counter()?.max(live.last().map_or(0, |h| h.acquisition)) + 1;
+    let create = plan()?;
+    // A generation the store has not yet seen: a number of the acquisitions' sequence, above every earlier
+    // generation (a deleted scope's raises the counter). Two runs that create one create the same.
+    let shared = live.iter().filter(|h| h.create && h.scope == scope).map(|h| h.generation).min();
+    link_lease(dir, scope, acquired_at, create, shared, n)
+}
+
 /// Takes a lease on `scope` for a run of `store`: `counter` reads the store's last acquisition, `plan` whether the
 /// scope has no generation (the run's first write creates one); both are reads, made while the gate holds deletions
 /// and other starts off. The acquisition is above the counter and above every live lease. Returns the lease and the
@@ -228,38 +273,7 @@ pub fn take(
         let dir = directory(store)?;
         let gate = gate(&dir)?;
         gate.lock().map_err(StoreError::io("lock", &dir.join(".gate")))?;
-        let result = (|| {
-            let live = leases(&dir)?;
-            let mut n = counter()?.max(live.last().map_or(0, |h| h.acquisition)) + 1;
-            let create = plan()?;
-            // A generation the store has not yet seen: a number of the acquisitions' sequence, above every earlier
-            // generation (a deleted scope's raises the counter). Two runs that create one create the same.
-            let shared = live.iter().filter(|h| h.create && h.scope == scope).map(|h| h.generation).min();
-            let temp = dir.join(format!(".lease-{}-{n}", std::process::id()));
-            loop {
-                let generation = shared.unwrap_or(n);
-                let held = Held { acquisition: n, scope: scope.to_owned(), acquired_at, create, generation };
-                std::fs::write(&temp, held.text()).map_err(StoreError::io("write lease", &temp))?;
-                let file = std::fs::File::open(&temp).map_err(StoreError::io("open lease", &temp))?;
-                hold(&file).map_err(StoreError::io("lock lease", &temp))?;
-                let path = dir.join(n.to_string());
-                match std::fs::hard_link(&temp, &path) {
-                    Ok(()) => {
-                        let _ = std::fs::remove_file(&temp);
-                        return Ok((ScopeLease { file: Some(file), path, acquisition: n }, create.then_some(generation)));
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        // Another run took this number between the listing and the link.
-                        let_go(&file);
-                        n += 1;
-                    }
-                    Err(e) => {
-                        let _ = std::fs::remove_file(&temp);
-                        return Err(StoreError::naming(&temp, &path, e));
-                    }
-                }
-            }
-        })();
+        let result = acquire(&dir, scope, acquired_at, counter, plan);
         let _ = gate.unlock();
         result
     }

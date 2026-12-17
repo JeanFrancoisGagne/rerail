@@ -261,63 +261,29 @@ impl ContentStore {
         let files = segments.files();
         let done = self.immediate_transaction_once(|t| {
             let numbers = memo_kind(&pack_dir(&database)).register(t, &files)?;
-            // The parts whose entry took what is kept over it.
-            let mut kept_over = HashSet::new();
-            for (i, p) in rows.iter().enumerate() {
-                let (s, at, len) = segments.placed(i);
-                let seg = numbers[s];
-                if p.over {
-                    let n = t.execute_cached(
-                        "UPDATE memo_entries SET over_pack = ?1, over_at = ?2, over_len = ?3, over_raw = ?3 WHERE space = ?4 AND part = ?5 AND digest = ?6 AND doc = ?7 AND framed = 1",
-                        params![seg, at as i64, len as i64, &space[..], p.part, &p.digest[..], p.key],
-                    )?;
-                    if n > 0 {
-                        kept_over.insert(p.part);
-                    }
-                } else {
-                    // Written whole: what was kept over the entry it replaces goes with it (the columns' defaults).
-                    t.execute_cached(
-                        "INSERT OR REPLACE INTO memo_entries(space, part, path, digest, doc, pack, at, len, raw, framed) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, 1)",
-                        params![&space[..], p.part, p.path, &p.digest[..], p.key, seg, at as i64, len as i64],
-                    )?;
-                }
-            }
-            let mut gone = Vec::new();
-            let paths: HashSet<&str> = rows.iter().filter(|p| !p.over).map(|p| p.path.as_str()).collect();
-            for path in paths {
-                let mut st = t.prepare_cached("SELECT part FROM memo_entries WHERE space = ?1 AND path = ?2 ORDER BY pack DESC, at DESC LIMIT -1 OFFSET ?3")?;
-                let old: Vec<i64> = st.query_map(params![&space[..], path, keep as i64], |r| r.get(0))?.collect::<Result<_, _>>()?;
-                for part in old {
-                    t.execute_cached("DELETE FROM memo_entries WHERE space = ?1 AND part = ?2", params![&space[..], part])?;
-                    gone.push(part);
-                }
-            }
+            let kept_over = register_memos(t, space, segments, &numbers, rows)?;
+            let gone = trim_memos(t, space, rows, keep)?;
             Ok((gone, kept_over, numbers))
         });
         let (gone, kept_over, numbers) = done?;
         // Each segment under its number, once its rows are committed: a reader meanwhile misses.
         segments.name(&pack_dir(&database), &numbers)?;
+        self.update_memo_snapshot(space, rows, segments, &kept_over, gone);
+        Ok(())
+    }
+
+    fn update_memo_snapshot(&self, space: &[u8; 32], rows: &[MemoRow], segments: &SealedSegments, kept_over: &HashSet<i64>, gone: Vec<i64>) {
         // The snapshot holds what is written, where its space's entries were admitted: in its segment, mapped.
         if let Some(snapshot) = self.snapshot() {
             let mut snapshot = snapshot.lock().expect("the frames' snapshot");
             if snapshot.admitted.contains(space) {
                 let held = snapshot.memo.entry(*space).or_default();
-                for (i, p) in rows.iter().enumerate() {
-                    let bytes = segments.entry(i);
-                    if !p.over {
-                        held.insert(p.part, Arc::new(MemoBlob { path: p.path.clone(), digest: p.digest, key: p.key, bytes, over: None }));
-                    } else if kept_over.contains(&p.part)
-                        && let Some(entry) = held.get_mut(&p.part)
-                    {
-                        *entry = Arc::new(MemoBlob { path: entry.path.clone(), digest: entry.digest, key: entry.key, bytes: entry.bytes.clone(), over: Some(bytes) });
-                    }
-                }
+                update_memos(held, rows, segments, kept_over);
                 for part in gone {
                     held.remove(&part);
                 }
             }
         }
-        Ok(())
     }
 
     /// The segments' bytes (and the packs' of before), and the bytes their rows name: what compaction would leave.
@@ -365,7 +331,59 @@ impl ContentStore {
     }
 }
 
-/// The memo's segments, as compaction finds and merges them.
+fn old_parts(t: &rusqlite::Connection, space: &[u8; 32], path: &str, keep: usize) -> rusqlite::Result<Vec<i64>> {
+    let mut st = t.prepare_cached("SELECT part FROM memo_entries WHERE space = ?1 AND path = ?2 ORDER BY pack DESC, at DESC LIMIT -1 OFFSET ?3")?;
+    st.query_map(params![&space[..], path, keep as i64], |r| r.get(0))?.collect()
+}
+
+fn register_memos(t: &rusqlite::Connection, space: &[u8; 32], segments: &SealedSegments, numbers: &[i64], rows: &[MemoRow]) -> StoreResult<HashSet<i64>> {
+    // The parts whose entry took what is kept over it.
+    let mut kept_over = HashSet::new();
+    for (i, p) in rows.iter().enumerate() {
+        let (s, at, len) = segments.placed(i);
+        let seg = numbers[s];
+        if p.over {
+            let n = t.execute_cached(
+                "UPDATE memo_entries SET over_pack = ?1, over_at = ?2, over_len = ?3, over_raw = ?3 WHERE space = ?4 AND part = ?5 AND digest = ?6 AND doc = ?7 AND framed = 1",
+                params![seg, at as i64, len as i64, &space[..], p.part, &p.digest[..], p.key],
+            )?;
+            kept_over.extend((n > 0).then_some(p.part));
+        } else {
+            // Written whole: what was kept over the entry it replaces goes with it (the columns' defaults).
+            t.execute_cached(
+                "INSERT OR REPLACE INTO memo_entries(space, part, path, digest, doc, pack, at, len, raw, framed) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, 1)",
+                params![&space[..], p.part, p.path, &p.digest[..], p.key, seg, at as i64, len as i64],
+            )?;
+        }
+    }
+    Ok(kept_over)
+}
+
+fn trim_memos(t: &rusqlite::Connection, space: &[u8; 32], rows: &[MemoRow], keep: usize) -> StoreResult<Vec<i64>> {
+    let mut gone = Vec::new();
+    let paths: HashSet<&str> = rows.iter().filter(|p| !p.over).map(|p| p.path.as_str()).collect();
+    for path in paths {
+        for part in old_parts(t, space, path, keep)? {
+            t.execute_cached("DELETE FROM memo_entries WHERE space = ?1 AND part = ?2", params![&space[..], part])?;
+            gone.push(part);
+        }
+    }
+    Ok(gone)
+}
+
+fn update_memos(held: &mut HashMap<i64, Arc<MemoBlob>>, rows: &[MemoRow], segments: &SealedSegments, kept_over: &HashSet<i64>) {
+    for (i, p) in rows.iter().enumerate() {
+        let bytes = segments.entry(i);
+        if !p.over {
+            held.insert(p.part, Arc::new(MemoBlob { path: p.path.clone(), digest: p.digest, key: p.key, bytes, over: None }));
+        } else if kept_over.contains(&p.part)
+            && let Some(entry) = held.get_mut(&p.part)
+        {
+            *entry = Arc::new(MemoBlob { path: entry.path.clone(), digest: entry.digest, key: entry.key, bytes: entry.bytes.clone(), over: Some(bytes) });
+        }
+    }
+}
+
 fn memo_kind(dir: &Path) -> SegmentKind<'_> {
     SegmentKind { table: "memo_packs", column: "pack", sequence: "last_memo_pack", dir }
 }
