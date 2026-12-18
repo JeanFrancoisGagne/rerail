@@ -528,7 +528,10 @@ impl SealedSegments {
     /// which every compaction waits out (`try_collect`, `collect_corpus_pass`).
     pub fn name(&mut self, dir: &Path, numbers: &[i64]) -> StoreResult<()> {
         for (file, seg) in self.files().iter().zip(numbers) {
-            publish_block(file, &segment_path(dir, *seg))?;
+            let dest = segment_path(dir, *seg);
+            // The rows already name `dest`, so no other name can be taken: a move Windows refuses for a moment
+            // (another program holds a file, or a removed file still holds the name) is tried again.
+            published(file, &dest, super::private_files::retry_held_file_io(|| publish(file, &dest)))?;
         }
         self.named = true;
         Ok(())
@@ -536,11 +539,14 @@ impl SealedSegments {
 }
 
 /// A reader can still have the destination mapped. Check and move in one operation, without
-/// changing either file's read-only attribute. A separate exists check would race another writer. The rows already
-/// name `dest`, so no other name can be taken: a move Windows refuses for a moment (another program holds a file, or a
-/// removed file still holds the name) is tried again, and an existing destination fails at once.
+/// changing either file's read-only attribute. A separate exists check would race another writer.
 pub fn publish_block(file: &Path, dest: &Path) -> StoreResult<()> {
-    super::private_files::retry_held_file_io(|| publish(file, dest)).map_err(|error| {
+    published(file, dest, publish(file, dest))
+}
+
+/// A move's outcome: an existing destination fails as such, and the error names both paths.
+fn published(file: &Path, dest: &Path, moved: std::io::Result<()>) -> StoreResult<()> {
+    moved.map_err(|error| {
         let error = if error.kind() == std::io::ErrorKind::AlreadyExists {
             std::io::Error::new(error.kind(), "target already exists")
         } else {
