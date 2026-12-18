@@ -535,7 +535,7 @@ fn register_sources(t: &Connection, sources: &[SourceToPlace<'_>], held: &[Optio
                 put_source_placed_tx(t, *canonical, bytes.len(), Place { seg: numbers[s], at: at as u64, len }, created)?
             }
         };
-        register_aliases(t, *aliases, id)?;
+        register_aliases(t, aliases, id)?;
         ids.push(id);
     }
     Ok(ids)

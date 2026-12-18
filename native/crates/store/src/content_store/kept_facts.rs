@@ -1331,7 +1331,7 @@ fn collect_chain(t: &Connection, space: &[u8; 32], chain: &KeptChain<'_>, keep: 
     Ok(None)
 }
 
-fn replace_chain(t: &Connection, space: &[u8; 32], dir: &Path, rows: &ChainRows, old: &KeptSpace, puts: &mut Vec<KeptPut>, map: Option<MapIds>, keep: Option<&dyn Fn(&FactKey<'_>) -> bool>) -> StoreResult<Option<ChainRows>> {
+fn replace_chain(t: &Connection, space: &[u8; 32], dir: &Path, (rows, old): (&ChainRows, &KeptSpace), puts: &mut Vec<KeptPut>, map: Option<MapIds>, keep: Option<&dyn Fn(&FactKey<'_>) -> bool>) -> StoreResult<Option<ChainRows>> {
     let chain = old.view();
     retire_held(&chain, puts);
     let from = if keep.is_some() || rewrite_all(&chain, puts) { 0 } else { first_merged(old, puts) };
@@ -1352,12 +1352,12 @@ fn write_chain(store: &Path, t: &Connection, space: &[u8; 32], puts: Vec<KeptPut
     let (rows, old) = open_chain(store, t, space, &dir)?;
     let chain = old.view();
     merge_readers(&chain, &mut puts);
-    if let Some(keep) = keep {
-        if let Some(result) = collect_chain(t, space, &chain, keep)? {
-            return Ok(result);
-        }
+    if let Some(keep) = keep
+        && let Some(result) = collect_chain(t, space, &chain, keep)?
+    {
+        return Ok(result);
     }
-    replace_chain(t, space, &dir, &rows, &old, &mut puts, map, keep)
+    replace_chain(t, space, &dir, (&rows, &old), &mut puts, map, keep)
 }
 
 /// Spaces' next files, queued for the store's writer (`ContentStore::queue_kept`): each space's puts of a wave
