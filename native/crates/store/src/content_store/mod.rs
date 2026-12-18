@@ -219,7 +219,7 @@ impl MemoryParent {
         let mut parent = slot.lock();
         let own = parent.as_ref().filter(|p| p.owner == owner);
         let first = own.is_none();
-        if let Some(existing) = own.filter(|p| !gone.is_some_and(|g| std::sync::Arc::ptr_eq(g, p)))
+        if let Some(existing) = own.filter(|p| !gone.is_some_and(|g| std::sync::Arc::ptr_eq(g, *p)))
         {
             return Ok((existing.clone(), false));
         }
@@ -286,7 +286,7 @@ impl OwnFolder {
         let first = parent(None)?;
         match Self::make_in(&first) {
             Err(StoreError::Io { error, .. }) if error.kind() == std::io::ErrorKind::NotFound => {
-                Self::make_in(&parent(Some(&first))?)
+                Self::make_in(parent(Some(&first))?.as_ref())
             }
             made => made,
         }
