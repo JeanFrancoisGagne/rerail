@@ -178,10 +178,14 @@ fn process_start_ms() -> Option<u128> {
     )
 }
 
+/// Where a process keeps its parent: `MemoryParent::shared` holds the process's own.
+type ParentSlot = parking_lot::Mutex<Option<std::sync::Arc<MemoryParent>>>;
+
 impl MemoryParent {
-    fn shared() -> StoreResult<std::sync::Arc<Self>> {
-        static PARENT: parking_lot::Mutex<Option<std::sync::Arc<MemoryParent>>> =
-            parking_lot::Mutex::new(None);
+    /// The process's parent. `gone` is a parent whose folder a create found missing (a temporary-folder cleaner can
+    /// remove it under a process that runs for days): while the process still holds that one, a new one replaces it.
+    fn shared(gone: Option<&std::sync::Arc<Self>>) -> StoreResult<std::sync::Arc<Self>> {
+        static PARENT: ParentSlot = parking_lot::Mutex::new(None);
         #[cfg(any(unix, windows))]
         extern "C" fn remove_parent() {
             // An exit handler can run in a forked child. Never remove its parent's files.
@@ -191,32 +195,46 @@ impl MemoryParent {
                 let _ = std::fs::remove_dir_all(&own.path);
             }
         }
-        let owner = std::process::id();
-        let mut parent = PARENT.lock();
-        if let Some(existing) = parent.as_ref().filter(|p| p.owner == owner) {
-            return Ok(existing.clone());
+        let (parent, first) = Self::held(&PARENT, &std::env::temp_dir(), gone)?;
+        // The handler removes whichever parent the process holds at exit, so a replacement registers none.
+        #[cfg(any(unix, windows))]
+        if first {
+            // SAFETY: the callback accesses only process-lifetime state. If registration fails,
+            // leave the private folder to the daemon's dead-owner sweep, as after a crash.
+            unsafe { libc::atexit(remove_parent) };
         }
-        let temp = std::env::temp_dir();
+        Ok(parent)
+    }
+
+    /// The slot's parent for this process, made in `temp` when the slot holds none of this process's or holds `gone`.
+    /// The flag is true when the slot held none of this process's before: its first parent, or a forked child's.
+    fn held(
+        slot: &ParentSlot,
+        temp: &Path,
+        gone: Option<&std::sync::Arc<Self>>,
+    ) -> StoreResult<(std::sync::Arc<Self>, bool)> {
+        let owner = std::process::id();
+        let mut parent = slot.lock();
+        let own = parent.as_ref().filter(|p| p.owner == owner);
+        let first = own.is_none();
+        if let Some(existing) = own.filter(|p| !gone.is_some_and(|g| std::sync::Arc::ptr_eq(g, p)))
+        {
+            return Ok((existing.clone(), false));
+        }
         // Zero means the start is unknown. Cleanup then requires the pid to be gone.
         let prefix = format!(
             "rerail-memory-store-{owner}-{}-",
             process_start_ms().unwrap_or(0)
         );
-        let path = Self::create(&temp, &prefix)
-            .map_err(StoreError::io("create store parent in", &temp))?;
-        // SAFETY: the callback accesses only process-lifetime state. If registration fails,
-        // leave the private folder to the daemon's dead-owner sweep, as after a crash.
-        #[cfg(any(unix, windows))]
-        unsafe {
-            libc::atexit(remove_parent)
-        };
+        let path =
+            Self::create(temp, &prefix).map_err(StoreError::io("create store parent in", temp))?;
         let made = std::sync::Arc::new(Self {
             owner,
             path,
             next: 0.into(),
         });
         *parent = Some(made.clone());
-        Ok(made)
+        Ok((made, first))
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -253,7 +271,23 @@ impl MemoryParent {
 
 impl OwnFolder {
     fn make() -> StoreResult<Self> {
-        Self::make_in(MemoryParent::shared()?.as_ref())
+        Self::make_from(MemoryParent::shared)
+    }
+
+    /// A folder in the parent `parent` gives. When the create finds that parent missing, it asks for a new parent
+    /// once and makes the folder there; a second miss reaches the caller.
+    fn make_from(
+        parent: impl Fn(
+            Option<&std::sync::Arc<MemoryParent>>,
+        ) -> StoreResult<std::sync::Arc<MemoryParent>>,
+    ) -> StoreResult<Self> {
+        let first = parent(None)?;
+        match Self::make_in(&first) {
+            Err(StoreError::Io { error, .. }) if error.kind() == std::io::ErrorKind::NotFound => {
+                Self::make_in(&parent(Some(&first))?)
+            }
+            made => made,
+        }
     }
 
     fn taken(error: &std::io::Error, windows: bool) -> bool {
@@ -305,6 +339,16 @@ fn successive_ephemeral_stores_have_different_folders() {
     assert_ne!(folder(), folder());
 }
 
+#[test]
+fn a_store_folder_is_made_after_a_cleaner_removed_its_parent() {
+    let temp = tempfile::tempdir().unwrap();
+    let slot = ParentSlot::default();
+    let make = || OwnFolder::make_from(|gone| Ok(MemoryParent::held(&slot, temp.path(), gone)?.0));
+    let first = make().unwrap();
+    std::fs::remove_dir_all(first.path.parent().unwrap()).unwrap();
+    assert!(make().unwrap().path.is_dir());
+}
+
 #[cfg(not(windows))]
 #[test]
 fn only_windows_skips_a_name_that_denies_access() {
@@ -335,7 +379,7 @@ fn normal_exit_removes_the_memory_store_parent() {
     // Only process exit runs the cleanup. Use the same test binary and a private temporary root.
     const CHILD: &str = "RERAIL_TEST_STORE_EXIT";
     if let Some(root) = std::env::var_os(CHILD) {
-        let parent = MemoryParent::shared().unwrap();
+        let parent = MemoryParent::shared(None).unwrap();
         assert!(parent.path.is_dir());
         std::fs::write(
             Path::new(&root).join("parent"),
