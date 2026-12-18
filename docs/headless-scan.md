@@ -26,7 +26,7 @@ The scan can retain analysis results in the content cache beside the Rerail home
 
 ```sh
 rerail scan [--repo <dir>] [--scope repository|git-diff] [--base <ref>] [--revision <commit-or-tree> --analysis-scope <name>] [--rules-ref <ref>] [--pack <id>]... [--rr <file>]...
-            [--path <p>]... [--paths-from <file>] [--json] [--fail-on-violations] [--no-send]
+            [--channel <latest|next|canary>] [--path <p>]... [--paths-from <file>] [--json] [--fail-on-violations] [--no-send]
 ```
 
 | Option | Does |
@@ -37,6 +37,7 @@ rerail scan [--repo <dir>] [--scope repository|git-diff] [--base <ref>] [--revis
 | `--revision <commit-or-tree>` | Read one Git snapshot in repository scope. Accepts a hash or a single revision expression. |
 | `--analysis-scope <name>` | Retain cache entries for revision scans under this name. Required with `--revision`. |
 | `--rules-ref <ref>` | Run `.rerail/rules/` and the packs `.rerail/rerail.json` (or `.rerail/packs.json`) lists **at that Git ref**, so a change cannot edit the rules judging it. |
+| `--channel <channel>` | The release channel for a pack the repository lists without a `version` when `.rerail/rerail.json` names no `channel`; `RERAIL_CHANNEL` sets the same, and without either it is `latest`. It never overrides a channel the file names ([resolving and installing](repository-packs.md#resolving-and-installing)). |
 | `--pack <id>` | Run an installed pack. Repeatable. Replaces the packs the repository [lists](#packs-the-repository-lists). |
 | `--rr <file>` | Run this local `.rerail` policy. Repeatable. |
 | `--path <path>` | Select a repository-relative path. Repeat for multiple paths. Use `--path=--alpha.py` for a name that starts with two dashes. |
@@ -65,6 +66,9 @@ rerail scan [--repo <dir>] [--scope repository|git-diff] [--base <ref>] [--revis
   If a Git object prevents path lookup, the scan reports the path and fails.
 - `--scope git-diff`: the merge base is of `<ref>` and `HEAD`, so `--base` gives a pull request's changes. Deleted
   files are not scanned. No changed files is a completed scan with nothing in it.
+- With `--scope git-diff`, `--path` or `--paths-from`, a rule pack's rule that judges each file on its own reads only
+  the selected files, and a rule that reads across files still reads the whole repository. Either way the report
+  keeps only the findings in the selected files.
 - `--rules-ref`: replaces the working tree's rules, the packs its `.rerail/rerail.json` or `.rerail/packs.json` lists
   and every pack that file keeps in the repository, so a change cannot edit the rules that judge it (see
   [Which rules run](#which-rules-run)).
