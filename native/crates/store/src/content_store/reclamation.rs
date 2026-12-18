@@ -16,7 +16,9 @@ fn absent(error: &std::io::Error, suffix: &str, windows: bool) -> bool {
     // SQLite removes its side files when the last connection closes. Windows may still hold
     // the name (ERROR_ACCESS_DENIED or ERROR_DELETE_PENDING). Never discount the database.
     error.kind() == std::io::ErrorKind::NotFound
-        || (windows && matches!(suffix, "-wal" | "-shm") && matches!(error.raw_os_error(), Some(5 | 303)))
+        || (windows
+            && matches!(suffix, "-wal" | "-shm")
+            && matches!(error.raw_os_error(), Some(5 | 303)))
 }
 
 fn database_metadata(path: &std::path::Path, suffix: &str) -> std::io::Result<fs::Metadata> {
@@ -25,7 +27,10 @@ fn database_metadata(path: &std::path::Path, suffix: &str) -> std::io::Result<fs
     if !suffix.is_empty() {
         use std::os::windows::fs::OpenOptionsExt as _;
         use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
-        return fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).open(path)?.metadata();
+        return fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .open(path)?
+            .metadata();
     }
     #[cfg(not(windows))]
     let _ = suffix;

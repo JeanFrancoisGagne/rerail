@@ -148,14 +148,21 @@ struct MemoryParent {
 #[cfg(target_os = "linux")]
 fn start_ticks() -> Option<u128> {
     let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
-    stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
 }
 
 #[cfg(target_os = "linux")]
 fn process_start_ms() -> Option<u128> {
     let uptime = std::fs::read_to_string("/proc/uptime").ok()?;
     let seconds: f64 = uptime.split_whitespace().next()?.parse().ok()?;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
     let boot = now.as_millis().checked_sub((seconds * 1000.0) as u128)?;
     start_ticks().map(|ticks| boot + ticks * 10)
 }
@@ -163,12 +170,18 @@ fn process_start_ms() -> Option<u128> {
 #[cfg(not(target_os = "linux"))]
 fn process_start_ms() -> Option<u128> {
     let start = rerail_prof::code_rule_dsl::logic::profile::life::started()?;
-    Some(start.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis())
+    Some(
+        start
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_millis(),
+    )
 }
 
 impl MemoryParent {
     fn shared() -> StoreResult<std::sync::Arc<Self>> {
-        static PARENT: parking_lot::Mutex<Option<std::sync::Arc<MemoryParent>>> = parking_lot::Mutex::new(None);
+        static PARENT: parking_lot::Mutex<Option<std::sync::Arc<MemoryParent>>> =
+            parking_lot::Mutex::new(None);
         #[cfg(any(unix, windows))]
         extern "C" fn remove_parent() {
             // An exit handler can run in a forked child. Never remove its parent's files.
@@ -185,13 +198,23 @@ impl MemoryParent {
         }
         let temp = std::env::temp_dir();
         // Zero means the start is unknown. Cleanup then requires the pid to be gone.
-        let prefix = format!("rerail-memory-store-{owner}-{}-", process_start_ms().unwrap_or(0));
-        let path = Self::create(&temp, &prefix).map_err(StoreError::io("create store parent in", &temp))?;
+        let prefix = format!(
+            "rerail-memory-store-{owner}-{}-",
+            process_start_ms().unwrap_or(0)
+        );
+        let path = Self::create(&temp, &prefix)
+            .map_err(StoreError::io("create store parent in", &temp))?;
         // SAFETY: the callback accesses only process-lifetime state. If registration fails,
         // leave the private folder to the daemon's dead-owner sweep, as after a crash.
         #[cfg(any(unix, windows))]
-        unsafe { libc::atexit(remove_parent) };
-        let made = std::sync::Arc::new(Self { owner, path, next: 0.into() });
+        unsafe {
+            libc::atexit(remove_parent)
+        };
+        let made = std::sync::Arc::new(Self {
+            owner,
+            path,
+            next: 0.into(),
+        });
         *parent = Some(made.clone());
         Ok(made)
     }
@@ -202,13 +225,23 @@ impl MemoryParent {
         #[cfg(unix)]
         builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
         // Cleanup recognizes exactly six random characters after the owner's start.
-        Ok(builder.prefix(prefix).rand_bytes(6).tempdir_in(temp)?.keep())
+        Ok(builder
+            .prefix(prefix)
+            .rand_bytes(6)
+            .tempdir_in(temp)?
+            .keep())
     }
 
     #[cfg(target_family = "wasm")]
     fn create(temp: &Path, prefix: &str) -> std::io::Result<PathBuf> {
-        let suffix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let path = temp.join(format!("{prefix}{:06x}", (suffix ^ (suffix >> 24)) & 0xff_ffff));
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = temp.join(format!(
+            "{prefix}{:06x}",
+            (suffix ^ (suffix >> 24)) & 0xff_ffff
+        ));
         std::fs::create_dir(&path)?;
         Ok(path)
     }
@@ -225,7 +258,8 @@ impl OwnFolder {
 
     fn taken(error: &std::io::Error, windows: bool) -> bool {
         use std::io::ErrorKind;
-        error.kind() == ErrorKind::AlreadyExists || (windows && error.kind() == ErrorKind::PermissionDenied)
+        error.kind() == ErrorKind::AlreadyExists
+            || (windows && error.kind() == ErrorKind::PermissionDenied)
     }
 
     fn make_in(parent: &MemoryParent) -> StoreResult<Self> {
@@ -236,11 +270,17 @@ impl OwnFolder {
         Self::choose(parent, cfg!(windows), |path| builder.create(path))
     }
 
-    fn choose(parent: &MemoryParent, windows: bool, create: impl Fn(&Path) -> std::io::Result<()>) -> StoreResult<Self> {
+    fn choose(
+        parent: &MemoryParent,
+        windows: bool,
+        create: impl Fn(&Path) -> std::io::Result<()>,
+    ) -> StoreResult<Self> {
         // Try distinct names only. A permission error on the parent must still reach the caller.
         const CANDIDATES: usize = 8;
         for i in 1..=CANDIDATES {
-            let n = parent.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let n = parent
+                .next
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let path = parent.candidate(n);
             match create(&path) {
                 Ok(()) => return Ok(Self { path }),
@@ -254,7 +294,14 @@ impl OwnFolder {
 
 #[test]
 fn successive_ephemeral_stores_have_different_folders() {
-    let folder = || ContentStore::open_ephemeral().unwrap().database_path.parent().unwrap().to_owned();
+    let folder = || {
+        ContentStore::open_ephemeral()
+            .unwrap()
+            .database_path
+            .parent()
+            .unwrap()
+            .to_owned()
+    };
     assert_ne!(folder(), folder());
 }
 
@@ -262,13 +309,24 @@ fn successive_ephemeral_stores_have_different_folders() {
 #[test]
 fn only_windows_skips_a_name_that_denies_access() {
     let tmp = tempfile::tempdir().unwrap();
-    let parent = || MemoryParent { owner: std::process::id(), path: tmp.path().to_owned(), next: 0.into() };
+    let parent = || MemoryParent {
+        owner: std::process::id(),
+        path: tmp.path().to_owned(),
+        next: 0.into(),
+    };
     let first = parent().candidate(0);
     let create = |path: &Path| {
-        if path == first { Err(std::io::ErrorKind::PermissionDenied.into()) } else { std::fs::create_dir(path) }
+        if path == first {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        } else {
+            std::fs::create_dir(path)
+        }
     };
     assert!(OwnFolder::choose(&parent(), false, create).is_err());
-    assert_ne!(OwnFolder::choose(&parent(), true, create).unwrap().path, first);
+    assert_ne!(
+        OwnFolder::choose(&parent(), true, create).unwrap().path,
+        first
+    );
 }
 
 #[cfg(any(unix, windows))]
@@ -279,14 +337,25 @@ fn normal_exit_removes_the_memory_store_parent() {
     if let Some(root) = std::env::var_os(CHILD) {
         let parent = MemoryParent::shared().unwrap();
         assert!(parent.path.is_dir());
-        std::fs::write(Path::new(&root).join("parent"), parent.path.to_str().unwrap()).unwrap();
+        std::fs::write(
+            Path::new(&root).join("parent"),
+            parent.path.to_str().unwrap(),
+        )
+        .unwrap();
         return;
     }
     let root = tempfile::tempdir().unwrap();
     let child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "content_store::normal_exit_removes_the_memory_store_parent"])
-        .env(CHILD, root.path()).env("TMPDIR", root.path()).env("TMP", root.path()).env("TEMP", root.path())
-        .output().unwrap();
+        .args([
+            "--exact",
+            "content_store::normal_exit_removes_the_memory_store_parent",
+        ])
+        .env(CHILD, root.path())
+        .env("TMPDIR", root.path())
+        .env("TMP", root.path())
+        .env("TEMP", root.path())
+        .output()
+        .unwrap();
     assert!(child.status.success(), "{child:?}");
     let parent = std::fs::read_to_string(root.path().join("parent")).unwrap();
     assert!(!Path::new(&parent).try_exists().unwrap(), "left {parent}");
@@ -296,19 +365,25 @@ fn normal_exit_removes_the_memory_store_parent() {
 fn pending_delete(path: &Path) -> std::fs::File {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FileDispositionInfo, SetFileInformationByHandle,
+        DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, SetFileInformationByHandle,
     };
 
     let held = std::fs::OpenOptions::new()
         .access_mode(DELETE)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path).unwrap();
+        .open(path)
+        .unwrap();
     let info = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: held owns the handle throughout the call and info has the requested disposition layout and size.
     let set = unsafe {
-        SetFileInformationByHandle(held.as_raw_handle(), FileDispositionInfo, std::ptr::from_ref(&info).cast(), std::mem::size_of_val(&info) as u32)
+        SetFileInformationByHandle(
+            held.as_raw_handle(),
+            FileDispositionInfo,
+            std::ptr::from_ref(&info).cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
     };
     assert_ne!(set, 0, "{}", std::io::Error::last_os_error());
     held
@@ -347,7 +422,11 @@ fn delete_pending_sqlite_files_do_not_prevent_writes() {
 #[test]
 fn a_delete_pending_folder_does_not_stop_the_next_store() {
     let tmp = tempfile::tempdir().unwrap();
-    let parent = MemoryParent { owner: std::process::id(), path: tmp.path().to_owned(), next: 0.into() };
+    let parent = MemoryParent {
+        owner: std::process::id(),
+        path: tmp.path().to_owned(),
+        next: 0.into(),
+    };
     let first = parent.candidate(0);
     std::fs::create_dir(&first).unwrap();
     let _held = pending_delete(&first);

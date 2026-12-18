@@ -919,9 +919,21 @@ fn retired_in(present: &HashSet<(String, String)>) -> bool {
 /// TABLE IF NOT EXISTS` leaves an older store's table as it was, so applying SCHEMA adds these (`ALTER TABLE`).
 /// Each has a default, so an older binary's inserts, which do not name it, still apply.
 const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
-    ("store_state", "last_object_segment", "INTEGER NOT NULL DEFAULT 0"),
-    ("store_state", "last_memo_pack", "INTEGER NOT NULL DEFAULT 0"),
-    ("store_state", "last_atom_block", "INTEGER NOT NULL DEFAULT 0"),
+    (
+        "store_state",
+        "last_object_segment",
+        "INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "store_state",
+        "last_memo_pack",
+        "INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "store_state",
+        "last_atom_block",
+        "INTEGER NOT NULL DEFAULT 0",
+    ),
     (
         "store_state",
         "analysis_acquisitions",
