@@ -126,10 +126,16 @@ pub struct SegmentKind<'a> {
 /// A batch can publish before its outer transaction rolls back. Only when the next name is
 /// occupied, scan once for the highest orphan. Publication still refuses a racing destination.
 pub fn available_number(dir: &Path, next: i64, path: &Path, number: impl Fn(&str) -> Option<i64>) -> StoreResult<i64> {
-    match std::fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(next),
-        Err(e) if !cfg!(windows) || e.kind() != std::io::ErrorKind::PermissionDenied => Err(StoreError::io("stat", path)(e)),
-        _ => after_orphans(dir, next, number),
+    if occupied(std::fs::symlink_metadata(path).map(drop), path, cfg!(windows))? { after_orphans(dir, next, number) } else { Ok(next) }
+}
+
+/// Whether a stat of `path` says a file holds the name: one is there, or on Windows a removed one still holds it.
+fn occupied(stat: std::io::Result<()>, path: &Path, windows: bool) -> StoreResult<bool> {
+    match stat {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) if super::base::removal_pending(&e, windows) => Ok(true),
+        Err(e) => Err(StoreError::io("stat", path)(e)),
     }
 }
 
@@ -633,6 +639,14 @@ mod tests {
         let error = next.name(&dir, &[1]).unwrap_err();
         assert_eq!(error.to_string(), format!("content store I/O error: name {} as {}: target already exists", source.display(), target.display()));
         assert_eq!(held.bytes(), b"first");
+    }
+
+    #[test]
+    fn only_windows_reads_a_name_a_removed_file_holds_as_occupied() {
+        let path = Path::new("1.seg");
+        let pending = || Err(std::io::Error::from_raw_os_error(303));
+        assert!(matches!(occupied(pending(), path, false), Err(StoreError::Io { .. })));
+        assert!(occupied(pending(), path, true).unwrap());
     }
 
     #[test]

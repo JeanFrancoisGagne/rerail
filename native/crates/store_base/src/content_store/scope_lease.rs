@@ -249,13 +249,6 @@ fn prepare_lease(dir: &Path, gate: &mut std::fs::File, held: &mut Held, shared: 
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn occupied(error: &std::io::Error, windows: bool) -> bool {
-    use std::io::ErrorKind;
-    // Windows can report either access denied or ERROR_DELETE_PENDING for a name being removed.
-    error.kind() == ErrorKind::AlreadyExists || (windows && (error.kind() == ErrorKind::PermissionDenied || error.raw_os_error() == Some(303)))
-}
-
-#[cfg(not(target_family = "wasm"))]
 fn link_lease(
     dir: &Path, gate: &mut std::fs::File, mut held: Held, shared: Option<i64>, windows: bool,
     mut link: impl FnMut(&Path, &Path) -> std::io::Result<()>,
@@ -268,7 +261,7 @@ fn link_lease(
         let path = dir.join(n.to_string());
         match link(&temp, &path) {
             Ok(()) => return Ok((ScopeLease { file: Some(file), path, acquisition: n }, held.create.then_some(held.generation))),
-            Err(e) if i < CANDIDATES && occupied(&e, windows) => let_go(&file),
+            Err(e) if i < CANDIDATES && super::base::name_taken(&e, windows) => let_go(&file),
             Err(e) => return Err(StoreError::naming(&temp, &path, e)),
         }
     }
@@ -334,12 +327,12 @@ mod tests {
 
     #[test]
     fn only_windows_passes_over_a_denied_lease_name() {
-        for code in [None, Some(303)] {
+        for code in [5, 303] {
             let dir = tempfile::tempdir().unwrap();
             let first = dir.path().join("1");
             let link = |a: &Path, b: &Path| {
                 if b != first { return std::fs::hard_link(a, b); }
-                Err(code.map_or_else(|| std::io::ErrorKind::PermissionDenied.into(), std::io::Error::from_raw_os_error))
+                Err(std::io::Error::from_raw_os_error(code))
             };
             let held = Held { acquisition: 0, scope: "run".into(), acquired_at: 0, create: true, generation: 0 };
             assert!(link_lease(dir.path(), &mut gate(dir.path()).unwrap(), held.clone(), None, false, link).is_err());

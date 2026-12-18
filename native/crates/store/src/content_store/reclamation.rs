@@ -13,12 +13,10 @@ use rusqlite::{Connection, OptionalExtension, Params, TransactionBehavior, param
 use std::fs;
 
 fn absent(error: &std::io::Error, suffix: &str, windows: bool) -> bool {
-    // SQLite removes its side files when the last connection closes. Windows may still hold
-    // the name (ERROR_ACCESS_DENIED or ERROR_DELETE_PENDING). Never discount the database.
+    // SQLite removes its side files when the last connection closes, and Windows may still hold
+    // the name. Never discount the database.
     error.kind() == std::io::ErrorKind::NotFound
-        || (windows
-            && matches!(suffix, "-wal" | "-shm")
-            && matches!(error.raw_os_error(), Some(5 | 303)))
+        || (matches!(suffix, "-wal" | "-shm") && super::removal_pending(error, windows))
 }
 
 fn database_metadata(path: &std::path::Path, suffix: &str) -> std::io::Result<fs::Metadata> {

@@ -290,12 +290,6 @@ impl OwnFolder {
         }
     }
 
-    fn taken(error: &std::io::Error, windows: bool) -> bool {
-        use std::io::ErrorKind;
-        error.kind() == ErrorKind::AlreadyExists
-            || (windows && error.kind() == ErrorKind::PermissionDenied)
-    }
-
     fn make_in(parent: &MemoryParent) -> StoreResult<Self> {
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
@@ -318,7 +312,7 @@ impl OwnFolder {
             let path = parent.candidate(n);
             match create(&path) {
                 Ok(()) => return Ok(Self { path }),
-                Err(e) if i < CANDIDATES && Self::taken(&e, windows) => continue,
+                Err(e) if i < CANDIDATES && name_taken(&e, windows) => continue,
                 Err(e) => return Err(StoreError::io("create folder", &path)(e)),
             }
         }
@@ -351,7 +345,7 @@ fn a_store_folder_is_made_after_a_cleaner_removed_its_parent() {
 
 #[cfg(not(windows))]
 #[test]
-fn only_windows_skips_a_name_that_denies_access() {
+fn only_windows_skips_a_name_a_removed_folder_holds() {
     let tmp = tempfile::tempdir().unwrap();
     let parent = || MemoryParent {
         owner: std::process::id(),
@@ -359,18 +353,18 @@ fn only_windows_skips_a_name_that_denies_access() {
         next: 0.into(),
     };
     let first = parent().candidate(0);
-    let create = |path: &Path| {
-        if path == first {
-            Err(std::io::ErrorKind::PermissionDenied.into())
-        } else {
-            std::fs::create_dir(path)
-        }
-    };
-    assert!(OwnFolder::choose(&parent(), false, create).is_err());
-    assert_ne!(
-        OwnFolder::choose(&parent(), true, create).unwrap().path,
-        first
-    );
+    for code in [303, 5] {
+        let create = |path: &Path| {
+            if path == first {
+                Err(std::io::Error::from_raw_os_error(code))
+            } else {
+                std::fs::create_dir(path)
+            }
+        };
+        assert!(OwnFolder::choose(&parent(), false, create).is_err());
+        let made = OwnFolder::choose(&parent(), true, create);
+        assert_ne!(made.unwrap().path, first, "os error {code}");
+    }
 }
 
 #[cfg(any(unix, windows))]

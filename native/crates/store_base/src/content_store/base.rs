@@ -272,6 +272,18 @@ impl StoreError {
 
 pub type StoreResult<T> = std::result::Result<T, StoreError>;
 
+/// Whether Windows refused a name that a removed file still holds: until the file's last handle closes, Windows
+/// answers ERROR_ACCESS_DENIED (5) or ERROR_DELETE_PENDING (303). Every store site that reads a name's state on
+/// Windows reads it here; `windows` is `cfg!(windows)` there and a parameter for the cases on other systems.
+pub fn removal_pending(error: &std::io::Error, windows: bool) -> bool {
+    windows && matches!(error.raw_os_error(), Some(5 | 303))
+}
+
+/// Whether creating or linking a name failed because the name is taken: it exists, or a removed file still holds it.
+pub fn name_taken(error: &std::io::Error, windows: bool) -> bool {
+    error.kind() == std::io::ErrorKind::AlreadyExists || removal_pending(error, windows)
+}
+
 #[test]
 fn a_store_io_error_names_the_operation_and_path() {
     let tmp = tempfile::tempdir().unwrap();
