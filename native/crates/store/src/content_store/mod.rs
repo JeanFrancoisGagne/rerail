@@ -203,6 +203,8 @@ impl MemoryParent {
             // leave the private folder to the daemon's dead-owner sweep, as after a crash.
             unsafe { libc::atexit(remove_parent) };
         }
+        #[cfg(not(any(unix, windows)))]
+        let _ = first;
         Ok(parent)
     }
 
