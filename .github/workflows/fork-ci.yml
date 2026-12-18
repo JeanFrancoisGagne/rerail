@@ -25,8 +25,8 @@
 #   later runs; the engine job takes it from there or builds it, and hands it to the jobs of its own run as an artifact
 #   of the run, so no job waits on a cache entry another job found. ci.yml builds it in the build job and, on a miss,
 #   in each Windows shard.
-# - The engine's Windows-only Rust tests, which ci.yml runs in a Windows shard when the engine's cache misses, run in
-#   a job of their own, at both commits, when the commit's engine tree differs from main's.
+# - The engine's Windows-only Rust tests, ci.yml's rust-windows job, run the list each commit's ci.yml names, at both
+#   commits, when the commit's engine tree differs from main's.
 # - The Rust test legs add --no-fail-fast, so a failing test binary does not hide the binaries after it.
 # - A Rust leg builds its test binaries and runs them in one job, where ci.yml has a job for each (rust-tests-build,
 #   then rust): its time limit is the sum of theirs.
@@ -189,7 +189,8 @@ jobs:
           # What the release engine is built from (ci.yml's native cache key reads the same files).
           ENGINE_INPUTS = ("native", "languages", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml")
           HOOK_TEST = "integration/claude-hook-rules.test.ts"
-          UNIT_SHARDS, WINDOWS_SHARDS = [1, 2], [1, 2, 3, 4, 5]
+          # Windows: ci.yml's sixteen shards.
+          UNIT_SHARDS, WINDOWS_SHARDS = [1, 2], list(range(1, 17))
 
 
           def fail(message):
@@ -405,7 +406,10 @@ jobs:
     needs: plan
     if: needs.plan.outputs.engines != '[]'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # A cold Windows release build took 42 minutes on 12 December 2026, and every one from 15 December was cut at 45
+    # with no engine saved, so each later run built cold again. Windows keeps no cargo cache, so its build is cold for
+    # every new engine tree.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -784,8 +788,10 @@ jobs:
     if: needs.plan.outputs.rust != '[]'
     runs-on: ubuntu-24.04
     # ci.yml builds the test binaries in one job (30 minutes) and runs each leg from them in another (20): a leg here
-    # does both, so it gets their sum. At 30 the longest leg ran 27 to 30 minutes and one side of it was cut off.
-    timeout-minutes: 50
+    # does both, so it gets their sum. At 30 the longest leg ran 27 to 30 minutes and one side of it was cut off. A new
+    # toolchain or Cargo.lock starts the cargo cache cold, and on 17 December 2026 every leg building cold was cut at 50:
+    # a job cut off saves no cache, so the limit must fit a cold build.
+    timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
@@ -841,6 +847,15 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_INCREMENTAL: "0"
     steps:
+      # As ci.yml's rust job frees it, when the runner has less than 50 GB free.
+      - id: disk
+        name: Free runner disk space
+        run: |
+          if [ "$(df -BG --output=avail / | tail -1 | tr -dc '0-9')" -lt 50 ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          fi
+          df -h /
+
       - id: checkout
         name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -956,7 +971,8 @@ jobs:
     needs: plan
     if: needs.plan.outputs.rust-macos != '[]'
     runs-on: macos-15
-    timeout-minutes: 30
+    # A cold cargo cache (a new toolchain or Cargo.lock) ran past 30 minutes on 17 December 2026.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -1022,14 +1038,16 @@ jobs:
           retention-days: 14
           overwrite: true
 
-  # The engine's #[cfg(windows)] tests, which ci.yml runs in its Windows shard 2 when the engine's cache misses. Here
-  # they run when the engine tree differs from main's, at both commits. A debug build, as in ci.yml.
+  # The engine's #[cfg(windows)] tests, as ci.yml's rust-windows job runs them. Here they run when the engine tree
+  # differs from main's, at both commits. A debug build, as in ci.yml.
   rust-windows:
     name: Rust engine (Windows tests, ${{ matrix.side.name }})
     needs: plan
     if: needs.plan.outputs.rust-windows != '[]'
     runs-on: windows-2025
-    timeout-minutes: 45
+    # ci.yml gives this build 75 minutes on an 8-core runner with a compile cache; this 4-core one keeps no cache, and
+    # its build of the engine crate alone took 42 minutes and was cut at 45 on 16 December 2026.
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -1063,11 +1081,40 @@ jobs:
         with:
           toolchain: ${{ steps.rust-toolchain.outputs.channel }}
 
+      # The crates and tests come from this commit's own ci.yml (its rust-windows step "Engine Windows tests"): a change
+      # that adds a Windows test names it there, and each side runs the list its own commit names. --no-fail-fast is
+      # added, as in the Rust legs above. A ci.yml with no such step fails here, before any test.
+      - id: command
+        name: Read the Windows Rust tests this commit's ci.yml runs
+        env:
+          READ: |
+            import os
+            import re
+            import sys
+
+            path = ".github/workflows/ci.yml"
+            text = open(path, encoding="utf-8").read().replace("\r\n", "\n") if os.path.isfile(path) else ""
+            job = re.search(r"^  rust-windows:\n(.*?)(?=^  \S|\Z)", text, re.M | re.S)
+            steps = re.split(r"^      - ", job.group(1), flags=re.M) if job else []
+            step = next((s for s in steps if re.search(r"^(?:        )?name: Engine Windows tests$", s, re.M)), "")
+            found = re.search(r"^        run: *(.*)\n((?:(?: {10}.*)?\n)*)", step, re.M)
+            if not found:
+                print("::error::.github/workflows/ci.yml has no rust-windows step 'Engine Windows tests' with a run")
+                sys.exit(1)
+            style, lines = found.group(1).strip(), [line.strip() for line in found.group(2).splitlines() if line.strip()]
+            command = (" ".join(lines) if style.startswith(">") else "\n".join(lines) if style.startswith("|") else style)
+            command = re.sub(r"^cargo test(?! --no-fail-fast)", "cargo test --no-fail-fast", command)
+            with open(os.path.join(os.environ["RUNNER_TEMP"], "rust-windows-tests.sh"), "w", encoding="utf-8",
+                      newline="\n") as handle:
+                handle.write(command + "\n")
+            print(command)
+        run: python3 -B -c "$READ"
+
       - id: check
         name: Engine Windows tests
         run: |
           mkdir -p "$RUNNER_TEMP/fork-ci"
-          cargo test --manifest-path native/Cargo.toml --lib -- process:: code_rule_dsl::import_target:: tree_watch:: 2>&1 | tee "$RUNNER_TEMP/fork-ci/check.cargo.log"
+          bash -eo pipefail "$RUNNER_TEMP/rust-windows-tests.sh" 2>&1 | tee "$RUNNER_TEMP/fork-ci/check.cargo.log"
 
       - name: Record the result
         if: always()
@@ -1094,8 +1141,9 @@ jobs:
     needs: [plan, build]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.unit != '[]' }}
     runs-on: ubuntu-24.04
-    # A narrow run of several rounds takes as long as its rounds: three hours at most.
-    timeout-minutes: ${{ inputs.rounds != '1' && inputs.rounds != '' && 180 || 20 }}
+    # A narrow run of several rounds takes as long as its rounds: three hours at most. A whole shard here, one of two
+    # where ci.yml runs eight, ran past 20 minutes on 17 December 2026.
+    timeout-minutes: ${{ inputs.rounds != '1' && inputs.rounds != '' && 180 || 40 }}
     strategy:
       fail-fast: false
       matrix:
@@ -1188,8 +1236,9 @@ jobs:
           retention-days: 14
           overwrite: true
 
-  # ci.yml's unit-windows job, five shards (one in a narrow run), with the Claude Code hook integration test on the
-  # first. The Windows engine comes from the engine job of this run, as its artifact for this commit's engine tree.
+  # ci.yml's unit-windows job, its sixteen shards of three workers each (one shard in a narrow run), with the Claude
+  # Code hook integration test on the first. The Windows engine comes from the engine job of this run, as its artifact
+  # for this commit's engine tree.
   unit-windows:
     permissions: *read-packs
     name: Unit tests (Windows, ${{ matrix.shard }}/${{ needs.plan.outputs.windows-total }}, ${{ matrix.side.name }})
@@ -1241,7 +1290,8 @@ jobs:
         name: Build the package
         run: npm run build:js
 
-      # TEMP and TMP at runner.temp, a long path, as in ci.yml: the runner's own TEMP is an 8.3 short path.
+      # TEMP and TMP at runner.temp, a long path, as in ci.yml: the runner's own TEMP is an 8.3 short path. Three
+      # workers a shard, as ci.yml caps them on this 4-core runner.
       - id: check-tests
         name: Unit tests
         if: ${{ !cancelled() && steps.check-build.outcome == 'success' && (needs.plan.outputs.whole == 'true' || matrix.side.unit != '') }}
@@ -1259,14 +1309,14 @@ jobs:
           if [ -n "$FILES" ] && [ "${ROUNDS_ON:-both}" != linux ] && [[ ${ROUNDS:-1} =~ ^[0-9]+$ ]] && [ "$ROUNDS" -gt 1 ] && [ "$ROUNDS" -le 60 ]; then rounds=$ROUNDS; fi
           if [ "$rounds" = 1 ]; then
             # shellcheck disable=SC2086
-            npm test -- --shard="$SHARD" $FILES --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/fork-ci/check-tests.vitest.json"
+            npm test -- --shard="$SHARD" --maxWorkers=3 $FILES --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/fork-ci/check-tests.vitest.json"
             exit $?
           fi
           failed=0
           for ((r = 1; r <= rounds; r++)); do
             echo "::group::round $r of $rounds"
             # shellcheck disable=SC2086
-            npm test -- --shard="$SHARD" $FILES --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/fork-ci/check-tests.r$r.vitest.json" || failed=$((failed + 1))
+            npm test -- --shard="$SHARD" --maxWorkers=3 $FILES --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/fork-ci/check-tests.r$r.vitest.json" || failed=$((failed + 1))
             echo "::endgroup::"
           done
           echo "rounds $rounds failed $failed" | tee "$RUNNER_TEMP/fork-ci/rounds.txt"
