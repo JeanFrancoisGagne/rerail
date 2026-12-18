@@ -1918,6 +1918,7 @@ jobs:
           -p rerail-observe -p rerail-store -p rerail-store-base -p rerail-atoms -p rerail-tests-workspace
           --lib -- process:: code_rule_dsl::import_target:: tree_watch:: path_owner:: main_instance:: pipe_server::
           content_store::successive_ephemeral_stores_have_different_folders
+          content_store::a_store_folder_is_made_after_a_cleaner_removed_its_parent
           content_store::a_delete_pending_folder_does_not_stop_the_next_store
           content_store::normal_exit_removes_the_memory_store_parent
           content_store::a_delete_pending_lease_does_not_stop_the_next_run
