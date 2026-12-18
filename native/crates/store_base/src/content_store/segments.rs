@@ -536,9 +536,11 @@ impl SealedSegments {
 }
 
 /// A reader can still have the destination mapped. Check and move in one operation, without
-/// changing either file's read-only attribute. A separate exists check would race another writer.
+/// changing either file's read-only attribute. A separate exists check would race another writer. The rows already
+/// name `dest`, so no other name can be taken: a move Windows refuses for a moment (another program holds a file, or a
+/// removed file still holds the name) is tried again, and an existing destination fails at once.
 pub fn publish_block(file: &Path, dest: &Path) -> StoreResult<()> {
-    publish(file, dest).map_err(|error| {
+    super::private_files::retry_held_file_io(|| publish(file, dest)).map_err(|error| {
         let error = if error.kind() == std::io::ErrorKind::AlreadyExists {
             std::io::Error::new(error.kind(), "target already exists")
         } else {

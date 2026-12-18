@@ -1301,7 +1301,7 @@ fn finish_chain(w: KeptW, dir: &Path, name: &str, making: &Path, flush: rerail_b
     w.finish(flush).map_err(StoreError::io("write kept facts", making))?;
     let dest = dir.join(name);
     clear_readonly(&dest);
-    std::fs::rename(making, &dest).map_err(|e| StoreError::naming(making, &dest, e))?;
+    rerail_store_base::content_store::private_files::retry_held_file_io(|| std::fs::rename(making, &dest)).map_err(|e| StoreError::naming(making, &dest, e))?;
     sync_dir(dir, flush).map_err(StoreError::io("sync", dir))?;
     drop(finishing);
     Ok(())

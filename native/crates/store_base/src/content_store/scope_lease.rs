@@ -156,7 +156,8 @@ fn directory(store: &Path) -> StoreResult<PathBuf> {
 #[cfg(not(target_family = "wasm"))]
 fn gate(dir: &Path) -> StoreResult<std::fs::File> {
     let path = dir.join(".gate");
-    std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(StoreError::io("open", &path))
+    super::private_files::retry_held_file_io(|| std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path))
+        .map_err(StoreError::io("open", &path))
 }
 
 /// The leases in `dir`: each live one (its run holds it), and its number. A lease whose lock is free is removed.
@@ -241,7 +242,8 @@ fn issue(gate: &mut std::fs::File, dir: &Path, held: &mut Held, shared: Option<i
 fn prepare_lease(dir: &Path, gate: &mut std::fs::File, held: &mut Held, shared: Option<i64>) -> StoreResult<(std::fs::File, tempfile::TempPath)> {
     use std::io::Write as _;
     issue(gate, dir, held, shared)?;
-    let temp = tempfile::Builder::new().prefix(".lease-").tempfile_in(dir).map_err(StoreError::io("create lease in", dir))?;
+    let temp = super::private_files::retry_held_file_io(|| tempfile::Builder::new().prefix(".lease-").tempfile_in(dir))
+        .map_err(StoreError::io("create lease in", dir))?;
     let (mut file, path) = temp.into_parts();
     file.write_all(held.text().as_bytes()).map_err(StoreError::io("write lease", &path))?;
     hold(&file).map_err(StoreError::io("lock lease", &path))?;
@@ -333,15 +335,20 @@ mod tests {
         for code in [5, 303] {
             let dir = tempfile::tempdir().unwrap();
             let first = dir.path().join("1");
+            let tries = std::cell::Cell::new(0);
             let link = |a: &Path, b: &Path| {
                 if b != first { return std::fs::hard_link(a, b); }
+                tries.set(tries.get() + 1);
                 Err(std::io::Error::from_raw_os_error(code))
             };
             let held = Held { acquisition: 0, scope: "run".into(), acquired_at: 0, create: true, generation: 0 };
             assert!(link_lease(dir.path(), &mut gate(dir.path()).unwrap(), held.clone(), None, false, link).is_err());
+            tries.set(0);
             let (lease, generation) = link_lease(dir.path(), &mut gate(dir.path()).unwrap(), held, None, true, link).unwrap();
             assert_ne!(lease.path, first);
             assert_eq!(generation, Some(lease.acquisition));
+            // The next number is tried at once: a retry of the taken one would wait for the removed file's last handle.
+            assert_eq!(tries.get(), 1);
         }
     }
 
@@ -380,7 +387,7 @@ pub fn deleting(store: &Path, what: &str, touches: impl Fn(&Held) -> bool) -> St
     {
         let dir = directory(store)?;
         let gate = gate(&dir)?;
-        // A start holds the gate for a few reads and a link: the wait is short.
+        // A start holds the gate for a few reads and a link; Windows handle refusals can keep it held for a few seconds.
         gate.lock().map_err(StoreError::io("lock", &dir.join(".gate")))?;
         let live = match leases(&dir) {
             Ok(live) => live,
