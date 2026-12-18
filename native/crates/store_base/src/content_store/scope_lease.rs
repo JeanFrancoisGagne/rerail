@@ -248,13 +248,16 @@ fn prepare_lease(dir: &Path, gate: &mut std::fs::File, held: &mut Held, shared: 
     Ok((file, path))
 }
 
+/// The lease numbers a start tries before it returns the last refusal.
+#[cfg(not(target_family = "wasm"))]
+const CANDIDATES: usize = 8;
+
 #[cfg(not(target_family = "wasm"))]
 fn link_lease(
     dir: &Path, gate: &mut std::fs::File, mut held: Held, shared: Option<i64>, windows: bool,
     mut link: impl FnMut(&Path, &Path) -> std::io::Result<()>,
 ) -> StoreResult<(ScopeLease, Option<i64>)> {
     // Each candidate has a different number. A denial on the folder itself must reach the caller.
-    const CANDIDATES: usize = 8;
     for i in 1..=CANDIDATES {
         let (file, temp) = prepare_lease(dir, gate, &mut held, shared)?;
         let n = held.acquisition;
@@ -346,11 +349,11 @@ mod tests {
     fn a_full_lease_range_returns_the_last_collision() {
         let dir = tempfile::tempdir().unwrap();
         let held = Held { acquisition: 0, scope: "run".into(), acquired_at: 0, create: false, generation: 1 };
-        for n in 1..=8 {
+        for n in 1..=CANDIDATES {
             std::fs::write(dir.path().join(n.to_string()), []).unwrap();
         }
         let result = link_lease(dir.path(), &mut gate(dir.path()).unwrap(), held, None, false, |a, b| std::fs::hard_link(a, b));
-        assert!(matches!(result, Err(StoreError::Io { path, .. }) if path == dir.path().join("8")));
+        assert!(matches!(result, Err(StoreError::Io { path, .. }) if path == dir.path().join(CANDIDATES.to_string())));
     }
 }
 

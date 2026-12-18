@@ -373,13 +373,11 @@ fn normal_exit_removes_the_memory_store_parent() {
     // Only process exit runs the cleanup. Use the same test binary and a private temporary root.
     const CHILD: &str = "RERAIL_TEST_STORE_EXIT";
     if let Some(root) = std::env::var_os(CHILD) {
-        let parent = MemoryParent::shared(None).unwrap();
-        assert!(parent.path.is_dir());
-        std::fs::write(
-            Path::new(&root).join("parent"),
-            parent.path.to_str().unwrap(),
-        )
-        .unwrap();
+        // A store folder its drop never removed, holding a file, as a store still open at exit leaves it.
+        let folder = std::mem::ManuallyDrop::new(OwnFolder::make().unwrap());
+        std::fs::write(folder.path.join("source"), b"text").unwrap();
+        let parent = folder.path.parent().unwrap();
+        std::fs::write(Path::new(&root).join("parent"), parent.to_str().unwrap()).unwrap();
         return;
     }
     let root = tempfile::tempdir().unwrap();
