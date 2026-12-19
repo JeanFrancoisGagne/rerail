@@ -213,6 +213,7 @@ export { launcherRecordedNode } from "./node/launcher-node.js";
 export { pinnedNodePath } from "./node/node-path.js";
 export { RERAIL_BASELINE_SCHEMA_VERSION, addColumn, type Migration } from "./storage/migrations.js";
 export { AUDIT_HISTORY_TRIGGER_STATEMENTS } from "./storage/audit-history.js";
+export { SESSION_HISTORY_STATEMENTS } from "./storage/session-history.js";
 export {
   analysisScopeGeneration,
   analysisScopeReleaseProbes,
@@ -251,6 +252,7 @@ export {
   rules,
   ruleSettings,
   sessions,
+  sessionTotals,
   steerFeedback,
   workLinks,
 } from "./storage/schema.js";

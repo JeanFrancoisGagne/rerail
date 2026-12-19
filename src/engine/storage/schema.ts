@@ -421,12 +421,23 @@ export const sessions = sqliteTable(
     endedAt: integer("ended_at"),
     dispatchedBySessionId: text("dispatched_by_session_id"),
     dispatchedByAgentId: text("dispatched_by_agent_id"),
+    // The session history triggers maintain these even for writes by older builds.
+    lastEventAt: integer("last_event_at"),
+    eventCount: integer("event_count").notNull().default(0),
+    steerCount: integer("steer_count").notNull().default(0),
+    violationStamp: text("violation_stamp").notNull().default(""),
   },
   table => [
     index("sessions_repository_started").on(table.repositoryId, table.startedAt),
     index("sessions_checkout_started").on(table.checkoutPath, table.startedAt),
   ],
 );
+
+/** One row for the unfiltered total. Counting even a covering index reads every leaf on each refresh. */
+export const sessionTotals = sqliteTable("session_totals", {
+  id: integer("id").primaryKey(),
+  total: integer("total").notNull(),
+});
 
 export const events = sqliteTable(
   "events",
@@ -491,6 +502,7 @@ export const steerFeedback = sqliteTable(
   table => [
     index("steer_feedback_rule_recorded").on(table.ruleId, table.recordedAt),
     index("steer_feedback_repository").on(table.repositoryId),
+    index("steer_feedback_session").on(table.sessionId),
   ],
 );
 

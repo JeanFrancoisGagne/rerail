@@ -777,18 +777,23 @@ describe("one database for every repository", () => {
   });
 
   it("refreshes a session page without reading older sessions or recounting its history", async () => {
-    const { store, reader, session } = await hudFixture("recent");
+    const { store, reader, session, path } = await hudFixture("recent");
     store.openSession(session, 1);
     store.recordSteer(session, "sent", ["a", "b"]);
+    const writer = closeAfterTest(new Database(path));
+    writer.exec(`INSERT INTO audits (audit_id, session_id, workspace_root, scope, mode, revision, rule_revisions_json,
+      rule_provenance_json, paths_json, started_at, finished_at, status, violations_json, failures_json)
+      VALUES ('check', 'recent', '/workspace', 'repository', 'steer', 1, '[]', '[]', '[]', 1, 2, 'completed',
+        '[{"ruleId":"a","path":"a.ts","code":"x"}]', '[]')`);
     reader.sessionPage({ limit: 1 });
     for (let i = 2; i <= 8; i++) store.openSession({ ...session, sessionId: `old-${i}` }, i);
     store.append({ sessionId: session.sessionId, eventId: "next", kind: "turn-end", observedAt: 10, payload: {} });
 
     // Keep the real indexes. Count rows visited on the reader's connection, including a lookahead for the cursor.
-    const reads = { sessions: 0, events: 0 };
+    const reads = { sessions: 0, events: 0, audit_violations: 0 };
     const prepare = Database.prototype.prepare;
     const watch = vi.spyOn(Database.prototype, "prepare").mockImplementationOnce(function (this: Database.Database, source: string) {
-      for (const table of ["sessions", "events"] as const) {
+      for (const table of ["sessions", "events", "audit_violations"] as const) {
         this.function(`visit_${table}`, () => ++reads[table]);
         this.exec(`CREATE TEMP VIEW ${table} AS SELECT * FROM main.${table} WHERE visit_${table}()`);
       }
@@ -796,12 +801,15 @@ describe("one database for every repository", () => {
     });
     try {
       expect(reader.sessionPage({ limit: 1 })).toMatchObject({
-        total: 8, sessions: [{ sessionId: "recent", lastEventAt: 10, eventCount: 2, steers: 2 }],
+        total: 8, sessions: [{ sessionId: "recent", lastEventAt: 10, eventCount: 2, steers: 2, deliveredViolations: 1 }],
       });
-      expect(reads).toEqual({ sessions: 2, events: 0 });
+      expect(reads).toEqual({ sessions: 2, events: 0, audit_violations: 0 });
     } finally {
       watch.mockRestore();
     }
+    // A scrub on another connection changes both the receipt count and the cached delivery count.
+    writer.exec(`UPDATE events SET payload_json = '{}' WHERE kind = 'steering-delivered'`);
+    expect(reader.sessionPage({ limit: 1 }).sessions[0]).toMatchObject({ steers: 1, violationCount: 1, deliveredViolations: 0 });
   });
 
   it("pages sessions with when each last recorded an event, null for one with none", async () => {
@@ -956,6 +964,7 @@ describe("resetRepositoryHistory", () => {
         expect.objectContaining({ sessionId: "elsewhere", repositoryId: "beta", eventCount: 1 }),
         expect.objectContaining({ sessionId: "running", repositoryId: "alpha", startedAt: 100, endedAt: null, eventCount: 0 }),
       ]);
+      expect(reader.sessionPage({ limit: 1 })).toMatchObject({ total: 2, sessions: [{ sessionId: "running", eventCount: 0, lastEventAt: null }] });
       expect(reader.workLinks("finished")).toEqual([]);
       expect(rules.select({ id: schema.steerFeedback.id }).from(schema.steerFeedback).all()).toEqual([{ id: "kept" }]);
 

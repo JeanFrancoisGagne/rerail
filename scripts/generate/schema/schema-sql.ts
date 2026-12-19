@@ -34,6 +34,8 @@ import {
   steerFeedback,
   workLinks,
   AUDIT_HISTORY_TRIGGER_STATEMENTS,
+  SESSION_HISTORY_STATEMENTS,
+  sessionTotals,
   auditRuleSetRules,
   auditRuleSets,
   auditRuleSetUses,
@@ -48,14 +50,15 @@ import {
 export const SCHEMA_SQL_PATH = resolve(fileURLToPath(import.meta.url), "..", "..", "..", "..", "src", "engine", "storage", "schema-sql.generated.ts");
 
 /**
- * Render the DDL for the Drizzle tables in `src/engine/storage/schema.ts`, then the triggers that keep the derived
- * audit history in step (`audit-history.ts`), as an idempotent statement list applied verbatim on every open.
+ * Render the Drizzle tables, then the indexes and triggers for derived audit and session history,
+ * as an idempotent statement list applied verbatim on every open.
  */
 export async function renderRerailSchemaStatements(): Promise<string[]> {
   const empty = await generateSQLiteDrizzleJson({});
   // Explicit order: module namespace key order differs between loaders.
   const current = await generateSQLiteDrizzleJson({
   sessions,
+  sessionTotals,
   events,
   rules,
   workLinks,
@@ -105,6 +108,7 @@ export async function renderRerailSchemaStatements(): Promise<string[]> {
         .replace(/;$/u, ""),
     ),
     ...AUDIT_HISTORY_TRIGGER_STATEMENTS,
+    ...SESSION_HISTORY_STATEMENTS,
   ];
 }
 

@@ -24,6 +24,7 @@ import { installPack, uninstallPack } from "../../support/installed-packs.js";
 import { removeFolder } from "../../support/platform/remove-folder.js";
 import { runProgram } from "../../support/processes/run-program.js";
 import { physicalPath } from "../../../src/engine/catalog/checkout-control.js";
+import { SqliteSessionReader } from "../../../src/runtime/index.js";
 
 const temporaryDirectories: string[] = [];
 
@@ -453,8 +454,17 @@ describe("the migration path", () => {
   // The guard on every schema change: `schema.ts` and `migrations.ts` must agree. A change to an existing table
   // without a step (or a step that does something else) leaves the migrated file unlike a new one.
   it("brings a file created at the baseline to the shape of a new file", async () => {
-    const baseline = await baselineFile();
+    const baseline = await baselineFile(`
+      INSERT INTO sessions (session_id, host, cwd, started_at) VALUES ('old', 'codex', '/w', 1);
+      INSERT INTO events (session_id, event_id, kind, observed_at, payload_json) VALUES
+        ('old', 'one', 'steering-delivered', 8, '{"ruleIds":["a","b"]}'), ('old', 'two', 'steering-delivered', 5, '{');`);
     openRerailDatabase(baseline).$client.close();
+    const reader = new SqliteSessionReader(baseline);
+    try {
+      expect(reader.sessionPage({ limit: 1 })).toMatchObject({ total: 1, sessions: [{ sessionId: "old", eventCount: 2, steers: 2, lastEventAt: 5 }] });
+    } finally {
+      reader.close();
+    }
     const fresh = await temporaryDatabase();
     openRerailDatabase(fresh).$client.close();
     expect(shapeOf(baseline)).toEqual(shapeOf(fresh));
@@ -588,7 +598,7 @@ describe("the migration path", () => {
       // Twice: the first refusal must not change the file's mode so that the next reader upgrades it after all.
       for (let attempt = 0; attempt < 2; attempt += 1) {
         expect(() => listRepositoryRules(openRerailDatabase(path, { readonly: true }), loadRuleCatalog(), "repo"))
-          .toThrow(/needs this Rerail's schema steps \(rule-settings-suppressions-config, audit-history-derived-tables, repositories-follow-gitignore, rule-approvals, audit-violations-logged-by-audit-mode, audit-rule-provenance-once, repositories-merge-assist, rule-settings-origin, audits-origin, rules-title, audits-repository-owner, analysis-scope-release-retry, analysis-scope-probe-failures, rule-approvals-retired, audit-attribution, library-rules-changed-by-agent, checkouts-accepted, audit-violations-checkout, checkouts-main, sessions-checkout-path, checkouts-bare-main, sessions-canonical-cwd\) before it can be read, and this process cannot write it: .+\. Run a rerail command as the file's owner, or make it writable for this user\.$/u);
+          .toThrow(/needs this Rerail's schema steps \(rule-settings-suppressions-config, audit-history-derived-tables, repositories-follow-gitignore, rule-approvals, audit-violations-logged-by-audit-mode, audit-rule-provenance-once, repositories-merge-assist, rule-settings-origin, audits-origin, rules-title, audits-repository-owner, analysis-scope-release-retry, analysis-scope-probe-failures, rule-approvals-retired, audit-attribution, library-rules-changed-by-agent, checkouts-accepted, audit-violations-checkout, checkouts-main, sessions-checkout-path, checkouts-bare-main, sessions-canonical-cwd, session-page-activity\) before it can be read, and this process cannot write it: .+\. Run a rerail command as the file's owner, or make it writable for this user\.$/u);
         expect(statSync(path).mode).toBe(mode);
       }
     } finally {

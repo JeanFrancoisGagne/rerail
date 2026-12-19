@@ -482,6 +482,27 @@ export const RERAIL_MIGRATIONS: readonly Migration[] = [
       addColumn(database, "sessions", "canonical_cwd", "text");
     },
   },
+  {
+    // Older writers name their columns and fire the new triggers. Backfill before the activity index is built.
+    // Count through the session index and read payloads only for receipts, not every event in a long transcript.
+    id: "session-page-activity",
+    up(database) {
+      addColumn(database, "sessions", "last_event_at", "integer");
+      addColumn(database, "sessions", "event_count", "integer DEFAULT 0 NOT NULL");
+      addColumn(database, "sessions", "steer_count", "integer DEFAULT 0 NOT NULL");
+      addColumn(database, "sessions", "violation_stamp", "text DEFAULT '' NOT NULL");
+      if (!database.get(sql`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions'`)) return;
+      database.run(sql`CREATE TABLE IF NOT EXISTS session_totals (id integer PRIMARY KEY NOT NULL, total integer NOT NULL)`);
+      database.run(sql`INSERT OR REPLACE INTO session_totals SELECT 1, count(*) FROM sessions`);
+      if (!database.get(sql`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'`)) return;
+      database.run(sql`UPDATE sessions SET
+        last_event_at = (SELECT observed_at FROM events WHERE session_id = sessions.session_id ORDER BY sequence DESC LIMIT 1),
+        event_count = (SELECT count(*) FROM events WHERE session_id = sessions.session_id),
+        steer_count = (SELECT coalesce(sum(CASE WHEN json_valid(payload_json)
+          THEN max(1, coalesce(json_array_length(payload_json, '$.ruleIds'), 0)) ELSE 0 END), 0)
+          FROM events WHERE session_id = sessions.session_id AND kind = 'steering-delivered')`);
+    },
+  },
 ];
 
 /**
