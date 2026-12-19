@@ -776,6 +776,34 @@ describe("one database for every repository", () => {
     expect(alpha.sessions().map(session => session.sessionId)).toEqual(["alpha-session"]);
   });
 
+  it("refreshes a session page without reading older sessions or recounting its history", async () => {
+    const { store, reader, session } = await hudFixture("recent");
+    store.openSession(session, 1);
+    store.recordSteer(session, "sent", ["a", "b"]);
+    reader.sessionPage({ limit: 1 });
+    for (let i = 2; i <= 8; i++) store.openSession({ ...session, sessionId: `old-${i}` }, i);
+    store.append({ sessionId: session.sessionId, eventId: "next", kind: "turn-end", observedAt: 10, payload: {} });
+
+    // Keep the real indexes. Count rows visited on the reader's connection, including a lookahead for the cursor.
+    const reads = { sessions: 0, events: 0 };
+    const prepare = Database.prototype.prepare;
+    const watch = vi.spyOn(Database.prototype, "prepare").mockImplementationOnce(function (this: Database.Database, source: string) {
+      for (const table of ["sessions", "events"] as const) {
+        this.function(`visit_${table}`, () => ++reads[table]);
+        this.exec(`CREATE TEMP VIEW ${table} AS SELECT * FROM main.${table} WHERE visit_${table}()`);
+      }
+      return prepare.call(this, source);
+    });
+    try {
+      expect(reader.sessionPage({ limit: 1 })).toMatchObject({
+        total: 8, sessions: [{ sessionId: "recent", lastEventAt: 10, eventCount: 2, steers: 2 }],
+      });
+      expect(reads).toEqual({ sessions: 2, events: 0 });
+    } finally {
+      watch.mockRestore();
+    }
+  });
+
   it("pages sessions with when each last recorded an event, null for one with none", async () => {
     await temporaryDirectory();
     const path = defaultRerailDatabasePath();
