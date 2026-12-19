@@ -1,0 +1,41 @@
+/**
+ * How much history this computer keeps (`history-retention.ts`): read by anyone, changed by a person in the
+ * dashboard's Settings. The daemon's upkeep applies a change at its next hourly pass, or at its next start.
+ */
+import { z } from "zod";
+import { DEFAULT_HISTORY_LIMITS, readHistoryLimits, writeHistoryLimits } from "../engine/storage/retention/history-retention.js";
+import { ApiError, defineOperation, writtenWhenFree, type Operation } from "./operation.js";
+
+/** A day to ten years; 64 MB, about a busy morning of agent work, to 1 TB. */
+const historyLimitsSchema = z.object({
+  keepDays: z.number().int().min(1).max(3_650).describe("The days of history kept: an ended session goes once it ended this long ago."),
+  keepMegabytes: z.number().int().min(64).max(1_048_576)
+    .describe("The most megabytes the database's pages may hold: past it, the oldest ended sessions go whatever their age."),
+}).strict();
+
+export const historyLimitsOperations: readonly Operation[] = [
+  defineOperation({
+    id: "history_limits_get",
+    method: "GET",
+    path: "/api/history/limits",
+    summary: `How much history this computer keeps, whichever limit comes first: ${DEFAULT_HISTORY_LIMITS.keepDays} days and `
+      + `${DEFAULT_HISTORY_LIMITS.keepMegabytes} MB unless a person changed them.`,
+    output: historyLimitsSchema,
+    handler: stores => readHistoryLimits(stores.database()),
+  }),
+  defineOperation({
+    id: "history_limits_set",
+    method: "PUT",
+    path: "/api/history/limits",
+    summary: "Change how much history this computer keeps. Past either limit the daemon removes the oldest ended sessions with all "
+      + "their history (events, audits and their violations), at its next hourly pass or its next start; open sessions keep theirs. "
+      + "People only.",
+    body: historyLimitsSchema,
+    output: historyLimitsSchema,
+    handler: async (stores, input, caller) => {
+      if (caller.kind === "agent") throw new ApiError(403, "agent-not-permitted", "only a person decides how much history this computer keeps, in the dashboard's Settings");
+      await writtenWhenFree(stores, database => writeHistoryLimits(database, input, Date.now()));
+      return input;
+    },
+  }),
+];

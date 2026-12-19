@@ -1,0 +1,1 @@
+Rerail keeps the last 30 days of history, in at most 2 GB of its database, whichever comes first, and gives the space back to the disk; older sessions go with their events and violations. Settings in the dashboard changes both. The first start rebuilds a database an earlier version made once its old history is gone.

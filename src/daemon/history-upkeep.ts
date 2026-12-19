@@ -1,0 +1,75 @@
+/**
+ * The daemon's upkeep of the history it records: when it starts and every hour after, it keeps the database within the
+ * person's limits (`history-retention.ts`), one pass at a time, each on a thread of its own, so no hook waits for it.
+ * Its own thread only reads whether a pass has anything to do (`historyUpkeepDue`), and starts none when not.
+ */
+import { existsSync } from "node:fs";
+import { openRerailDatabase } from "../engine/storage/database.js";
+import { historyUpkeepDue, keepHistoryInWorker, type HistoryUpkeep } from "../engine/storage/retention/history-retention.js";
+
+/** How often a running daemon removes the history past its limits: history stays at most this long past them. */
+const HISTORY_UPKEEP_INTERVAL_MS = 60 * 60 * 1000;
+
+export interface HistoryUpkeepRun {
+  /** Stops the passes; a pass under way ends before its next batch. Settles once it has. */
+  stop(): Promise<void>;
+}
+
+export interface HistoryUpkeepRunOptions {
+  readonly intervalMs?: number;
+  readonly log?: (line: string) => void;
+}
+
+/** Whether the file at `path` has history past its limits or pages to give back, read on a read-only connection. */
+function dueAt(path: string): boolean {
+  const database = openRerailDatabase(path, { readonly: true });
+  try {
+    return historyUpkeepDue(database, Date.now());
+  } finally {
+    database.$client.close();
+  }
+}
+
+/** What `kept` says in the daemon's log, when it removed or gave back anything. */
+function upkeepLine(kept: HistoryUpkeep | undefined): string | undefined {
+  if (kept === undefined || (kept.sessions === 0 && kept.audits === 0 && kept.bytesAfter === kept.bytesBefore)) return undefined;
+  const megabytes = (bytes: number): string => (bytes / 1_048_576).toFixed(1);
+  return `rerail daemon: history kept within its limits: removed ${kept.sessions} ended sessions and ${kept.audits} audits no session owned; `
+    + `the database went from ${megabytes(kept.bytesBefore)} MB to ${megabytes(kept.bytesAfter)} MB\n`;
+}
+
+/** One pass when one is due, on a thread of its own; its line, if it did anything. */
+async function upkeepPass(path: string, signal: AbortSignal): Promise<string | undefined> {
+  return dueAt(path) ? upkeepLine(await keepHistoryInWorker(path, signal)) : undefined;
+}
+
+/**
+ * Keeps the history within its limits now and every `intervalMs`, one pass at a time. A daemon with no database yet
+ * does not create one. It never throws and never holds the daemon open; a failed pass is logged and the next one tries
+ * again.
+ */
+export function startHistoryUpkeep(databasePath: string, options: HistoryUpkeepRunOptions = {}): HistoryUpkeepRun {
+  const log = options.log ?? (line => process.stderr.write(line));
+  let stopped = false;
+  let running: { readonly done: Promise<void>; readonly abort: AbortController } | undefined;
+  const run = (): void => {
+    if (stopped || running !== undefined || !existsSync(databasePath)) return;
+    const abort = new AbortController();
+    const done = upkeepPass(databasePath, abort.signal)
+      .then(line => { if (line !== undefined) log(line); })
+      .catch((error: unknown) => log(`rerail daemon: keeping history within its limits failed: ${error instanceof Error ? error.message : String(error)}\n`))
+      .finally(() => { running = undefined; });
+    running = { done, abort };
+  };
+  const timer = setInterval(run, options.intervalMs ?? HISTORY_UPKEEP_INTERVAL_MS);
+  timer.unref();
+  run();
+  return {
+    async stop() {
+      stopped = true;
+      clearInterval(timer);
+      running?.abort.abort();
+      await running?.done;
+    },
+  };
+}

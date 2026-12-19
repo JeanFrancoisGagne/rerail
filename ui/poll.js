@@ -349,6 +349,12 @@ export async function loadPresence() {
   data.presence = body.preferences.find(p => p.repository === "" && p.host === "")?.presence ?? "compact";
 }
 
+/** Settings: how much history this computer keeps. */
+export async function loadHistoryLimits() {
+  const { body } = await get("/api/history/limits");
+  data.historyLimits = body;
+}
+
 /** Settings: the scoped repository's Follow .gitignore; kept for the page only while it still shows that scope. */
 export async function loadFollowGitignore() {
   const scope = captureScope();

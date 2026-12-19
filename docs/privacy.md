@@ -299,6 +299,8 @@ is filed or added to an issue until you submit it or ask it to.
 
 ## Deleting your data
 
+Rerail itself keeps the last 30 days of history, in at most 2 GB, whichever comes first, and removes the oldest ended sessions past either; Settings in the dashboard changes both ([How much history is kept](reference.md#how-much-history-is-kept)).
+
 Three commands remove data, each reaching further.
 
 - **`rerail reset`** deletes the current repository's history.

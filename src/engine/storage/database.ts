@@ -442,6 +442,9 @@ function checkBeforeWriting(database: RerailDatabase, path: string, supported: n
   const refusal = schemaRefusal(path, schemaStamp(database), supported);
   if (refusal !== undefined) throw new Error(refusal);
   if (path !== ":memory:") keepRerailHomeFilesPrivate(dirname(path), [basename(path)]);
+  // A new file gives the pages a delete frees back to the file system when asked (`history-retention.ts`); in a file
+  // that already holds tables the setting waits for the next `VACUUM` on this connection, which rebuilds the file so.
+  database.$client.pragma("auto_vacuum = INCREMENTAL");
   prepareWriter(database, path);
 }
 

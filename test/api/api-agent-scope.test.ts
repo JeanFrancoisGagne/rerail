@@ -51,6 +51,9 @@ function probes(victim: Victim, ownSession: string, ownCheckout: string): Record
     presentation_preferences_upsert: [["refuses", { repository: checkout, host: "", presence: "silent" }]],
     presentation_preferences_remove: [["refuses", { repository: checkout, host: "" }]],
     presentation_get: [["refuses", { repository: checkout, host: "omp" }]],
+    // How much history this computer keeps names no repository's data; only a person changes it.
+    history_limits_get: [["answers", {}]],
+    history_limits_set: [["refuses", { keepDays: 30, keepMegabytes: 2_048 }]],
     rules_activity: [["refuses", { since: 0, repository }], ["refuses", { since: 0, checkout }], ["answers", { since: 0 }], ["answers", { since: 0, checkout: ownCheckout }]],
     rule_packs_list: [["refuses", { checkout }], ["answers", {}]],
     coding_agents_list: [["answers", {}]],

@@ -28,6 +28,7 @@ import { rulePackListSchema } from "./rule-pack-contracts.js";
 import { SESSION_EVENT_PAGE_LIMIT, type DeclineNote, type DeliveredViolations, type SessionHud, type StoredSessionSummary } from "../runtime/session-store.js";
 import type { ApiCaller } from "../engine/catalog/repository-model.js";
 import { ApiError, defineOperation, experimentalSummary, writtenWhenFree, type Operation, type RerailApiStores } from "./operation.js";
+import { historyLimitsOperations } from "./history-limits-operations.js";
 import { mergeAssistOperations } from "./merge-assist-operations.js";
 import { activityRules, callerRepositoryKey, checkoutRuleCatalog, historyCheckout, historyScope, repositoryOperations, resolveTarget, turnedOffRuleCount, within } from "./repository-operations.js";
 import { inactiveField, inactiveOf, targetShape } from "./repository-contracts.js";
@@ -1213,6 +1214,7 @@ export const operations: readonly Operation[] = [
   }),
   ...repositoryOperations,
   ...mergeAssistOperations,
+  ...historyLimitsOperations,
 ];
 
 /** The flat argument object an MCP tool takes: path params, query, and body merged. */

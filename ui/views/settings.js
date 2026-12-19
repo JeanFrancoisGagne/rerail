@@ -1,6 +1,6 @@
 /**
- * Settings (`#settings`). General: theme, the status line, where history is kept (and clearing the shown repo's), and
- * the shown repo's Follow .gitignore. Repos: every repo Rerail knows, with how many rules it has and a switch where it
+ * Settings (`#settings`). General: theme, the status line, where history is kept (and clearing the shown repo's), how
+ * much of it is kept, and the shown repo's Follow .gitignore. Repos: every repo Rerail knows, with how many rules it has and a switch where it
  * has any. Coding agents: which are connected, whether each connected one's tools can read Rerail's data, with the
  * command that changes the connection. About Rerail (`#settings?section=about`, where the top bar's version leads):
  * the version, its release notes and how to update, when it was installed, and an Update row while a newer version is
@@ -10,7 +10,7 @@ import { h, setContent, icon } from "../dom.js";
 import { andList, failed, fmt, plural } from "../format.js";
 import { madeButUnconfirmed, send } from "../api.js";
 import { data, ui, repoName } from "../state.js";
-import { captureScope, changeScope, inScope, loadAgents, loadPresence, loadFollowGitignore, saveFollowGitignore } from "../poll.js";
+import { captureScope, changeScope, inScope, loadAgents, loadHistoryLimits, loadPresence, loadFollowGitignore, saveFollowGitignore } from "../poll.js";
 import { applyTheme, invalidate, toast } from "../shell.js";
 import { loadRepoRuleCounts } from "../repo-rule-counts.js";
 import { repoTag } from "../repo-rules.js";
@@ -62,7 +62,21 @@ function general() {
       row("Footer", "Shows in Claude Code, OMP and Pi only.",
         data.presence === null ? h("span.val", null, "…") : seg("presence", [["compact", "Show"], ["silent", "Do not show"]], data.presence)),
       historyRow(),
+      keptRow(),
       gitignoreRow()));
+}
+
+/** The choices History kept offers; the API takes any number in its range. */
+const KEEP_DAYS = [[7, "7 days"], [30, "30 days"], [90, "90 days"], [365, "A year"]];
+const KEEP_MEGABYTES = [[1_024, "1 GB"], [2_048, "2 GB"], [5_120, "5 GB"], [10_240, "10 GB"]];
+
+/** History kept: the days and the size of history this computer keeps, whichever comes first. */
+function keptRow() {
+  const limits = data.historyLimits;
+  const sub = "Whichever comes first: older sessions go, with their events and violations. Open sessions keep theirs.";
+  if (limits === null) return row("History kept", sub, h("span.val", null, "…"));
+  return row("History kept", sub, h("span.btns", null,
+    seg("keepdays", KEEP_DAYS, limits.keepDays), seg("keepsize", KEEP_MEGABYTES, limits.keepMegabytes)));
 }
 
 /** Follow .gitignore, for the repo shown: On or Off, which a person sets here. */
@@ -215,6 +229,7 @@ export function enter(route) {
   data.agentsError = null;
   loadAgents().catch(error => { data.agentsError = error.message; }).then(() => { agentsAnswered = true; invalidate(); });
   loadPresence().then(invalidate, error => toast(failed("Couldn’t load the footer setting", error)));
+  loadHistoryLimits().then(invalidate, error => toast(failed("Couldn’t load how much history is kept", error)));
   if (ui.scope !== null) loadFollowGitignore().then(invalidate, error => toast(failed("Couldn’t load Follow .gitignore", error)));
 }
 
@@ -227,6 +242,21 @@ async function savePresence(presence) {
   } catch (error) {
     if (!madeButUnconfirmed(error)) data.presence = was;
     toast(failed("Couldn’t change the footer setting", error));
+  }
+  invalidate();
+}
+
+/** Change one of the history limits; the page shows it at once and puts it back when the change was not made. */
+async function saveHistoryLimits(change) {
+  const was = data.historyLimits;
+  if (was === null) return;
+  data.historyLimits = { ...was, ...change }; invalidate();
+  try {
+    await send("PUT", "/api/history/limits", data.historyLimits);
+    toast("History kept changed. Older history goes within the hour.");
+  } catch (error) {
+    if (!madeButUnconfirmed(error)) data.historyLimits = was;
+    toast(failed("Couldn’t change how much history is kept", error));
   }
   invalidate();
 }
@@ -259,6 +289,8 @@ async function clearHistory() {
 export const actions = {
   theme: v => applyTheme(v),
   presence: v => savePresence(v),
+  keepdays: v => saveHistoryLimits({ keepDays: Number(v) }),
+  keepsize: v => saveHistoryLimits({ keepMegabytes: Number(v) }),
   gitignore: v => saveFollowGitignore(v === "on", { toast, invalidate }),
   clearask: () => { clearAsk = true; invalidate(); },
   clearcancel: () => { clearAsk = false; invalidate(); },

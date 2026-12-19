@@ -259,7 +259,7 @@ secret-like files. These controls bind only an agent that reaches Rerail through
   its repository adds and those no repository adds; `presentation_preferences_list` only the database's defaults and
   its own repository's folders.
 - **People-only tools.** `repository_reset`, `repository_link`, `checkouts_accept`, `presentation_preferences_upsert`,
-  `presentation_preferences_remove` and `audit_settings_update` refuse an `agent`. An agent can turn Follow
+  `presentation_preferences_remove`, `history_limits_set` and `audit_settings_update` refuse an `agent`. An agent can turn Follow
   `.gitignore` on but never off, change whole-repository settings only before set-up (except that adding its copy of a
   By Rerail rule turns the original off in a set-up repository), add rule packs to its own repository set up or not,
   and never remove a library rule another repository uses.

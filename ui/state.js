@@ -87,6 +87,8 @@ export const data = {
   agents: null,
   /** The database-wide status line preference: "compact" (Show) or "silent" (Do not show). */
   presence: null,
+  /** How much history this computer keeps (`GET /api/history/limits`): `{ keepDays, keepMegabytes }`; `null` until loaded. */
+  historyLimits: null,
   /** The scoped repository's Follow .gitignore setting (`repository_context_get`); loaded for Settings, `null` until then. */
   followGitignore: null,
   /** Recommended packs for the scoped repository, each with its folder; fetched only when needed. */
