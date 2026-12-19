@@ -203,16 +203,26 @@ interface Pass {
   readonly batches: Batches;
 }
 
+/** The rows of `table` a batch removes: `select` picks their rowids with `values` and the batch's `limit`. */
+interface Picked {
+  readonly table: string;
+  readonly select: string;
+  readonly values: Record<string, unknown>;
+  /** Runs first in each batch's transaction. */
+  readonly before?: () => void;
+}
+
 /**
- * In one write transaction: the rows of `table` that `select` (with `values` and the batch's `limit`) picks, kept by
- * the pass's keeper (events and audits), then removed. How many it removed.
+ * In one write transaction: the rows `picked` names, kept by the pass's keeper (events and audits), then removed. How
+ * many it removed.
  */
-function removeBatch(pass: Pass, table: string, select: string, values: Record<string, unknown>): (limit: number) => number {
+function removeBatch(pass: Pass, { table, select, values, before }: Picked): (limit: number) => number {
   const client = pass.database.$client;
-  const picked = client.prepare(select).pluck();
+  const pick = client.prepare(select).pluck();
   const remove = client.prepare(`DELETE FROM ${table} WHERE rowid IN (SELECT value FROM json_each(@rowids))`);
   return limit => client.transaction(() => {
-    const rowids = picked.all({ ...values, limit }) as number[];
+    before?.();
+    const rowids = pick.all({ ...values, limit }) as number[];
     if (rowids.length === 0) return 0;
     if (table === "events" || table === "audits") pass.keeper.keep(pass.database, { kind: table, rowids });
     return remove.run({ rowids: JSON.stringify(rowids) }).changes;
@@ -223,10 +233,13 @@ function removeBatch(pass: Pass, table: string, select: string, values: Record<s
 async function removeSession(pass: Pass, session: string): Promise<boolean> {
   const client = pass.database.$client;
   const { batches } = pass;
-  if (await batches.once(() => client.transaction(() => pass.keeper.keep(pass.database, { kind: "session", session })).immediate()) === STOPPED) return false;
+  // The keeper reads the session's receipts, notes and audits together: it keeps them in the first batch, before any goes.
+  let kept = false;
+  const before = (): void => { if (!kept) pass.keeper.keep(pass.database, { kind: "session", session }); };
   for (const table of SESSION_TABLES) {
     const select = `SELECT rowid FROM ${table} WHERE session_id = @session AND ${ENDED} ORDER BY rowid LIMIT @limit`;
-    if (await batches.drain(removeBatch(pass, table, select, { session })) === STOPPED) return false;
+    const batch = removeBatch(pass, { table, select, values: { session }, before });
+    if (await batches.drain(limit => { const removed = batch(limit); kept = true; return removed; }) === STOPPED) return false;
   }
   const last = SESSION_LAST.map(statement => client.prepare(statement));
   const ended = client.prepare(`SELECT ${ENDED}`).pluck();
@@ -251,7 +264,7 @@ async function removeEndedSessions(pass: Pass, cutoff: number, limits: HistoryLi
 /** Removes the audits no session owns that began before `cutoff`, oldest first, kept first: how many, or `STOPPED`. */
 async function removeOwnerlessAudits(pass: Pass, cutoff: number): Promise<number | typeof STOPPED> {
   const select = "SELECT rowid FROM audits WHERE session_id IS NULL AND started_at < @cutoff ORDER BY started_at LIMIT @limit";
-  return await pass.batches.drain(removeBatch(pass, "audits", select, { cutoff }));
+  return await pass.batches.drain(removeBatch(pass, { table: "audits", select, values: { cutoff } }));
 }
 
 /** Gives back up to `limit` free pages of an INCREMENTAL file: how many it gave. */
