@@ -594,6 +594,26 @@ function nextSessionCursor(rows: readonly PagedSessionRow[], limit: number): str
   return rows.length > limit && last !== undefined ? encodeCursor(["active", last.lastActiveAt, last.sessionId]) : null;
 }
 
+/** The `sessions` columns of a {@link StoredSessionSummary}, its lineage as the row holds it. */
+const SUMMARY_COLUMNS = {
+  sessionId: sessions.sessionId,
+  host: sessions.host,
+  cwd: sessions.cwd,
+  repositoryId: sessions.repositoryId,
+  startedAt: sessions.startedAt,
+  endedAt: sessions.endedAt,
+  dispatchedBySessionId: sessions.dispatchedBySessionId,
+  dispatchedByAgentId: sessions.dispatchedByAgentId,
+};
+
+/** Session `sessionId`'s row with no count of its events; undefined where none is recorded. */
+function sessionRow(database: RerailDatabase, sessionId: string): Omit<StoredSessionSummary, "eventCount"> | undefined {
+  const row = database.select(SUMMARY_COLUMNS).from(sessions).where(eq(sessions.sessionId, sessionId)).get();
+  if (row === undefined) return undefined;
+  const { dispatchedBySessionId, dispatchedByAgentId, ...summary } = row;
+  return { ...summary, dispatchedBy: dispatchedRef(dispatchedBySessionId, dispatchedByAgentId) };
+}
+
 function listSessions(
   database: RerailDatabase,
   { sessionId, startedAtOrAfter, repositoryIds }: {
@@ -603,17 +623,7 @@ function listSessions(
   } = {},
 ): StoredSessionSummary[] {
   return database
-    .select({
-      sessionId: sessions.sessionId,
-      host: sessions.host,
-      cwd: sessions.cwd,
-      repositoryId: sessions.repositoryId,
-      startedAt: sessions.startedAt,
-      endedAt: sessions.endedAt,
-      eventCount: count(events.sequence),
-      dispatchedBySessionId: sessions.dispatchedBySessionId,
-      dispatchedByAgentId: sessions.dispatchedByAgentId,
-    })
+    .select({ ...SUMMARY_COLUMNS, eventCount: count(events.sequence) })
     .from(sessions)
     .leftJoin(events, eq(events.sessionId, sessions.sessionId))
     .where(and(
@@ -807,15 +817,63 @@ function trackedFromStart(source: EventSource, sessionId: string): boolean {
 }
 
 /**
- * The steers session `sessionId` was given, per rule, not per hook output (plan D5): the person counts the steer lines
- * they saw, and one edit can steer two rules. A receipt naming no rules still delivered one steer, as does one whose
- * `ruleIds` is no list. A receipt whose text is no JSON is not counted, and is named once (`readPastDamage`).
+ * The steers session `sessionId` was given by its receipts past the sequence `after`, per rule, not per hook output
+ * (plan D5): the person counts the steer lines they saw, and one edit can steer two rules. A receipt naming no rules
+ * still delivered one steer, as does one whose `ruleIds` is no list. A receipt whose text is no JSON is not counted, and
+ * is named once (`readPastDamage`).
  */
-function steeringCount(source: EventSource, sessionId: string): number {
-  const receipts = and(eq(events.sessionId, sessionId), eq(events.kind, "steering-delivered"));
+function steersPast(source: EventSource, sessionId: string, after: number): TallyStep {
+  const receipts = and(eq(events.sessionId, sessionId), eq(events.kind, "steering-delivered"), gt(events.sequence, after));
   return readPastDamage(source, receipts, valid => source.database.select({
-    total: sql<number>`coalesce(sum(CASE WHEN ${valid} THEN max(1, coalesce(json_array_length(${events.payloadJson}, '$.ruleIds'), 0)) ELSE 0 END), 0)`,
-  }).from(events).where(receipts).get()!.total);
+    through: sql<number | null>`max(${events.sequence})`,
+    added: sql<number>`coalesce(sum(CASE WHEN ${valid} THEN max(1, coalesce(json_array_length(${events.payloadJson}, '$.ruleIds'), 0)) ELSE 0 END), 0)`,
+  }).from(events).where(receipts).get()!);
+}
+
+/** How many events session `sessionId` holds past the sequence `after`, and the newest of them. */
+function eventsPast(database: RerailDatabase, sessionId: string, after: number): TallyStep {
+  return database.select({ through: sql<number | null>`max(${events.sequence})`, added: count() }).from(events)
+    .where(and(eq(events.sessionId, sessionId), gt(events.sequence, after))).get()!;
+}
+
+/** The sequence of session `sessionId`'s first event; undefined for a session with none. */
+function firstEvent(database: RerailDatabase, sessionId: string): number | undefined {
+  return database.select({ sequence: events.sequence }).from(events).where(eq(events.sessionId, sessionId))
+    .orderBy(asc(events.sequence)).limit(1).get()?.sequence;
+}
+
+/** A sum over the events of a session past a sequence (`added`), and the newest of those events; null for none. */
+interface TallyStep {
+  readonly through: number | null;
+  readonly added: number;
+}
+
+/** How many sessions a reader keeps a tally of: the ones read last. */
+const KEPT_TALLIES = 1_024;
+
+/**
+ * A sum over each session's events that a reader keeps and brings forward over the events written since it last read
+ * the session, so a read visits those, not the whole session. Rerail removes a session's events only with the session
+ * (`rerail reset`), and SQLite never gives a removed event's sequence again (AUTOINCREMENT): while the session's first
+ * event is the one a tally started from, the tally holds every event up to the newest it counted.
+ */
+class SessionTallies {
+  // not checkout-keyed: session ids, each session's events and nothing of its checkout.
+  readonly #kept = new Map<string, { readonly first: number; readonly through: number; readonly total: number }>();
+
+  /** The sum over session `sessionId`'s events, whose first is `first`; `past` sums the events past a sequence. */
+  total(sessionId: string, first: number | undefined, past: (after: number) => TallyStep): number {
+    const kept = this.#kept.get(sessionId);
+    this.#kept.delete(sessionId);
+    if (first === undefined) return 0;
+    const from = kept?.first === first ? kept : { first, through: 0, total: 0 };
+    const step = past(from.through);
+    const tally = { first, through: step.through ?? from.through, total: from.total + step.added };
+    this.#kept.set(sessionId, tally);
+    // A Map keeps the order of insertion: its first key is the session read longest ago.
+    if (this.#kept.size > KEPT_TALLIES) this.#kept.delete(this.#kept.keys().next().value!);
+    return tally.total;
+  }
 }
 
 /**
@@ -1358,6 +1416,9 @@ export class SqliteSessionReader {
   readonly #database: LazyReadonlyRerailDatabase;
   readonly #repositoryIds: string | readonly string[] | undefined;
   readonly #log: StoredListLog;
+  /** Each session's event count and steers, as this reader last counted them. */
+  readonly #eventCounts = new SessionTallies();
+  readonly #steerCounts = new SessionTallies();
 
   /** `log`: where the line that names an event whose stored text does not read goes (`sayLeftOut`). */
   constructor(path: string, { repositoryId, log = process.stderr }: RepositoryScope & { log?: StoredListLog } = {}) {
@@ -1372,9 +1433,16 @@ export class SqliteSessionReader {
     return database === undefined ? [] : listSessions(database, { repositoryIds: repositoryIds ?? this.#repositoryIds });
   }
 
+  /** Session `sessionId`, with its events counted from where this reader last counted them (`SessionTallies`). */
   session(sessionId: string): StoredSessionSummary | undefined {
     const database = this.#database.open();
-    return database === undefined ? undefined : listSessions(database, { sessionId })[0];
+    if (database === undefined) return undefined;
+    return database.transaction(() => {
+      const session = sessionRow(database, sessionId);
+      if (session === undefined) return undefined;
+      const eventCount = this.#eventCounts.total(sessionId, firstEvent(database, sessionId), after => eventsPast(database, sessionId, after));
+      return { ...session, eventCount };
+    });
   }
 
   /**
@@ -1409,7 +1477,9 @@ export class SqliteSessionReader {
       const { owners, catalog, current } = hudRules(source, sessionId);
       return {
         activeRuleCount: current === undefined ? null : current.activeRuleCount,
-        steeringCount: trackedFromStart(source, sessionId) ? steeringCount(source, sessionId) : null,
+        steeringCount: trackedFromStart(source, sessionId)
+          ? this.#steerCounts.total(sessionId, firstEvent(database, sessionId), after => steersPast(source, sessionId, after))
+          : null,
         overlays: current !== undefined && isWorktreePack(catalog.packs.get(WORKTREE_PACK_ID)) ? [WORKTREE_PACK_ID] : [],
         ...sessionConflictFooter(database, sessionId, owners),
       };

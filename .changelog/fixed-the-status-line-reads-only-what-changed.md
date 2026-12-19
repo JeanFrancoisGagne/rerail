@@ -1,0 +1,1 @@
+The daemon no longer reads each open Claude Code session's whole history to redraw its status line: a redraw reads the events written since the last one and looks up only the sessions it may draw, so what it reads no longer grows with the database.

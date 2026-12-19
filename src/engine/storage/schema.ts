@@ -425,6 +425,8 @@ export const sessions = sqliteTable(
   table => [
     index("sessions_repository_started").on(table.repositoryId, table.startedAt),
     index("sessions_checkout_started").on(table.checkoutPath, table.startedAt),
+    // The open sessions alone, which the daemon looks up on each change it draws status lines for (`drawnSessions`).
+    index("sessions_open").on(table.host, table.sessionId).where(sql`${table.endedAt} IS NULL`),
   ],
 );
 

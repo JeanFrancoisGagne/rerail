@@ -934,6 +934,7 @@ describe("resetRepositoryHistory", () => {
       // The running session keeps recording through its existing connection.
       writer.append({ sessionId: "running", eventId: "before", kind: "user-prompt", observedAt: 130, payload: { text: "again" } });
       expect(reader.events("running").map(event => [event.eventId, event.observedAt])).toEqual([["before", 130]]);
+      expect(reader.session("running")).toMatchObject({ eventCount: 1 });
 
       // Once the session has ended its row goes with the next reset; a writer holding the descriptor heals the row.
       writer.closeSession("running", 135);
@@ -942,7 +943,8 @@ describe("resetRepositoryHistory", () => {
         writer.append({ sessionId: "running", eventId: "orphan", kind: "turn-end", observedAt: 140, payload: {} }),
       ).toThrow(/FOREIGN KEY/u);
       writer.append({ sessionId: "running", eventId: "healed", kind: "turn-end", observedAt: 141, payload: {} }, running);
-      expect(reader.session("running")).toMatchObject({ repositoryId: "alpha" });
+      // Its events are counted afresh, not from what the reader counted before the reset.
+      expect(reader.session("running")).toMatchObject({ repositoryId: "alpha", eventCount: 1 });
       expect(reader.events("running").map(event => event.eventId)).toEqual(["healed"]);
       expect(reader.session("elsewhere")).toMatchObject({ eventCount: 1 });
     } finally {

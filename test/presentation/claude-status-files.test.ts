@@ -86,6 +86,78 @@ function recordSilentSession(sessionId: string, lastEventAt: number): void {
   store.append({ sessionId, kind: "user-prompt", payload: {}, observedAt: lastEventAt }, session);
 }
 
+/**
+ * Grows the database as months of use do: `count` more events in the session `sessionId`, one in ten a steer receipt
+ * naming one rule, and `ended` more Claude Code sessions that ended a day ago. One statement each, past the store, so
+ * a case reaches the sizes a person's database has in a moment.
+ */
+function grow(sessionId: string, count: number, ended: number): void {
+  const database = openRerailDatabase(databasePath);
+  const now = Date.now();
+  try {
+    database.$client.prepare(`WITH RECURSIVE k(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM k WHERE n < ?)
+      INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
+      SELECT ?, ? || n, iif(n % 10 = 0, 'steering-delivered', 'tool-call'), ?, iif(n % 10 = 0, '{"ruleIds":["team:one"]}', '{}') FROM k`)
+      .run(count, sessionId, `grown-${count}-`, now);
+    database.$client.prepare(`WITH RECURSIVE k(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM k WHERE n < ?)
+      INSERT INTO sessions (session_id, host, cwd, started_at, ended_at) SELECT ? || n, 'claude-code', ?, ?, ? FROM k`)
+      .run(ended, `ended-${ended}-`, workspace, now - DAY_MS, now - DAY_MS);
+  } finally {
+    database.$client.close();
+  }
+}
+
+/** What a pass reads from the database: the statements it prepares, and the rows of each table they look at. */
+interface PassReads {
+  statements: number;
+  sessions: number;
+  /** Rows of `events` other than steer receipts. */
+  events: number;
+  receipts: number;
+}
+
+/**
+ * The reads of `kept`'s next pass. `sessions` and `events` are each read through a view of the table that notes every
+ * row a statement looks at, its indexes kept; the tables come back once the pass is done.
+ */
+async function passReads(kept: ClaudeStatusFiles): Promise<PassReads> {
+  const reads: PassReads = { statements: 0, sessions: 0, events: 0, receipts: 0 };
+  const database = stores.database().$client;
+  const noting = new WeakSet<Database.Database>();
+  const note = (connection: Database.Database): void => {
+    if (noting.has(connection)) return;
+    connection.function("note_session_read", () => {
+      reads.sessions += 1;
+      return 1;
+    });
+    connection.function("note_event_read", (kind: string) => {
+      reads[kind === "steering-delivered" ? "receipts" : "events"] += 1;
+      return 1;
+    });
+    noting.add(connection);
+  };
+  const prepare = Database.prototype.prepare;
+  const observe = vi.spyOn(Database.prototype, "prepare").mockImplementation(function (this: Database.Database, source: string) {
+    if (this.name === database.name) {
+      reads.statements += 1;
+      note(this);
+    }
+    return prepare.call(this, source);
+  });
+  note(database);
+  database.exec(`ALTER TABLE sessions RENAME TO test_sessions; ALTER TABLE events RENAME TO test_events;
+    CREATE VIEW sessions AS SELECT * FROM test_sessions WHERE note_session_read();
+    CREATE VIEW events AS SELECT * FROM test_events WHERE note_event_read(kind);`);
+  try {
+    await kept.refresh();
+  } finally {
+    observe.mockRestore();
+    database.exec(`DROP VIEW events; DROP VIEW sessions;
+      ALTER TABLE test_events RENAME TO events; ALTER TABLE test_sessions RENAME TO sessions;`);
+  }
+  return reads;
+}
+
 /** The session's status file as its three lines; undefined when it has none. */
 function drawn(sessionId: string): string[] | undefined {
   const path = join(folder, sessionId);
@@ -235,6 +307,29 @@ describe("the Claude Code status files the daemon keeps", () => {
     expect([...reads], "event reads during refresh").not.toContain("ended-without-file");
     expect(selected).toEqual([["still-open"], ["ended-with-file", "still-open"]]);
     expect(shown(drawn("still-open")![2]!)).toBe("R E R A I L ● 3 rules");
+  });
+
+  // A pass runs on each change the daemon sees, about once a second while agents work.
+  it("reads as much on each change however long the session and however many sessions the database holds", async () => {
+    const session = recordSession("session-one", workspace, 3);
+    const recorded = stores.reader.session(session.sessionId)!.eventCount;
+    grow(session.sessionId, 500, 3);
+    const kept = keeper();
+    await kept.refresh();
+    store.recordSteer(session, "at-500", ["team:one"]);
+    const small = await passReads(kept);
+    grow(session.sessionId, 24_500, 396);
+    await kept.refresh();
+    store.recordSteer(session, "at-25000", ["team:one"]);
+    const large = await passReads(kept);
+    expect(large.events, "rows of events").toBe(small.events);
+    expect(large.receipts, "steer receipts").toBe(small.receipts);
+    expect(large.sessions, "rows of sessions").toBe(small.sessions);
+    expect(large.statements, "statements").toBe(small.statements);
+    // A pass with nothing new draws the same counts.
+    await kept.refresh();
+    expect(shown(drawn("session-one")![2]!)).toBe("R E R A I L ● 3 rules · steered 2502×");
+    expect(stores.reader.session(session.sessionId)!.eventCount).toBe(recorded + 500 + 1 + 24_500 + 1);
   });
 
   it("leaves everything in the folder that is not a session's status file, or a write of one cut short", async () => {
