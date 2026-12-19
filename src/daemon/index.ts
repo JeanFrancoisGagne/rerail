@@ -5,3 +5,4 @@
  */
 export { DAEMON_PORT_FILE, DEFAULT_DAEMON_PORT, defaultEngineSocketPath, DEV_CLOSE_UNUSED_RUNTIMES_PATH, RerailDaemon } from "./daemon.js";
 export { HISTORY_SYNC_PERIOD_MS, startHistorySync, type HistorySync } from "./history-sync.js";
+export { historyKeeper } from "./history-keeper.js";

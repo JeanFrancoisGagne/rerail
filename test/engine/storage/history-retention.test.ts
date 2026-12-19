@@ -5,13 +5,15 @@ import { join } from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import { openRerailDatabase, type RerailDatabase } from "../../../src/engine/storage/database.js";
-import { keepHistoryWithin, keepHistoryWithinFile, writeHistoryLimits } from "../../../src/engine/storage/retention/history-retention.js";
+import { type HistoryKeeper, keepHistoryWithin, keepHistoryWithinFile, writeHistoryLimits } from "../../../src/engine/storage/retention/history-retention.js";
 import { audits, events, sessions } from "../../../src/engine/storage/schema.js";
 import { removeFolder } from "../../support/platform/remove-folder.js";
 
 const DAY = 86_400_000;
 const NOW = Date.UTC(2026, 11, 19, 12);
 const PAYLOAD = "x".repeat(4_000);
+/** These cases read what the pass removes; what it keeps for Since install is the API's (`history-kept.test.ts`). */
+const KEEP_NOTHING: HistoryKeeper = { keep: () => undefined };
 /** No wait, but a turn of the event loop, so a pass that never ends still lets the test's timeout end it. */
 const noPause = (): Promise<void> => new Promise(resolve => setImmediate(resolve));
 
@@ -59,7 +61,7 @@ describe("keepHistoryWithin", () => {
       audit(database, "repository-40-days-ago", null, NOW - 40 * DAY);
       audit(database, "repository-yesterday", null, NOW - DAY);
 
-      const kept = await keepHistoryWithin(database, { now: () => NOW, pause: noPause });
+      const kept = await keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause });
 
       expect([kept.sessions, kept.audits]).toEqual([1, 1]);
       expect(sessionIds(database)).toEqual(["ended-yesterday", "open-for-60-days"]);
@@ -77,7 +79,7 @@ describe("keepHistoryWithin", () => {
       for (const day of [4, 3, 2, 1]) session(database, `ended-${day}-days-ago`, NOW - day * DAY - 1, NOW - day * DAY, 300);
       session(database, "open", NOW - DAY, null, 1);
 
-      await keepHistoryWithin(database, { now: () => NOW, pause: noPause });
+      await keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause });
 
       expect(sessionIds(database)).toEqual(["ended-1-days-ago", "open"]);
       expect((pragma(database, "page_count") - pragma(database, "freelist_count")) * pragma(database, "page_size")).toBeLessThanOrEqual(2 * 1_048_576);
@@ -99,7 +101,7 @@ describe("keepHistoryWithin", () => {
           .run(`written-between-${left.length}`);
       };
 
-      await keepHistoryWithin(database, { now: () => NOW, pause, most: 4, timer: () => 0 });
+      await keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause, most: 4, timer: () => 0 });
 
       expect(left.slice(0, 4)).toEqual([10, 6, 2, 0]);
       expect(Number(other.prepare("SELECT count(*) FROM policy_session_owners").pluck().get())).toBe(left.length);
@@ -122,7 +124,7 @@ describe("keepHistoryWithin", () => {
         await noPause();
       };
 
-      await keepHistoryWithin(database, { now: () => NOW, pause, most: 4, timer: () => 0 });
+      await keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause, most: 4, timer: () => 0 });
 
       expect(sessionIds(database)).toEqual(["resumed"]);
       expect(database.select().from(events).all()).toHaveLength(6);
@@ -143,7 +145,7 @@ describe("keepHistoryWithinFile", () => {
     database.$client.close();
     const before = statSync(path).size;
 
-    await keepHistoryWithinFile(path, { now: () => NOW, pause: noPause });
+    await keepHistoryWithinFile(path, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause });
 
     expect(before - statSync(path).size).toBeGreaterThan(500 * 4_000);
   });
@@ -161,7 +163,7 @@ describe("keepHistoryWithinFile", () => {
     database.$client.close();
     const before = statSync(path).size;
 
-    await keepHistoryWithinFile(path, { now: () => NOW, pause: noPause });
+    await keepHistoryWithinFile(path, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause });
 
     expect(before - statSync(path).size).toBeGreaterThan(500 * 4_000);
   });
@@ -184,7 +186,7 @@ describe("keepHistoryWithinFile", () => {
         await noPause();
       };
 
-      await keepHistoryWithinFile(path, { now: () => NOW, pause });
+      await keepHistoryWithinFile(path, { keeper: KEEP_NOTHING, now: () => NOW, pause });
 
       expect(statSync(`${path}-wal`).size).toBe(0);
     } finally {

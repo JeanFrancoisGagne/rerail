@@ -4,8 +4,35 @@
  * Its own thread only reads whether a pass has anything to do (`historyUpkeepDue`), and starts none when not.
  */
 import { existsSync } from "node:fs";
+import { Worker } from "node:worker_threads";
 import { openRerailDatabase } from "../engine/storage/database.js";
-import { historyUpkeepDue, keepHistoryInWorker, type HistoryUpkeep } from "../engine/storage/retention/history-retention.js";
+import { historyUpkeepDue, type HistoryUpkeep } from "../engine/storage/retention/history-retention.js";
+
+/** What `keepHistoryInWorker` posts to stop the upkeep's thread (`history-upkeep-worker.ts`). */
+export const UPKEEP_STOP = "rerail-history-upkeep-stop";
+
+/**
+ * Runs one upkeep pass over the file at `path` on a worker thread (`history-upkeep-worker.ts`), so its batches, the
+ * rebuild of an earlier build's file included, never run on the calling thread, which in the daemon answers every
+ * session's hooks. `signal` stops it before its next batch. Resolves to what the pass did; rejects with what the thread
+ * threw.
+ */
+export function keepHistoryInWorker(path: string, signal?: AbortSignal): Promise<HistoryUpkeep | undefined> {
+  const fromSource = new URL(import.meta.url).pathname.endsWith(".ts");
+  const entry = new URL(`./history-upkeep-worker.${fromSource ? "ts" : "js"}`, import.meta.url);
+  const worker = new Worker(entry, { workerData: { path }, ...(fromSource ? { execArgv: ["--import", "tsx"] } : {}) });
+  const stop = (): void => worker.postMessage(UPKEEP_STOP);
+  signal?.addEventListener("abort", stop, { once: true });
+  return new Promise<HistoryUpkeep | undefined>((resolve, reject) => {
+    let kept: HistoryUpkeep | undefined;
+    worker.on("message", (message: HistoryUpkeep | undefined) => { kept = message; });
+    worker.once("error", reject);
+    worker.once("exit", code => {
+      if (code === 0) resolve(kept);
+      else reject(new Error(`the thread keeping history within its limits exited with code ${code}`));
+    });
+  }).finally(() => signal?.removeEventListener("abort", stop));
+}
 
 /** How often a running daemon removes the history past its limits: history stays at most this long past them. */
 const HISTORY_UPKEEP_INTERVAL_MS = 60 * 60 * 1000;

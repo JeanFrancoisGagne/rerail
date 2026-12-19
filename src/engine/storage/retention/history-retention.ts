@@ -12,8 +12,8 @@
  *
  * Each batch is one write transaction on the upkeep's own connection, sized to hold the write lock about `BATCH_MS`,
  * after a pause, so other writers commit between batches; the daemon runs it on a thread of its own
- * (`keepHistoryInWorker`), so no hook waits for it. It never waits inside SQLite for another connection: it pauses and
- * tries again.
+ * (`keepHistoryInWorker` in `daemon/history-upkeep.ts`), so no hook waits for it. It never waits inside SQLite for
+ * another connection: it pauses and tries again.
  *
  * A file whose `auto_vacuum` is INCREMENTAL, as every file this build creates (`database.ts`), gives the pages the
  * deletes freed back to the file system, in batches (`incremental_vacuum`). A file an earlier build made cannot, until
@@ -23,7 +23,6 @@
  */
 import { existsSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
-import { Worker } from "node:worker_threads";
 import type Database from "better-sqlite3";
 import { eraseFreedPages, openRerailDatabase, type RerailDatabase } from "../database.js";
 import { historyLimits } from "../schema.js";
@@ -53,7 +52,25 @@ export function writeHistoryLimits(database: RerailDatabase, limits: HistoryLimi
   database.insert(historyLimits).values({ id: 1, ...values }).onConflictDoUpdate({ target: historyLimits.id, set: values }).run();
 }
 
+/**
+ * What a pass is about to remove, in the transaction that removes it: an ended session's history (before its first
+ * batch), a batch of `events` or `audits` rows by rowid, or the session's own row (last).
+ */
+export type HistoryRemoval =
+  | { readonly kind: "session" | "session-row"; readonly session: string }
+  | { readonly kind: "events" | "audits"; readonly rowids: readonly number[] };
+
+/**
+ * Keeps what the dashboard's Since install counts of what a pass removes (`kept-history.ts`), in the transaction that
+ * removes it, before it goes.
+ */
+export interface HistoryKeeper {
+  keep(database: RerailDatabase, removal: HistoryRemoval): void;
+}
+
 export interface HistoryUpkeepOptions {
+  /** Keeps what Since install counts of the history the pass removes. */
+  readonly keeper: HistoryKeeper;
   /** The window's end, epoch ms. */
   readonly now?: () => number;
   /** Waits before each batch, and between tries while another connection holds the lock; tests pass their own. */
@@ -179,34 +196,62 @@ function nextSession(client: Database.Database, cutoff: number, limits: HistoryL
     + "ORDER BY ended_at LIMIT 1").pluck().get({ cutoff, over }) as string | undefined;
 }
 
-/** Removes `session` and its history in batches; false when stopped first. */
-async function removeSession(client: Database.Database, session: string, batches: Batches): Promise<boolean> {
+/** A pass's database, its keeper and its batches. */
+interface Pass {
+  readonly database: RerailDatabase;
+  readonly keeper: HistoryKeeper;
+  readonly batches: Batches;
+}
+
+/**
+ * In one write transaction: the rows of `table` that `select` (with `values` and the batch's `limit`) picks, kept by
+ * the pass's keeper (events and audits), then removed. How many it removed.
+ */
+function removeBatch(pass: Pass, table: string, select: string, values: Record<string, unknown>): (limit: number) => number {
+  const client = pass.database.$client;
+  const picked = client.prepare(select).pluck();
+  const remove = client.prepare(`DELETE FROM ${table} WHERE rowid IN (SELECT value FROM json_each(@rowids))`);
+  return limit => client.transaction(() => {
+    const rowids = picked.all({ ...values, limit }) as number[];
+    if (rowids.length === 0) return 0;
+    if (table === "events" || table === "audits") pass.keeper.keep(pass.database, { kind: table, rowids });
+    return remove.run({ rowids: JSON.stringify(rowids) }).changes;
+  }).immediate();
+}
+
+/** Removes `session` and its history in batches, kept first by the pass's keeper; false when stopped first. */
+async function removeSession(pass: Pass, session: string): Promise<boolean> {
+  const client = pass.database.$client;
+  const { batches } = pass;
+  if (await batches.once(() => client.transaction(() => pass.keeper.keep(pass.database, { kind: "session", session })).immediate()) === STOPPED) return false;
   for (const table of SESSION_TABLES) {
-    const remove = client.prepare(`DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE session_id = @session AND ${ENDED} LIMIT @limit)`);
-    if (await batches.drain(limit => client.transaction(() => remove.run({ session, limit }).changes).immediate()) === STOPPED) return false;
+    const select = `SELECT rowid FROM ${table} WHERE session_id = @session AND ${ENDED} ORDER BY rowid LIMIT @limit`;
+    if (await batches.drain(removeBatch(pass, table, select, { session })) === STOPPED) return false;
   }
   const last = SESSION_LAST.map(statement => client.prepare(statement));
   const ended = client.prepare(`SELECT ${ENDED}`).pluck();
   return await batches.once(() => client.transaction(() => {
-    if (ended.get({ session }) === 1) for (const statement of last) statement.run({ session });
+    if (ended.get({ session }) !== 1) return;
+    pass.keeper.keep(pass.database, { kind: "session-row", session });
+    for (const statement of last) statement.run({ session });
   }).immediate()) !== STOPPED;
 }
 
 /** Removes the due ended sessions, oldest first: how many, or `STOPPED`. */
-async function removeEndedSessions(client: Database.Database, cutoff: number, limits: HistoryLimits, batches: Batches): Promise<number | typeof STOPPED> {
+async function removeEndedSessions(pass: Pass, cutoff: number, limits: HistoryLimits): Promise<number | typeof STOPPED> {
+  const client = pass.database.$client;
   let removed = 0;
   for (let session = nextSession(client, cutoff, limits); session !== undefined; session = nextSession(client, cutoff, limits)) {
-    if (!(await removeSession(client, session, batches))) return STOPPED;
+    if (!(await removeSession(pass, session))) return STOPPED;
     removed += 1;
   }
   return removed;
 }
 
-/** Removes the audits no session owns that began before `cutoff`, oldest first: how many, or `STOPPED`. */
-async function removeOwnerlessAudits(client: Database.Database, cutoff: number, batches: Batches): Promise<number | typeof STOPPED> {
-  const remove = client.prepare("DELETE FROM audits WHERE rowid IN (SELECT rowid FROM audits WHERE session_id IS NULL AND started_at < @cutoff "
-    + "ORDER BY started_at LIMIT @limit)");
-  return await batches.drain(limit => client.transaction(() => remove.run({ cutoff, limit }).changes).immediate());
+/** Removes the audits no session owns that began before `cutoff`, oldest first, kept first: how many, or `STOPPED`. */
+async function removeOwnerlessAudits(pass: Pass, cutoff: number): Promise<number | typeof STOPPED> {
+  const select = "SELECT rowid FROM audits WHERE session_id IS NULL AND started_at < @cutoff ORDER BY started_at LIMIT @limit";
+  return await pass.batches.drain(removeBatch(pass, "audits", select, { cutoff }));
 }
 
 /** Gives back up to `limit` free pages of an INCREMENTAL file: how many it gave. */
@@ -239,14 +284,14 @@ async function giveBackPages(database: RerailDatabase, limits: HistoryLimits, op
  * One upkeep pass over `database`: removes the history past the person's limits (`readHistoryLimits`), oldest first,
  * then gives the freed pages back. A stop ends it before its next batch; what it removed so far stays removed.
  */
-export async function keepHistoryWithin(database: RerailDatabase, options: HistoryUpkeepOptions = {}): Promise<HistoryUpkeep> {
+export async function keepHistoryWithin(database: RerailDatabase, options: HistoryUpkeepOptions): Promise<HistoryUpkeep> {
   const client = database.$client;
   const bytesBefore = fileBytes(pagesOf(client));
   const limits = readHistoryLimits(database);
   const cutoff = (options.now ?? Date.now)() - limits.keepDays * DAY_MS;
-  const batches = new Batches(options);
-  const sessions = await removeEndedSessions(client, cutoff, limits, batches);
-  const audits = sessions === STOPPED ? STOPPED : await removeOwnerlessAudits(client, cutoff, batches);
+  const pass: Pass = { database, keeper: options.keeper, batches: new Batches(options) };
+  const sessions = await removeEndedSessions(pass, cutoff, limits);
+  const audits = sessions === STOPPED ? STOPPED : await removeOwnerlessAudits(pass, cutoff);
   if (audits !== STOPPED) await giveBackPages(database, limits, options);
   return { sessions: counted(sessions), audits: counted(audits), bytesBefore, bytesAfter: fileBytes(pagesOf(client)) };
 }
@@ -294,7 +339,7 @@ async function emptyLog(client: Database.Database, options: HistoryUpkeepOptions
  * {@link keepHistoryWithin} on a connection of its own to the file at `path`, which waits for no other connection inside
  * SQLite, then empties the log the pass filled (`emptyLog`). Nothing for a file not there yet.
  */
-export async function keepHistoryWithinFile(path: string, options: HistoryUpkeepOptions = {}): Promise<HistoryUpkeep | undefined> {
+export async function keepHistoryWithinFile(path: string, options: HistoryUpkeepOptions): Promise<HistoryUpkeep | undefined> {
   if (!existsSync(path)) return undefined;
   const database = openRerailDatabase(path);
   try {
@@ -305,29 +350,4 @@ export async function keepHistoryWithinFile(path: string, options: HistoryUpkeep
   } finally {
     database.$client.close();
   }
-}
-
-/** What `keepHistoryInWorker` posts to stop the upkeep's thread (`history-retention-worker.ts`). */
-export const UPKEEP_STOP = "rerail-history-upkeep-stop";
-
-/**
- * Runs {@link keepHistoryWithinFile} on a worker thread, so its batches, the rebuild of an earlier build's file
- * included, never run on the calling thread, which in the daemon answers every session's hooks. `signal` stops it before
- * its next batch. Resolves to what the pass did; rejects with what the thread threw.
- */
-export function keepHistoryInWorker(path: string, signal?: AbortSignal): Promise<HistoryUpkeep | undefined> {
-  const fromSource = new URL(import.meta.url).pathname.endsWith(".ts");
-  const entry = new URL(`./history-retention-worker.${fromSource ? "ts" : "js"}`, import.meta.url);
-  const worker = new Worker(entry, { workerData: { path }, ...(fromSource ? { execArgv: ["--import", "tsx"] } : {}) });
-  const stop = (): void => worker.postMessage(UPKEEP_STOP);
-  signal?.addEventListener("abort", stop, { once: true });
-  return new Promise<HistoryUpkeep | undefined>((resolve, reject) => {
-    let kept: HistoryUpkeep | undefined;
-    worker.on("message", (message: HistoryUpkeep | undefined) => { kept = message; });
-    worker.once("error", reject);
-    worker.once("exit", code => {
-      if (code === 0) resolve(kept);
-      else reject(new Error(`the thread keeping history within its limits exited with code ${code}`));
-    });
-  }).finally(() => signal?.removeEventListener("abort", stop));
 }
