@@ -265,6 +265,7 @@ describe("a Settings switch after its write", () => {
     changeScope({ repository: "A", checkout: "/work/a" });
     data.presence = "compact";
     data.followGitignore = true;
+    data.historyLimits = { keepDays: 30, keepMegabytes: 2_048 };
   });
 
   afterEach(() => {
@@ -274,6 +275,7 @@ describe("a Settings switch after its write", () => {
   const switches = [
     { name: "the footer", act: () => settingsActions.presence("silent"), shown: () => data.presence, was: "compact", now: "silent" },
     { name: "Follow .gitignore", act: () => settingsActions.gitignore("off"), shown: () => data.followGitignore, was: true, now: false },
+    { name: "History kept", act: () => settingsActions.keepdays("90"), shown: () => data.historyLimits?.keepDays, was: 30, now: 90 },
   ];
 
   it.each(switches)("$name keeps its new value when the daemon made the change but could not confirm it on the disk", async ({ act, shown, now }) => {

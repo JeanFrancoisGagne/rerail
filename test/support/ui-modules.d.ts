@@ -218,6 +218,7 @@ declare module "*/ui/state.js" {
     followGitignore: boolean | null;
     /** The status line's footer, as Settings shows it. */
     presence: "compact" | "silent" | null;
+    historyLimits: { keepDays: number; keepMegabytes: number } | null;
     sessionDetail: Map<string, SessionDetail>;
     repositories: Array<{ repositoryKey: string; [k: string]: unknown }>;
     updatedAt: number;
@@ -647,8 +648,13 @@ declare module "*/ui/views/merge.js" {
 }
 
 declare module "*/ui/views/settings.js" {
-  /** Settings' controls by `data-act`: the footer's switch and Follow .gitignore's. */
-  export const actions: { presence(value: "compact" | "silent"): Promise<void>; gitignore(value: "on" | "off"): Promise<void> };
+  /** Settings' controls by `data-act`: the footer's switch, Follow .gitignore's and History kept's two choices. */
+  export const actions: {
+    presence(value: "compact" | "silent"): Promise<void>;
+    gitignore(value: "on" | "off"): Promise<void>;
+    keepdays(value: string): Promise<void>;
+    keepsize(value: string): Promise<void>;
+  };
 }
 
 declare module "*/ui/views/create.js" {
