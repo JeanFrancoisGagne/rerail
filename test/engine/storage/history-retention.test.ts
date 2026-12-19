@@ -165,4 +165,31 @@ describe("keepHistoryWithinFile", () => {
 
     expect(before - statSync(path).size).toBeGreaterThan(500 * 4_000);
   });
+
+  it("empties the log it filled once another connection's read lets go of it", async () => {
+    const path = await databaseFile();
+    const database = openRerailDatabase(path);
+    session(database, "ended-40-days-ago", NOW - 41 * DAY, NOW - 40 * DAY, 100);
+    database.$client.close();
+    const reader = new Database(path, { readonly: true });
+    const probe = new Database(path, { readonly: true });
+    try {
+      reader.exec("BEGIN");
+      reader.prepare("SELECT count(*) FROM events").get();
+      // The read holds the log through the removal and the first try to empty it, and ends before the second.
+      let pausesWithAllDone = 0;
+      const pause = async (): Promise<void> => {
+        const done = probe.prepare("SELECT count(*) FROM sessions").pluck().get() === 0 && probe.pragma("freelist_count", { simple: true }) === 0;
+        if (done && (pausesWithAllDone += 1) === 3) reader.exec("COMMIT");
+        await noPause();
+      };
+
+      await keepHistoryWithinFile(path, { now: () => NOW, pause });
+
+      expect(statSync(`${path}-wal`).size).toBe(0);
+    } finally {
+      probe.close();
+      reader.close();
+    }
+  });
 });

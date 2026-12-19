@@ -274,9 +274,25 @@ export function historyUpkeepDue(database: RerailDatabase, now: number): boolean
   return pagesDue(pages, limits) || historyDue(database.$client, now - limits.keepDays * DAY_MS, overCap(pages, limits));
 }
 
+/** How many times a pass tries to empty the log while another connection's read holds it: about 30 s of pauses. */
+const LOG_TRIES = 200;
+
+/**
+ * Empties the log (`wal_checkpoint(TRUNCATE)`), trying again after each pause while another connection's read holds it,
+ * at most `LOG_TRIES` times. A rebuild leaves the log as large as the history kept, and SQLite never shrinks it again
+ * by itself while the daemon's connections stay open.
+ */
+async function emptyLog(client: Database.Database, options: HistoryUpkeepOptions): Promise<void> {
+  const batches = new Batches(options);
+  for (let tries = 0; tries < LOG_TRIES; tries += 1) {
+    const emptied = await batches.once(() => (client.pragma("wal_checkpoint(TRUNCATE)") as Array<{ busy: number }>)[0]?.busy === 0);
+    if (emptied !== false) return;
+  }
+}
+
 /**
  * {@link keepHistoryWithin} on a connection of its own to the file at `path`, which waits for no other connection inside
- * SQLite, then empties the log the pass filled when no reader holds it. Nothing for a file not there yet.
+ * SQLite, then empties the log the pass filled (`emptyLog`). Nothing for a file not there yet.
  */
 export async function keepHistoryWithinFile(path: string, options: HistoryUpkeepOptions = {}): Promise<HistoryUpkeep | undefined> {
   if (!existsSync(path)) return undefined;
@@ -284,7 +300,7 @@ export async function keepHistoryWithinFile(path: string, options: HistoryUpkeep
   try {
     database.$client.pragma("busy_timeout = 0");
     const kept = await keepHistoryWithin(database, options);
-    database.$client.pragma("wal_checkpoint(TRUNCATE)");
+    await emptyLog(database.$client, options);
     return kept;
   } finally {
     database.$client.close();
