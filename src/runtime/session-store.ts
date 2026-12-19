@@ -289,7 +289,7 @@ const DECLINED_AUDIT = declinedAudit(CLAIMED_TIES);
 const PAGE_TIES = sql`page_ties tied`;
 
 /** Each audit and rule (`auditId`, `ruleId`) of `session` whose steer a note declined (`DECLINED_AUDIT`). */
-const declinedSteersOf = (session: SQL) => sql`SELECT ${declinedAudit(PAGE_TIES)} AS auditId, note.rule_id AS ruleId FROM ${steerFeedback} note WHERE note.session_id = ${session}`;
+const declinedSteersOf = (session: SQL, ties: SQL) => sql`SELECT ${declinedAudit(ties)} AS auditId, note.rule_id AS ruleId FROM ${steerFeedback} note WHERE note.session_id = ${session}`;
 
 /**
  * The violations (`violationIdentity`, decision 0793) of the steers `steers` selects (its `auditId`, `ruleId`), as a
@@ -309,8 +309,8 @@ const violationsOfSteerSet = (steers: SQL, scope: Scope, checkout?: string) => s
  * How many steered violations of `session` a note declined: those its audit reported for its rule
  * (`violationsOfSteerSet`), each once however many notes or findings name it. The session index skips other notes.
  */
-const declinedViolationCount = (session: SQL, scope: Scope, checkout?: string) => sql`(
-  SELECT count(DISTINCT violation) FROM ${violationsOfSteerSet(declinedSteersOf(session), scope, checkout)})`;
+const declinedViolationCount = (session: SQL, scope: Scope, ties: SQL, checkout?: string) => sql`(
+  SELECT count(DISTINCT violation) FROM ${violationsOfSteerSet(declinedSteersOf(session, ties), scope, checkout)})`;
 
 /**
  * The `declined_steers` table of a read: each audit and rule (`auditId`, `ruleId`) of a steer a note declined
@@ -385,7 +385,7 @@ const deliveredViolationCount = (session: SQL, scope: Scope, checkout?: string) 
  */
 const declinedDeliveredViolationCount = (session: SQL, scope: Scope, checkout?: string) => sql`(
   SELECT count(*) FROM (
-    SELECT violation FROM ${violationsOfSteerSet(declinedSteersOf(session), scope, checkout)}
+    SELECT violation FROM ${violationsOfSteerSet(declinedSteersOf(session, PAGE_TIES), scope, checkout)}
     INTERSECT
     SELECT violation FROM ${violationsOfSteerSet(deliveredSteersOf(session), scope, checkout)}))`;
 
@@ -585,7 +585,7 @@ function pageViolations(database: RerailDatabase, ids: string[], scope: Scope, c
       ${sessionViolationCount(id, scope, sql`found.logged = 0`, checkout)} AS steeredViolations,
       ${sessionViolationCount(id, scope, sql`found.shared`, checkout)} AS sharedViolations,
       ${deliveredViolationCount(id, scope, checkout)} AS deliveredViolations,
-      ${declinedViolationCount(id, scope, checkout)} AS declinedViolations,
+      ${declinedViolationCount(id, scope, PAGE_TIES, checkout)} AS declinedViolations,
       ${declinedDeliveredViolationCount(id, scope, checkout)} AS declinedDeliveredViolations
     FROM requested page`);
 }
@@ -1491,7 +1491,7 @@ export class SqliteSessionReader {
     if (database === undefined) return { violations: 0, notes: [] };
     const scope = repositoryIds ?? this.#repositoryIds;
     return database.transaction(() => ({
-      violations: database.all<{ total: number }>(sql`SELECT ${declinedViolationCount(sql`${sessionId}`, scope)} AS total`)[0]?.total ?? 0,
+      violations: database.all<{ total: number }>(sql`SELECT ${declinedViolationCount(sql`${sessionId}`, scope, CLAIMED_TIES)} AS total`)[0]?.total ?? 0,
       notes: database.all<DeclineNote>(sql`
         SELECT note.rule_id AS ruleId, note.reason AS reason, note.recorded_at AS recordedAt, ${DECLINED_AUDIT} AS auditId
         FROM ${steerFeedback} note
