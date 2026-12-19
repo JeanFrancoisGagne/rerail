@@ -905,7 +905,6 @@ export class RerailDaemon {
       await daemon.#announce(remembered);
       daemon.#statusLines = options.statusLines?.(stores);
       daemon.#startCheckoutPruning();
-      daemon.#startHistoryUpkeep();
       daemon.#startHistorySync();
       daemon.#startUpdateChecks();
       daemon.#startProvenanceMove();
@@ -951,10 +950,14 @@ export class RerailDaemon {
     if (upkeep !== false) this.#historyUpkeep = startHistoryUpkeep(this.#databasePath, upkeep ?? {});
   }
 
-  /** Once nothing can fail the start: the log's sync about every 5 s while commits wait, off the daemon's thread. */
+  /**
+   * Once nothing can fail the start: the log's sync about every 5 s while commits wait, and the history kept within
+   * the person's limits, both off the daemon's thread.
+   */
   #startHistorySync(): void {
     const sync = this.#options.historySync;
     if (sync !== false) this.#historySync = startHistorySync(this.#databasePath, sync ?? {});
+    this.#startHistoryUpkeep();
   }
 
   /** Once nothing can fail the start: the daily ask for a newer Rerail, where the entry point passes one. */

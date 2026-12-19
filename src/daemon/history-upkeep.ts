@@ -34,7 +34,7 @@ function dueAt(path: string): boolean {
 function upkeepLine(kept: HistoryUpkeep | undefined): string | undefined {
   if (kept === undefined || (kept.sessions === 0 && kept.audits === 0 && kept.bytesAfter === kept.bytesBefore)) return undefined;
   const megabytes = (bytes: number): string => (bytes / 1_048_576).toFixed(1);
-  return `rerail daemon: history kept within its limits: removed ${kept.sessions} ended sessions and ${kept.audits} audits no session owned; `
+  return `rerail daemon: history kept within its limits: ended sessions removed ${kept.sessions}, audits no session owned removed ${kept.audits}; `
     + `the database went from ${megabytes(kept.bytesBefore)} MB to ${megabytes(kept.bytesAfter)} MB\n`;
 }
 
