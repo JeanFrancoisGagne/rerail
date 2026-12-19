@@ -70,16 +70,16 @@ describe("Since install after the history upkeep", () => {
   }
 
   /**
-   * Two sessions that ended 40 days before the pass, two still open, and an audit of a change no agent made. `ended`
-   * found a.ts and d.ts, steered a.ts (its steer went out before the tie's audit finished) and a note declined it; it
-   * shares a tie on b.ts with `ended-claimant`, whose only violation it is, and with `open-tie`, which steered and
-   * declined it. `open` found a.ts again.
+   * Two sessions that ended 40 days before the pass, three still open, and an audit of a change no agent made. `ended`
+   * found a.ts and d.ts and steered both (its steer went out before the tie's audit finished), and a note declined d.ts; it
+   * shares a tie on b.ts with `ended-claimant` and `open-claimant`, whose only violation it is, and with `open-tie`, which
+   * steered and declined it. `open` found a.ts again.
    */
   function seedHistory(): void {
-    for (const sessionId of ["ended", "ended-claimant", "open", "open-tie"]) sessionStore.openSession({ host: "codex", sessionId, cwd: root }, T0, "repo");
+    for (const sessionId of ["ended", "ended-claimant", "open", "open-tie", "open-claimant"]) sessionStore.openSession({ host: "codex", sessionId, cwd: root }, T0, "repo");
     seedAudit("ended", { at: T0, path: "src/a.ts", attribution: "writer" });
     seedAudit("ended", { at: T0 + 10, path: "src/d.ts", attribution: "writer" });
-    const claimants = ["ended", "ended-claimant", "open-tie"].map(sessionId => ({ sessionId }));
+    const claimants = ["ended", "ended-claimant", "open-tie", "open-claimant"].map(sessionId => ({ sessionId }));
     seedAudit("ended", { at: T0 + 100, path: "src/b.ts", attribution: "tie", claimants });
     seedAudit("ended", { at: T0 + 200, path: "src/c.ts", attribution: "unattributed" });
     seedAudit("open", { at: T0 + 500, path: "src/a.ts", attribution: "writer" });
@@ -132,7 +132,7 @@ describe("Since install after the history upkeep", () => {
     resetRepositoryHistoryIn(database, ["repo"]);
 
     const { rules, sessions: counts } = await getJson("/api/rules/activity?since=0&repository=repo") as { rules: Record<string, unknown>; sessions: unknown };
-    expect([rules[RULE], counts]).toEqual([undefined, { started: 2, active: 2, withViolations: 0, steers: 0 }]);
+    expect([rules[RULE], counts]).toEqual([undefined, { started: 3, active: 3, withViolations: 0, steers: 0 }]);
   });
 
   it("counts once a session a new event opened again after the upkeep removed it", async () => {
