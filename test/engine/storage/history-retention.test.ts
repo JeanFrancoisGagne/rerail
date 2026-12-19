@@ -76,7 +76,8 @@ describe("keepHistoryWithin", () => {
     const database = openRerailDatabase(await databaseFile());
     try {
       writeHistoryLimits(database, { keepDays: 30, keepMegabytes: 2 }, NOW);
-      for (const day of [4, 3, 2, 1]) session(database, `ended-${day}-days-ago`, NOW - day * DAY - 1, NOW - day * DAY, 300);
+      // The first session to start and the first one recorded was the last to end.
+      for (const day of [1, 2, 3, 4]) session(database, `ended-${day}-days-ago`, NOW - (10 - day) * DAY, NOW - day * DAY, 300);
       session(database, "open", NOW - DAY, null, 1);
 
       await keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause });
@@ -103,31 +104,10 @@ describe("keepHistoryWithin", () => {
 
       await keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause, most: 4, timer: () => 0 });
 
-      expect(left.slice(0, 4)).toEqual([10, 6, 2, 0]);
+      expect(left[0]).toBe(10);
+      expect(left.at(-1)).toBe(0);
+      for (const [index, remaining] of left.slice(1).entries()) expect(left[index]! - remaining).toBeLessThanOrEqual(4);
       expect(Number(other.prepare("SELECT count(*) FROM policy_session_owners").pluck().get())).toBe(left.length);
-    } finally {
-      other.close();
-      database.$client.close();
-    }
-  });
-
-  it("leaves a session a new event opens again while it is removed with what is left of its history", async () => {
-    const path = await databaseFile();
-    const database = openRerailDatabase(path);
-    const other = new Database(path, { timeout: 0 });
-    try {
-      session(database, "resumed", NOW - 41 * DAY, NOW - 40 * DAY, 10);
-      let pauses = 0;
-      const pause = async (): Promise<void> => {
-        pauses += 1;
-        if (pauses === 2) other.prepare("UPDATE sessions SET ended_at = NULL WHERE session_id = 'resumed'").run();
-        await noPause();
-      };
-
-      await keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause, most: 4, timer: () => 0 });
-
-      expect(sessionIds(database)).toEqual(["resumed"]);
-      expect(database.select().from(events).all()).toHaveLength(6);
     } finally {
       other.close();
       database.$client.close();

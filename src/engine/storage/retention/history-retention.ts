@@ -24,8 +24,9 @@
 import { existsSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import type Database from "better-sqlite3";
+import { getTableName } from "drizzle-orm";
 import { eraseFreedPages, openRerailDatabase, type RerailDatabase } from "../database.js";
-import { historyLimits } from "../schema.js";
+import { historyLimits, PRUNED_SESSION_HISTORY_TABLES } from "../schema.js";
 import { isBusy } from "../sqlite-wal.js";
 
 /** How much history to keep: the days of it, and the most megabytes the file's pages may hold. */
@@ -180,7 +181,7 @@ const overCap = (pages: Pages, limits: HistoryLimits): boolean => pages.used * p
 const ENDED = "(SELECT ended_at FROM sessions WHERE session_id = @session) IS NOT NULL";
 
 /** The tables that hold a session's history by its id, a batch of rows at a time. */
-const SESSION_TABLES = ["events", "audits", "work_links", "audit_requests", "provenance_claims"] as const;
+const SESSION_TABLES = PRUNED_SESSION_HISTORY_TABLES.map(table => getTableName(table));
 
 /** The session's last rows, once its history is gone, in one transaction: as `rerail reset` removes an ended session. */
 const SESSION_LAST = [

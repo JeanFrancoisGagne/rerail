@@ -1,6 +1,7 @@
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Worker } from "node:worker_threads";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RerailDaemon } from "../../src/daemon/index.js";
 import { events, openRerailDatabase, sessions } from "../../src/engine/index.js";
@@ -22,10 +23,14 @@ describe("the daemon's history upkeep", () => {
     database.insert(sessions).values({ sessionId: "old", host: "claude-code", cwd: home, startedAt: ended - 1, endedAt: ended }).run();
     database.insert(events).values({ sessionId: "old", eventId: "e", kind: "tool-call", observedAt: ended, payloadJson: "{}" }).run();
 
+    const reports = vi.fn();
+    const watch = (worker: Worker): void => { worker.on("message", reports); };
+    process.on("worker", watch);
+    cleanups.push(() => { process.off("worker", watch); });
     const daemon = await RerailDaemon.start({ version: "test", databasePath, workspaceRoot: home, port: 0, remoteSink: false, checkoutPruning: false });
     cleanups.push(() => daemon.close());
 
-    // The pass runs on the upkeep's worker thread: its completion is what the wait is for.
-    await vi.waitFor(() => expect(database.select().from(sessions).all()).toEqual([]), { timeout: 20_000, interval: 50 });
+    await vi.waitFor(() => expect(reports).toHaveBeenCalledWith(expect.objectContaining({ sessions: 1, audits: 0 })), { timeout: 20_000, interval: 50 });
+    expect(database.select().from(sessions).all()).toEqual([]);
   }, 30_000);
 });

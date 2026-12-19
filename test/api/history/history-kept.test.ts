@@ -13,7 +13,7 @@ import { operations } from "../../../src/api/operations.js";
 import { DatabaseApiStores } from "../../../src/api/stores.js";
 import { historyKeeper } from "../../../src/daemon/index.js";
 import {
-  type AgentRef, type AuditAttribution, audits, checkouts, type CodeRuleViolation, keepHistoryWithin, openRerailDatabase, type RerailDatabase,
+  type AgentRef, type AuditAttribution, audits, checkouts, type CodeRuleViolation, events, keepHistoryWithin, keptRuleCounts, openRerailDatabase, type RerailDatabase,
   repositories, resetRepositoryHistoryIn, sessions, SqliteAuditStore, steerFeedback,
 } from "../../../src/engine/index.js";
 import { SqliteSessionStore } from "../../../src/runtime/index.js";
@@ -48,8 +48,12 @@ describe("Since install after the history upkeep", () => {
       origin: () => "http://127.0.0.1:4737",
     });
     app = createRerailApi(stores, operations, { version: "0.0.0-test" });
-    database.insert(repositories).values({ repositoryKey: "repo", displayName: "repo", configuredAt: null, started: null, createdAt: 1, updatedAt: 1 }).run();
-    database.insert(checkouts).values({ checkoutPath: root, repositoryKey: "repo", cloneId: "clone", started: null, createdAt: 1, lastSeenAt: 1, accepted: true }).run();
+    for (const repositoryKey of ["repo", "other"]) {
+      database.insert(repositories).values({ repositoryKey, displayName: repositoryKey, configuredAt: null, started: null, createdAt: 1, updatedAt: 1 }).run();
+    }
+    for (const [repositoryKey, checkoutPath] of [["repo", root], ["repo", join(root, "nested")], ["other", join(root, "other")]] as const) {
+      database.insert(checkouts).values({ checkoutPath, repositoryKey, cloneId: repositoryKey + checkoutPath, started: null, createdAt: 1, lastSeenAt: 1, accepted: true }).run();
+    }
   });
 
   afterEach(async () => {
@@ -58,10 +62,10 @@ describe("Since install after the history upkeep", () => {
     await removeFolder(root);
   });
 
-  function seedAudit(sessionId: string, audit: { at: number; path: string; attribution: AuditAttribution; claimants?: AgentRef[] }): void {
+  function seedAudit(sessionId: string, audit: { at: number; path: string; attribution: AuditAttribution; claimants?: AgentRef[] }, workspaceRoot = root): void {
     const unattributed = audit.attribution === "unattributed";
     const auditId = auditStore.start({
-      sessionId, workspaceRoot: root, scope: "touched-files", mode: unattributed ? "log" : "steer", revision: 1, catalogRevision: null,
+      sessionId, workspaceRoot, scope: "touched-files", mode: unattributed ? "log" : "steer", revision: 1, catalogRevision: null,
       ruleRevisions: [{ ruleId: RULE, revision: 1 }], paths: [audit.path], attribution: audit.attribution,
       ...(audit.claimants === undefined ? {} : { claimants: audit.claimants }), ...(unattributed ? { logReason: "unattributed" as const } : {}),
     });
@@ -83,8 +87,7 @@ describe("Since install after the history upkeep", () => {
     seedAudit("ended", { at: T0 + 100, path: "src/b.ts", attribution: "tie", claimants });
     seedAudit("ended", { at: T0 + 200, path: "src/c.ts", attribution: "unattributed" });
     seedAudit("open", { at: T0 + 500, path: "src/a.ts", attribution: "writer" });
-    sessionStore.append({ sessionId: "ended", kind: "tool-call", observedAt: T0 + 70, payload: { tool: "Edit" } });
-    sessionStore.append({ sessionId: "ended", kind: "steering-delivered", observedAt: T0 + 120, payload: { ruleIds: [RULE] } });
+    for (const observedAt of [T0 + 70, T0 + 120]) sessionStore.append({ sessionId: "ended", kind: "steering-delivered", observedAt, payload: { ruleIds: [RULE] } });
     sessionStore.append({ sessionId: "open-tie", kind: "steering-delivered", observedAt: T0 + 600, payload: { ruleIds: [RULE] } });
     for (const [id, sessionId, recordedAt] of [["note", "ended", T0 + 310], ["tie-note", "open-tie", T0 + 610]] as const) {
       database.insert(steerFeedback).values({ id, ruleId: RULE, sessionId, repositoryId: "repo", reason: "kept on purpose", rerailVersion: "0", recordedAt }).run();
@@ -110,7 +113,7 @@ describe("Since install after the history upkeep", () => {
     const abort = new AbortController();
     const ended = () => database.select({ id: sessions.sessionId }).from(sessions).all().filter(row => row.id.startsWith("ended")).length;
     const pause = async (): Promise<void> => { if (stop && ended() === 0) abort.abort(); };
-    return await keepHistoryWithin(database, { keeper: historyKeeper, now: () => PASS_AT, pause, signal: abort.signal });
+    return await keepHistoryWithin(database, { keeper: historyKeeper, now: () => PASS_AT, pause, signal: abort.signal, most: 1 });
   }
 
   it.each([
@@ -125,14 +128,51 @@ describe("Since install after the history upkeep", () => {
     expect(await sinceInstall()).toEqual(before);
   });
 
-  it("counts nothing a reset removed, kept or not", async () => {
+  it("keeps one counter per place and rule across sessions and resets only the named repository", async () => {
     seedHistory();
-    await prune();
+    for (let i = 0; i < 12; i += 1) {
+      const sessionId = `ended-${i}`;
+      const repository = i % 2 === 0 ? "repo" : "other";
+      const cwd = join(root, repository === "repo" ? "nested" : "other");
+      sessionStore.openSession({ host: "codex", sessionId, cwd }, T0, repository);
+      seedAudit(sessionId, { at: T0, path: "src/a.ts", attribution: "writer" }, cwd);
+      sessionStore.append({ sessionId, kind: "steering-delivered", observedAt: T0 + 70, payload: { ruleIds: [RULE] } });
+      sessionStore.closeSession(sessionId, T0 + 100);
+    }
+    // A recorder without a repository or checkout still contributes to the unscoped count.
+    for (const sessionId of ["unknown-1", "unknown-2"]) {
+      sessionStore.openSession({ host: "codex", sessionId, cwd: `${root}-elsewhere` }, T0, null);
+      sessionStore.append({ sessionId, kind: "steering-delivered", observedAt: T0 + 70, payload: { ruleIds: [RULE] } });
+      sessionStore.closeSession(sessionId, T0 + 100);
+    }
+    const before = await sinceInstall();
+    const other = await getJson("/api/rules/activity?since=0&repository=other");
+    expect(await prune()).toMatchObject({ sessions: 16 });
+    expect(await sinceInstall()).toEqual(before);
+    expect(database.select().from(keptRuleCounts).all()).toHaveLength(4);
 
     resetRepositoryHistoryIn(database, ["repo"]);
 
+    expect(await getJson("/api/rules/activity?since=0&repository=other")).toEqual(other);
     const { rules, sessions: counts } = await getJson("/api/rules/activity?since=0&repository=repo") as { rules: Record<string, unknown>; sessions: unknown };
     expect([rules[RULE], counts]).toEqual([undefined, { started: 3, active: 3, withViolations: 0, steers: 0 }]);
+  });
+
+  it("counts both the removed and the remaining receipts when another writer reopens a session between batches", async () => {
+    seedHistory();
+    const before = await sinceInstall();
+    const remaining = () => database.select().from(events).where(eq(events.sessionId, "ended")).all().length;
+    let reopened = false;
+    const pause = async (): Promise<void> => {
+      if (reopened || remaining() !== 1) return;
+      sessionStore.openSession({ host: "codex", sessionId: "ended", cwd: root }, PASS_AT, "repo");
+      reopened = true;
+    };
+
+    await keepHistoryWithin(database, { keeper: historyKeeper, now: () => PASS_AT, pause, most: 1 });
+
+    expect(remaining()).toBe(1);
+    expect(await sinceInstall()).toEqual(before);
   });
 
   it("counts once a session a new event opened again after the upkeep removed it", async () => {

@@ -1073,6 +1073,9 @@ export function sessionsMatchingScope(
  */
 export const SESSION_HISTORY_TABLES = [events, workLinks, steerFeedback, audits, auditRequests, repositoryAudits, provenanceClaims] as const;
 
+/** The history upkeep leaves feedback for tuning rules and the record of each checkout's first audit. */
+export const PRUNED_SESSION_HISTORY_TABLES = [events, audits, workLinks, auditRequests, provenanceClaims] as const;
+
 export type RuleRow = typeof rules.$inferSelect;
 export type NewRuleRow = typeof rules.$inferInsert;
 export type SessionRow = typeof sessions.$inferSelect;
