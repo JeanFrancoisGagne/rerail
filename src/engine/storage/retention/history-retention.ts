@@ -1,8 +1,8 @@
 /**
  * How much history a Rerail database keeps, and the upkeep that holds it there.
  *
- * A person keeps the history of the last `keepDays` days, in at most `keepMegabytes` of the file's pages, whichever
- * comes first (`readHistoryLimits`; the dashboard's Settings changes both). Upkeep removes, oldest first, the whole
+ * `keepDays` and `keepMegabytes` tell the daemon when to remove ended sessions, not how large the file can get.
+ * The dashboard's Settings changes both (`readHistoryLimits`). Upkeep removes, oldest first, the whole
  * history of each session that ended before the window: its events, its audits (and the violation history derived from
  * them, through the triggers on `audits`), work links, audit requests and provenance claims, its runtime ownership and
  * its row. It removes the audits no session owns that began before the window too. While the pages still hold more than
@@ -29,7 +29,7 @@ import { eraseFreedPages, openRerailDatabase, type RerailDatabase } from "../dat
 import { historyLimits, PRUNED_SESSION_HISTORY_TABLES } from "../schema.js";
 import { isBusy } from "../sqlite-wal.js";
 
-/** How much history to keep: the days of it, and the most megabytes the file's pages may hold. */
+/** Remove ended sessions by age or when the database uses more than this many megabytes. */
 export interface HistoryLimits {
   readonly keepDays: number;
   readonly keepMegabytes: number;
@@ -278,7 +278,7 @@ function vacuumed(client: Database.Database, limit: number): number {
 
 /**
  * Gives the freed pages back. An INCREMENTAL file does so in batches; a file an earlier build made is rebuilt once as
- * INCREMENTAL when its pages in use are within the cap, so the rebuild needs no more disk than the history kept.
+ * INCREMENTAL when its pages in use are within the cap. The copy and log can each need as much space as the data kept.
  */
 async function giveBackPages(database: RerailDatabase, limits: HistoryLimits, options: HistoryUpkeepOptions): Promise<void> {
   const client = database.$client;

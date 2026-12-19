@@ -915,21 +915,20 @@ export const keptSessions = sqliteTable(
 );
 
 /**
- * Per rule, how many removed audits evaluated it (`audit_rule_set_uses`) and how many removed receipts steered for it
- * (`steersByRule`), for the owner the audits had (a session, or none for the repository's own) in `repository_id` and
- * `workspace_root`. Rows add up: each batch of removed rows adds its own.
+ * One counter per rule, repository and checkout. Each batch adds the audits that evaluated the rule and the receipts
+ * that steered for it. SQLite treats NULLs as distinct in a unique index, so encode the pair including missing values.
  */
 export const keptRuleCounts = sqliteTable(
   "kept_rule_counts",
   {
-    sessionId: text("session_id"),
     repositoryId: text("repository_id"),
     workspaceRoot: text("workspace_root"),
     ruleId: text("rule_id").notNull(),
     audits: integer("audits").notNull(),
     steers: integer("steers").notNull(),
+    place: text("place").generatedAlwaysAs(sql`json_array(repository_id, workspace_root)`),
   },
-  table => [index("kept_rule_counts_rule").on(table.ruleId)],
+  table => [uniqueIndex("kept_rule_counts_place").on(table.ruleId, table.place)],
 );
 
 /**
@@ -1074,7 +1073,7 @@ export function sessionsMatchingScope(
 export const SESSION_HISTORY_TABLES = [events, workLinks, steerFeedback, audits, auditRequests, repositoryAudits, provenanceClaims] as const;
 
 /** The history upkeep leaves feedback for tuning rules and the record of each checkout's first audit. */
-export const PRUNED_SESSION_HISTORY_TABLES = [events, audits, workLinks, auditRequests, provenanceClaims] as const;
+export const PRUNED_SESSION_HISTORY_TABLES = SESSION_HISTORY_TABLES.filter(table => table !== steerFeedback && table !== repositoryAudits);
 
 export type RuleRow = typeof rules.$inferSelect;
 export type NewRuleRow = typeof rules.$inferInsert;

@@ -62,16 +62,19 @@ function keepSession(database: RerailDatabase, session: string): void {
   keepSteered(database, session, "declined", declinedSteersOf(sql`${session}`));
 }
 
+const ADD_RULE_COUNTS = sql`ON CONFLICT DO UPDATE SET audits = audits + excluded.audits, steers = steers + excluded.steers`;
+
 /** Before a batch of `events` rows goes: the steers its receipts carried, in all and per rule (`steerTotal`, `steersByRule`). */
 function keepEvents(database: RerailDatabase, rowids: readonly number[]): void {
   const batch = listed(rowids);
   database.run(sql`UPDATE kept_sessions SET steers = steers + ${steerTotal(sql`${events.sessionId} = kept_sessions.session_id AND ${events}.rowid IN ${batch}`)}
     WHERE session_id IN (SELECT session_id FROM ${events} WHERE rowid IN ${batch})`);
-  database.run(sql`INSERT INTO kept_rule_counts (session_id, repository_id, workspace_root, rule_id, audits, steers)
-    SELECT ${events.sessionId}, kept.repository_id, kept.checkout_path, rule.value, 0, count(DISTINCT ${events.sequence})
+  database.run(sql`INSERT INTO kept_rule_counts (repository_id, workspace_root, rule_id, audits, steers)
+    SELECT kept.repository_id, kept.checkout_path, rule.value, 0, count(DISTINCT ${events.sequence})
     FROM ${events} JOIN kept_sessions kept ON kept.session_id = ${events.sessionId}, ${receiptRules(sql`json_valid(${events.payloadJson})`)}
     WHERE ${events}.rowid IN ${batch} AND ${events.kind} = 'steering-delivered' AND ${RULE_NAMED}
-    GROUP BY ${events.sessionId}, rule.value`);
+    GROUP BY ${events.sessionId}, rule.value
+    ${ADD_RULE_COUNTS}`);
 }
 
 /** The repository a row of an audit `owner` (a session, or none) counts in: the session's, or the audit's own. */
@@ -81,12 +84,13 @@ const ownerRepository = (session: string, repository: string): SQL =>
 
 /** Before a batch of audits goes: per rule, the audits that evaluated it, and every violation of their findings. */
 function keepAuditCounts(database: RerailDatabase, audits: SQL): void {
-  database.run(sql`INSERT INTO kept_rule_counts (session_id, repository_id, workspace_root, rule_id, audits, steers)
-    SELECT uses.session_id, ${ownerRepository("uses.session_id", "uses.repository_id")}, audit.workspace_root, rules.rule_id, count(*), 0
+  database.run(sql`INSERT INTO kept_rule_counts (repository_id, workspace_root, rule_id, audits, steers)
+    SELECT ${ownerRepository("uses.session_id", "uses.repository_id")}, audit.workspace_root, rules.rule_id, count(*), 0
     FROM audits audit JOIN audit_rule_set_uses uses ON uses.audit_id = audit.audit_id
     JOIN audit_rule_set_rules rules ON rules.rule_set_id = uses.rule_set_id
     WHERE audit.audit_id IN ${audits}
-    GROUP BY uses.session_id, uses.repository_id, audit.workspace_root, rules.rule_id`);
+    GROUP BY uses.session_id, uses.repository_id, audit.workspace_root, rules.rule_id
+    ${ADD_RULE_COUNTS}`);
   database.run(sql`INSERT INTO ${KEPT_VIOLATION_COLUMNS}
     SELECT found.session_id, ${ownerRepository("found.session_id", "found.repository_id")}, NULL, found.rule_id, found.workspace_root,
       ${violationIdentity("found")}, 0, max(found.attribution IS NOT 'unattributed'),

@@ -1,1 +1,1 @@
-Rerail keeps the last 30 days of history, in at most 2 GB of its database, whichever comes first, and gives the space back to the disk. Older sessions go with their events and violations; Since install still counts them. Settings in the dashboard changes both limits. The first start rebuilds a database an earlier version made.
+Rerail removes the oldest ended sessions after 30 days or when its database exceeds 2 GB, and returns freed space to disk. You can change both limits in Settings; Since install still counts removed history. Older databases need a one-time rebuild.
