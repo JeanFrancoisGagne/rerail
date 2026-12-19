@@ -232,6 +232,7 @@ export {
   auditSettings,
   checkouts,
   events,
+  historyLimits,
   libraryRules,
   mergeAssistState,
   provenanceClaims,

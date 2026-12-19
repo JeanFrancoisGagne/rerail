@@ -876,6 +876,22 @@ export const upgradeNotices = sqliteTable("upgrade_notices", {
   auditId: text("audit_id").references(() => audits.auditId, { onDelete: "cascade" }),
 });
 
+/**
+ * How much history this computer keeps (`history-retention.ts`): the days of it, and the most megabytes the file's
+ * pages may hold, whichever comes first. One row, which a person writes in the dashboard's Settings; with none the
+ * defaults hold.
+ */
+export const historyLimits = sqliteTable(
+  "history_limits",
+  {
+    id: integer("id").primaryKey(),
+    keepDays: integer("keep_days").notNull(),
+    keepMegabytes: integer("keep_megabytes").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  table => [check("history_limits_one_row", sql`${table.id} = 1`)],
+);
+
 /** The `migrations.ts` steps a file has run, by id. */
 export const schemaMigrations = sqliteTable("schema_migrations", {
   id: text("id").primaryKey(),

@@ -1,0 +1,168 @@
+import { statSync } from "node:fs";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import Database from "better-sqlite3";
+import { afterEach, describe, expect, it } from "vitest";
+import { openRerailDatabase, type RerailDatabase } from "../../../src/engine/storage/database.js";
+import { keepHistoryWithin, keepHistoryWithinFile, writeHistoryLimits } from "../../../src/engine/storage/retention/history-retention.js";
+import { audits, events, sessions } from "../../../src/engine/storage/schema.js";
+import { removeFolder } from "../../support/platform/remove-folder.js";
+
+const DAY = 86_400_000;
+const NOW = Date.UTC(2026, 11, 19, 12);
+const PAYLOAD = "x".repeat(4_000);
+/** No wait, but a turn of the event loop, so a pass that never ends still lets the test's timeout end it. */
+const noPause = (): Promise<void> => new Promise(resolve => setImmediate(resolve));
+
+const folders: string[] = [];
+afterEach(async () => {
+  await Promise.all(folders.splice(0).map(async folder => await removeFolder(folder)));
+});
+
+async function databaseFile(): Promise<string> {
+  const folder = await mkdtemp(join(tmpdir(), "rerail-history-"));
+  folders.push(folder);
+  return join(folder, "rerail.sqlite");
+}
+
+/** A session started at `startedAt`, ended at `endedAt` (open when null), with `count` events of about 4 KB. */
+function session(database: RerailDatabase, sessionId: string, startedAt: number, endedAt: number | null, count: number): void {
+  database.insert(sessions).values({ sessionId, host: "claude-code", cwd: "/work", startedAt, endedAt }).run();
+  for (let index = 0; index < count; index += 1) {
+    database.insert(events).values({ sessionId, eventId: `e${index}`, kind: "tool-call", observedAt: startedAt, payloadJson: JSON.stringify(PAYLOAD) }).run();
+  }
+}
+
+/** An audit of `sessionId`, or of the repository's own work with none, started at `startedAt`. */
+function audit(database: RerailDatabase, auditId: string, sessionId: string | null, startedAt: number): void {
+  database.insert(audits).values({
+    auditId, sessionId, workspaceRoot: "/work", scope: "touched-files", mode: "log", revision: 0, ruleProvenance: [], paths: [],
+    startedAt, finishedAt: startedAt, status: "completed", violations: [], failures: [], repositoryId: sessionId === null ? "repo" : null,
+  }).run();
+}
+
+const sessionIds = (database: RerailDatabase): string[] => database.select({ id: sessions.sessionId }).from(sessions).all().map(row => row.id).sort();
+const eventSessions = (database: RerailDatabase): string[] =>
+  [...new Set(database.select({ id: events.sessionId }).from(events).all().map(row => row.id))].sort();
+const auditIds = (database: RerailDatabase): string[] => database.select({ id: audits.auditId }).from(audits).all().map(row => row.id).sort();
+const pragma = (database: RerailDatabase, name: string): number => Number(database.$client.pragma(name, { simple: true }));
+
+describe("keepHistoryWithin", () => {
+  it("removes what ended before the window, and keeps what ended within it and every open session", async () => {
+    const database = openRerailDatabase(await databaseFile());
+    try {
+      session(database, "ended-40-days-ago", NOW - 41 * DAY, NOW - 40 * DAY, 3);
+      session(database, "ended-yesterday", NOW - 2 * DAY, NOW - DAY, 3);
+      session(database, "open-for-60-days", NOW - 60 * DAY, null, 3);
+      audit(database, "of-the-old-session", "ended-40-days-ago", NOW - 40 * DAY);
+      audit(database, "repository-40-days-ago", null, NOW - 40 * DAY);
+      audit(database, "repository-yesterday", null, NOW - DAY);
+
+      const kept = await keepHistoryWithin(database, { now: () => NOW, pause: noPause });
+
+      expect([kept.sessions, kept.audits]).toEqual([1, 1]);
+      expect(sessionIds(database)).toEqual(["ended-yesterday", "open-for-60-days"]);
+      expect(eventSessions(database)).toEqual(["ended-yesterday", "open-for-60-days"]);
+      expect(auditIds(database)).toEqual(["repository-yesterday"]);
+    } finally {
+      database.$client.close();
+    }
+  });
+
+  it("removes the oldest ended sessions while the pages hold more than the cap", async () => {
+    const database = openRerailDatabase(await databaseFile());
+    try {
+      writeHistoryLimits(database, { keepDays: 30, keepMegabytes: 2 }, NOW);
+      for (const day of [4, 3, 2, 1]) session(database, `ended-${day}-days-ago`, NOW - day * DAY - 1, NOW - day * DAY, 300);
+      session(database, "open", NOW - DAY, null, 1);
+
+      await keepHistoryWithin(database, { now: () => NOW, pause: noPause });
+
+      expect(sessionIds(database)).toEqual(["ended-1-days-ago", "open"]);
+      expect((pragma(database, "page_count") - pragma(database, "freelist_count")) * pragma(database, "page_size")).toBeLessThanOrEqual(2 * 1_048_576);
+    } finally {
+      database.$client.close();
+    }
+  });
+
+  it("commits each batch of at most `most` rows before the next, so another writer commits between them", async () => {
+    const path = await databaseFile();
+    const database = openRerailDatabase(path);
+    const other = new Database(path, { timeout: 0 });
+    try {
+      session(database, "ended-40-days-ago", NOW - 41 * DAY, NOW - 40 * DAY, 10);
+      const left: number[] = [];
+      const pause = async (): Promise<void> => {
+        left.push(Number(other.prepare("SELECT count(*) FROM events WHERE session_id = 'ended-40-days-ago'").pluck().get()));
+        other.prepare("INSERT INTO policy_session_owners (session_id, delivery, active, process_id, token, updated_at) VALUES (?, 'background', 1, 1, 't', 0)")
+          .run(`written-between-${left.length}`);
+      };
+
+      await keepHistoryWithin(database, { now: () => NOW, pause, most: 4, timer: () => 0 });
+
+      expect(left.slice(0, 4)).toEqual([10, 6, 2, 0]);
+      expect(Number(other.prepare("SELECT count(*) FROM policy_session_owners").pluck().get())).toBe(left.length);
+    } finally {
+      other.close();
+      database.$client.close();
+    }
+  });
+
+  it("leaves a session a new event opens again while it is removed with what is left of its history", async () => {
+    const path = await databaseFile();
+    const database = openRerailDatabase(path);
+    const other = new Database(path, { timeout: 0 });
+    try {
+      session(database, "resumed", NOW - 41 * DAY, NOW - 40 * DAY, 10);
+      let pauses = 0;
+      const pause = async (): Promise<void> => {
+        pauses += 1;
+        if (pauses === 2) other.prepare("UPDATE sessions SET ended_at = NULL WHERE session_id = 'resumed'").run();
+        await noPause();
+      };
+
+      await keepHistoryWithin(database, { now: () => NOW, pause, most: 4, timer: () => 0 });
+
+      expect(sessionIds(database)).toEqual(["resumed"]);
+      expect(database.select().from(events).all()).toHaveLength(6);
+    } finally {
+      other.close();
+      database.$client.close();
+    }
+  });
+});
+
+describe("keepHistoryWithinFile", () => {
+  it("gives the pages it freed back to the file system in a file this build made", async () => {
+    const path = await databaseFile();
+    const database = openRerailDatabase(path);
+    session(database, "ended-40-days-ago", NOW - 41 * DAY, NOW - 40 * DAY, 500);
+    expect(pragma(database, "auto_vacuum")).toBe(2);
+    database.$client.pragma("wal_checkpoint(TRUNCATE)");
+    database.$client.close();
+    const before = statSync(path).size;
+
+    await keepHistoryWithinFile(path, { now: () => NOW, pause: noPause });
+
+    expect(before - statSync(path).size).toBeGreaterThan(500 * 4_000);
+  });
+
+  it("rebuilds a file an earlier build made, which kept freed pages, so it gives them back", async () => {
+    const path = await databaseFile();
+    openRerailDatabase(path).$client.close();
+    const earlier = new Database(path);
+    earlier.pragma("auto_vacuum = NONE");
+    earlier.exec("VACUUM");
+    earlier.close();
+    const database = openRerailDatabase(path);
+    session(database, "ended-40-days-ago", NOW - 41 * DAY, NOW - 40 * DAY, 500);
+    database.$client.pragma("wal_checkpoint(TRUNCATE)");
+    database.$client.close();
+    const before = statSync(path).size;
+
+    await keepHistoryWithinFile(path, { now: () => NOW, pause: noPause });
+
+    expect(before - statSync(path).size).toBeGreaterThan(500 * 4_000);
+  });
+});
