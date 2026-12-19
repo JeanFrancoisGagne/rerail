@@ -795,7 +795,7 @@ describe("one database for every repository", () => {
     const watch = vi.spyOn(Database.prototype, "prepare").mockImplementationOnce(function (this: Database.Database, source: string) {
       for (const table of ["sessions", "events", "audit_violations"] as const) {
         this.function(`visit_${table}`, () => ++reads[table]);
-        this.exec(`CREATE TEMP VIEW ${table} AS SELECT * FROM main.${table} WHERE visit_${table}()`);
+        this.exec(`CREATE TEMP VIEW ${table} AS SELECT rowid AS rowid, * FROM main.${table} WHERE visit_${table}()`);
       }
       return prepare.call(this, source);
     });
