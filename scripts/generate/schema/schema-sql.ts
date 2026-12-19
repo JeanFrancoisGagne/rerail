@@ -8,6 +8,9 @@ import {
   analysisScopeReleases,
   events,
   historyLimits,
+  keptSessions,
+  keptRuleCounts,
+  keptViolations,
   presentationPreferences,
   repositoryAudits,
   auditResultPages,
@@ -96,6 +99,9 @@ export async function renderRerailSchemaStatements(): Promise<string[]> {
   schemaMigrations,
   upgradeNotices,
   historyLimits,
+  keptSessions,
+  keptRuleCounts,
+  keptViolations,
   });
   const statements = await generateSQLiteMigration(empty, current);
   return [

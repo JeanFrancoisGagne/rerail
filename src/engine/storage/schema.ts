@@ -892,6 +892,74 @@ export const historyLimits = sqliteTable(
   table => [check("history_limits_one_row", sql`${table.id} = 1`)],
 );
 
+/*
+ * What the history upkeep removed that the dashboard's Since install still counts (`retention/kept-history.ts`): the
+ * upkeep writes these in the transaction that removes the rows they stand for, and Since install's figures read them
+ * beside the rows that remain. `rerail reset` removes a repository's with the rest of its history.
+ */
+
+/**
+ * Each session the upkeep removed history of: the repository and checkout it counts in, the steers its removed
+ * receipts carried (`steerTotal`), and whether its row went too (`removed`), so it counts as a session.
+ */
+export const keptSessions = sqliteTable(
+  "kept_sessions",
+  {
+    sessionId: text("session_id").primaryKey(),
+    repositoryId: text("repository_id"),
+    checkoutPath: text("checkout_path"),
+    steers: integer("steers").notNull(),
+    removed: integer("removed", { mode: "boolean" }).notNull(),
+  },
+  table => [index("kept_sessions_repository").on(table.repositoryId)],
+);
+
+/**
+ * Per rule, how many removed audits evaluated it (`audit_rule_set_uses`) and how many removed receipts steered for it
+ * (`steersByRule`), for the owner the audits had (a session, or none for the repository's own) in `repository_id` and
+ * `workspace_root`. Rows add up: each batch of removed rows adds its own.
+ */
+export const keptRuleCounts = sqliteTable(
+  "kept_rule_counts",
+  {
+    sessionId: text("session_id"),
+    repositoryId: text("repository_id"),
+    workspaceRoot: text("workspace_root"),
+    ruleId: text("rule_id").notNull(),
+    audits: integer("audits").notNull(),
+    steers: integer("steers").notNull(),
+  },
+  table => [index("kept_rule_counts_rule").on(table.ruleId)],
+);
+
+/**
+ * Each violation (`violationIdentity`: rule, checkout and key, decision 0793) removed findings held, per session it
+ * counts for: its own (`claimed` false; no session for the repository's own audits), or one that claimed a tie
+ * (`claimed` true). `repository_id` is the repository it counts in (the session's, or the audit's owner), and
+ * `session_repository_id` the session's own. `attributed`: some finding of it was not unattributed; `logged`: every
+ * finding was logged; `delivered` and `declined`: a steer of it reached the agent, or a note declined one. Since install
+ * counts each violation once over these rows and the findings that remain.
+ */
+export const keptViolations = sqliteTable(
+  "kept_violations",
+  {
+    sessionId: text("session_id"),
+    repositoryId: text("repository_id"),
+    sessionRepositoryId: text("session_repository_id"),
+    ruleId: text("rule_id"),
+    workspaceRoot: text("workspace_root"),
+    /** The violation (`violationIdentity`). */
+    violation: text("violation").notNull(),
+    claimed: integer("claimed", { mode: "boolean" }).notNull(),
+    attributed: integer("attributed", { mode: "boolean" }).notNull(),
+    logged: integer("logged", { mode: "boolean" }).notNull(),
+    delivered: integer("delivered", { mode: "boolean" }).notNull(),
+    declined: integer("declined", { mode: "boolean" }).notNull(),
+    lastSeenAt: integer("last_seen_at").notNull(),
+  },
+  table => [index("kept_violations_rule").on(table.ruleId), index("kept_violations_session").on(table.sessionId)],
+);
+
 /** The `migrations.ts` steps a file has run, by id. */
 export const schemaMigrations = sqliteTable("schema_migrations", {
   id: text("id").primaryKey(),

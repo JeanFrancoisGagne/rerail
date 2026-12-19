@@ -21,6 +21,7 @@ import { ruleConfigurationSignature } from "../engine/catalog/rule-configuration
 import type { RuleCatalog } from "../engine/catalog/repository-model.js";
 import { auditClaimants, audits, auditViolations, checkouts, events, inRepositories, ownedByRepository, ruleViolationRollup, sessionInCheckout, sessions, sessionsMatchingScope, steerFeedback, workLinks, type WorkLinkRow } from "../engine/storage/schema.js";
 import { violationIdentity } from "../engine/storage/audit-history.js";
+import { keptAt, keptSessionTotals, keptSteered, keptSteersByRule, plusKept } from "../engine/storage/retention/kept-history.js";
 import { stableJsonText } from "../engine/stable-json.js";
 import { scrubSecrets } from "../engine/secret-scrub.js";
 import type { DroppedEvents, LostEvent, LostEvents } from "./session-state.js";
@@ -162,8 +163,8 @@ export interface SessionDeclines {
  * name no rule, where over the field's value it would raise on one that is a string. `valid` is `readPastDamage`'s
  * test: a receipt whose text is no JSON names none.
  */
-const receiptRules = (valid: SQL) => sql`json_each(CASE WHEN ${valid} THEN ${events.payloadJson} ELSE '{}' END, '$.ruleIds') rule`;
-const RULE_NAMED = sql`typeof(rule.key) = 'integer' AND rule.type = 'text'`;
+export const receiptRules = (valid: SQL) => sql`json_each(CASE WHEN ${valid} THEN ${events.payloadJson} ELSE '{}' END, '$.ruleIds') rule`;
+export const RULE_NAMED = sql`typeof(rule.key) = 'integer' AND rule.type = 'text'`;
 
 /**
  * When a steer of the rule of the `steer_feedback` row aliased `note` last reached the coding agent of the note's
@@ -207,7 +208,7 @@ const TIED = sql`(
  * `tied`: once per session, however many of its agents claimed it. Read once for each use in a statement and looked
  * up by session, not once for each row, so a page of sessions, or the receipts of many, do not each read every tie again.
  */
-const CLAIMED_TIES = sql`(
+export const CLAIMED_TIES = sql`(
   SELECT DISTINCT claim.session_id AS sessionId, tied.seq AS seq, tied.auditId AS auditId, tied.ruleId AS ruleId,
     tied.startedAt AS startedAt, tied.logged AS logged, tied.repositoryId AS repositoryId, tied.workspaceRoot AS workspaceRoot, tied.violation AS violation
   FROM ${TIED} CROSS JOIN ${auditClaimants} claim ON claim.audit_id = tied.auditId
@@ -246,7 +247,7 @@ const sessionFindings = (session: SQL, scope: Scope, checkout?: string) => sql`(
  * text is no JSON counts none. Steers are events, not violations: one unfixed violation steered at three edits is three
  * steers (decision 0793).
  */
-const steerTotal = (where: SQL) => sql`(
+export const steerTotal = (where: SQL) => sql`(
   SELECT coalesce(sum(CASE WHEN json_valid(${events.payloadJson})
     THEN max(1, coalesce(json_array_length(${events.payloadJson}, '$.ruleIds'), 0)) ELSE 0 END), 0)
   FROM ${events} WHERE ${events.kind} = 'steering-delivered' AND ${where})`;
@@ -289,7 +290,7 @@ const DECLINED_AUDIT = sql`(
   ) ORDER BY startedAt DESC, seq DESC LIMIT 1)`;
 
 /** Each audit and rule (`auditId`, `ruleId`) of `session` whose steer a note declined (`DECLINED_AUDIT`). */
-const declinedSteersOf = (session: SQL) => sql`SELECT ${DECLINED_AUDIT} AS auditId, note.rule_id AS ruleId FROM ${steerFeedback} note WHERE note.session_id = ${session}`;
+export const declinedSteersOf = (session: SQL) => sql`SELECT ${DECLINED_AUDIT} AS auditId, note.rule_id AS ruleId FROM ${steerFeedback} note WHERE note.session_id = ${session}`;
 
 /**
  * The violations (`violationIdentity`, decision 0793) of the steers `steers` selects (its `auditId`, `ruleId`), as a
@@ -368,7 +369,7 @@ const deliveredAudits = (receipts: SQL | undefined, valid: SQL) => {
 };
 
 /** Each audit and rule of `session` whose steer reached the coding agent (`deliveredAudits`). */
-const deliveredSteersOf = (session: SQL) => deliveredAudits(
+export const deliveredSteersOf = (session: SQL) => deliveredAudits(
   sql`${events.sessionId} = ${session} AND ${events.kind} = 'steering-delivered'`, sql`json_valid(${events.payloadJson})`);
 
 /**
@@ -1518,15 +1519,20 @@ export class SqliteSessionReader {
     const matchedSessions = sessionsMatchingScope(scope, checkout);
     const scoped = (column: SQL) => (matchedSessions === undefined ? sql`1 = 1` : sql`${column} IN (${matchedSessions})`);
     const receipts = and(eq(events.kind, "steering-delivered"), gte(events.observedAt, since), scoped(sql`${events.sessionId}`));
+    const kept = keptAt(database, since);
     const rows = readPastDamage({ database, log: this.#log }, receipts, valid => database.all<DeliveredViolations & { ruleId: string }>(sql`
       WITH delivered_steers AS (${deliveredAudits(receipts, valid)}),
       ${declinedSteers(scoped(sql`note.session_id`))},
       declined_violations AS MATERIALIZED (
-        SELECT DISTINCT ${violationIdentity("violation")} AS violation FROM ${violationsOfSteers("declined_steers", since, scope, checkout)}
+        SELECT DISTINCT violation FROM (
+          SELECT violation.rule_id AS ruleId, ${violationIdentity("violation")} AS violation FROM ${violationsOfSteers("declined_steers", since, scope, checkout)}
+          ${keptSteered("declined", kept, scope, checkout)})
       )
       SELECT ruleId, count(*) AS delivered, sum(violation IN (SELECT violation FROM declined_violations)) AS alsoDeclined FROM (
-        SELECT DISTINCT violation.rule_id AS ruleId, ${violationIdentity("violation")} AS violation
-        FROM ${violationsOfSteers("delivered_steers", since, scope, checkout)}
+        SELECT DISTINCT ruleId, violation FROM (
+          SELECT violation.rule_id AS ruleId, ${violationIdentity("violation")} AS violation
+          FROM ${violationsOfSteers("delivered_steers", since, scope, checkout)}
+          ${keptSteered("delivered", kept, scope, checkout)})
       ) GROUP BY ruleId
     `));
     return new Map(rows.map(({ ruleId, delivered, alsoDeclined }) => [ruleId, { delivered, alsoDeclined }]));
@@ -1545,9 +1551,11 @@ export class SqliteSessionReader {
     const scoped = (column: SQL) => (matchedSessions === undefined ? sql`1 = 1` : sql`${column} IN (${matchedSessions})`);
     const rows = database.all<{ ruleId: string; declined: number }>(sql`
       WITH ${declinedSteers(scoped(sql`note.session_id`))}
-      SELECT violation.rule_id AS ruleId, count(DISTINCT ${violationIdentity("violation")}) AS declined
-      FROM ${violationsOfSteers("declined_steers", since, scope, checkout)}
-      GROUP BY violation.rule_id
+      SELECT ruleId, count(DISTINCT violation) AS declined FROM (
+        SELECT violation.rule_id AS ruleId, ${violationIdentity("violation")} AS violation
+        FROM ${violationsOfSteers("declined_steers", since, scope, checkout)}
+        ${keptSteered("declined", keptAt(database, since), scope, checkout)})
+      GROUP BY ruleId
     `);
     return new Map(rows.map(({ ruleId, declined }) => [ruleId, declined]));
   }
@@ -1602,7 +1610,8 @@ export class SqliteSessionReader {
     // The page and its total come from one snapshot, so a commit between them cannot make them disagree.
     const { rows, total } = database.transaction(() => ({
       rows: sessionPageRows(database, and(matching, continuing), query.limit + 1, scope, query.checkout),
-      total: database.select({ total: count() }).from(sessions).where(matching).get()?.total ?? 0,
+      total: (database.select({ total: count() }).from(sessions).where(matching).get()?.total ?? 0)
+        + keptSessionTotals(database, query.since, scope, query.checkout).sessions,
     }));
     return {
       sessions: rows.slice(0, query.limit).map(({ lastActiveAt: _ordered, ...row }) => row),
@@ -1615,20 +1624,22 @@ export class SqliteSessionReader {
   sessionCount(since: number, repositoryIds: readonly string[] | undefined = undefined, checkout?: string): number {
     const database = this.#database.open();
     if (database === undefined) return 0;
-    return database.select({ total: count() }).from(sessions)
+    const scope = repositoryIds ?? this.#repositoryIds;
+    return (database.select({ total: count() }).from(sessions)
       .where(and(
         gte(sessions.startedAt, since),
-        repositoryFilter(repositoryIds ?? this.#repositoryIds),
+        repositoryFilter(scope),
         checkout === undefined ? undefined : sessionInCheckout(checkout),
-      )).get()?.total ?? 0;
+      )).get()?.total ?? 0) + keptSessionTotals(database, since, scope, checkout).sessions;
   }
 
   /** How many sessions were active at or after `since` (`lastActiveAt`), however long ago they started. */
   activeSessionCount(since: number, repositoryIds: readonly string[] | undefined = undefined, checkout?: string): number {
     const database = this.#database.open();
     if (database === undefined) return 0;
-    return database.select({ total: count() }).from(sessions)
-      .where(sessionsMatching(since, repositoryIds ?? this.#repositoryIds, checkout)).get()?.total ?? 0;
+    const scope = repositoryIds ?? this.#repositoryIds;
+    return (database.select({ total: count() }).from(sessions)
+      .where(sessionsMatching(since, scope, checkout)).get()?.total ?? 0) + keptSessionTotals(database, since, scope, checkout).sessions;
   }
 
   /**
@@ -1638,9 +1649,11 @@ export class SqliteSessionReader {
   steerCount(since: number, repositoryIds: readonly string[] | undefined = undefined, checkout?: string): number {
     const database = this.#database.open();
     if (database === undefined) return 0;
-    const matchedSessions = sessionsMatchingScope(repositoryIds ?? this.#repositoryIds, checkout);
+    const scope = repositoryIds ?? this.#repositoryIds;
+    const matchedSessions = sessionsMatchingScope(scope, checkout);
     const inRange = and(gte(events.observedAt, since), matchedSessions === undefined ? undefined : sql`${events.sessionId} IN (${matchedSessions})`);
-    return database.get<{ steers: number }>(sql`SELECT ${steerTotal(inRange ?? sql`1 = 1`)} AS steers`)?.steers ?? 0;
+    return (database.get<{ steers: number }>(sql`SELECT ${steerTotal(inRange ?? sql`1 = 1`)} AS steers`)?.steers ?? 0)
+      + keptSessionTotals(database, since, scope, checkout).steers;
   }
 
   /**
@@ -1651,7 +1664,8 @@ export class SqliteSessionReader {
   steersByRule(since: number, repositoryIds: readonly string[] | undefined = undefined, checkout?: string): Map<string, number> {
     const database = this.#database.open();
     if (database === undefined) return new Map();
-    const matchedSessions = sessionsMatchingScope(repositoryIds ?? this.#repositoryIds, checkout);
+    const scope = repositoryIds ?? this.#repositoryIds;
+    const matchedSessions = sessionsMatchingScope(scope, checkout);
     const receipts = and(
       eq(events.kind, "steering-delivered"),
       gte(events.observedAt, since),
@@ -1663,7 +1677,7 @@ export class SqliteSessionReader {
       WHERE ${receipts} AND ${RULE_NAMED}
       GROUP BY rule.value
     `));
-    return new Map(rows.map(row => [row.ruleId, row.deliveries]));
+    return plusKept(new Map(rows.map(row => [row.ruleId, row.deliveries])), keptSteersByRule(database, since, scope, checkout));
   }
 
   close(): void {

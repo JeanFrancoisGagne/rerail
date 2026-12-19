@@ -14,6 +14,7 @@ import { formatDuration } from "./duration.js";
 import { defaultRerailDatabasePath, RERAIL_DATABASE_FILE } from "./rerail-home.js";
 import { keepFilesPrivate, keepRerailHomeFilesPrivate, makeDatabaseFolder, type PrivateMachine } from "./private-files.js";
 import { apartFromLockWaits } from "./write-lock-wait.js";
+import { forgetKeptHistory } from "./retention/kept-history.js";
 
 export type RerailDatabase = BetterSQLite3Database<typeof schema> & { readonly $client: Database.Database };
 
@@ -655,6 +656,8 @@ export function resetRepositoryHistoryIn(database: RerailDatabase, repositoryIds
       // Merge Assist's record of the conflict notes each of those sessions was handed (`delivered:<session id>`).
       database.run(sql`DELETE FROM ${schema.mergeAssistState} WHERE ${schema.mergeAssistState.key} IN (SELECT 'delivered:' || session_id FROM (${ended}))`);
       database.run(sql`DELETE FROM ${schema.sessions} WHERE ${schema.sessions.sessionId} IN (${ended})`);
+      // And what the history upkeep kept of the history it removed, which Since install counts (`kept-history.ts`).
+      forgetKeptHistory(database, repositoryId);
       sessions += counts.ended;
       openSessions += counts.open;
     }
