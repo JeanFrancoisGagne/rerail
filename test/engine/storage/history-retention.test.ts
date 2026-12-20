@@ -6,7 +6,7 @@ import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import { openRerailDatabase, type RerailDatabase } from "../../../src/engine/storage/database.js";
 import { type HistoryKeeper, keepHistoryWithin, keepHistoryWithinFile, writeHistoryLimits } from "../../../src/engine/storage/retention/history-retention.js";
-import { audits, events, sessions } from "../../../src/engine/storage/schema.js";
+import { audits, events, sessions, steerFeedback } from "../../../src/engine/storage/schema.js";
 import { removeFolder } from "../../support/platform/remove-folder.js";
 
 const DAY = 86_400_000;
@@ -84,6 +84,24 @@ describe("keepHistoryWithin", () => {
 
       expect(sessionIds(database)).toEqual(["ended-1-days-ago", "open"]);
       expect((pragma(database, "page_count") - pragma(database, "freelist_count")) * pragma(database, "page_size")).toBeLessThanOrEqual(2 * 1_048_576);
+    } finally {
+      database.$client.close();
+    }
+  });
+
+  it("removes recent finished repository audits and unowned feedback before reporting that an open session still exceeds the cap", async () => {
+    const database = openRerailDatabase(await databaseFile());
+    try {
+      writeHistoryLimits(database, { keepDays: 30, keepMegabytes: 1 }, NOW);
+      session(database, "open", NOW, null, 260);
+      audit(database, "recent", null, NOW - DAY);
+      database.insert(steerFeedback).values({ id: "note", repositoryId: "repo", ruleId: "rule", reason: "wrong", rerailVersion: "0", recordedAt: NOW }).run();
+
+      const result = await keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause });
+
+      expect(result).toMatchObject({ sessions: 0, audits: 1, overLimit: true });
+      expect(database.select().from(steerFeedback).all()).toEqual([]);
+      expect(eventSessions(database)).toEqual(["open"]);
     } finally {
       database.$client.close();
     }

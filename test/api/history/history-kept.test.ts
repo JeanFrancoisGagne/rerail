@@ -13,8 +13,8 @@ import { operations } from "../../../src/api/operations.js";
 import { DatabaseApiStores } from "../../../src/api/stores.js";
 import { historyKeeper } from "../../../src/daemon/index.js";
 import {
-  type AgentRef, type AuditAttribution, audits, checkouts, type CodeRuleViolation, events, keepHistoryWithin, keptRuleCounts, openRerailDatabase, type RerailDatabase,
-  repositories, resetRepositoryHistoryIn, sessions, SqliteAuditStore, steerFeedback,
+  type AgentRef, type AuditAttribution, auditRuleSetRules, auditRuleSets, audits, checkouts, type CodeRuleViolation, events, historyLimits,
+  keepHistoryWithin, keptRuleCounts, openRerailDatabase, type RerailDatabase, repositories, resetRepositoryHistoryIn, sessions, SqliteAuditStore, steerFeedback,
 } from "../../../src/engine/index.js";
 import { SqliteSessionStore } from "../../../src/runtime/index.js";
 import { removeFolder } from "../../support/platform/remove-folder.js";
@@ -150,12 +150,36 @@ describe("Since install after the history upkeep", () => {
     expect(await prune()).toMatchObject({ sessions: 16 });
     expect(await sinceInstall()).toEqual(before);
     expect(database.select().from(keptRuleCounts).all()).toHaveLength(4);
+    expect(database.select({ id: steerFeedback.id }).from(steerFeedback).all()).toEqual([{ id: "tie-note" }]);
 
     resetRepositoryHistoryIn(database, ["repo"]);
 
     expect(await getJson("/api/rules/activity?since=0&repository=other")).toEqual(other);
     const { rules, sessions: counts } = await getJson("/api/rules/activity?since=0&repository=repo") as { rules: Record<string, unknown>; sessions: unknown };
     expect([rules[RULE], counts]).toEqual([undefined, { started: 3, active: 3, withViolations: 0, steers: 0 }]);
+  });
+
+  it("fits the kept counts under the size limit without counting a later sighting twice", async () => {
+    database.insert(historyLimits).values({ id: 1, keepDays: 30, keepMegabytes: 1, updatedAt: T0 }).run();
+    // Long keys put the kept rows alone over the limit with only a few sessions.
+    const key = (i: number) => `${i}-${"x".repeat(65_536)}`;
+    for (let i = 0; i < 8; i += 1) {
+      sessionStore.openSession({ host: "codex", sessionId: key(i), cwd: root }, T0, "repo");
+      seedAudit(key(i), { at: T0, path: key(i), attribution: "writer" });
+      sessionStore.closeSession(key(i), T0 + 100);
+    }
+    const before = await sinceInstall();
+    const result = await keepHistoryWithin(database, { keeper: historyKeeper, now: () => PASS_AT, pause: async () => {} });
+    expect(result.sessions).toBe(8);
+    expect(result.bytesAfter).toBeLessThanOrEqual(1_048_576);
+    expect(database.select().from(auditRuleSets).all()).toEqual([]);
+    expect(database.select().from(auditRuleSetRules).all()).toEqual([]);
+    expect(await sinceInstall()).toEqual(before);
+
+    sessionStore.openSession({ host: "codex", sessionId: key(0), cwd: root }, PASS_AT, "repo");
+    seedAudit(key(0), { at: PASS_AT, path: key(0), attribution: "writer" });
+    const activity = await getJson("/api/rules/activity?since=0");
+    expect(activity).toMatchObject({ rules: { [RULE]: { violations: 8, sessions: 8 } }, sessions: { started: 8, withViolations: 8 } });
   });
 
   it("counts both the removed and the remaining receipts when another writer reopens a session between batches", async () => {
@@ -169,9 +193,10 @@ describe("Since install after the history upkeep", () => {
       reopened = true;
     };
 
-    await keepHistoryWithin(database, { keeper: historyKeeper, now: () => PASS_AT, pause, most: 1 });
+    const removed = await keepHistoryWithin(database, { keeper: historyKeeper, now: () => PASS_AT, pause, most: 1 });
 
     expect(remaining()).toBe(1);
+    expect(removed.sessions).toBe(1);
     expect(await sinceInstall()).toEqual(before);
   });
 
