@@ -203,7 +203,7 @@ function refreshCounts() {
 export function render(root) {
   refreshCounts();
   const counts = data.repositories.map(repoCounts);
-  const sig = JSON.stringify([ui.theme, data.presence, ui.scope, data.followGitignore, data.health?.installedAt, data.health?.version, data.health?.update, data.health?.database.path,
+  const sig = JSON.stringify([ui.theme, data.presence, ui.scope, data.followGitignore, data.historyLimits, data.health?.installedAt, data.health?.version, data.health?.update, data.health?.database.path,
     data.repositories, data.repository?.repositoryKey, data.repository?.name, counts, data.agents, data.agentsError, clearAsk, clearing]);
   setContent(root, sig, () => h("div.settings", null, general(), repos(), agents(), about(), uninstall()));
   if (scrollToAbout) scrollToAboutSection();
