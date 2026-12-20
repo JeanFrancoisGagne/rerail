@@ -27,6 +27,9 @@ describe("the daemon's history upkeep", () => {
     database.insert(sessions).values({ sessionId: "open", host: "claude-code", cwd: home, startedAt: ended }).run();
     database.insert(events).values({ sessionId: "open", eventId: "e", kind: "tool-call", observedAt: ended, payloadJson: JSON.stringify("x".repeat(1_048_576)) }).run();
 
+    // Leave worker I/O and startup deadlines real. Advance only the hourly check.
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    cleanups.push(() => { vi.useRealTimers(); });
     const log = vi.spyOn(process.stderr, "write");
     cleanups.push(() => { log.mockRestore(); });
     const reports = vi.fn();
@@ -36,7 +39,7 @@ describe("the daemon's history upkeep", () => {
     process.on("worker", watch);
     cleanups.push(() => { process.off("worker", watch); });
     const daemon = await RerailDaemon.start({
-      version: "test", databasePath, workspaceRoot: home, port: 0, remoteSink: false, checkoutPruning: false, historyUpkeep: { intervalMs: 100 },
+      version: "test", databasePath, workspaceRoot: home, port: 0, remoteSink: false, checkoutPruning: false, historyUpkeep: { intervalMs: 60_000 },
     });
     cleanups.push(() => daemon.close());
 
@@ -45,6 +48,7 @@ describe("the daemon's history upkeep", () => {
     const history = () => log.mock.calls.map(([line]) => String(line)).filter(line => line.includes("history limit") || line.includes("history kept"));
     await vi.waitFor(() => expect(history()).not.toEqual([]), { timeout: 5_000 });
     expect(history()[0]).toContain("over the 1 MB history limit");
+    await vi.advanceTimersByTimeAsync(60_000);
     await vi.waitFor(() => expect(reports).toHaveBeenCalledWith(expect.objectContaining({ sessions: 0, overLimit: true })), { timeout: 10_000 });
     expect(history()).toEqual([
       "rerail daemon: Rerail database: over the 1 MB history limit. End open sessions so their history can expire, or run rerail reset in a repository to erase its history and Since install counts.\n",

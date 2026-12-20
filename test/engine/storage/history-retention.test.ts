@@ -95,11 +95,14 @@ describe("keepHistoryWithin", () => {
       writeHistoryLimits(database, { keepDays: 30, keepMegabytes: 1 }, NOW);
       session(database, "open", NOW, null, 260);
       audit(database, "recent", null, NOW - DAY);
+      audit(database, "in-flight", null, NOW);
+      database.$client.exec("UPDATE audits SET finished_at = NULL, status = 'running' WHERE audit_id = 'in-flight'");
       database.insert(steerFeedback).values({ id: "note", repositoryId: "repo", ruleId: "rule", reason: "wrong", rerailVersion: "0", recordedAt: NOW }).run();
 
       const result = await keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause });
 
       expect(result).toMatchObject({ sessions: 0, audits: 1, overLimit: true });
+      expect(auditIds(database)).toEqual(["in-flight"]);
       expect(database.select().from(steerFeedback).all()).toEqual([]);
       expect(eventSessions(database)).toEqual(["open"]);
     } finally {

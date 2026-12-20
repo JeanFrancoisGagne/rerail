@@ -14,7 +14,8 @@ import { DatabaseApiStores } from "../../../src/api/stores.js";
 import { historyKeeper } from "../../../src/daemon/index.js";
 import {
   type AgentRef, type AuditAttribution, auditRuleSetRules, auditRuleSets, audits, checkouts, type CodeRuleViolation, events, historyLimits,
-  keepHistoryWithin, keptRuleCounts, openRerailDatabase, type RerailDatabase, repositories, resetRepositoryHistoryIn, sessions, SqliteAuditStore, steerFeedback,
+  keepHistoryWithin, keptRuleCounts, keptSessions, keptViolations, openRerailDatabase, type RerailDatabase, repositories, resetRepositoryHistoryIn, sessions,
+  SqliteAuditStore, steerFeedback,
 } from "../../../src/engine/index.js";
 import { SqliteSessionStore } from "../../../src/runtime/index.js";
 import { removeFolder } from "../../support/platform/remove-folder.js";
@@ -172,6 +173,8 @@ describe("Since install after the history upkeep", () => {
     const result = await keepHistoryWithin(database, { keeper: historyKeeper, now: () => PASS_AT, pause: async () => {} });
     expect(result.sessions).toBe(8);
     expect(result.bytesAfter).toBeLessThanOrEqual(1_048_576);
+    expect(database.select({ repository: keptSessions.repositoryId }).from(keptSessions).all()).toEqual([{ repository: "repo" }]);
+    expect(database.select({ rule: keptViolations.ruleId }).from(keptViolations).all()).toEqual([{ rule: RULE }]);
     expect(database.select().from(auditRuleSets).all()).toEqual([]);
     expect(database.select().from(auditRuleSetRules).all()).toEqual([]);
     expect(await sinceInstall()).toEqual(before);
