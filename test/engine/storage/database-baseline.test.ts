@@ -457,13 +457,14 @@ describe("the migration path", () => {
     const baseline = await baselineFile(`
       INSERT INTO sessions (session_id, host, cwd, repository_id, started_at) VALUES ('old', 'codex', '/w', 'repo', 1);
       INSERT INTO events (session_id, event_id, kind, observed_at, payload_json) VALUES
-        ('old', 'one', 'steering-delivered', 8, '{"ruleIds":["a","b"]}'), ('old', 'two', 'steering-delivered', 5, '{');`);
+        ('old', 'one', 'steering-delivered', 1800000, '{"ruleIds":["a","b"]}'), ('old', 'two', 'steering-delivered', 1200000, '{');`);
     openRerailDatabase(baseline).$client.close();
     const reader = new SqliteSessionReader(baseline);
     try {
-      expect(reader.sessionPage({ limit: 1 })).toMatchObject({ total: 1, sessions: [{ sessionId: "old", eventCount: 2, steers: 2, lastEventAt: 5 }] });
+      expect(reader.sessionPage({ limit: 1 })).toMatchObject({ total: 1, sessions: [{ sessionId: "old", eventCount: 2, steers: 2, lastEventAt: 1_200_000 }] });
       expect(reader.sessionPage({ limit: 1 }, ["repo"]).total).toBe(1);
-      expect(reader.sessionPage({ limit: 1, since: 0 }, ["repo"]).total).toBe(1);
+      expect(reader.sessionPage({ limit: 1, since: 600_000 }, ["repo"]).total).toBe(1);
+      expect(reader.sessionPage({ limit: 1, since: 1_800_000 }, ["repo"]).total).toBe(0);
     } finally {
       reader.close();
     }

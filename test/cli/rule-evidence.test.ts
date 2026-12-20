@@ -228,13 +228,17 @@ describe("rerail rules evidence", () => {
     const databasePath = await recordedSession(repo, NOW - 40 * DAY);
     // Even the last event of an inactive session is outside the window. Count visits through the real indexes.
     const visit = vi.fn(() => 1);
+    const session = vi.fn(() => 1);
     const prepare = Database.prototype.prepare;
     const watch = vi.spyOn(Database.prototype, "prepare").mockImplementationOnce(function (this: Database.Database, source: string) {
       this.function("visit", visit);
-      this.exec("CREATE TEMP VIEW events AS SELECT * FROM main.events WHERE visit()");
+      this.function("visit_session", session);
+      this.exec(`CREATE TEMP VIEW events AS SELECT * FROM main.events WHERE visit();
+        CREATE TEMP VIEW sessions AS SELECT * FROM main.sessions WHERE visit_session()`);
       return prepare.call(this, source);
     });
     const evidence = await collectRuleEvidence(repo, { databasePath, now: NOW }).finally(() => watch.mockRestore());
+    expect(session).toHaveBeenCalledOnce();
     expect(visit).not.toHaveBeenCalled();
     expect(evidence.window.sessions).toBe(0);
     expect(evidence.corrections).toEqual([]);

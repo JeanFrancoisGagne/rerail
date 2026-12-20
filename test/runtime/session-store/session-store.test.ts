@@ -797,19 +797,24 @@ describe("one database for every repository", () => {
       db.exec(`CREATE TEMP VIEW ${table} AS SELECT rowid AS rowid, * FROM main.${table} WHERE visit_${table}()`);
     }
     for (let i = 2; i <= 8; i++) store.openSession({ ...session, sessionId: `old-${i}` }, i);
+    // Only the newest and oldest belong to the selected checkout. The finding is in another checkout.
+    writer.exec(`UPDATE sessions SET checkout_path = '/selected' WHERE session_id IN ('recent', 'old-2')`);
     store.append({ sessionId: session.sessionId, eventId: "next", kind: "turn-end", observedAt: 10, payload: {} });
     // The detail read needs the event count, not the events.
     expect(reader.session(session.sessionId)?.eventCount).toBe(2);
     expect.soft(reads.events).toBe(0);
-    for (const [scope, query] of [[undefined, { limit: 1 }], [[repositoryId], { limit: 1 }],
-      [[repositoryId, "alias"], { limit: 1 }], [[repositoryId, "alias"], { limit: 1, since: 0 }]] as const) {
+    for (const [scope, query, total, deliveredViolations] of [
+      [undefined, { limit: 1 }, 8, 1], [[repositoryId], { limit: 1 }, 8, 1],
+      [[repositoryId], { limit: 1, checkout: "/selected" }, 2, 0],
+      [[repositoryId, "alias"], { limit: 1 }, 8, 1], [[repositoryId, "alias"], { limit: 1, since: 0 }, 8, 1],
+    ] as const) {
       if (scope) reader.sessionPage(query, scope);
       reads.sessions = reads.events = reads.audit_violations = 0;
       expect(reader.sessionPage(query, scope)).toMatchObject({
-        total: 8, sessions: [{ sessionId: "recent", lastEventAt: 10, eventCount: 2, steers: 2, deliveredViolations: 1 }],
+        total, sessions: [{ sessionId: "recent", lastEventAt: 10, eventCount: 2, steers: 2, deliveredViolations }],
       });
-      // One session and the cursor lookahead, even with the dashboard's repository filter.
-      expect.soft(reads, JSON.stringify(scope)).toEqual({ sessions: 2, events: 0, audit_violations: 0 });
+      // One session and the cursor lookahead, even for two matches far apart in the repository.
+      expect.soft(reads, JSON.stringify([scope, query])).toEqual({ sessions: 2, events: 0, audit_violations: 0 });
     }
     for (const table of Object.keys(reads)) db.exec(`DROP VIEW temp.${table}`);
     // A scrub on another connection changes both the receipt count and the cached delivery count.
