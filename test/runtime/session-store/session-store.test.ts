@@ -1096,9 +1096,11 @@ describe("one database for every repository", () => {
 describe("resetRepositoryHistory", () => {
   it("clears or explicitly keeps every session-keyed table, so a new one cannot slip past a reset", () => {
     const reset = new Set<SQLiteTable>(schema.SESSION_HISTORY_TABLES);
-    // Handled by hand: ended sessions and their runtime ownership go, running ones stay. The derived audit history
-    // goes with the audits it came from, through the triggers on `audits`, and an audit's claimants cascade with it.
-    const handled = new Set<SQLiteTable>([schema.sessions, schema.policySessionOwners, ...schema.DERIVED_AUDIT_HISTORY_TABLES, schema.auditClaimants]);
+    // Reset removes ended sessions and their owners. Session triggers drop their checkout rows but keep running sessions' locations.
+    // Audit triggers drop derived history and the foreign key removes claimants.
+    const handled = new Set<SQLiteTable>([
+      schema.sessions, schema.policySessionOwners, schema.sessionCheckouts, ...schema.DERIVED_AUDIT_HISTORY_TABLES, schema.auditClaimants,
+    ]);
     const exported: unknown[] = Object.values(schema);
     const tables = exported.filter((value): value is SQLiteTable => is(value, SQLiteTable));
     for (const table of tables) {
@@ -1142,6 +1144,7 @@ describe("resetRepositoryHistory", () => {
         id, ruleId: "r", sessionId, repositoryId, reason: id, rerailVersion: "0", recordedAt: 1,
       });
       rules.insert(schema.steerFeedback).values([note("on-session", "alpha", "finished"), note("no-session", "alpha", null), note("kept", "beta", "elsewhere")]).run();
+      rules.$client.prepare("UPDATE sessions SET checkout_path = ? WHERE repository_id = 'alpha'").run(root);
       const inode = (await stat(path)).ino;
 
       expect(resetRepositoryHistory(path, "alpha")).toEqual({ sessions: 1, openSessions: 1 });
@@ -1155,6 +1158,7 @@ describe("resetRepositoryHistory", () => {
       ]);
       expect(reader.sessionPage({ limit: 1 })).toMatchObject({ total: 2, sessions: [{ sessionId: "running", eventCount: 0, lastEventAt: null }] });
       expect(reader.sessionPage({ limit: 1 }, ["alpha"]).total).toBe(1);
+      expect(reader.sessionPage({ limit: 1, checkout: root }, ["alpha"])).toMatchObject({ total: 1, sessions: [{ sessionId: "running" }] });
       expect(reader.workLinks("finished")).toEqual([]);
       expect(rules.select({ id: schema.steerFeedback.id }).from(schema.steerFeedback).all()).toEqual([{ id: "kept" }]);
 
