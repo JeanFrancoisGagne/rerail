@@ -777,7 +777,7 @@ describe("one database for every repository", () => {
   });
 
   it("refreshes a session page without reading older sessions or recounting its history", async () => {
-    const { store, reader, session, path } = await hudFixture("recent");
+    const { store, reader, session, path, repositoryId } = await hudFixture("recent");
     store.openSession(session, 1);
     store.recordSteer(session, "sent", ["a", "b"]);
     const writer = closeAfterTest(new Database(path));
@@ -785,31 +785,35 @@ describe("one database for every repository", () => {
       rule_provenance_json, paths_json, started_at, finished_at, status, violations_json, failures_json)
       VALUES ('check', 'recent', '/workspace', 'repository', 'steer', 1, '[]', '[]', '[]', 1, 2, 'completed',
         '[{"ruleId":"a","path":"a.ts","code":"x"}]', '[]')`);
+    // Find the connection on first open. A refresh can reuse an already prepared statement.
+    const watch = vi.spyOn(Database.prototype, "prepare");
     reader.sessionPage({ limit: 1 });
+    const db = watch.mock.contexts.at(-1);
+    watch.mockRestore();
+    if (!(db instanceof Database)) throw new Error("Session reader did not open the database");
+    const reads = { sessions: 0, events: 0, audit_violations: 0 };
+    for (const table of ["sessions", "events", "audit_violations"] as const) {
+      db.function(`visit_${table}`, () => ++reads[table]);
+      db.exec(`CREATE TEMP VIEW ${table} AS SELECT rowid AS rowid, * FROM main.${table} WHERE visit_${table}()`);
+    }
     for (let i = 2; i <= 8; i++) store.openSession({ ...session, sessionId: `old-${i}` }, i);
     store.append({ sessionId: session.sessionId, eventId: "next", kind: "turn-end", observedAt: 10, payload: {} });
-
-    // Keep the real indexes. Count rows visited on the reader's connection, including a lookahead for the cursor.
-    const reads = { sessions: 0, events: 0, audit_violations: 0 };
-    const prepare = Database.prototype.prepare;
-    const watch = vi.spyOn(Database.prototype, "prepare").mockImplementationOnce(function (this: Database.Database, source: string) {
-      for (const table of ["sessions", "events", "audit_violations"] as const) {
-        this.function(`visit_${table}`, () => ++reads[table]);
-        this.exec(`CREATE TEMP VIEW ${table} AS SELECT rowid AS rowid, * FROM main.${table} WHERE visit_${table}()`);
-      }
-      return prepare.call(this, source);
-    });
-    try {
-      expect(reader.sessionPage({ limit: 1 })).toMatchObject({
+    // The detail read needs the event count, not the events.
+    expect(reader.session(session.sessionId)?.eventCount).toBe(2);
+    expect.soft(reads.events).toBe(0);
+    for (const scope of [undefined, [repositoryId], [repositoryId, "alias"]]) {
+      if (scope) reader.sessionPage({ limit: 1 }, scope);
+      reads.sessions = reads.events = reads.audit_violations = 0;
+      expect(reader.sessionPage({ limit: 1 }, scope)).toMatchObject({
         total: 8, sessions: [{ sessionId: "recent", lastEventAt: 10, eventCount: 2, steers: 2, deliveredViolations: 1 }],
       });
-      expect(reads).toEqual({ sessions: 2, events: 0, audit_violations: 0 });
-    } finally {
-      watch.mockRestore();
+      // One session and the cursor lookahead, even with the dashboard's repository filter.
+      expect.soft(reads, JSON.stringify(scope)).toEqual({ sessions: 2, events: 0, audit_violations: 0 });
     }
+    for (const table of Object.keys(reads)) db.exec(`DROP VIEW temp.${table}`);
     // A scrub on another connection changes both the receipt count and the cached delivery count.
     writer.exec(`UPDATE events SET payload_json = '{}' WHERE kind = 'steering-delivered'`);
-    expect(reader.sessionPage({ limit: 1 }).sessions[0]).toMatchObject({ steers: 1, violationCount: 1, deliveredViolations: 0 });
+    expect(reader.sessionPage({ limit: 1 }, [repositoryId, "alias"]).sessions[0]).toMatchObject({ steers: 1, violationCount: 1, deliveredViolations: 0 });
   });
 
   it("pages sessions with when each last recorded an event, null for one with none", async () => {

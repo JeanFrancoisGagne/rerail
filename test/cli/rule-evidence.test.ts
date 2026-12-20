@@ -226,7 +226,16 @@ describe("rerail rules evidence", () => {
   it("leaves out sessions older than the window", async () => {
     const repo = await repository();
     const databasePath = await recordedSession(repo, NOW - 40 * DAY);
-    const evidence = await collectRuleEvidence(repo, { databasePath, now: NOW });
+    // Even the last event of an inactive session is outside the window. Count visits through the real indexes.
+    const visit = vi.fn(() => 1);
+    const prepare = Database.prototype.prepare;
+    const watch = vi.spyOn(Database.prototype, "prepare").mockImplementationOnce(function (this: Database.Database, source: string) {
+      this.function("visit", visit);
+      this.exec("CREATE TEMP VIEW events AS SELECT * FROM main.events WHERE visit()");
+      return prepare.call(this, source);
+    });
+    const evidence = await collectRuleEvidence(repo, { databasePath, now: NOW }).finally(() => watch.mockRestore());
+    expect(visit).not.toHaveBeenCalled();
     expect(evidence.window.sessions).toBe(0);
     expect(evidence.corrections).toEqual([]);
     const wider = await collectRuleEvidence(repo, { databasePath, now: NOW, days: 60 });
