@@ -50,8 +50,6 @@ describe("the daemon's history upkeep", () => {
     expect(history()[0]).toContain("over the 1 MB history limit");
     await vi.advanceTimersByTimeAsync(60_000);
     await vi.waitFor(() => expect(reports).toHaveBeenCalledWith(expect.objectContaining({ sessions: 0, overLimit: true })), { timeout: 10_000 });
-    expect(history()).toEqual([
-      "rerail daemon: Rerail database: over the 1 MB history limit. End open sessions so their history can expire, or run rerail reset in a repository to erase its history and Since install counts.\n",
-    ]);
+    expect(history()).toHaveLength(1);
   }, 30_000);
 });

@@ -60,13 +60,16 @@ describe("keepHistoryWithin", () => {
       audit(database, "of-the-old-session", "ended-40-days-ago", NOW - 40 * DAY);
       audit(database, "repository-40-days-ago", null, NOW - 40 * DAY);
       audit(database, "repository-yesterday", null, NOW - DAY);
+      // An evaluator can record its audit before the session writer creates a row, or without one ever arriving.
+      audit(database, "no-recorder", "missing", NOW - 40 * DAY);
+      audit(database, "awaiting-recorder", "missing", NOW);
 
       const kept = await keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause });
 
-      expect([kept.sessions, kept.audits]).toEqual([1, 1]);
+      expect([kept.sessions, kept.audits]).toEqual([1, 2]);
       expect(sessionIds(database)).toEqual(["ended-yesterday", "open-for-60-days"]);
       expect(eventSessions(database)).toEqual(["ended-yesterday", "open-for-60-days"]);
-      expect(auditIds(database)).toEqual(["repository-yesterday"]);
+      expect(auditIds(database)).toEqual(["awaiting-recorder", "repository-yesterday"]);
     } finally {
       database.$client.close();
     }
@@ -116,6 +119,8 @@ describe("keepHistoryWithin", () => {
     const other = new Database(path, { timeout: 0 });
     try {
       session(database, "ended-40-days-ago", NOW - 41 * DAY, NOW - 40 * DAY, 10);
+      other.exec(`INSERT INTO policy_session_owners VALUES ('ended-40-days-ago', 'background', 0, 1, 't', 0);
+        INSERT INTO merge_assist_state (key, value_json) VALUES ('delivered:ended-40-days-ago', '[]')`);
       const left: number[] = [];
       const pause = async (): Promise<void> => {
         left.push(Number(other.prepare("SELECT count(*) FROM events WHERE session_id = 'ended-40-days-ago'").pluck().get()));
@@ -129,6 +134,7 @@ describe("keepHistoryWithin", () => {
       expect(left.at(-1)).toBe(0);
       for (const [index, remaining] of left.slice(1).entries()) expect(left[index]! - remaining).toBeLessThanOrEqual(4);
       expect(Number(other.prepare("SELECT count(*) FROM policy_session_owners").pluck().get())).toBe(left.length);
+      expect(other.prepare("SELECT key FROM merge_assist_state WHERE key = 'delivered:ended-40-days-ago'").get()).toBeUndefined();
     } finally {
       other.close();
       database.$client.close();

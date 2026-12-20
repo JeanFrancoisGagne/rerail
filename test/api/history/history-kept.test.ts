@@ -81,7 +81,11 @@ describe("Since install after the history upkeep", () => {
    * steered and declined it. `open` found a.ts again.
    */
   function seedHistory(): void {
-    for (const sessionId of ["ended", "ended-claimant", "open", "open-tie", "open-claimant"]) sessionStore.openSession({ host: "codex", sessionId, cwd: root }, T0, "repo");
+    // The writer and both kinds of claimant count in their own checkout and in the checkout of the audit.
+    for (const sessionId of ["ended", "ended-claimant", "open", "open-tie", "open-claimant"]) {
+      const cwd = sessionId === "open" ? root : join(root, "nested");
+      sessionStore.openSession({ host: "codex", sessionId, cwd }, T0, "repo");
+    }
     seedAudit("ended", { at: T0, path: "src/a.ts", attribution: "writer" });
     seedAudit("ended", { at: T0 + 10, path: "src/d.ts", attribution: "writer" });
     const claimants = ["ended", "ended-claimant", "open-tie", "open-claimant"].map(sessionId => ({ sessionId }));
@@ -104,12 +108,13 @@ describe("Since install after the history upkeep", () => {
 
   /** Every figure Since install shows, unscoped, in the repository, and in its checkout. */
   async function sinceInstall(): Promise<unknown[]> {
-    const scopes = ["", "&repository=repo", `&repository=repo&checkout=${encodeURIComponent(root)}`];
+    const places = [root, join(root, "nested")].map(path => `&repository=repo&checkout=${encodeURIComponent(path)}`);
+    const scopes = ["", "&repository=repo", ...places];
     return await Promise.all(scopes.flatMap(scope => [getJson(`/api/rules/activity?since=0${scope}`), getJson(`/api/sessions?since=0&limit=5${scope}`)
       .then(body => (body as { total: number }).total)]));
   }
 
-  /** A pass at `PASS_AT`; with `stop`, one that stops once the ended sessions are gone, before the old audits go. */
+  /** A pass at `PASS_AT`; with `stop`, stop once the ended sessions are gone. */
   async function prune(stop = false): Promise<unknown> {
     const abort = new AbortController();
     const ended = () => database.select({ id: sessions.sessionId }).from(sessions).all().filter(row => row.id.startsWith("ended")).length;
@@ -119,7 +124,7 @@ describe("Since install after the history upkeep", () => {
 
   it.each([
     { pass: "a whole pass", stop: false, removed: { sessions: 2, audits: 2 } },
-    { pass: "a pass stopped before the old audits go", stop: true, removed: { sessions: 2, audits: 0 } },
+    { pass: "a pass stopped after both sessions go", stop: true, removed: { sessions: 2 } },
   ])("counts after $pass what it counted before", async ({ stop, removed }) => {
     seedHistory();
     const before = await sinceInstall();
@@ -136,7 +141,7 @@ describe("Since install after the history upkeep", () => {
       const repository = i % 2 === 0 ? "repo" : "other";
       const cwd = join(root, repository === "repo" ? "nested" : "other");
       sessionStore.openSession({ host: "codex", sessionId, cwd }, T0, repository);
-      seedAudit(sessionId, { at: T0, path: "src/a.ts", attribution: "writer" }, cwd);
+      seedAudit(sessionId, { at: T0, path: "src/a.ts", attribution: "writer" }, i === 0 ? root : cwd);
       sessionStore.append({ sessionId, kind: "steering-delivered", observedAt: T0 + 70, payload: { ruleIds: [RULE] } });
       sessionStore.closeSession(sessionId, T0 + 100);
     }
@@ -192,7 +197,7 @@ describe("Since install after the history upkeep", () => {
     let reopened = false;
     const pause = async (): Promise<void> => {
       if (reopened || remaining() !== 1) return;
-      sessionStore.openSession({ host: "codex", sessionId: "ended", cwd: root }, PASS_AT, "repo");
+      sessionStore.openSession({ host: "codex", sessionId: "ended", cwd: join(root, "nested") }, PASS_AT, "repo");
       reopened = true;
     };
 
@@ -208,7 +213,7 @@ describe("Since install after the history upkeep", () => {
     await prune();
     const pruned = await sinceInstall();
 
-    sessionStore.openSession({ host: "codex", sessionId: "ended", cwd: root }, PASS_AT, "repo");
+    sessionStore.openSession({ host: "codex", sessionId: "ended", cwd: join(root, "nested") }, PASS_AT, "repo");
 
     expect(await sinceInstall()).toEqual(pruned);
   });

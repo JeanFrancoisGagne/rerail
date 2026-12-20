@@ -8,7 +8,7 @@ import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CheckoutCatalogs, CodeRuleBridge, codeRuleSchema, RepositoryWorktreeWalks, SqliteAuditControlStore, type AdapterEvent, type AuditRecorder,
-  type CodeRuleAuditor, type RuleSteerDelivery,
+  events, historyLimits, keepHistoryWithin, openRerailDatabase, sessions, type CodeRuleAuditor, type RuleSteerDelivery,
 } from "../../../src/engine/index.js";
 import { ingestEngineEvent, startEngineService, type EngineService } from "../../../src/runtime/engine-service.js";
 import { KeptRuntimes } from "../../../src/runtime/memory/kept-runtimes.js";
@@ -580,7 +580,7 @@ describe("the engine service's idle close", () => {
    */
   async function idleService(
     options: Partial<Parameters<typeof startEngineService>[0]> = {},
-    { gitFirst = false, host = "claude-code", noLock = false }: { gitFirst?: boolean; host?: "claude-code" | "omp"; noLock?: boolean } = {},
+    { gitFirst = false, host = "claude-code", noLock = false }: { gitFirst?: boolean; host?: "claude-code" | "omp" | "codex"; noLock?: boolean } = {},
   ) {
     // Resolved: on macOS the run folder is under `/tmp`, a link, and the service records the paths it resolves.
     const root = await realpath(await mkdtemp(join(tmpdir(), "rerail-idle-")));
@@ -681,6 +681,34 @@ describe("the engine service's idle close", () => {
     expect(service.openRuntimes()).toBe(2);
     expect(ended("a")).toBeNull();
     expect(live("a")).toBe(true);
+  });
+
+  it.each([
+    { host: "codex", keepMegabytes: 2048 },
+    { host: "claude-code", keepMegabytes: 1 },
+  ] as const)("expires a suspended $host session without an end event only after the history window", async ({ host, keepMegabytes }) => {
+    const { clock, databasePath, service, start, prompt, ended } = await idleService({}, { host });
+    await start("quiet");
+    await start("back");
+    clock.now += 60_000;
+    await service.closeIdleSessions();
+    const database = openRerailDatabase(databasePath);
+    try {
+      database.insert(historyLimits).values({ id: 1, keepDays: 1, keepMegabytes, updatedAt: clock.now }).run();
+      database.insert(events).values({ sessionId: "quiet", eventId: "large", kind: "call", observedAt: clock.now, payloadJson: JSON.stringify("x".repeat(1_048_576)) }).run();
+      const prune = () => keepHistoryWithin(database, { keeper: { keep: () => undefined }, now: () => clock.now, pause: async () => {} });
+      clock.now += 86_400_000 - 1;
+      await service.closeIdleSessions();
+      expect((await prune()).sessions).toBe(0);
+      expect(ended("quiet")).toBeNull();
+      await prompt("back", "still here");
+      clock.now += 2;
+      await service.closeIdleSessions();
+      expect((await prune()).sessions).toBe(1);
+      expect(database.select({ id: sessions.sessionId, end: sessions.endedAt }).from(sessions).all()).toEqual([{ id: "back", end: null }]);
+    } finally {
+      database.$client.close();
+    }
   });
 
   // Ended at the stop, the record said the session ran for the days between its last event and the daemon's stop.
