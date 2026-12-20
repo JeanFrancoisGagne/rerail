@@ -98,6 +98,8 @@ describe("keepHistoryWithin", () => {
       writeHistoryLimits(database, { keepDays: 30, keepMegabytes: 1 }, NOW);
       session(database, "open", NOW, null, 260);
       audit(database, "recent", null, NOW - DAY);
+      audit(database, "awaiting-recorder", "missing", NOW - 40 * DAY);
+      database.$client.prepare("UPDATE audits SET finished_at = ? WHERE audit_id = 'awaiting-recorder'").run(NOW);
       audit(database, "in-flight", null, NOW);
       database.$client.exec("UPDATE audits SET finished_at = NULL, status = 'running' WHERE audit_id = 'in-flight'");
       database.insert(steerFeedback).values({ id: "note", repositoryId: "repo", ruleId: "rule", reason: "wrong", rerailVersion: "0", recordedAt: NOW }).run();
@@ -105,7 +107,7 @@ describe("keepHistoryWithin", () => {
       const result = await keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause });
 
       expect(result).toMatchObject({ sessions: 0, audits: 1, overLimit: true });
-      expect(auditIds(database)).toEqual(["in-flight"]);
+      expect(auditIds(database)).toEqual(["awaiting-recorder", "in-flight"]);
       expect(database.select().from(steerFeedback).all()).toEqual([]);
       expect(eventSessions(database)).toEqual(["open"]);
     } finally {
@@ -165,7 +167,11 @@ describe("keepHistoryWithinFile", () => {
     earlier.exec("VACUUM");
     earlier.close();
     const database = openRerailDatabase(path);
-    session(database, "ended-40-days-ago", NOW - 41 * DAY, NOW - 40 * DAY, 500);
+    writeHistoryLimits(database, { keepDays: 30, keepMegabytes: 1 }, NOW);
+    session(database, "large", NOW - 41 * DAY, null, 500);
+    expect((await keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause })).overLimit).toBe(true);
+    expect(pragma(database, "auto_vacuum")).toBe(0);
+    database.update(sessions).set({ endedAt: NOW - 40 * DAY }).run();
     database.$client.pragma("wal_checkpoint(TRUNCATE)");
     database.$client.close();
     const before = statSync(path).size;

@@ -86,6 +86,8 @@ describe("Since install after the history upkeep", () => {
       const cwd = sessionId === "open" ? root : join(root, "nested");
       sessionStore.openSession({ host: "codex", sessionId, cwd }, T0, "repo");
     }
+    // A session opened before its checkout was recorded belongs to the deepest checkout that contains its folder.
+    database.update(sessions).set({ checkoutPath: null }).where(eq(sessions.sessionId, "ended-claimant")).run();
     seedAudit("ended", { at: T0, path: "src/a.ts", attribution: "writer" });
     seedAudit("ended", { at: T0 + 10, path: "src/d.ts", attribution: "writer" });
     const claimants = ["ended", "ended-claimant", "open-tie", "open-claimant"].map(sessionId => ({ sessionId }));
@@ -132,6 +134,29 @@ describe("Since install after the history upkeep", () => {
     expect(await prune(stop)).toMatchObject(removed);
 
     expect(await sinceInstall()).toEqual(before);
+  });
+
+  it("still lists the checkout's first audit entries after its session goes, until reset", async () => {
+    const sessionId = "first";
+    sessionStore.openSession({ host: "codex", sessionId, cwd: root }, T0, "repo");
+    stores.auditControls().claimRepositoryAudit(sessionId, root);
+    const auditId = auditStore.start({
+      sessionId, workspaceRoot: root, scope: "repository", mode: "log", origin: "scan", revision: 1, catalogRevision: null, ruleRevisions: [], paths: [],
+    });
+    const finding = violation("src/first.ts");
+    auditStore.finish(auditId, { status: "completed", violations: [finding] });
+    stores.auditControls().finishRepositoryAudit(sessionId, root, auditId, "completed");
+    database.update(audits).set({ startedAt: T0, finishedAt: T0 + 50 }).where(eq(audits.auditId, auditId)).run();
+    sessionStore.closeSession(sessionId, T0 + 100);
+
+    expect(await prune()).toMatchObject({ sessions: 1 });
+    expect(auditStore.listRepositoryAuditEntries({ auditId })).toEqual({ entries: [{ kind: "violation", payload: finding }], total: 1 });
+    expect(auditStore.list({ auditId }, ["repo"]).total).toBe(1);
+    expect(auditStore.list({ auditId }, ["other"]).total).toBe(0);
+
+    resetRepositoryHistoryIn(database, ["repo"]);
+    expect(auditStore.listRepositoryAuditEntries({ auditId })).toBeUndefined();
+    expect(auditStore.list({ auditId }).total).toBe(0);
   });
 
   it("keeps one counter per place and rule across sessions and resets only the named repository", async () => {
