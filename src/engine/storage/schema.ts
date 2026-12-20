@@ -466,7 +466,7 @@ export const checkoutSessionTotals = sqliteTable("checkout_session_totals", {
   starts: integer("starts").notNull(),
 }, table => [primaryKey({ columns: [table.checkoutPath, table.repositoryKey, table.intervalStart] })]);
 
-/** Only sessions with receipts or feedback. The empty key selects the whole repository, a prefixed path one membership. */
+/** For sessions with receipts or feedback, checkout_key is '' for the session and ':' plus the path for a membership. */
 export const steerSessions = sqliteTable("steer_sessions", {
   sessionId: text("session_id").notNull(),
   checkoutKey: text("checkout_key").notNull(),
