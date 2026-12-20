@@ -962,7 +962,7 @@ describe("derived audit history", () => {
     const path = await temporaryDatabase();
     const previous = openRerailDatabase(path);
     const client = previous.$client;
-    const triggers = () => client.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name").all();
+    const triggers = () => client.prepare<[], { name: string; sql: string }>("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name").all();
     const current = triggers();
     let requested: string[] = [];
     let repositoryAudit = "";
@@ -971,7 +971,9 @@ describe("derived audit history", () => {
       openSessions(path);
       // The file as the build before `audits-origin` left it: its triggers derive history from every audit, and it has
       // not run the step (unrecorded after the writes, whose opens would run it), nor `audit-attribution` after it.
-      for (const { name, sql } of current as Array<{ name: string; sql: string }>) {
+      // Only the history triggers predate this step. Checkout membership also reads the origin now.
+      const history = current.filter(({ name }) => name.startsWith("audits_history_"));
+      for (const { name, sql } of history) {
         if (!sql.includes(".origin = 'ongoing'")) continue;
         client.exec(`DROP TRIGGER \`${name}\`; ${sql.replaceAll(/ AND (NEW|OLD)\.origin = 'ongoing'/gu, "").replaceAll(/WHERE (NEW|OLD)\.origin = 'ongoing'\s+AND /gu, "WHERE ")}`);
       }
@@ -1031,17 +1033,19 @@ describe("derived audit history", () => {
     const path = await temporaryDatabase();
     const previous = openRerailDatabase(path);
     const client = previous.$client;
-    const triggers = () => client.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name").all();
+    const triggers = () => client.prepare<[], { name: string; sql: string }>("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name").all();
     const current = triggers();
     try {
       openSessions(path);
       writeHistory(path, client, 11);
       // The file as the build before the step left it: no checkout column, nor the index on it, and its triggers, which
       // carry no checkout and which this build's DDL would keep had the step not dropped them.
-      for (const { name } of current as Array<{ name: string }>) client.exec(`DROP TRIGGER \`${name}\``);
+      // The audit itself always had a checkout. Only its derived history lacked one.
+      const history = current.filter(({ name }) => name.startsWith("audits_history_"));
+      for (const { name } of history) client.exec(`DROP TRIGGER \`${name}\``);
       client.exec(`DROP INDEX audit_violations_place;
         ALTER TABLE audit_violations DROP COLUMN workspace_root; ALTER TABLE audit_violations_staging DROP COLUMN workspace_root`);
-      for (const { sql } of current as Array<{ sql: string }>) {
+      for (const { sql } of history) {
         client.exec(sql.replaceAll(/,\s*(?:NEW\.|kept\.|staged\.)?workspace_root/gu, "").replaceAll(" AND staged.workspace_root IS audit_violations.workspace_root", ""));
       }
       expect(triggers()).not.toEqual(current);
