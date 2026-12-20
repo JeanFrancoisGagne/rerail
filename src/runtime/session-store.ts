@@ -21,7 +21,7 @@ import { ruleConfigurationSignature } from "../engine/catalog/rule-configuration
 import type { RuleCatalog } from "../engine/catalog/repository-model.js";
 import { auditClaimants, audits, auditViolations, checkouts, events, inRepositories, ownedByRepository, ruleViolationRollup, sessionInCheckout, sessions, sessionsMatchingScope, steerFeedback, workLinks, type WorkLinkRow } from "../engine/storage/schema.js";
 import { violationIdentity } from "../engine/storage/audit-history.js";
-import { receiptSize } from "../engine/storage/session-history.js";
+import { receiptSize, SESSION_INTERVAL } from "../engine/storage/session-history.js";
 import { stableJsonText } from "../engine/stable-json.js";
 import { scrubSecrets } from "../engine/secret-scrub.js";
 import type { DroppedEvents, LostEvent, LostEvents } from "./session-state.js";
@@ -555,15 +555,31 @@ type PagedSessionRow = StoredSessionSummary & Pick<SessionPageRow, "lastEventAt"
 type ViolationCounts = Omit<SessionPageRow, keyof PagedSessionRow>;
 type PageCounts = { filter: string; rows: Map<string, { stamp: string; counts: ViolationCounts }> };
 
-/** Read the page and one cursor lookahead in index order, without opening any session's history. */
-function sessionPageRows(database: RerailDatabase, where: SQL | undefined, limit: number): PagedSessionRow[] {
-  return database.all<Omit<PagedSessionRow, "dispatchedBy"> & { dispatchedBySessionId: string | null; dispatchedByAgentId: string | null }>(sql`
+/** A multi-key IN would sort the repository's entire history. Merge one ordered seek per distinct key instead. */
+function orderedSessions(keys: readonly (string | undefined)[], where: SQL | undefined, limit: number): SQL {
+  const order = sql`ORDER BY lastActiveAt DESC, sessionId LIMIT ${limit}`;
+  // SQLite accepts at most 500 terms in a compound select. Each half need return at most a page.
+  if (keys.length > 500) {
+    const middle = Math.floor(keys.length / 2);
+    return sql`SELECT * FROM (${orderedSessions(keys.slice(0, middle), where, limit)}) UNION ALL
+      SELECT * FROM (${orderedSessions(keys.slice(middle), where, limit)}) ${order}`;
+  }
+  const reads = keys.map(key => sql`
     SELECT ${lastActiveAt} AS lastActiveAt, session_id AS sessionId, host, cwd, repository_id AS repositoryId,
       started_at AS startedAt, ended_at AS endedAt, dispatched_by_session_id AS dispatchedBySessionId,
       dispatched_by_agent_id AS dispatchedByAgentId, event_count AS eventCount, last_event_at AS lastEventAt,
       steer_count AS steers, violation_stamp AS stamp
-    FROM ${sessions} WHERE ${where ?? sql`1 = 1`} ORDER BY lastActiveAt DESC, session_id LIMIT ${limit}
-  `).map(({ dispatchedBySessionId, dispatchedByAgentId, ...row }) => ({ ...row, dispatchedBy: dispatchedRef(dispatchedBySessionId, dispatchedByAgentId) }));
+    FROM ${sessions} WHERE ${and(repositoryFilter(key), where) ?? sql`1 = 1`}`);
+  return sql`${sql.join(reads, sql` UNION ALL `)} ${order}`;
+}
+
+/** Read the page and one cursor lookahead in index order, without opening any session's history. */
+function sessionPageRows(database: RerailDatabase, scope: Scope, where: SQL | undefined, limit: number): PagedSessionRow[] {
+  const keys = scope === undefined || typeof scope === "string" ? [scope] : [...new Set(scope)];
+  if (keys.length === 0) return [];
+  return database.all<Omit<PagedSessionRow, "dispatchedBy"> & { dispatchedBySessionId: string | null; dispatchedByAgentId: string | null }>(
+    orderedSessions(keys, where, limit),
+  ).map(({ dispatchedBySessionId, dispatchedByAgentId, ...row }) => ({ ...row, dispatchedBy: dispatchedRef(dispatchedBySessionId, dispatchedByAgentId) }));
 }
 
 /** Start at the changed sessions' claims, not the repository rollup. All six counts share the same ties. */
@@ -610,7 +626,21 @@ function withPageCounts(database: RerailDatabase, rows: PagedSessionRow[], cache
   });
 }
 
-function sessionPageTotal(database: RerailDatabase, matching: SQL | undefined): number {
+/** Both dashboard ranges have stored totals. A cutoff inside an interval or a checkout needs an exact count. */
+function repositoryTotalRange(since?: number, checkout?: string): SQL | undefined {
+  if (checkout !== undefined) return undefined;
+  if (since === undefined) return sql`interval_start = -1`;
+  if (since % SESSION_INTERVAL === 0) return sql`interval_start >= ${since} AND interval_start <> -1`;
+  return undefined;
+}
+
+function sessionPageTotal(database: RerailDatabase, scope: Scope, since?: number, checkout?: string): number {
+  const range = repositoryTotalRange(since, checkout);
+  if (scope !== undefined && range !== undefined) {
+    return database.get<{ total: number }>(sql`SELECT coalesce(sum(total), 0) AS total FROM repository_session_totals
+      WHERE ${inRepositories(sql`repository_id`, scope)} AND ${range}`).total;
+  }
+  const matching = sessionsMatching(since, scope, checkout);
   if (matching === undefined) return database.get<{ total: number }>(sql`SELECT total FROM session_totals WHERE id = 1`)?.total ?? 0;
   return database.select({ total: count() }).from(sessions).where(matching).get()?.total ?? 0;
 }
@@ -637,18 +667,16 @@ function listSessions(
       repositoryId: sessions.repositoryId,
       startedAt: sessions.startedAt,
       endedAt: sessions.endedAt,
-      eventCount: count(events.sequence),
+      eventCount: sessions.eventCount,
       dispatchedBySessionId: sessions.dispatchedBySessionId,
       dispatchedByAgentId: sessions.dispatchedByAgentId,
     })
     .from(sessions)
-    .leftJoin(events, eq(events.sessionId, sessions.sessionId))
     .where(and(
       sessionId === undefined ? undefined : eq(sessions.sessionId, sessionId),
       startedAtOrAfter === undefined ? undefined : gte(sessions.startedAt, startedAtOrAfter),
       repositoryFilter(repositoryIds),
     ))
-    .groupBy(sessions.sessionId)
     .orderBy(asc(sessions.startedAt), asc(sessions.sessionId))
     .all()
     .map(({ dispatchedBySessionId, dispatchedByAgentId, ...row }) => ({ ...row, dispatchedBy: dispatchedRef(dispatchedBySessionId, dispatchedByAgentId) }));
@@ -1623,13 +1651,13 @@ export class SqliteSessionReader {
     const database = this.#database.open();
     if (database === undefined) return { sessions: [], total: 0, nextCursor: null };
     const scope = repositoryIds ?? this.#repositoryIds;
-    const matching = sessionsMatching(query.since, scope, query.checkout);
+    const matching = sessionsMatching(query.since, undefined, query.checkout);
     // The page and its total come from one snapshot, so a commit between them cannot make them disagree.
     return database.transaction(() => {
-      const rows = sessionPageRows(database, and(matching, continuing), query.limit + 1);
+      const rows = sessionPageRows(database, scope, and(matching, continuing), query.limit + 1);
       return {
         sessions: withPageCounts(database, rows.slice(0, query.limit), this.#pageCounts, scope, query.checkout),
-        total: sessionPageTotal(database, matching),
+        total: sessionPageTotal(database, scope, query.since, query.checkout),
         nextCursor: nextSessionCursor(rows, query.limit),
       };
     });
@@ -1651,8 +1679,7 @@ export class SqliteSessionReader {
   activeSessionCount(since: number, repositoryIds: readonly string[] | undefined = undefined, checkout?: string): number {
     const database = this.#database.open();
     if (database === undefined) return 0;
-    return database.select({ total: count() }).from(sessions)
-      .where(sessionsMatching(since, repositoryIds ?? this.#repositoryIds, checkout)).get()?.total ?? 0;
+    return sessionPageTotal(database, repositoryIds ?? this.#repositoryIds, since, checkout);
   }
 
   /**

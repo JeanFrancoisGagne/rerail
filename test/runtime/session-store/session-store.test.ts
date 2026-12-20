@@ -801,10 +801,11 @@ describe("one database for every repository", () => {
     // The detail read needs the event count, not the events.
     expect(reader.session(session.sessionId)?.eventCount).toBe(2);
     expect.soft(reads.events).toBe(0);
-    for (const scope of [undefined, [repositoryId], [repositoryId, "alias"]]) {
-      if (scope) reader.sessionPage({ limit: 1 }, scope);
+    for (const [scope, query] of [[undefined, { limit: 1 }], [[repositoryId], { limit: 1 }],
+      [[repositoryId, "alias"], { limit: 1 }], [[repositoryId, "alias"], { limit: 1, since: 0 }]] as const) {
+      if (scope) reader.sessionPage(query, scope);
       reads.sessions = reads.events = reads.audit_violations = 0;
-      expect(reader.sessionPage({ limit: 1 }, scope)).toMatchObject({
+      expect(reader.sessionPage(query, scope)).toMatchObject({
         total: 8, sessions: [{ sessionId: "recent", lastEventAt: 10, eventCount: 2, steers: 2, deliveredViolations: 1 }],
       });
       // One session and the cursor lookahead, even with the dashboard's repository filter.
@@ -814,6 +815,34 @@ describe("one database for every repository", () => {
     // A scrub on another connection changes both the receipt count and the cached delivery count.
     writer.exec(`UPDATE events SET payload_json = '{}' WHERE kind = 'steering-delivered'`);
     expect(reader.sessionPage({ limit: 1 }, [repositoryId, "alias"]).sessions[0]).toMatchObject({ steers: 1, violationCount: 1, deliveredViolations: 0 });
+  });
+
+  it("refreshes shared findings, claims, audit finishes and feedback on an open page", async () => {
+    const { store, reader, session, path, repositoryId } = await hudFixture("mine");
+    store.openSession(session, 1);
+    store.recordSteer(session, "sent", ["a"]);
+    const writer = closeAfterTest(new Database(path));
+    writer.exec(`INSERT INTO audits (audit_id, repository_id, attribution, workspace_root, scope, mode, revision,
+      rule_provenance_json, paths_json, started_at, status, violations_json, failures_json)
+      VALUES ('check', 'hud-repository', 'tie', '/workspace', 'repository', 'steer', 1, '[]', '[]', 1, 'running', '[]', '[]');
+      INSERT INTO audit_claimants (audit_id, session_id) VALUES ('check', 'mine')`);
+    const page = (source: SqliteSessionReader) => source.sessionPage({ limit: 1 }, [repositoryId]).sessions[0];
+    expect(page(reader)?.violationCount).toBe(0);
+    for (const [write, expected] of [
+      [`UPDATE audits SET violations_json = '[{"ruleId":"a","path":"a.ts","code":"x"}]'`, { violationCount: 1 }],
+      ["INSERT INTO audit_claimants (audit_id, session_id) VALUES ('check', 'other')", { sharedViolations: 1 }],
+      ["UPDATE audits SET finished_at = 2, status = 'completed'", { deliveredViolations: 1 }],
+      [`INSERT INTO steer_feedback (id, rule_id, session_id, repository_id, reason, rerail_version, recorded_at)
+        VALUES ('note', 'a', 'mine', 'hud-repository', 'wrong', '1', 3)`, { declinedViolations: 1 }],
+      ["DELETE FROM steer_feedback", { declinedViolations: 0 }],
+      ["DELETE FROM audit_claimants WHERE session_id = 'other'", { sharedViolations: 0 }],
+      ["UPDATE audits SET violations_json = '[]'", { violationCount: 0 }],
+    ] as const) {
+      writer.exec(write);
+      const refreshed = page(reader);
+      expect(refreshed, write).toMatchObject(expected);
+      expect(refreshed).toEqual(page(closeAfterTest(new SqliteSessionReader(path))));
+    }
   });
 
   it("pages sessions with when each last recorded an event, null for one with none", async () => {
@@ -868,6 +897,17 @@ describe("one database for every repository", () => {
     expect(reader.sessionPage({ since: 310, limit: 50 }).sessions.map(session => session.sessionId)).toEqual(["long", "ended", "short"]);
     expect(reader.activeSessionCount(310)).toBe(3);
     expect(reader.sessionCount(310)).toBe(0);
+
+    // Reopening under a new key moves both totals. Merge the old key once, even if it is also a clone id.
+    store.openSession({ host: "omp", sessionId: "ended", cwd: "/w" }, 510, "beta");
+    store.closeSession("ended", 600_000);
+    expect(reader.sessionPage({ limit: 1 }, ["alpha"]).total).toBe(3);
+    const keys = ["alpha", "beta", "alpha"];
+    const first = reader.sessionPage({ limit: 1 }, keys);
+    expect(first).toMatchObject({ total: 4, sessions: [{ sessionId: "ended" }] });
+    expect(reader.sessionPage({ limit: 1, cursor: first.nextCursor ?? "" }, keys)).toMatchObject({ total: 4, sessions: [{ sessionId: "long" }] });
+    expect(reader.sessionPage({ limit: 1, since: 600_000 }, keys).total).toBe(1);
+    expect(reader.sessionPage({ limit: 1, since: 311 }, keys).total).toBe(2);
   });
 
   it("records the agent that started a session, keeps it when a later open does not tell it, and pages it", async () => {
@@ -969,6 +1009,7 @@ describe("resetRepositoryHistory", () => {
         expect.objectContaining({ sessionId: "running", repositoryId: "alpha", startedAt: 100, endedAt: null, eventCount: 0 }),
       ]);
       expect(reader.sessionPage({ limit: 1 })).toMatchObject({ total: 2, sessions: [{ sessionId: "running", eventCount: 0, lastEventAt: null }] });
+      expect(reader.sessionPage({ limit: 1 }, ["alpha"]).total).toBe(1);
       expect(reader.workLinks("finished")).toEqual([]);
       expect(rules.select({ id: schema.steerFeedback.id }).from(schema.steerFeedback).all()).toEqual([{ id: "kept" }]);
 

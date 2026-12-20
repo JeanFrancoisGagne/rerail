@@ -2,7 +2,6 @@ import { existsSync } from "node:fs";
 import { access, readdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { and, asc, desc, eq, gte, inArray, lt, or, sql, type SQL } from "drizzle-orm";
-import { alias } from "drizzle-orm/sqlite-core";
 import { parseArguments } from "../daemon/daemon.js";
 import { repositoryIdentityLocation, repositoryName } from "../engine/catalog/repository-identity.js";
 import { followsGitignore, listRepositories, lookupCheckout } from "../engine/catalog/repository-registry.js";
@@ -329,11 +328,8 @@ function emptyEvidence(name: string, days: number, standards: string[]): RuleEvi
  * whose last event came then, such as a session still running or one resumed. Events are stamped with the time they
  * are written, so a session's last event, the one written last, is its newest.
  */
-function activeSince(database: RerailDatabase, historyIds: readonly string[], since: number): SQL | undefined {
-  const latest = alias(events, "latest");
-  const lastEventAt = database.select({ observedAt: latest.observedAt }).from(latest)
-    .where(eq(latest.sessionId, sessions.sessionId)).orderBy(desc(latest.sequence)).limit(1);
-  return and(inArray(sessions.repositoryId, [...historyIds]), or(gte(sessions.startedAt, since), gte(lastEventAt, since)));
+function activeSince(historyIds: readonly string[], since: number): SQL | undefined {
+  return and(inArray(sessions.repositoryId, [...historyIds]), or(gte(sessions.startedAt, since), gte(sessions.lastEventAt, since)));
 }
 
 /**
@@ -402,7 +398,7 @@ export async function collectRuleEvidence(repo: string, options: RuleEvidenceOpt
     const repository = listRepositories(database).find(candidate => candidate.repositoryKey === checkout.repositoryKey);
     const historyIds = [...new Set([checkout.repositoryKey, ...(repository?.aliases ?? []), ...(repository?.checkouts ?? []).map(row => row.cloneId)])];
     const repositorySessions = database.select({ sessionId: sessions.sessionId, host: sessions.host, startedAt: sessions.startedAt })
-      .from(sessions).where(activeSince(database, historyIds, since)).all();
+      .from(sessions).where(activeSince(historyIds, since)).all();
     const hostOf = new Map(repositorySessions.map(session => [session.sessionId, session.host]));
     const hosts: Record<string, number> = {};
     for (const { host } of repositorySessions) hosts[host] = (hosts[host] ?? 0) + 1;

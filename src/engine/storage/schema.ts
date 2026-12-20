@@ -439,6 +439,13 @@ export const sessionTotals = sqliteTable("session_totals", {
   total: integer("total").notNull(),
 });
 
+/** One total per repository for the Sessions view and one per occupied ten-minute interval for the Overview. */
+export const repositorySessionTotals = sqliteTable("repository_session_totals", {
+  repositoryId: text("repository_id").notNull(),
+  intervalStart: integer("interval_start").notNull(),
+  total: integer("total").notNull(),
+}, table => [primaryKey({ columns: [table.repositoryId, table.intervalStart] })]);
+
 export const events = sqliteTable(
   "events",
   {

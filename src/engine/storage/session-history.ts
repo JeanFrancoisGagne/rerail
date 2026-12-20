@@ -20,10 +20,38 @@ const claimants = (row: string) => `session_id IN (SELECT session_id FROM audit_
 const affected = (row: string) => `${mark(`session_id = ${row}.session_id`)}
     ${mark(`${row}.session_id IS NULL AND ${claimants(row)}`)}`;
 
+// The Overview rounds its sliding window down to ten minutes. No interval starts at -1, the all-time total.
+export const SESSION_INTERVAL = 600_000;
+export function activityInterval(row: "NEW" | "OLD" | "sessions"): string {
+  const at = `coalesce(${row}.last_event_at, ${row}.ended_at, ${row}.started_at)`;
+  return `(${at} - ((${at} % ${SESSION_INTERVAL} + ${SESSION_INTERVAL}) % ${SESSION_INTERVAL}))`;
+}
+
+const addSession = `INSERT INTO repository_session_totals (repository_id, interval_start, total)
+    SELECT NEW.repository_id, -1, 1 WHERE NEW.repository_id IS NOT NULL UNION ALL
+    SELECT NEW.repository_id, ${activityInterval("NEW")}, 1 WHERE NEW.repository_id IS NOT NULL
+    ON CONFLICT DO UPDATE SET total = total + 1;`;
+const oldTotals = `repository_id = OLD.repository_id AND interval_start IN (-1, ${activityInterval("OLD")})`;
+const removeSession = `UPDATE repository_session_totals SET total = total - 1 WHERE ${oldTotals};
+    DELETE FROM repository_session_totals WHERE ${oldTotals} AND total = 0;`;
+
 /** Activity, page total and the inputs to violation, delivery and decline counts. The other session columns used
  * in the order are part of the index expression, so closing or reopening a session with no event moves it too. */
 export const SESSION_HISTORY_STATEMENTS = [
   "CREATE INDEX IF NOT EXISTS `sessions_activity` ON sessions (coalesce(last_event_at, ended_at, started_at) DESC, session_id)",
+  "CREATE INDEX IF NOT EXISTS `sessions_repository_activity` ON sessions (repository_id, coalesce(last_event_at, ended_at, started_at) DESC, session_id)",
+  `CREATE TRIGGER IF NOT EXISTS \`sessions_repository_insert\` AFTER INSERT ON sessions BEGIN
+    ${addSession}
+  END`,
+  `CREATE TRIGGER IF NOT EXISTS \`sessions_repository_delete\` AFTER DELETE ON sessions BEGIN
+    ${removeSession}
+  END`,
+  // Most events move a session within one interval. Leave the totals alone on those writes.
+  `CREATE TRIGGER IF NOT EXISTS \`sessions_repository_move\` AFTER UPDATE OF repository_id, last_event_at, ended_at, started_at ON sessions
+  WHEN OLD.repository_id IS NOT NEW.repository_id OR ${activityInterval("OLD")} <> ${activityInterval("NEW")} BEGIN
+    ${removeSession}
+    ${addSession}
+  END`,
   `CREATE TRIGGER IF NOT EXISTS \`sessions_page_insert\` AFTER INSERT ON sessions BEGIN
     INSERT INTO session_totals (id, total) VALUES (1, 1) ON CONFLICT(id) DO UPDATE SET total = total + 1;
     ${mark("session_id = NEW.session_id")}

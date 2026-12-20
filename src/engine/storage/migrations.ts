@@ -17,6 +17,7 @@ import { physicalPath } from "../catalog/checkout-control.js";
 import { filePlacementInputs, fileText, isBareCommonDirectory, worktreeGitFolderGone } from "../catalog/checkouts/git-placement.js";
 import type { RerailDatabase } from "./database.js";
 import { schemaMigrations } from "./schema.js";
+import { activityInterval } from "./session-history.js";
 
 type Say = (message: string, source: { requestId: string } | { auditId: string }) => void;
 
@@ -501,6 +502,20 @@ export const RERAIL_MIGRATIONS: readonly Migration[] = [
         steer_count = (SELECT coalesce(sum(CASE WHEN json_valid(payload_json)
           THEN max(1, coalesce(json_array_length(payload_json, '$.ruleIds'), 0)) ELSE 0 END), 0)
           FROM events WHERE session_id = sessions.session_id AND kind = 'steering-delivered')`);
+    },
+  },
+  {
+    id: "repository-session-totals",
+    up(database) {
+      if (!database.get(sql`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions'`)) return;
+      database.run(sql`CREATE TABLE IF NOT EXISTS repository_session_totals (
+        repository_id text NOT NULL, interval_start integer NOT NULL, total integer NOT NULL,
+        PRIMARY KEY(repository_id, interval_start))`);
+      database.run(sql`INSERT OR REPLACE INTO repository_session_totals
+        SELECT repository_id, -1, count(*) FROM sessions WHERE repository_id IS NOT NULL GROUP BY repository_id
+        UNION ALL
+        SELECT repository_id, ${sql.raw(activityInterval("sessions"))}, count(*) FROM sessions
+        WHERE repository_id IS NOT NULL GROUP BY 1, 2`);
     },
   },
 ];

@@ -253,6 +253,7 @@ export {
   ruleSettings,
   sessions,
   sessionTotals,
+  repositorySessionTotals,
   steerFeedback,
   workLinks,
 } from "./storage/schema.js";

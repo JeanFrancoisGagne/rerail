@@ -36,6 +36,7 @@ import {
   AUDIT_HISTORY_TRIGGER_STATEMENTS,
   SESSION_HISTORY_STATEMENTS,
   sessionTotals,
+  repositorySessionTotals,
   auditRuleSetRules,
   auditRuleSets,
   auditRuleSetUses,
@@ -59,6 +60,7 @@ export async function renderRerailSchemaStatements(): Promise<string[]> {
   const current = await generateSQLiteDrizzleJson({
   sessions,
   sessionTotals,
+  repositorySessionTotals,
   events,
   rules,
   workLinks,
