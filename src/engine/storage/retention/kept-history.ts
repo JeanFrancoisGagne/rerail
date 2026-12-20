@@ -6,7 +6,7 @@
  * the figure counts them as it counts the rows that remain: a session once, a violation once (`violationIdentity`,
  * decision 0793) whichever rows hold it.
  */
-import { deflateRawSync, inflateRawSync } from "node:zlib";
+import { crc32, deflateRawSync, inflateRawSync } from "node:zlib";
 import type Database from "better-sqlite3";
 import { sql, type SQL } from "drizzle-orm";
 import type { RerailDatabase } from "../database.js";
@@ -36,6 +36,8 @@ const pack = (members: string): Buffer => deflateRawSync(members, { level: 1 });
 export function registerKeptSets(client: Database.Database): void {
   if (registered.has(client)) return;
   const options = { deterministic: true, directOnly: true };
+  // Only select a part by checksum. Equal checksums share a row, not an identity. Each write unpacks just that part.
+  client.function("kept_part", options, (id: string) => crc32(id) % 32);
   client.function("kept_pack", options, pack);
   client.function("kept_union", options, union);
   client.function("kept_members", options, unpack);
@@ -70,8 +72,10 @@ function keptViolationScope(repositoryIds: Repository, checkout: string | undefi
 function keptViolations(kept: boolean, columns: SQL, where: SQL, repositoryIds: Repository, checkout: string | undefined, sessions = false): SQL {
   if (!kept) return sql``;
   const members = sessions ? sql`kept.session_ids` : sql`kept.violations`;
+  // A finding with no owner still supplies its timestamp. A part with no findings supplies no violation.
+  const join = sessions ? sql`LEFT JOIN` : sql`JOIN`;
   return sql` UNION ALL SELECT ${columns} FROM kept_violations kept
-    LEFT JOIN json_each(kept_members(${members})) member ON true
+    ${join} json_each(kept_members(${members})) member ON true
     WHERE ${where} AND ${keptViolationScope(repositoryIds, checkout)}`;
 }
 
@@ -113,12 +117,18 @@ export function keptAudited(kept: boolean, repositoryIds: Repository, checkout?:
   return sql` UNION ALL SELECT kept.rule_id, kept.audits FROM kept_rule_counts kept WHERE kept.audits <> 0 AND ${keptScope(repositoryIds, checkout, "workspace_root")}`;
 }
 
+/** A session can belong to several checkouts. Only the NULL place counts its receipts outside a checkout read. */
+function receiptScope(repositoryIds: Repository, checkout: string | undefined, column: string): SQL {
+  const scope = keptScope(repositoryIds, checkout, column);
+  return checkout === undefined ? sql`${scope} AND ${sql.raw(`kept.${column}`)} IS NULL` : scope;
+}
+
 /** Per rule, the steers the removed receipts named (`steersByRule`), at `since`. */
 export function keptSteersByRule(database: RerailDatabase, since: number, repositoryIds: Repository, checkout?: string): Map<string, number> {
   if (!keptAt(database, since)) return new Map();
   const rows = database.all<{ ruleId: string; steers: number }>(sql`
     SELECT kept.rule_id AS ruleId, sum(kept.steers) AS steers FROM kept_rule_counts kept
-    WHERE kept.steers <> 0 AND ${keptScope(repositoryIds, checkout, "workspace_root")} GROUP BY kept.rule_id`);
+    WHERE kept.steers <> 0 AND ${receiptScope(repositoryIds, checkout, "workspace_root")} GROUP BY kept.rule_id`);
   return new Map(rows.map(row => [row.ruleId, row.steers]));
 }
 
@@ -132,7 +142,7 @@ export function keptSessionTotals(database: RerailDatabase, since: number | unde
     SELECT coalesce(sum(kept.sessions - (SELECT count(*) FROM json_each(kept_members(kept.session_ids)) member
       JOIN sessions live ON live.session_id = member.value)), 0) AS sessions,
       coalesce(sum(kept.steers), 0) AS steers
-    FROM kept_sessions kept WHERE ${keptScope(repositoryIds, checkout, "checkout_path")}`) ?? { sessions: 0, steers: 0 };
+    FROM kept_sessions kept WHERE ${receiptScope(repositoryIds, checkout, "checkout_path")}`) ?? { sessions: 0, steers: 0 };
 }
 
 /** Removes the kept history of `repositoryId`, as `rerail reset` removes the rest of its history. */

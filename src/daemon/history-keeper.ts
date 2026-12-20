@@ -16,28 +16,44 @@ const listed = (rowids: readonly number[]): SQL => sql`(SELECT value FROM json_e
 
 /** A tie's claimant can have gone before the audit. Its repository still scopes the tie. */
 const repositoryOf = (session: SQL): SQL => sql`coalesce((SELECT repository_id FROM sessions WHERE session_id = ${session}),
-  (SELECT repository_id FROM kept_sessions WHERE ${session} IN (SELECT value FROM json_each(kept_members(session_ids)))))`;
+  (SELECT repository_id FROM kept_sessions WHERE checkout_path IS NULL AND part = kept_part(${session})
+    AND ${session} IN (SELECT value FROM json_each(kept_members(session_ids)))))`;
 
-/**
- * The checkout a session counts in, kept with it (`sessionInCheckout`): its recorded checkout; else the deepest recorded
- * checkout holding its folder; else where its last ongoing audit ran.
- */
-const KEPT_CHECKOUT = sql`coalesce(checkout_path,
-  (SELECT c.checkout_path FROM checkouts c WHERE coalesce(canonical_cwd, cwd) = c.checkout_path
-    OR substr(coalesce(canonical_cwd, cwd), 1, length(c.checkout_path) + 1) IN (c.checkout_path || '/', c.checkout_path || '\\')
-    ORDER BY length(c.checkout_path) DESC LIMIT 1),
-  (SELECT a.workspace_root FROM audits a WHERE a.session_id = sessions.session_id AND a.origin = 'ongoing' ORDER BY a.started_at DESC LIMIT 1))`;
+/** Each checkout `sessionInCheckout` matches, and one NULL for reads without a checkout. UNION counts each once. */
+const sessionPlaces = (session: string): SQL => sql`
+  SELECT NULL AS checkout_path
+  UNION SELECT coalesce(checkout_path,
+    (SELECT c.checkout_path FROM checkouts c WHERE coalesce(canonical_cwd, cwd) = c.checkout_path
+      OR substr(coalesce(canonical_cwd, cwd), 1, length(c.checkout_path) + 1) IN (c.checkout_path || '/', c.checkout_path || '\\')
+      ORDER BY length(c.checkout_path) DESC LIMIT 1)) FROM sessions WHERE session_id = ${session}
+  UNION SELECT workspace_root FROM audits WHERE session_id = ${session} AND origin = 'ongoing'
+  UNION SELECT a.workspace_root FROM audit_claimants c JOIN audits a ON a.audit_id = c.audit_id
+    WHERE c.session_id = ${session} AND a.session_id IS NULL AND a.origin = 'ongoing'`;
+
+/** Keep membership before its evidence goes, including a live claimant whose audit is about to disappear. */
+function keepPlaces(database: RerailDatabase, session: string, places: SQL, ended: boolean): void {
+  database.run(sql`INSERT INTO kept_sessions (repository_id, checkout_path, part, sessions, session_ids, steers)
+    SELECT s.repository_id, p.checkout_path, kept_part(s.session_id), 1, kept_pack(json_array(s.session_id)), 0
+    FROM sessions s CROSS JOIN (${places}) p WHERE s.session_id = ${session} ${ended ? sql`AND s.ended_at IS NOT NULL` : sql``}
+    ON CONFLICT DO UPDATE SET sessions = sessions + 1, session_ids = kept_union(session_ids, excluded.session_ids)
+    WHERE ${session} NOT IN (SELECT value FROM json_each(kept_members(session_ids)))`);
+}
 
 /** Fold the batch once per place and outcome. No row or index key per session, claimant, receipt or finding. */
 function keepFindings(database: RerailDatabase, findings: SQL): void {
   database.run(sql`WITH found (session_id, repository_id, session_repository_id, rule_id, workspace_root, violation,
-      claimed, attributed, logged, delivered, declined, last_seen_at) AS (${findings})
-    INSERT INTO kept_violations (session_ids, repository_id, session_repository_id, rule_id, workspace_root, violations,
+      claimed, attributed, logged, delivered, declined, last_seen_at) AS (${findings}),
+    parts AS (
+      SELECT found.*, kept_part(violation) AS part FROM found
+      UNION ALL SELECT found.*, kept_part(session_id) FROM found WHERE session_id IS NOT NULL
+    )
+    INSERT INTO kept_violations (part, session_ids, repository_id, session_repository_id, rule_id, workspace_root, violations,
       claimed, attributed, logged, delivered, declined, last_seen_at)
-    SELECT kept_pack(json_group_array(DISTINCT session_id) FILTER (WHERE session_id IS NOT NULL)),
-      repository_id, session_repository_id, rule_id, workspace_root, kept_pack(json_group_array(DISTINCT violation)),
+    SELECT part, kept_pack(json_group_array(DISTINCT session_id) FILTER (WHERE session_id IS NOT NULL AND kept_part(session_id) = part)),
+      repository_id, session_repository_id, rule_id, workspace_root,
+      kept_pack(json_group_array(DISTINCT violation) FILTER (WHERE kept_part(violation) = part)),
       claimed, attributed, logged, delivered, declined, max(last_seen_at)
-    FROM found GROUP BY repository_id, session_repository_id, rule_id, workspace_root, claimed, attributed, logged, delivered, declined
+    FROM parts GROUP BY part, repository_id, session_repository_id, rule_id, workspace_root, claimed, attributed, logged, delivered, declined
     ON CONFLICT DO UPDATE SET session_ids = kept_union(session_ids, excluded.session_ids),
       violations = kept_union(violations, excluded.violations), last_seen_at = max(last_seen_at, excluded.last_seen_at)`);
 }
@@ -56,11 +72,7 @@ function keepSteered(database: RerailDatabase, session: string, outcome: "delive
 
 /** Count a session once, even on resumption. Until its row goes the live count takes precedence (`keptSessionTotals`). */
 function keepSession(database: RerailDatabase, session: string): void {
-  database.run(sql`INSERT INTO kept_sessions (repository_id, checkout_path, sessions, session_ids, steers)
-    SELECT repository_id, ${KEPT_CHECKOUT}, 1, kept_pack(json_array(session_id)), 0 FROM sessions
-    WHERE session_id = ${session} AND ended_at IS NOT NULL
-    ON CONFLICT DO UPDATE SET sessions = sessions + 1, session_ids = kept_union(session_ids, excluded.session_ids)
-    WHERE ${session} NOT IN (SELECT value FROM json_each(kept_members(session_ids)))`);
+  keepPlaces(database, session, sessionPlaces(session), true);
   keepFindings(database, sql`
     SELECT ${session}, tied.repositoryId, ${repositoryOf(sql`${session}`)}, tied.ruleId, tied.workspaceRoot, tied.violation, 1, 1,
       min(tied.logged), 0, 0, max(tied.startedAt)
@@ -72,17 +84,17 @@ function keepSession(database: RerailDatabase, session: string): void {
 
 const ADD_RULE_COUNTS = sql`ON CONFLICT DO UPDATE SET audits = audits + excluded.audits, steers = steers + excluded.steers`;
 
-/** A batch belongs to one session, whose audits still supply the checkout when the receipt itself cannot. */
+/** A batch belongs to one session. Count its receipts in each place, even after a tie's audit went. */
 function keepEvents(database: RerailDatabase, rowids: readonly number[]): void {
   const batch = listed(rowids);
   const owner = sql`(SELECT session_id FROM events WHERE rowid = ${rowids[0]})`;
-  database.run(sql`UPDATE kept_sessions SET steers = steers + ${steerTotal(sql`${events}.rowid IN ${batch}`)}
-    WHERE place = (SELECT json_array(repository_id, ${KEPT_CHECKOUT}) FROM sessions WHERE session_id = ${owner})`);
+  const places = sql`part = kept_part(${owner}) AND ${owner} IN (SELECT value FROM json_each(kept_members(session_ids)))`;
+  database.run(sql`UPDATE kept_sessions SET steers = steers + ${steerTotal(sql`${events}.rowid IN ${batch}`)} WHERE ${places}`);
   database.run(sql`INSERT INTO kept_rule_counts (repository_id, workspace_root, rule_id, audits, steers)
-    SELECT sessions.repository_id, ${KEPT_CHECKOUT}, rule.value, 0, count(DISTINCT ${events.sequence})
-    FROM ${events} JOIN sessions ON sessions.session_id = ${events.sessionId}, ${receiptRules(sql`json_valid(${events.payloadJson})`)}
-    WHERE ${events}.rowid IN ${batch} AND ${events.kind} = 'steering-delivered' AND ${RULE_NAMED}
-    GROUP BY ${events.sessionId}, rule.value
+    SELECT kept.repository_id, kept.checkout_path, rule.value, 0, count(DISTINCT ${events.sequence})
+    FROM kept_sessions kept CROSS JOIN ${events}, ${receiptRules(sql`json_valid(${events.payloadJson})`)}
+    WHERE ${places} AND ${events}.rowid IN ${batch} AND ${events.kind} = 'steering-delivered' AND ${RULE_NAMED}
+    GROUP BY kept.place, rule.value
     ${ADD_RULE_COUNTS}`);
 }
 
@@ -118,6 +130,8 @@ function keepTies(database: RerailDatabase, audits: SQL): void {
     GROUP BY claim.session_id, tied.repository_id, ${violationIdentity("tied")}`);
   const claimants = database.all<{ session: string }>(sql`SELECT DISTINCT session_id AS session FROM audit_claimants WHERE audit_id IN ${ties}`);
   for (const { session } of claimants) {
+    keepPlaces(database, session, sql`SELECT DISTINCT a.workspace_root AS checkout_path FROM audits a
+      JOIN audit_claimants c ON c.audit_id = a.audit_id WHERE c.session_id = ${session} AND a.origin = 'ongoing' AND a.audit_id IN ${ties}`, false);
     keepSteered(database, session, "delivered", sql`SELECT * FROM (${deliveredSteersOf(sql`${session}`)}) WHERE auditId IN ${ties}`);
     keepSteered(database, session, "declined", sql`SELECT * FROM (${declinedSteersOf(sql`${session}`)}) WHERE auditId IN ${ties}`);
   }

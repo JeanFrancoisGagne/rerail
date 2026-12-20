@@ -75,8 +75,9 @@ leaves their computer until they say so.
    **Not a bug**, when one of these explains it:
 
    - `repository.state` is not `started`: Rerail is not on here. `/rerail-start` starts it.
-   - `rerail status` warns that the database exceeds the history limit and open sessions still need that space. Ask the
-     person to end those sessions and check again after the next hourly cleanup. Do not reset their history for them.
+   - `rerail status` warns that the database exceeds the history limit. Active sessions, recent suspensions and Since
+     install counts can exceed it. A session suspended longer than the days in Settings expires even without an end
+     event. Check again after the next hourly cleanup. Do not reset the person's history for them.
    - `rerail status` says a coding agent's session recorded this checkout by its remote alone: no rule runs until the
      person runs `rerail start` here, in a terminal of their own.
    - The file is named like one holding secrets (`.env`, `secrets.yaml`, under `.ssh/`): `.rerail` rules and rules an

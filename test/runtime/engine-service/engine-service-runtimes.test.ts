@@ -699,7 +699,7 @@ describe("the engine service's idle close", () => {
       const prune = () => keepHistoryWithin(database, { keeper: { keep: () => undefined }, now: () => clock.now, pause: async () => {} });
       clock.now += 86_400_000 - 1;
       await service.closeIdleSessions();
-      expect((await prune()).sessions).toBe(0);
+      expect(await prune()).toMatchObject({ sessions: 0, overLimit: keepMegabytes === 1 });
       expect(ended("quiet")).toBeNull();
       await prompt("back", "still here");
       clock.now += 2;

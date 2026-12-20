@@ -901,18 +901,19 @@ export const historyLimits = sqliteTable(
  * beside the rows that remain. `rerail reset` removes a repository's with the rest of its history.
  */
 
-/** One session and receipt count per place. Keep the exact set behind the count to subtract reopened sessions. */
+/** Per checkout and separately for the repository (NULL checkout). Each part preserves exact IDs for reopens. */
 export const keptSessions = sqliteTable(
   "kept_sessions",
   {
     repositoryId: text("repository_id"),
     checkoutPath: text("checkout_path"),
     sessions: integer("sessions").notNull(),
+    part: integer("part").notNull(),
     sessionIds: blob("session_ids", { mode: "buffer" }).notNull(),
     steers: integer("steers").notNull(),
     place: text("place").generatedAlwaysAs(sql`json_array(repository_id, checkout_path)`),
   },
-  table => [uniqueIndex("kept_sessions_place").on(table.place)],
+  table => [uniqueIndex("kept_sessions_place").on(table.part, table.place)],
 );
 
 /**
@@ -940,6 +941,7 @@ export const keptRuleCounts = sqliteTable(
 export const keptViolations = sqliteTable(
   "kept_violations",
   {
+    part: integer("part").notNull(),
     sessionIds: blob("session_ids", { mode: "buffer" }).notNull(),
     repositoryId: text("repository_id"),
     sessionRepositoryId: text("session_repository_id"),
@@ -954,7 +956,7 @@ export const keptViolations = sqliteTable(
     lastSeenAt: integer("last_seen_at").notNull(),
     place: text("place").generatedAlwaysAs(sql`json_array(repository_id, session_repository_id, rule_id, workspace_root)`),
   },
-  table => [uniqueIndex("kept_violations_place").on(table.place, table.claimed, table.attributed, table.logged, table.delivered, table.declined)],
+  table => [uniqueIndex("kept_violations_place").on(table.part, table.place, table.claimed, table.attributed, table.logged, table.delivered, table.declined)],
 );
 
 /** The tables of what the history upkeep kept; `rerail reset` removes a repository's rows by repository (`forgetKeptHistory`). */
@@ -1006,7 +1008,11 @@ function pathWithinCheckout(column: SQL | SQLiteColumn, root: string): SQL {
  * 4. It claimed (via `audit_claimants`) a repository-owned ongoing audit whose canonical `workspace_root` equals
  *    `checkoutPath` (keeping session counts, `sessions_list`, and `sessionsWithViolations` consistent).
  */
-export function sessionInCheckout(checkoutPath: string): SQL {
+export function sessionInCheckout(checkoutPath: string, kept = false): SQL {
+  // A live session can outlast the audit it claimed. Only Since install has the retained membership.
+  const remembered = kept ? sql` OR ${sessions.sessionId} IN (
+    SELECT member.value FROM kept_sessions k, json_each(kept_members(k.session_ids)) member WHERE k.checkout_path = ${checkoutPath}
+  )` : sql``;
   const fallbackPath = sql`coalesce(${sessions.canonicalCwd}, ${sessions.cwd})`;
   return sql`(${sessions.checkoutPath} = ${checkoutPath}
     OR (${sessions.checkoutPath} IS NULL AND ${pathWithinCheckout(fallbackPath, checkoutPath)} AND NOT EXISTS (
@@ -1030,7 +1036,7 @@ export function sessionInCheckout(checkoutPath: string): SQL {
         AND claimed_audit.session_id IS NULL
         AND claimed_audit.origin = 'ongoing'
         AND claimed_audit.workspace_root = ${checkoutPath}
-    ))`;
+    )${remembered})`;
 }
 
 /**
@@ -1041,13 +1047,13 @@ export function sessionInCheckout(checkoutPath: string): SQL {
  */
 export function sessionsOfRepository(
   repositoryIds: string | readonly string[],
-  { ended = false, checkout }: { ended?: boolean; checkout?: string } = {},
+  { ended = false, checkout, kept }: { ended?: boolean; checkout?: string; kept?: boolean } = {},
 ): SQL {
   const ids = typeof repositoryIds === "string" ? [repositoryIds] : [...repositoryIds];
   const matches = ids.length === 0 ? sql`0` : inArray(sessions.repositoryId, ids);
   return sql`SELECT ${sessions.sessionId} FROM ${sessions} WHERE ${matches}${
     ended ? sql` AND ${sessions.endedAt} IS NOT NULL` : sql``
-  }${checkout === undefined ? sql`` : sql` AND ${sessionInCheckout(checkout)}`}`;
+  }${checkout === undefined ? sql`` : sql` AND ${sessionInCheckout(checkout, kept)}`}`;
 }
 
 /**
@@ -1056,10 +1062,11 @@ export function sessionsOfRepository(
 export function sessionsMatchingScope(
   repositoryIds: string | readonly string[] | undefined,
   checkout?: string,
+  kept = false,
 ): SQL | undefined {
-  if (repositoryIds !== undefined) return sessionsOfRepository(repositoryIds, checkout === undefined ? {} : { checkout });
+  if (repositoryIds !== undefined) return sessionsOfRepository(repositoryIds, checkout === undefined ? {} : { checkout, kept });
   if (checkout === undefined) return undefined;
-  return sql`SELECT ${sessions.sessionId} FROM ${sessions} WHERE ${sessionInCheckout(checkout)}`;
+  return sql`SELECT ${sessions.sessionId} FROM ${sessions} WHERE ${sessionInCheckout(checkout, kept)}`;
 }
 
 /**

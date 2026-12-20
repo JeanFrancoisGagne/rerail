@@ -542,6 +542,7 @@ function sessionsAfter(cursor: string | undefined): SQL | undefined {
 
 /** The sessions a page query matches: active at or after `since`, in the repositories and checkout given. */
 function sessionsMatching(
+  database: RerailDatabase,
   since: number | undefined,
   repositoryIds: string | readonly string[] | undefined,
   checkout?: string,
@@ -549,7 +550,7 @@ function sessionsMatching(
   return and(
     since === undefined ? undefined : sql`${lastActiveAt} >= ${since}`,
     repositoryFilter(repositoryIds),
-    checkout === undefined ? undefined : sessionInCheckout(checkout),
+    checkout === undefined ? undefined : sessionInCheckout(checkout, keptAt(database, since)),
   );
 }
 
@@ -1516,7 +1517,7 @@ export class SqliteSessionReader {
     const database = this.#database.open();
     if (database === undefined) return new Map();
     const scope = repositoryIds ?? this.#repositoryIds;
-    const matchedSessions = sessionsMatchingScope(scope, checkout);
+    const matchedSessions = sessionsMatchingScope(scope, checkout, keptAt(database, since));
     const scoped = (column: SQL) => (matchedSessions === undefined ? sql`1 = 1` : sql`${column} IN (${matchedSessions})`);
     const receipts = and(eq(events.kind, "steering-delivered"), gte(events.observedAt, since), scoped(sql`${events.sessionId}`));
     const kept = keptAt(database, since);
@@ -1547,7 +1548,7 @@ export class SqliteSessionReader {
     const database = this.#database.open();
     if (database === undefined) return new Map();
     const scope = repositoryIds ?? this.#repositoryIds;
-    const matchedSessions = sessionsMatchingScope(scope, checkout);
+    const matchedSessions = sessionsMatchingScope(scope, checkout, keptAt(database, since));
     const scoped = (column: SQL) => (matchedSessions === undefined ? sql`1 = 1` : sql`${column} IN (${matchedSessions})`);
     const rows = database.all<{ ruleId: string; declined: number }>(sql`
       WITH ${declinedSteers(scoped(sql`note.session_id`))}
@@ -1606,7 +1607,7 @@ export class SqliteSessionReader {
     const database = this.#database.open();
     if (database === undefined) return { sessions: [], total: 0, nextCursor: null };
     const scope = repositoryIds ?? this.#repositoryIds;
-    const matching = sessionsMatching(query.since, scope, query.checkout);
+    const matching = sessionsMatching(database, query.since, scope, query.checkout);
     // The page and its total come from one snapshot, so a commit between them cannot make them disagree.
     const { rows, total } = database.transaction(() => ({
       rows: sessionPageRows(database, and(matching, continuing), query.limit + 1, scope, query.checkout),
@@ -1629,7 +1630,7 @@ export class SqliteSessionReader {
       .where(and(
         gte(sessions.startedAt, since),
         repositoryFilter(scope),
-        checkout === undefined ? undefined : sessionInCheckout(checkout),
+        checkout === undefined ? undefined : sessionInCheckout(checkout, keptAt(database, since)),
       )).get()?.total ?? 0) + keptSessionTotals(database, since, scope, checkout).sessions;
   }
 
@@ -1639,7 +1640,7 @@ export class SqliteSessionReader {
     if (database === undefined) return 0;
     const scope = repositoryIds ?? this.#repositoryIds;
     return (database.select({ total: count() }).from(sessions)
-      .where(sessionsMatching(since, scope, checkout)).get()?.total ?? 0) + keptSessionTotals(database, since, scope, checkout).sessions;
+      .where(sessionsMatching(database, since, scope, checkout)).get()?.total ?? 0) + keptSessionTotals(database, since, scope, checkout).sessions;
   }
 
   /**
@@ -1650,7 +1651,7 @@ export class SqliteSessionReader {
     const database = this.#database.open();
     if (database === undefined) return 0;
     const scope = repositoryIds ?? this.#repositoryIds;
-    const matchedSessions = sessionsMatchingScope(scope, checkout);
+    const matchedSessions = sessionsMatchingScope(scope, checkout, keptAt(database, since));
     const inRange = and(gte(events.observedAt, since), matchedSessions === undefined ? undefined : sql`${events.sessionId} IN (${matchedSessions})`);
     return (database.get<{ steers: number }>(sql`SELECT ${steerTotal(inRange ?? sql`1 = 1`)} AS steers`)?.steers ?? 0)
       + keptSessionTotals(database, since, scope, checkout).steers;
@@ -1665,7 +1666,7 @@ export class SqliteSessionReader {
     const database = this.#database.open();
     if (database === undefined) return new Map();
     const scope = repositoryIds ?? this.#repositoryIds;
-    const matchedSessions = sessionsMatchingScope(scope, checkout);
+    const matchedSessions = sessionsMatchingScope(scope, checkout, keptAt(database, since));
     const receipts = and(
       eq(events.kind, "steering-delivered"),
       gte(events.observedAt, since),

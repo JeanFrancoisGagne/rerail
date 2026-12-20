@@ -31,6 +31,7 @@ import {
 } from "./daemon/engine-link.js";
 import { defaultRerailDatabasePath, failWhileWriteLocked, openRerailDatabase, type RerailDatabase } from "../engine/storage/database.js";
 import { databaseDamageObserved } from "../engine/storage/damage/database-damage.js";
+import { historyCutoff, readHistoryLimits } from "../engine/storage/retention/history-retention.js";
 import { isBusy } from "../engine/storage/sqlite-wal.js";
 import { waitForWriteLock } from "../engine/storage/write-lock-wait.js";
 import { openRecordWriter, type RecordWriter } from "../engine/storage/record-writes.js";
@@ -86,8 +87,8 @@ export interface EngineService {
   closeUnusedRuntimes(): Promise<void>;
   /**
    * Suspends every session that has sent no event for the idle limit and owes its agent nothing, and every one quiet for
-   * a day whatever it owes (`RerailRuntime.closeIdleSession`), ends each suspended one that can no longer open again
-   * (its folder removed, or Rerail stopped in its checkout), then, once a daemon on the same records that held its
+   * a day whatever it owes (`RerailRuntime.closeIdleSession`), ends suspensions past the history window and those whose
+   * folder went away or whose checkout stopped, then, once a daemon on the same records that held its
    * owner lock has ended, what it left open (`endAbandonedSessions`); and beside that, not behind it, closes each runtime
    * no session has used for 15 minutes while the daemon is short of room, or once its checkout was removed
    * (`KeptRuntimes.sweep`); and beside those, takes the events hooks left while it did not read (`untaken.taken`). The
@@ -108,8 +109,8 @@ export interface EngineService {
  * hook 1.5 s, which a hook on a busy Windows machine outlasts. A session whose end was lost kept its state (its own copy
  * of its checkout's source walk, its conversation history, its evaluator) until the daemon stopped. A quiet session's
  * agent may as well still be open (a person away, a long think), so a suspended session stays open in the database and
- * keeps its owner claim until its daemon stops, the next daemon starts after one that died (`endAbandonedSessions`), or
- * a sweep finds its folder removed or Rerail stopped in its checkout (`endUnopenableSessions`): it reads as live, a scan
+ * keeps its owner claim until it resumes, its daemon stops or the idle sweep ends it. A suspension can last up to the
+ * history window, less if its folder goes away or Rerail stops in its checkout. Until then it reads as live, a scan
  * asked for it opens it again to run (`resumeSession`), and its next event opens it again from
  * its ledger, where its source walks stood (`RerailRuntime.closeIdleSession`). A session waiting on a tool call, holding
  * a steer or a finding for its agent, or running a check stays as it is for up to a day (`OWING_SESSION_IDLE_MS`). A
@@ -770,8 +771,8 @@ function reportIdleSweepFailure(error: unknown): void {
 }
 
 /**
- * The idle sweep's sessions: suspends this service's quiet sessions (`closeIdleSessions`), ends those that can no longer
- * open again (`endUnopenableSessions`), then ends what a daemon that died left open (`endAbandonedSessions`), as a start
+ * The idle sweep suspends quiet sessions, ends suspensions that expired or cannot open again, then ends what a
+ * daemon that died left open (`endAbandonedSessions`), as a start
  * does, for when the start's own pass failed, which it reports: with one daemon per Rerail home (`holdHomeDaemonLock`),
  * no other start comes while this one runs. Only once an owner lock beside the database is free (`someOwnerLockFreed`),
  * which a service that ended leaves: opening a writer waits for another process's write lock, up to `busy_timeout`, on
@@ -780,23 +781,22 @@ function reportIdleSweepFailure(error: unknown): void {
  */
 async function sweepSessions(state: EngineRoutingState, idleMs: number, now: () => number, databasePath: string): Promise<void> {
   await closeIdleSessions(state, idleMs, now);
-  await endUnopenableSessions(state);
+  await endIdleSuspensions(state, now());
   if (someOwnerLockFreed(databasePath)) endAbandonedSessions(databasePath, idleMs, now);
 }
 
 /**
- * Ends, at the time each went quiet, every suspended session that can no longer open again (`unopenable`), as the idle
- * close ended it before sessions were suspended: kept, it would read as live and owned until its daemon stops. Each
- * ends in its lane, once an open already under way there has taken it or not. The start states are read over one
- * read-only connection per database, only while some session is suspended; another process's write lock holds up no
- * reader.
+ * End a suspension as of the time it began if it outlasts the history window or the checkout cannot open again.
+ * A session can still be in use long after its last recorded event. Check the suspension itself in the session's
+ * lane, after any earlier event had a chance to take it back. Read limits and start states once per database.
  */
-async function endUnopenableSessions(state: EngineRoutingState): Promise<void> {
+async function endIdleSuspensions(state: EngineRoutingState, now: number): Promise<void> {
   const ending: Array<{ entry: SuspendedEntry; reason: string }> = [];
   for (const [databasePath, entries] of byDatabase([...state.suspended.values()])) {
     readingStartStates(databasePath, (database) => {
+      const cutoff = historyCutoff(readHistoryLimits(database), now);
       for (const entry of entries) {
-        const reason = unopenable(entry, database);
+        const reason = entry.suspension.suspendedAt < cutoff ? "the session outlasted its history window" : unopenable(entry, database);
         if (reason !== undefined) ending.push({ entry, reason });
       }
     });
@@ -925,9 +925,8 @@ function retryResume(state: EngineRoutingState, sessionId: string, now: () => nu
 }
 
 /**
- * Ends the suspended session of `entry`, which can no longer open again for `reason` (`unopenable`), at the time it went
- * quiet, as an idle close that ends it would have, once its queued scans have failed, saying why. Its next event, should
- * one come, opens it again.
+ * Fail any queued scans with the reason for ending this suspension. End the session at the time it went quiet.
+ * A later event can open it again.
  */
 function endUnopened(state: EngineRoutingState, entry: SuspendedEntry, reason: string): void {
   const { suspension } = entry;

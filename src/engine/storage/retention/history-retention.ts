@@ -100,7 +100,11 @@ export interface HistoryUpkeep {
   readonly keepMegabytes: number;
 }
 
-const DAY_MS = 86_400_000;
+/** Ended sessions and sessions still suspended since before this time can expire. */
+export function historyCutoff(limits: HistoryLimits, now: number): number {
+  return now - limits.keepDays * 86_400_000;
+}
+
 const MEGABYTE = 1_048_576;
 
 /** How long one batch aims to hold the write lock, as the provenance move's do (`rule-provenance-move.ts`). */
@@ -281,7 +285,8 @@ async function removeEndedSessions(pass: Pass, cutoff: number, limits: HistoryLi
   return removed;
 }
 
-const FINISHED_AUDIT = "session_id IS NULL AND finished_at IS NOT NULL AND status <> 'running'";
+// An evaluator may finish before a session writer records its owner, or without one ever doing so.
+const FINISHED_AUDIT = "finished_at IS NOT NULL AND status <> 'running' AND NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.session_id = audits.session_id)";
 const UNOWNED_NOTE = "NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.session_id = steer_feedback.session_id)";
 
 /** Check page use again between batches. Do not lose a running evaluator's row or an open session's notes. */
@@ -348,7 +353,7 @@ export async function keepHistoryWithin(database: RerailDatabase, options: Histo
   const client = database.$client;
   const bytesBefore = fileBytes(pagesOf(client));
   const limits = readHistoryLimits(database);
-  const cutoff = (options.now ?? Date.now)() - limits.keepDays * DAY_MS;
+  const cutoff = historyCutoff(limits, (options.now ?? Date.now)());
   const pass: Pass = { database, keeper: options.keeper, batches: new Batches(options) };
   const sessions = await removeEndedSessions(pass, cutoff, limits);
   const audits = sessions === STOPPED ? STOPPED : await removeUnowned(pass, cutoff, limits, "audits");
@@ -378,7 +383,7 @@ function historyDue(client: Database.Database, cutoff: number): boolean {
 export function historyUpkeepDue(database: RerailDatabase, now: number): boolean {
   const limits = readHistoryLimits(database);
   const pages = pagesOf(database.$client);
-  return !pages.incremental || pages.free > 0 || overCap(pages, limits) || historyDue(database.$client, now - limits.keepDays * DAY_MS);
+  return !pages.incremental || pages.free > 0 || overCap(pages, limits) || historyDue(database.$client, historyCutoff(limits, now));
 }
 
 /** How many times a pass tries to empty the log while another connection's read holds it: about 30 s of pauses. */
