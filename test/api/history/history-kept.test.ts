@@ -187,6 +187,7 @@ describe("Since install after the history upkeep", () => {
 
     resetRepositoryHistoryIn(database, ["repo"]);
 
+    expect(database.select().from(keptRuleCounts).where(eq(keptRuleCounts.repositoryId, "repo")).all()).toEqual([]);
     expect(await getJson("/api/rules/activity?since=0&repository=other")).toEqual(other);
     const { rules, sessions: counts } = await getJson("/api/rules/activity?since=0&repository=repo") as { rules: Record<string, unknown>; sessions: unknown };
     expect([rules[RULE], counts]).toEqual([undefined, { started: 3, active: 3, withViolations: 0, steers: 0 }]);
