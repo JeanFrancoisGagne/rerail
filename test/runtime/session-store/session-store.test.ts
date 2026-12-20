@@ -835,29 +835,42 @@ describe("one database for every repository", () => {
   });
 
   it.each([["repository", undefined, 5], ["checkout", "/w/sub", 4]] as const)(
-    "reads rule activity for a %s without visiting more rows as sessions without steers accumulate",
+    "reads rule activity for a %s without visiting quiet sessions or another repository's history",
     async (_, checkout, count) => {
       const { reader, writer, path } = await activityFixture();
       const audits = closeAfterTest(new SqliteAuditReader(path));
-      const visits = { sessions: 0, session_checkouts: 0, events: 0 };
+      const history = writer.transaction((id: string, at: number) => {
+        writer.prepare(`INSERT INTO audits (audit_id, session_id, workspace_root, scope, mode, revision,
+          rule_provenance_json, paths_json, started_at, finished_at, status, violations_json, failures_json)
+          VALUES (?, ?, '/w/sub', 'repository', 'steer', 1, '[]', '[]', ?, ?, 'completed',
+            '[{"ruleId":"a","path":"c.ts","code":"x"}]', '[]')`).run(id, id, at, at);
+        writer.prepare(`INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
+          VALUES (?, 'extra', 'steering-delivered', ?, '{"ruleIds":["a"]}')`).run(id, at);
+      });
+      history("root", 4);
+      const tables = ["sessions", "session_checkouts", "events", "rule_violation_rollup", "audit_rule_set_uses", "steer_feedback"];
+      let visits: Record<string, number> = {};
       for (const db of [readerConnection(() => reader.session("root")), readerConnection(() => audits.ruleActivity(0))]) {
-        for (const table of ["sessions", "session_checkouts", "events"] as const) {
-          db.function(`visit_${table}`, () => ++visits[table]);
-          db.exec(`CREATE TEMP VIEW ${table} AS SELECT * FROM main.${table} WHERE visit_${table}()`);
+        for (const table of tables) {
+          db.function(`visit_${table}`, () => visits[table] = (visits[table] ?? 0) + 1);
+          db.exec(`CREATE TEMP VIEW ${table} AS SELECT rowid AS rowid, * FROM main.${table} WHERE visit_${table}()`);
         }
       }
-      const scope = [0, ["repo"], checkout] as const;
-      const refresh = (extra: number) => {
-        visits.sessions = visits.session_checkouts = visits.events = 0;
-        expect(reader.sessionCount(...scope)).toBe(count + extra);
-        expect(reader.activeSessionCount(...scope)).toBe(count + extra);
-        expect(reader.steerCount(...scope)).toBe(count);
-        expect(reader.steersByRule(...scope).get("a")).toBe(count);
-        expect(reader.deliveredByRule(...scope).get("a")).toEqual({ delivered: 2, alsoDeclined: 1 });
+      const refresh = (since: number, extra = 0) => {
+        visits = {};
+        const scope = [since, ["repo"], checkout] as const;
+        if (since === 0) {
+          expect(reader.sessionCount(...scope)).toBe(count + extra);
+          expect(reader.activeSessionCount(...scope)).toBe(count + extra);
+        }
+        const earlier = since === 0 ? 1 : 0;
+        expect(reader.steerCount(...scope)).toBe(count + earlier);
+        expect(reader.steersByRule(...scope).get("a")).toBe(count + earlier);
+        expect(reader.deliveredByRule(...scope).get("a")).toEqual({ delivered: 2 + earlier, alsoDeclined: 1 });
         expect(reader.declinedByRule(...scope).get("a")).toBe(1);
-        expect(audits.ruleActivity(...scope).get("a")).toMatchObject({ sessions: 2, violations: 2 });
-        expect(audits.sessionsWithViolations(...scope)).toBe(2);
-        return { ...visits };
+        expect(audits.ruleActivity(...scope).get("a")).toMatchObject({ sessions: 2 + earlier, violations: 2 + earlier });
+        expect(audits.sessionsWithViolations(...scope)).toBe(2 + earlier);
+        return visits;
       };
       const before = refresh(0);
       expect(before.events).toBeGreaterThan(0);
@@ -865,7 +878,11 @@ describe("one database for every repository", () => {
         SELECT 'quiet-' || session_id, host, 'repo', 1, '/w/sub', '/w/sub' FROM sessions;
         INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
         SELECT session_id, 'turn', 'turn-end', 10, '{}' FROM sessions WHERE session_id LIKE 'quiet-%'`);
-      expect(refresh(6)).toEqual(before);
+      expect(refresh(0, 6)).toEqual(before);
+      const recent = refresh(7);
+      history("other", 11);
+      expect.soft(refresh(0, 6)).toEqual(before);
+      expect.soft(refresh(7)).toEqual(recent);
     },
   );
 
@@ -897,26 +914,30 @@ describe("one database for every repository", () => {
       db.function(`visit_${table}`, () => ++reads[table]);
       db.exec(`CREATE TEMP VIEW ${table} AS SELECT rowid AS rowid, * FROM main.${table} WHERE visit_${table}()`);
     }
-    for (let i = 2; i <= 8; i++) store.openSession({ ...session, sessionId: `old-${i}` }, i);
-    // Only the newest and oldest belong to the selected checkout. The finding is in another checkout.
-    writer.exec(`UPDATE sessions SET checkout_path = '/selected' WHERE session_id = 'old-2'`);
+    for (let i = 2; i <= 9; i++) store.openSession({ ...session, sessionId: `old-${i}` }, i);
+    // Eight members. A repository scan also visits old-9 between the first two.
+    writer.exec(`UPDATE sessions SET checkout_path = '/selected' WHERE session_id <> 'old-9'`);
     store.append({ sessionId: session.sessionId, eventId: "next", kind: "turn-end", observedAt: 10, payload: {} });
     // The detail read needs the event count, not the events.
     expect(reader.session(session.sessionId)?.eventCount).toBe(2);
     expect.soft(reads.events).toBe(0);
     for (const [scope, query, total, deliveredViolations] of [
-      [undefined, { limit: 1 }, 8, 2], [[repositoryId], { limit: 1 }, 8, 1],
-      [[repositoryId], { limit: 1, checkout: "/selected" }, 2, 0],
-      [[repositoryId], { limit: 1, checkout: "/selected", since: 0 }, 2, 0],
-      [[repositoryId, "alias"], { limit: 1 }, 8, 2], [[repositoryId, "alias"], { limit: 1, since: 0 }, 8, 2],
+      [undefined, { limit: 1 }, 9, 2], [[repositoryId], { limit: 1 }, 9, 1],
+      [[repositoryId], { limit: 2, checkout: "/selected" }, 8, 0],
+      [[repositoryId], { limit: 2, checkout: "/selected", since: 0 }, 8, 0],
+      [[repositoryId, "alias"], { limit: 1 }, 9, 2], [[repositoryId, "alias"], { limit: 1, since: 0 }, 9, 2],
     ] as const) {
       if (scope) reader.sessionPage(query, scope);
       reads.sessions = reads.events = reads.audit_violations = 0;
-      expect(reader.sessionPage(query, scope)).toMatchObject({
-        total, sessions: [{ sessionId: "recent", lastEventAt: 10, eventCount: 2, steers: 2, deliveredViolations }],
-      });
-      // One session and the cursor lookahead, even for two matches far apart in the repository.
-      expect.soft(reads, JSON.stringify([scope, query])).toEqual({ sessions: 2, events: 0, audit_violations: 0 });
+      const page = reader.sessionPage(query, scope);
+      expect(page.total).toBe(total);
+      expect(page.sessions[0]).toMatchObject({ sessionId: "recent", lastEventAt: 10, eventCount: 2, steers: 2, deliveredViolations });
+      expect.soft(reads, JSON.stringify([scope, query])).toEqual({ sessions: query.limit + 1, events: 0, audit_violations: 0 });
+      if ("checkout" in query) {
+        expect(page.sessions.map(s => s.sessionId)).toEqual(["recent", "old-8"]);
+        const next = reader.sessionPage({ ...query, cursor: page.nextCursor ?? "" }, scope);
+        expect(next.sessions.map(s => s.sessionId)).toEqual(["old-7", "old-6"]);
+      }
     }
   });
 

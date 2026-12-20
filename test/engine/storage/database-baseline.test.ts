@@ -16,7 +16,7 @@ import {
   type Migration,
 } from "../../../src/engine/storage/migrations.js";
 import { checkoutManifests, checkoutRuleFiles, checkouts, repositories, ruleSettings } from "../../../src/engine/storage/schema.js";
-import { listRepositoryRules, loadRuleCatalog } from "../../../src/engine/index.js";
+import { listRepositoryRules, loadRuleCatalog, SqliteAuditReader } from "../../../src/engine/index.js";
 import { RERAIL_SCHEMA_STATEMENTS } from "../../../src/engine/storage/schema-sql.generated.js";
 import { RERAIL_BASELINE_SCHEMA_STATEMENTS } from "../../../src/engine/storage/baseline-schema.js";
 import { fixturesPath } from "../../support/oracles.js";
@@ -455,13 +455,20 @@ describe("the migration path", () => {
   // without a step (or a step that does something else) leaves the migrated file unlike a new one.
   it("brings a file created at the baseline to the shape of a new file", async () => {
     const baseline = await baselineFile(`
-      INSERT INTO sessions (session_id, host, cwd, repository_id, started_at) VALUES ('old', 'codex', '/w', 'repo', 1);
+      INSERT INTO sessions (session_id, host, cwd, repository_id, started_at) VALUES
+        ('old', 'codex', '/w', 'repo', 1), ('second', 'omp', '/w', 'other', 1);
       INSERT INTO events (session_id, event_id, kind, observed_at, payload_json) VALUES
-        ('old', 'one', 'steering-delivered', 1800000, '{"ruleIds":["a","b"]}'), ('old', 'two', 'steering-delivered', 1200000, '{');`);
+        ('old', 'one', 'steering-delivered', 1800000, '{"ruleIds":["a","b"]}'), ('old', 'two', 'steering-delivered', 1200000, '{'),
+        ('second', 'one', 'steering-delivered', 10, '{"ruleIds":["c"]}');
+      INSERT INTO audits (audit_id, session_id, workspace_root, scope, mode, revision, rule_revisions_json, rule_provenance_json,
+        paths_json, started_at, finished_at, status, violations_json, failures_json)
+        SELECT session_id, session_id, cwd, 'repository', 'steer', 1, '[]', '[]', '[]', 2, 3, 'completed',
+          json_array(json_object('ruleId', session_id, 'path', 'a.ts', 'code', 'x')), '[]' FROM sessions;`);
     openRerailDatabase(baseline).$client.close();
     const reader = new SqliteSessionReader(baseline);
+    const audits = new SqliteAuditReader(baseline);
     try {
-      expect(reader.sessionPage({ limit: 1 })).toMatchObject({ total: 1, sessions: [{ sessionId: "old", eventCount: 2, steers: 2, lastEventAt: 1_200_000 }] });
+      expect(reader.sessionPage({ limit: 1 })).toMatchObject({ total: 2, sessions: [{ sessionId: "old", eventCount: 2, steers: 2, lastEventAt: 1_200_000 }] });
       expect(reader.sessionPage({ limit: 1 }, ["repo"]).total).toBe(1);
       expect(reader.sessionPage({ limit: 1, since: 600_000 }, ["repo"]).total).toBe(1);
       expect(reader.sessionPage({ limit: 1, since: 1_800_000 }, ["repo"]).total).toBe(0);
@@ -471,7 +478,14 @@ describe("the migration path", () => {
       expect(reader.sessionCount(600_000, ["repo"], "/w")).toBe(0);
       expect(reader.sessionPage({ limit: 1, checkout: "/w", since: 600_000 }, ["repo"]))
         .toMatchObject({ total: 1, sessions: [{ sessionId: "old" }] });
+      for (const [key, rule, steers] of [["repo", "old", 2], ["other", "second", 1]] as const) {
+        for (const checkout of [undefined, "/w"]) {
+          expect(reader.steerCount(0, [key], checkout)).toBe(steers);
+          expect([...audits.ruleActivity(0, [key], checkout)]).toMatchObject([[rule, { violations: 1, sessions: 1 }]]);
+        }
+      }
     } finally {
+      audits.close();
       reader.close();
     }
     const fresh = await temporaryDatabase();
