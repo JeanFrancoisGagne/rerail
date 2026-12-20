@@ -357,7 +357,8 @@ const deliveredAudits = (receipts: SQL | undefined, valid: SQL, ties = CLAIMED_T
     SELECT ${events.sessionId} AS sessionId, rule.value AS ruleId, max(${events.observedAt}) AS lastAt
     FROM ${events}, ${receiptRules(valid)}
     WHERE ${receipts} AND ${RULE_NAMED}
-    GROUP BY ${events.sessionId}, rule.value
+    -- Group only the matching receipts. Ordering by session first would scan ordinary events too.
+    GROUP BY +${events.sessionId}, rule.value
   ) receipt`;
   return sql`
     SELECT steered.audit_id AS auditId, steered.rule_id AS ruleId
@@ -573,7 +574,7 @@ function orderedSessions(keys: readonly (string | undefined)[], page: ReturnType
   }
   const reads = keys.map(key => sql`
     SELECT ${page.at} AS lastActiveAt, ${page.id} AS sessionId, host, cwd, ${sessions.repositoryId} AS repositoryId,
-      started_at AS startedAt, ended_at AS endedAt, dispatched_by_session_id AS dispatchedBySessionId,
+      ${sessions.startedAt} AS startedAt, ended_at AS endedAt, dispatched_by_session_id AS dispatchedBySessionId,
       dispatched_by_agent_id AS dispatchedByAgentId, event_count AS eventCount, last_event_at AS lastEventAt,
       steer_count AS steers, violation_stamp AS stamp
     ${pageSource(key, page)}`);
