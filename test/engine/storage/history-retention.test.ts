@@ -151,6 +151,8 @@ describe("keepHistoryWithin", () => {
 describe("keepHistoryWithinFile", () => {
   it("lets a plain SQLite connection write findings and events, read the checkout scope and reset history after upgrade", async () => {
     const path = await databaseFile();
+    const earlier = openRerailDatabase(path);
+    earlier.$client.exec("DROP TABLE kept_sessions; DROP TABLE kept_rule_counts; DROP TABLE kept_violations; DROP TABLE history_limits").close();
     const writer = openRerailDatabase(path);
     const client = new Database(path);
     try {

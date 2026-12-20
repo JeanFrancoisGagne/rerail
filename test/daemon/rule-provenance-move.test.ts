@@ -95,6 +95,8 @@ function databaseWithInlineAudits({ audits = 20, rules = 300 } = {}): { home: st
       rule_revisions_json, rule_provenance_json, paths_json, started_at, finished_at, status, violations_json, failures_json)
       VALUES (?, 'session-a', '/home/dev/app', 'touched-files', 'steer', 1, 'catalog', '[]', ?, '[]', ?, ?, 'completed', '[]', '[]')`);
     older.transaction(() => {
+      // Keep the session open: upkeep removes finished audits this old if their session never arrived.
+      older.exec(`INSERT INTO sessions (session_id, host, cwd, started_at) VALUES ('session-a', 'codex', '/home/dev/app', 1)`);
       for (let index = 1; index <= audits; index += 1) insert.run(`older-${index}`, provenance, index, index + 1);
     })();
   } finally {

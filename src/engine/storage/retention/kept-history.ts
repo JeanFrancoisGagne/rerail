@@ -18,16 +18,20 @@ type Repository = string | readonly string[] | undefined;
 /**
  * A count alone cannot distinguish a reopened session or a finding seen again (decision 0793). Pack each distinct
  * set together: repeated path prefixes, checkout names and spans compress together, without a hash collision or a
- * second copy in an index. Upkeep, history reads and reset need these functions, never a hook recording a row.
+ * second copy in an index. Only upkeep and Since install register SQL functions for these sets.
  */
 const registered = new WeakSet<Database.Database>();
+const part = (id: string): number => crc32(id) % 32;
 const unpack = (members: Buffer): string => inflateRawSync(members).toString("utf8");
 
+function identities(packed: Buffer): unknown[] {
+  const ids: unknown = JSON.parse(unpack(packed));
+  if (!Array.isArray(ids)) throw new Error("Expected a set of history identities");
+  return ids;
+}
+
 function union(left: Buffer, right: Buffer): Buffer {
-  const keys: unknown = JSON.parse(unpack(left));
-  const added: unknown = JSON.parse(unpack(right));
-  if (!Array.isArray(keys) || !Array.isArray(added)) throw new Error("Expected two sets of history identities");
-  return pack(JSON.stringify([...new Set<unknown>([...keys, ...added])]));
+  return pack(JSON.stringify([...new Set([...identities(left), ...identities(right)])]));
 }
 
 const pack = (members: string): Buffer => deflateRawSync(members, { level: 1 });
@@ -37,7 +41,7 @@ export function registerKeptSets(client: Database.Database): void {
   if (registered.has(client)) return;
   const options = { deterministic: true, directOnly: true };
   // Only select a part by checksum. Equal checksums share a row, not an identity. Each write unpacks just that part.
-  client.function("kept_part", options, (id: string) => crc32(id) % 32);
+  client.function("kept_part", options, part);
   client.function("kept_pack", options, pack);
   client.function("kept_union", options, union);
   client.function("kept_members", options, unpack);
@@ -145,14 +149,23 @@ export function keptSessionTotals(database: RerailDatabase, since: number | unde
     FROM kept_sessions kept WHERE ${receiptScope(repositoryIds, checkout, "checkout_path")}`) ?? { sessions: 0, steers: 0 };
 }
 
-/** After the session goes, scope its retained checkout audit by the original repository, not whoever uses the folder now. */
+/**
+ * After a session goes, its checkout audit still belongs to its original repository, not whoever uses the folder now.
+ * Unpack only the parts that can hold one of these sessions. Bind the matching ids so the page and reset statements
+ * work on any SQLite connection, even one without the functions Since install uses.
+ */
 export function keptRepositoryAudit(database: RerailDatabase, repositoryIds: string | readonly string[]): SQL {
   if (!holdsTable(database.$client, "kept_sessions")) return sql`0`;
-  registerKeptSets(database.$client);
-  return sql`NOT EXISTS (SELECT 1 FROM sessions WHERE session_id = repository_audits.session_id)
-    AND EXISTS (SELECT 1 FROM kept_sessions kept WHERE kept.checkout_path IS NULL
-      AND kept.part = kept_part(repository_audits.session_id) AND ${inRepositories(sql`kept.repository_id`, repositoryIds)}
-      AND repository_audits.session_id IN (SELECT value FROM json_each(kept_members(kept.session_ids))))`;
+  const detached = sql`NOT EXISTS (SELECT 1 FROM sessions WHERE session_id = repository_audits.session_id)`;
+  const markers = database.all<{ id: string }>(sql`SELECT DISTINCT session_id AS id FROM repository_audits WHERE ${detached}`);
+  if (markers.length === 0) return sql`0`;
+  const wanted = new Set(markers.map(row => row.id));
+  const parts = [...new Set(markers.map(row => part(row.id)))];
+  const rows = database.all<{ ids: Buffer }>(sql`SELECT session_ids AS ids FROM kept_sessions
+    WHERE checkout_path IS NULL AND ${inRepositories(sql`repository_id`, repositoryIds)}
+      AND part IN (SELECT value FROM json_each(${JSON.stringify(parts)}))`);
+  const matches = rows.flatMap(row => identities(row.ids).filter(id => typeof id === "string" && wanted.has(id)));
+  return sql`${detached} AND repository_audits.session_id IN (SELECT value FROM json_each(${JSON.stringify(matches)}))`;
 }
 
 /** Removes the kept history of `repositoryId`, as `rerail reset` removes the rest of its history. */
