@@ -465,6 +465,10 @@ describe("the migration path", () => {
       expect(reader.sessionPage({ limit: 1 }, ["repo"]).total).toBe(1);
       expect(reader.sessionPage({ limit: 1, since: 600_000 }, ["repo"]).total).toBe(1);
       expect(reader.sessionPage({ limit: 1, since: 1_800_000 }, ["repo"]).total).toBe(0);
+      expect(reader.sessionCount(0, ["repo"])).toBe(1);
+      expect(reader.sessionCount(600_000, ["repo"])).toBe(0);
+      expect(reader.sessionCount(0, ["repo"], "/w")).toBe(1);
+      expect(reader.sessionCount(600_000, ["repo"], "/w")).toBe(0);
       expect(reader.sessionPage({ limit: 1, checkout: "/w", since: 600_000 }, ["repo"]))
         .toMatchObject({ total: 1, sessions: [{ sessionId: "old" }] });
     } finally {

@@ -869,7 +869,7 @@ describe("one database for every repository", () => {
     },
   );
 
-  it("refreshes a session page without reading older sessions or recounting its history", async () => {
+  async function pageFixture() {
     const { store, reader, session, path, repositoryId } = await hudFixture("recent");
     store.openSession(session, 1);
     store.recordSteer(session, "sent", ["a", "b"]);
@@ -886,6 +886,11 @@ describe("one database for every repository", () => {
         VALUES ('tie', 'alias', 'tie', '/claimed', 'repository', 'steer', 1, '[]', '[]', 1, 2, 'completed',
           '[{"ruleId":"b","path":"b.ts","code":"x"}]', '[]');
       INSERT INTO audit_claimants (audit_id, session_id) VALUES ('tie', 'recent')`);
+    return { reader, writer, store, session, repositoryId };
+  }
+
+  it("refreshes a session page without reading older sessions or recounting its history", async () => {
+    const { reader, writer, store, session, repositoryId } = await pageFixture();
     const db = readerConnection(() => reader.sessionPage({ limit: 1 }));
     const reads = { sessions: 0, events: 0, audit_violations: 0 };
     for (const table of ["sessions", "events", "audit_violations"] as const) {
@@ -913,15 +918,48 @@ describe("one database for every repository", () => {
       // One session and the cursor lookahead, even for two matches far apart in the repository.
       expect.soft(reads, JSON.stringify([scope, query])).toEqual({ sessions: 2, events: 0, audit_violations: 0 });
     }
-    for (const table of Object.keys(reads)) db.exec(`DROP VIEW temp.${table}`);
-    // A scrub on another connection changes both the receipt count and the cached delivery count.
+  });
+
+  it("refreshes cached deliveries after a scrub on another connection", async () => {
+    const { reader, writer, repositoryId } = await pageFixture();
+    const row = () => reader.sessionPage({ limit: 1 }, [repositoryId, "alias"]).sessions[0];
+    expect(row()).toMatchObject({ steers: 2, deliveredViolations: 2 });
     writer.exec(`UPDATE events SET payload_json = '{}' WHERE kind = 'steering-delivered'`);
-    expect(reader.sessionPage({ limit: 1 }, [repositoryId, "alias"]).sessions[0]).toMatchObject({ steers: 1, violationCount: 2, deliveredViolations: 0 });
-    expect(reader.sessionPage({ limit: 1, checkout: "/selected", since: 600_000 }, [repositoryId]).total).toBe(0);
+    expect(row()).toMatchObject({ steers: 1, violationCount: 2, deliveredViolations: 0 });
+  });
+
+  it("moves the checkout total when a later event falls in an earlier interval", async () => {
+    const { reader, store, session, repositoryId } = await pageFixture();
+    const page = () => reader.sessionPage({ limit: 1, checkout: "/selected", since: 600_000 }, [repositoryId]);
+    expect(page().total).toBe(1);
+    expect(reader.sessionCount(600_000, [repositoryId], "/selected")).toBe(0);
+    store.append({ sessionId: session.sessionId, eventId: "next", kind: "turn-end", observedAt: 10, payload: {} });
+    expect(page().total).toBe(0);
+  });
+
+  it("counts only the rest of the first checkout interval and all later intervals", async () => {
+    const { path, reader } = await hudFixture("at");
+    const writer = closeAfterTest(openRerailDatabase(path).$client);
+    writer.exec(`INSERT INTO sessions (session_id, host, cwd, checkout_path, repository_id, started_at) VALUES
+      ('before', 'omp', '/w', '/w', 'repo', 99), ('at', 'omp', '/w', '/w', 'repo', 100),
+      ('after', 'omp', '/w', '/w', 'repo', 101), ('next', 'omp', '/w', '/w', 'repo', 600000),
+      ('other', 'omp', '/w', '/w', 'other', 101)`);
+    expect(reader.sessionPage({ checkout: "/w", since: 100, limit: 1 }, ["repo"]).total).toBe(3);
+    expect(reader.sessionCount(100, ["repo"], "/w")).toBe(3);
+  });
+
+  it("includes a session in the checkout of a repository audit it claims", async () => {
+    const { reader } = await pageFixture();
+    expect(reader.sessionPage({ limit: 1, checkout: "/claimed" })).toMatchObject({ total: 1, sessions: [{ sessionId: "recent" }] });
+  });
+
+  it("removes the claimed checkout when the repository audit is deleted", async () => {
+    const { reader, writer } = await pageFixture();
     const claimed = { limit: 1, checkout: "/claimed" };
-    expect(reader.sessionPage(claimed)).toMatchObject({ total: 1, sessions: [{ sessionId: "recent" }] });
+    expect(reader.sessionPage(claimed).total).toBe(1);
     writer.exec("DELETE FROM audits WHERE audit_id = 'tie'");
     expect(reader.sessionPage(claimed).total).toBe(0);
+    expect(reader.sessionCount(0, undefined, claimed.checkout)).toBe(0);
   });
 
   it("refreshes shared findings, claims, audit finishes and feedback on an open page", async () => {

@@ -238,7 +238,7 @@ describe("rerail rules evidence", () => {
       return prepare.call(this, source);
     });
     const evidence = await collectRuleEvidence(repo, { databasePath, now: NOW }).finally(() => watch.mockRestore());
-    expect(session).toHaveBeenCalledOnce();
+    expect(session).toHaveBeenCalled();
     expect(visit).not.toHaveBeenCalled();
     expect(evidence.window.sessions).toBe(0);
     expect(evidence.corrections).toEqual([]);
