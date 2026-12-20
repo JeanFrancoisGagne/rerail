@@ -27,9 +27,9 @@ export const historyLimitsOperations: readonly Operation[] = [
     id: "history_limits_set",
     method: "PUT",
     path: "/api/history/limits",
-    summary: "Change how much history this computer keeps. Past either limit the daemon removes the oldest ended sessions with all "
-      + "their history (events, audits and their violations), at its next hourly pass or its next start; open sessions keep theirs. "
-      + "People only.",
+    summary: "Change how much history this computer keeps. At startup and every hour the daemon removes ended sessions with their "
+      + "events, feedback and audits, oldest first. Either limit also expires finished audits and feedback without a session. "
+      + "Open sessions keep their history. People only.",
     body: historyLimitsSchema,
     output: historyLimitsSchema,
     handler: async (stores, input, caller) => {

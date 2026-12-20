@@ -1,1 +1,1 @@
-Rerail removes the oldest ended sessions after 30 days or when its database exceeds 2 GB, and returns freed space to disk. You can change both limits in Settings; Since install still counts removed history. Older databases need a one-time rebuild.
+Rerail removes the oldest ended sessions after 30 days or when its database exceeds 2 GB, and returns freed space to disk. You can change both limits in Settings; Since install still counts removed history. If the database still exceeds the limit, `rerail status` says how to free space. Older databases need a one-time rebuild.

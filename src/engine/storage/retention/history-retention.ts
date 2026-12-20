@@ -5,10 +5,10 @@
  * The dashboard's Settings changes both (`readHistoryLimits`). Upkeep removes, oldest first, the whole
  * history of each session that ended before the window: its events, its audits (and the violation history derived from
  * them, through the triggers on `audits`), work links, audit requests and provenance claims, its runtime ownership and
- * its row. It removes the audits no session owns that began before the window too. While the pages still hold more than
- * the cap, it removes the oldest ended sessions whatever their age. A session still open keeps all of its history, and
- * one that a new event opens again keeps what is left of it. Rules, settings, steer feedback notes and each checkout's
- * repository audit record stay.
+ * its feedback and its row. It removes finished audits and feedback without a session by age too. While the pages
+ * hold more than the cap, it removes eligible history regardless of age. Open sessions keep their history, and a
+ * session that a new event opens again keeps what is left of it. Rules, settings and each checkout's first audit
+ * record stay. When these and the counts Since install needs exceed the cap, the daemon and status say how to free space.
  *
  * Each batch is one write transaction on the upkeep's own connection, sized to hold the write lock about `BATCH_MS`,
  * after a pause, so other writers commit between batches; the daemon runs it on a thread of its own
@@ -28,6 +28,7 @@ import { getTableName } from "drizzle-orm";
 import { eraseFreedPages, openRerailDatabase, type RerailDatabase } from "../database.js";
 import { historyLimits, PRUNED_SESSION_HISTORY_TABLES } from "../schema.js";
 import { isBusy } from "../sqlite-wal.js";
+import { holdsTable } from "../table-probe.js";
 
 /** Remove ended sessions by age or when the database uses more than this many megabytes. */
 export interface HistoryLimits {
@@ -43,6 +44,7 @@ export const DEFAULT_HISTORY_LIMITS: HistoryLimits = { keepDays: 30, keepMegabyt
 
 /** The limits a person set, or {@link DEFAULT_HISTORY_LIMITS}. */
 export function readHistoryLimits(database: RerailDatabase): HistoryLimits {
+  if (!holdsTable(database.$client, "history_limits")) return DEFAULT_HISTORY_LIMITS;
   const row = database.select({ keepDays: historyLimits.keepDays, keepMegabytes: historyLimits.keepMegabytes }).from(historyLimits).get();
   return row ?? DEFAULT_HISTORY_LIMITS;
 }
@@ -55,10 +57,10 @@ export function writeHistoryLimits(database: RerailDatabase, limits: HistoryLimi
 
 /**
  * What a pass is about to remove, in the transaction that removes it: an ended session's history (before its first
- * batch), a batch of `events` or `audits` rows by rowid, or the session's own row (last).
+ * batch) or a batch of `events` or `audits` rows by rowid.
  */
 export type HistoryRemoval =
-  | { readonly kind: "session" | "session-row"; readonly session: string }
+  | { readonly kind: "session"; readonly session: string }
   | { readonly kind: "events" | "audits"; readonly rowids: readonly number[] };
 
 /**
@@ -93,6 +95,9 @@ export interface HistoryUpkeep {
   /** The file's pages, in bytes, before and after: free pages included, the log beside it not. */
   readonly bytesBefore: number;
   readonly bytesAfter: number;
+  /** Whether the data still in use exceeds the configured size. */
+  readonly overLimit: boolean;
+  readonly keepMegabytes: number;
 }
 
 const DAY_MS = 86_400_000;
@@ -177,6 +182,18 @@ function pagesOf(client: Database.Database): Pages {
 const fileBytes = (pages: Pages): number => (pages.used + pages.free) * pages.size;
 const overCap = (pages: Pages, limits: HistoryLimits): boolean => pages.used * pages.size > limits.keepMegabytes * MEGABYTE;
 
+/** The same remedy in the daemon log and in `rerail status`, including outside a checkout. */
+export function historyLimitWarning(keepMegabytes: number): string {
+  return `Rerail database: over the ${keepMegabytes} MB history limit. End open sessions so their history can expire, `
+    + "or run rerail reset in a repository to erase its history and Since install counts.";
+}
+
+/** Read live page use so that closing sessions or resetting a repository can clear a warning without a restart. */
+export function historyStatusLines(database: RerailDatabase): string[] {
+  const limits = readHistoryLimits(database);
+  return overCap(pagesOf(database.$client), limits) ? [historyLimitWarning(limits.keepMegabytes)] : [];
+}
+
 /** Whether the session is still ended: one a new event opened again keeps what is left of its history. */
 const ENDED = "(SELECT ended_at FROM sessions WHERE session_id = @session) IS NOT NULL";
 
@@ -187,7 +204,6 @@ const SESSION_TABLES = PRUNED_SESSION_HISTORY_TABLES.map(table => getTableName(t
 const SESSION_LAST = [
   "DELETE FROM policy_session_owners WHERE session_id = @session",
   "DELETE FROM merge_assist_state WHERE key = 'delivered:' || @session",
-  "DELETE FROM sessions WHERE session_id = @session",
 ];
 
 /** The oldest ended session that is due: ended before `cutoff`, or any while the pages are over the cap. */
@@ -230,9 +246,17 @@ function removeBatch(pass: Pass, { table, select, values, before }: Picked): (li
   }).immediate();
 }
 
-/** Removes `session` and its history in batches, kept first by the pass's keeper; false when stopped first. */
-async function removeSession(pass: Pass, session: string): Promise<boolean> {
-  const client = pass.database.$client;
+/** Only the final DELETE can tell whether this pass removed a session. A writer can reopen it between batches. */
+function finishSession(client: Database.Database, session: string): number {
+  return client.transaction(() => {
+    if (client.prepare(`SELECT ${ENDED}`).pluck().get({ session }) !== 1) return 0;
+    for (const statement of SESSION_LAST) client.prepare(statement).run({ session });
+    return client.prepare("DELETE FROM sessions WHERE session_id = @session").run({ session }).changes;
+  }).immediate();
+}
+
+/** Removes `session` and its history in batches, keeping the counts first. */
+async function removeSession(pass: Pass, session: string): Promise<number | typeof STOPPED> {
   const { batches } = pass;
   // The keeper reads the session's receipts, notes and audits together: it keeps them in the first batch, before any goes.
   let kept = false;
@@ -240,15 +264,9 @@ async function removeSession(pass: Pass, session: string): Promise<boolean> {
   for (const table of SESSION_TABLES) {
     const select = `SELECT rowid FROM ${table} WHERE session_id = @session AND ${ENDED} ORDER BY rowid LIMIT @limit`;
     const batch = removeBatch(pass, { table, select, values: { session }, before });
-    if (await batches.drain(limit => { const removed = batch(limit); kept = true; return removed; }) === STOPPED) return false;
+    if (await batches.drain(limit => { const removed = batch(limit); kept = true; return removed; }) === STOPPED) return STOPPED;
   }
-  const last = SESSION_LAST.map(statement => client.prepare(statement));
-  const ended = client.prepare(`SELECT ${ENDED}`).pluck();
-  return await batches.once(() => client.transaction(() => {
-    if (ended.get({ session }) !== 1) return;
-    pass.keeper.keep(pass.database, { kind: "session-row", session });
-    for (const statement of last) statement.run({ session });
-  }).immediate()) !== STOPPED;
+  return await batches.once(() => finishSession(pass.database.$client, session));
 }
 
 /** Removes the due ended sessions, oldest first: how many, or `STOPPED`. */
@@ -256,16 +274,44 @@ async function removeEndedSessions(pass: Pass, cutoff: number, limits: HistoryLi
   const client = pass.database.$client;
   let removed = 0;
   for (let session = nextSession(client, cutoff, limits); session !== undefined; session = nextSession(client, cutoff, limits)) {
-    if (!(await removeSession(pass, session))) return STOPPED;
-    removed += 1;
+    const deleted = await removeSession(pass, session);
+    if (deleted === STOPPED) return STOPPED;
+    removed += deleted;
   }
   return removed;
 }
 
-/** Removes the audits no session owns that began before `cutoff`, oldest first, kept first: how many, or `STOPPED`. */
-async function removeOwnerlessAudits(pass: Pass, cutoff: number): Promise<number | typeof STOPPED> {
-  const select = "SELECT rowid FROM audits WHERE session_id IS NULL AND started_at < @cutoff ORDER BY started_at LIMIT @limit";
-  return await pass.batches.drain(removeBatch(pass, { table: "audits", select, values: { cutoff } }));
+const FINISHED_AUDIT = "session_id IS NULL AND finished_at IS NOT NULL AND status <> 'running'";
+const UNOWNED_NOTE = "NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.session_id = steer_feedback.session_id)";
+
+/** Check page use again between batches. Do not lose a running evaluator's row or an open session's notes. */
+async function removeUnowned(pass: Pass, cutoff: number, limits: HistoryLimits, table: "audits" | "steer_feedback"): Promise<number | typeof STOPPED> {
+  const [where, time] = table === "audits" ? [FINISHED_AUDIT, "started_at"] : [UNOWNED_NOTE, "recorded_at"];
+  const select = `SELECT rowid FROM ${table} WHERE ${where} AND (${time} < @cutoff OR @over) ORDER BY ${time} LIMIT @limit`;
+  const values = { cutoff, over: 0 };
+  const batch = removeBatch(pass, { table, select, values });
+  return await pass.batches.drain(limit => {
+    values.over = overCap(pagesOf(pass.database.$client), limits) ? 1 : 0;
+    return batch(limit);
+  });
+}
+
+/** A writer can reuse a revision set as long as it exists. Remove its members and the set under the same lock. */
+function removeUnusedSets(pass: Pass): Promise<number | typeof STOPPED> {
+  const client = pass.database.$client;
+  const unused = client.prepare(`SELECT rule_set_id FROM audit_rule_sets AS sets WHERE NOT EXISTS
+    (SELECT 1 FROM audit_rule_set_uses AS uses WHERE uses.rule_set_id = sets.rule_set_id) LIMIT ?`).pluck();
+  const members = client.prepare("DELETE FROM audit_rule_set_rules WHERE rule_set_id = ?");
+  const sets = client.prepare("DELETE FROM audit_rule_sets WHERE rule_set_id = ?");
+  const batch = client.transaction((limit: number) => {
+    let removed = 0;
+    for (const id of unused.all(limit)) {
+      removed += members.run(id).changes + sets.run(id).changes;
+      if (removed >= limit) break;
+    }
+    return removed;
+  });
+  return pass.batches.drain(limit => batch.immediate(limit));
 }
 
 /** Gives back up to `limit` free pages of an INCREMENTAL file: how many it gave. */
@@ -305,32 +351,34 @@ export async function keepHistoryWithin(database: RerailDatabase, options: Histo
   const cutoff = (options.now ?? Date.now)() - limits.keepDays * DAY_MS;
   const pass: Pass = { database, keeper: options.keeper, batches: new Batches(options) };
   const sessions = await removeEndedSessions(pass, cutoff, limits);
-  const audits = sessions === STOPPED ? STOPPED : await removeOwnerlessAudits(pass, cutoff);
-  if (audits !== STOPPED) await giveBackPages(database, limits, options);
-  return { sessions: counted(sessions), audits: counted(audits), bytesBefore, bytesAfter: fileBytes(pagesOf(client)) };
+  const audits = sessions === STOPPED ? STOPPED : await removeUnowned(pass, cutoff, limits, "audits");
+  if (audits !== STOPPED) {
+    await removeUnusedSets(pass);
+    await removeUnowned(pass, cutoff, limits, "steer_feedback");
+    await giveBackPages(database, limits, options);
+  }
+  const pages = pagesOf(client);
+  return {
+    sessions: counted(sessions), audits: counted(audits), bytesBefore, bytesAfter: fileBytes(pages),
+    overLimit: overCap(pages, limits), keepMegabytes: limits.keepMegabytes,
+  };
 }
 
 const counted = (value: number | typeof STOPPED): number => (value === STOPPED ? 0 : value);
 
-/** Whether the file's pages leave a pass something to give back: free pages, or an earlier build's file within the cap. */
-const pagesDue = (pages: Pages, limits: HistoryLimits): boolean => (pages.incremental ? pages.free > 0 : !overCap(pages, limits));
-
-/** Whether an ended session or an audit no session owns is due (`nextSession`, `removeOwnerlessAudits`). */
-function historyDue(client: Database.Database, cutoff: number, over: boolean): boolean {
-  const session = client.prepare("SELECT 1 FROM sessions WHERE ended_at IS NOT NULL AND (ended_at < @cutoff OR @over) LIMIT 1")
-    .pluck().get({ cutoff, over: over ? 1 : 0 });
-  return session !== undefined
-    || client.prepare("SELECT 1 FROM audits WHERE session_id IS NULL AND started_at < @cutoff LIMIT 1").pluck().get({ cutoff }) !== undefined;
+/** Whether the file has any expired history. Avoid starting a thread when the file is already within its limits. */
+function historyDue(client: Database.Database, cutoff: number): boolean {
+  const has = (query: string): boolean => client.prepare(`${query} LIMIT 1`).get({ cutoff }) !== undefined;
+  return has("SELECT 1 FROM sessions WHERE ended_at < @cutoff")
+    || has(`SELECT 1 FROM audits WHERE ${FINISHED_AUDIT} AND started_at < @cutoff`)
+    || has(`SELECT 1 FROM steer_feedback WHERE recorded_at < @cutoff AND ${UNOWNED_NOTE}`);
 }
 
-/**
- * Whether a pass over `database` at `now` (epoch ms) would remove or give back anything, read from at most two rows and
- * its page counts, so the daemon starts no thread for a file within its limits.
- */
+/** An over-limit file needs a pass even when only protected rows remain: the daemon reports the excess. */
 export function historyUpkeepDue(database: RerailDatabase, now: number): boolean {
   const limits = readHistoryLimits(database);
   const pages = pagesOf(database.$client);
-  return pagesDue(pages, limits) || historyDue(database.$client, now - limits.keepDays * DAY_MS, overCap(pages, limits));
+  return !pages.incremental || pages.free > 0 || overCap(pages, limits) || historyDue(database.$client, now - limits.keepDays * DAY_MS);
 }
 
 /** How many times a pass tries to empty the log while another connection's read holds it: about 30 s of pauses. */

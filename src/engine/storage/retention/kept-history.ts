@@ -6,6 +6,8 @@
  * the figure counts them as it counts the rows that remain: a session once, a violation once (`violationIdentity`,
  * decision 0793) whichever rows hold it.
  */
+import { deflateRawSync, inflateRawSync } from "node:zlib";
+import type Database from "better-sqlite3";
 import { sql, type SQL } from "drizzle-orm";
 import type { RerailDatabase } from "../database.js";
 import { inRepositories } from "../schema.js";
@@ -14,10 +16,41 @@ import { holdsTable } from "../table-probe.js";
 type Repository = string | readonly string[] | undefined;
 
 /**
+ * A count alone cannot distinguish a reopened session or a finding seen again (decision 0793). Pack each distinct
+ * set together: repeated path prefixes, checkout names and spans compress together, without a hash collision or a
+ * second copy in an index. Only the keeper and Since install need these functions, never a hook recording a row.
+ */
+const registered = new WeakSet<Database.Database>();
+const unpack = (members: Buffer): string => inflateRawSync(members).toString("utf8");
+
+function union(left: Buffer, right: Buffer): Buffer {
+  const keys: unknown = JSON.parse(unpack(left));
+  const added: unknown = JSON.parse(unpack(right));
+  if (!Array.isArray(keys) || !Array.isArray(added)) throw new Error("Expected two sets of history identities");
+  return pack(JSON.stringify([...new Set<unknown>([...keys, ...added])]));
+}
+
+const pack = (members: string): Buffer => deflateRawSync(members, { level: 1 });
+
+/** Register once per connection. A schema object cannot call into the decompressor. */
+export function registerKeptSets(client: Database.Database): void {
+  if (registered.has(client)) return;
+  const options = { deterministic: true, directOnly: true };
+  client.function("kept_pack", options, pack);
+  client.function("kept_union", options, union);
+  client.function("kept_members", options, unpack);
+  registered.add(client);
+}
+
+/**
  * Whether a read since `since` adds what the upkeep removed: only Since install's, and only from a file that holds the
  * kept rows' tables (`holdsTable`: a read-only open of a file an earlier build wrote applies no schema).
  */
-export const keptAt = (database: RerailDatabase, since: number | undefined): boolean => since === 0 && holdsTable(database.$client, "kept_violations");
+export function keptAt(database: RerailDatabase, since: number | undefined): boolean {
+  if (since !== 0 || !holdsTable(database.$client, "kept_violations")) return false;
+  registerKeptSets(database.$client);
+  return true;
+}
 
 /** The kept rows aliased `kept` in one repository's figures and one checkout's, as the remaining rows are scoped. */
 function keptScope(repositoryIds: Repository, checkout: string | undefined, checkoutColumn: string): SQL {
@@ -33,10 +66,13 @@ function keptViolationScope(repositoryIds: Repository, checkout: string | undefi
   return sql`${keptScope(repositoryIds, checkout, "workspace_root")}${claimant}`;
 }
 
-/** `kept_violations` rows aliased `kept` where `where` holds, in scope, as more rows of a compound select; none unless `kept`. */
-function keptViolations(kept: boolean, columns: SQL, where: SQL, repositoryIds: Repository, checkout: string | undefined): SQL {
+/** Expand one distinct set, never its product with the other. An ownerless finding still contributes a last sighting. */
+function keptViolations(kept: boolean, columns: SQL, where: SQL, repositoryIds: Repository, checkout: string | undefined, sessions = false): SQL {
   if (!kept) return sql``;
-  return sql` UNION ALL SELECT ${columns} FROM kept_violations kept WHERE ${where} AND ${keptViolationScope(repositoryIds, checkout)}`;
+  const members = sessions ? sql`kept.session_ids` : sql`kept.violations`;
+  return sql` UNION ALL SELECT ${columns} FROM kept_violations kept
+    LEFT JOIN json_each(kept_members(${members})) member ON true
+    WHERE ${where} AND ${keptViolationScope(repositoryIds, checkout)}`;
 }
 
 /**
@@ -44,34 +80,32 @@ function keptViolations(kept: boolean, columns: SQL, where: SQL, repositoryIds: 
  * time): a session's own and the repository's, attributed.
  */
 export const keptRecorded = (kept: boolean, repositoryIds: Repository, checkout?: string): SQL => keptViolations(kept,
-  sql`kept.rule_id, kept.violation, kept.logged, kept.session_id, kept.last_seen_at`,
+  sql`kept.rule_id, member.value, kept.logged, NULL, kept.last_seen_at`,
   sql`NOT kept.claimed AND kept.attributed AND kept.rule_id IS NOT NULL`, repositoryIds, checkout);
 
 /**
- * The removed sessions that reached a rule, as `ruleActivity`'s `reach` rows (rule, session, last sighting): the
- * findings `recorded` holds only where the read names no checkout, and the ties each session claimed, which name no
- * sighting there, as the claims that remain.
+ * The sessions behind `recorded` and the ties they claimed, as `ruleActivity`'s `reach` rows. As with live claims,
+ * only a checkout read counts a claimed tie's timestamp as a sighting.
  */
 export function keptReach(kept: boolean, repositoryIds: Repository, checkout?: string): SQL {
   const claimedAt = checkout === undefined ? sql`NULL` : sql`kept.last_seen_at`;
-  const which = checkout === undefined ? sql`kept.attributed` : sql`kept.claimed AND kept.attributed`;
-  return keptViolations(kept, sql`kept.rule_id, kept.session_id, CASE WHEN kept.claimed THEN ${claimedAt} ELSE kept.last_seen_at END`,
-    sql`${which} AND kept.rule_id IS NOT NULL`, repositoryIds, checkout);
+  return keptViolations(kept, sql`kept.rule_id, member.value, CASE WHEN kept.claimed THEN ${claimedAt} ELSE kept.last_seen_at END`,
+    sql`kept.attributed AND kept.rule_id IS NOT NULL`, repositoryIds, checkout, true);
 }
 
 /** The removed findings as `ruleActivity` groups the unattributed: rule, violation, and whether one was attributed. */
 export const keptPlaces = (kept: boolean, repositoryIds: Repository, checkout?: string): SQL => keptViolations(kept,
-  sql`kept.rule_id, kept.violation, kept.attributed`, sql`NOT kept.claimed AND kept.rule_id IS NOT NULL`, repositoryIds, checkout);
+  sql`kept.rule_id, member.value, kept.attributed`, sql`NOT kept.claimed AND kept.rule_id IS NOT NULL`, repositoryIds, checkout);
 
 /** The removed sessions with a violation, as `sessionsWithViolations` reads them: its own findings, or a tie it claimed. */
 export function keptSessionsWithViolations(kept: boolean, repositoryIds: Repository, checkout?: string): SQL {
   const counted = checkout === undefined ? sql`(kept.attributed OR kept.rule_id IS NULL)` : sql`(NOT kept.claimed OR kept.attributed)`;
-  return keptViolations(kept, sql`kept.session_id`, sql`kept.session_id IS NOT NULL AND ${counted}`, repositoryIds, checkout);
+  return keptViolations(kept, sql`member.value`, sql`member.value IS NOT NULL AND ${counted}`, repositoryIds, checkout, true);
 }
 
 /** The removed violations a steer reached the agent for (`delivered`) or a note declined (`declined`): rule, violation. */
 export const keptSteered = (outcome: "delivered" | "declined", kept: boolean, repositoryIds: Repository, checkout?: string): SQL =>
-  keptViolations(kept, sql`kept.rule_id, kept.violation`, sql.raw(`kept.${outcome}`), repositoryIds, checkout);
+  keptViolations(kept, sql`kept.rule_id, member.value`, sql.raw(`kept.${outcome}`), repositoryIds, checkout);
 
 /** The removed audits that evaluated each rule, as `ruleActivity`'s `audited` rows (rule, audits). */
 export function keptAudited(kept: boolean, repositoryIds: Repository, checkout?: string): SQL {
@@ -95,7 +129,8 @@ export function keptSteersByRule(database: RerailDatabase, since: number, reposi
 export function keptSessionTotals(database: RerailDatabase, since: number | undefined, repositoryIds: Repository, checkout?: string): { sessions: number; steers: number } {
   if (!keptAt(database, since)) return { sessions: 0, steers: 0 };
   return database.get<{ sessions: number; steers: number }>(sql`
-    SELECT count(*) FILTER (WHERE kept.removed AND NOT EXISTS (SELECT 1 FROM sessions live WHERE live.session_id = kept.session_id)) AS sessions,
+    SELECT coalesce(sum(kept.sessions - (SELECT count(*) FROM json_each(kept_members(kept.session_ids)) member
+      JOIN sessions live ON live.session_id = member.value)), 0) AS sessions,
       coalesce(sum(kept.steers), 0) AS steers
     FROM kept_sessions kept WHERE ${keptScope(repositoryIds, checkout, "checkout_path")}`) ?? { sessions: 0, steers: 0 };
 }

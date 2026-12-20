@@ -110,6 +110,7 @@ import { hostsWithSessions, lastObservedEventAt } from "../runtime/session-store
 import { modelStatusLine } from "../engine/native/model-status.js";
 import { andList, SETUP_FLAGS } from "../harness/setup-screens.js";
 import { CURRENT_LINK, defaultRerailHome } from "../engine/storage/rerail-home.js";
+import { historyStatusLines } from "../engine/storage/retention/history-retention.js";
 import {
   ManagedUpdater,
   type UpdateCheck,
@@ -450,6 +451,7 @@ function migrationStatusLines(home: string, workspace: string): string[] {
   try {
     database = openRerailDatabase(databasePath, { readonly: true });
     notices = upgradeNoticeLines(database);
+    notices.push(...historyStatusLines(database));
     const checkout = lookupCheckout(database, workspace);
     if (checkout === undefined) return notices;
     return notices.concat(libraryRuleMigrationStatusLines(database, loadRuleCatalog(home), checkout.checkoutPath, checkout.repositoryKey));

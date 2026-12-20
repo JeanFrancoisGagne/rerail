@@ -299,7 +299,7 @@ is filed or added to an issue until you submit it or ask it to.
 
 ## Deleting your data
 
-Rerail removes the oldest ended sessions after 30 days or when the database exceeds 2 GB. You can change both limits in Settings. Rerail keeps session identifiers, violation details and counts for Since install until you reset the repository ([How much history is kept](reference.md#how-much-history-is-kept)).
+Rerail removes the oldest ended sessions and their feedback after 30 days or when the database exceeds 2 GB. The same limits apply to finished audits and feedback without a session. You can change both limits in Settings. Rerail keeps compressed sets of session identifiers and violation identities, plus counts for Since install, until you reset the repository ([How much history is kept](reference.md#how-much-history-is-kept)).
 
 Three commands remove data, each reaching further.
 

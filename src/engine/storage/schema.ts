@@ -491,6 +491,8 @@ export const steerFeedback = sqliteTable(
   table => [
     index("steer_feedback_rule_recorded").on(table.ruleId, table.recordedAt),
     index("steer_feedback_repository").on(table.repositoryId),
+    index("steer_feedback_session").on(table.sessionId),
+    index("steer_feedback_recorded").on(table.recordedAt),
   ],
 );
 
@@ -757,6 +759,7 @@ export const auditRuleSetUses = sqliteTable(
     repositoryId: text("repository_id"),
   },
   table => [
+    index("audit_rule_set_uses_set").on(table.ruleSetId),
     index("audit_rule_set_uses_session_started").on(table.sessionId, table.startedAt, table.ruleSetId),
     index("audit_rule_set_uses_started").on(table.startedAt, table.ruleSetId),
   ],
@@ -898,20 +901,18 @@ export const historyLimits = sqliteTable(
  * beside the rows that remain. `rerail reset` removes a repository's with the rest of its history.
  */
 
-/**
- * Each session the upkeep removed history of: the repository and checkout it counts in, the steers its removed
- * receipts carried (`steerTotal`), and whether its row went too (`removed`), so it counts as a session.
- */
+/** One session and receipt count per place. Keep the exact set behind the count to subtract reopened sessions. */
 export const keptSessions = sqliteTable(
   "kept_sessions",
   {
-    sessionId: text("session_id").primaryKey(),
     repositoryId: text("repository_id"),
     checkoutPath: text("checkout_path"),
+    sessions: integer("sessions").notNull(),
+    sessionIds: blob("session_ids", { mode: "buffer" }).notNull(),
     steers: integer("steers").notNull(),
-    removed: integer("removed", { mode: "boolean" }).notNull(),
+    place: text("place").generatedAlwaysAs(sql`json_array(repository_id, checkout_path)`),
   },
-  table => [index("kept_sessions_repository").on(table.repositoryId)],
+  table => [uniqueIndex("kept_sessions_place").on(table.place)],
 );
 
 /**
@@ -932,31 +933,28 @@ export const keptRuleCounts = sqliteTable(
 );
 
 /**
- * Each violation (`violationIdentity`: rule, checkout and key, decision 0793) removed findings held, per session it
- * counts for: its own (`claimed` false; no session for the repository's own audits), or one that claimed a tie
- * (`claimed` true). `repository_id` is the repository it counts in (the session's, or the audit's owner), and
- * `session_repository_id` the session's own. `attributed`: some finding of it was not unattributed; `logged`: every
- * finding was logged; `delivered` and `declined`: a steer of it reached the agent, or a note declined one. Since install
- * counts each violation once over these rows and the findings that remain.
+ * Per rule, place and outcome, Since install counts distinct sessions and distinct violations, never pairs of the two.
+ * Keep their sets separately, so another session finding the same violation adds no violation (decision 0793). A tie
+ * counts in a repository only when both it and the claimant belong there. The two repository ids preserve this scope.
  */
 export const keptViolations = sqliteTable(
   "kept_violations",
   {
-    sessionId: text("session_id"),
+    sessionIds: blob("session_ids", { mode: "buffer" }).notNull(),
     repositoryId: text("repository_id"),
     sessionRepositoryId: text("session_repository_id"),
     ruleId: text("rule_id"),
     workspaceRoot: text("workspace_root"),
-    /** The violation (`violationIdentity`). */
-    violation: text("violation").notNull(),
+    violations: blob("violations", { mode: "buffer" }).notNull(),
     claimed: integer("claimed", { mode: "boolean" }).notNull(),
     attributed: integer("attributed", { mode: "boolean" }).notNull(),
     logged: integer("logged", { mode: "boolean" }).notNull(),
     delivered: integer("delivered", { mode: "boolean" }).notNull(),
     declined: integer("declined", { mode: "boolean" }).notNull(),
     lastSeenAt: integer("last_seen_at").notNull(),
+    place: text("place").generatedAlwaysAs(sql`json_array(repository_id, session_repository_id, rule_id, workspace_root)`),
   },
-  table => [index("kept_violations_rule").on(table.ruleId), index("kept_violations_session").on(table.sessionId)],
+  table => [uniqueIndex("kept_violations_place").on(table.place, table.claimed, table.attributed, table.logged, table.delivered, table.declined)],
 );
 
 /** The tables of what the history upkeep kept; `rerail reset` removes a repository's rows by repository (`forgetKeptHistory`). */
@@ -1072,8 +1070,8 @@ export function sessionsMatchingScope(
  */
 export const SESSION_HISTORY_TABLES = [events, workLinks, steerFeedback, audits, auditRequests, repositoryAudits, provenanceClaims] as const;
 
-/** The history upkeep leaves feedback for tuning rules and the record of each checkout's first audit. */
-export const PRUNED_SESSION_HISTORY_TABLES = SESSION_HISTORY_TABLES.filter(table => table !== steerFeedback && table !== repositoryAudits);
+/** Upkeep leaves each checkout's first audit record so that the audit does not run again. */
+export const PRUNED_SESSION_HISTORY_TABLES = SESSION_HISTORY_TABLES.filter(table => table !== repositoryAudits);
 
 export type RuleRow = typeof rules.$inferSelect;
 export type NewRuleRow = typeof rules.$inferInsert;

@@ -6,7 +6,7 @@
 import { existsSync } from "node:fs";
 import { Worker } from "node:worker_threads";
 import { openRerailDatabase } from "../engine/storage/database.js";
-import { historyUpkeepDue, type HistoryUpkeep } from "../engine/storage/retention/history-retention.js";
+import { historyLimitWarning, historyUpkeepDue, type HistoryUpkeep } from "../engine/storage/retention/history-retention.js";
 
 /** What `keepHistoryInWorker` posts to stop the upkeep's thread (`history-upkeep-worker.ts`). */
 export const UPKEEP_STOP = "rerail-history-upkeep-stop";
@@ -65,9 +65,25 @@ function upkeepLine(kept: HistoryUpkeep | undefined): string | undefined {
     + `the database went from ${megabytes(kept.bytesBefore)} MB to ${megabytes(kept.bytesAfter)} MB\n`;
 }
 
-/** One pass when one is due, on a thread of its own; its line, if it did anything. */
-async function upkeepPass(path: string, signal: AbortSignal): Promise<string | undefined> {
-  return dueAt(path) ? upkeepLine(await keepHistoryInWorker(path, signal)) : undefined;
+/** Warn once until the file fits again. A check with no work due also clears the warning. */
+function upkeepReporter(log: (line: string) => void): (kept: HistoryUpkeep | undefined) => void {
+  let warned = false;
+  return kept => {
+    if (kept?.overLimit) {
+      if (!warned) log(`rerail daemon: ${historyLimitWarning(kept.keepMegabytes)}\n`);
+      warned = true;
+      return;
+    }
+    warned = false;
+    const line = upkeepLine(kept);
+    if (line !== undefined) log(line);
+  };
+}
+
+/** One pass when one is due, on a thread of its own. A stopped pass has no final size to report. */
+async function upkeepPass(path: string, signal: AbortSignal, report: (kept: HistoryUpkeep | undefined) => void): Promise<void> {
+  const kept = dueAt(path) ? await keepHistoryInWorker(path, signal) : undefined;
+  if (!signal.aborted) report(kept);
 }
 
 /**
@@ -77,13 +93,13 @@ async function upkeepPass(path: string, signal: AbortSignal): Promise<string | u
  */
 export function startHistoryUpkeep(databasePath: string, options: HistoryUpkeepRunOptions = {}): HistoryUpkeepRun {
   const log = options.log ?? (line => process.stderr.write(line));
+  const report = upkeepReporter(log);
   let stopped = false;
   let running: { readonly done: Promise<void>; readonly abort: AbortController } | undefined;
   const run = (): void => {
     if (stopped || running !== undefined || !existsSync(databasePath)) return;
     const abort = new AbortController();
-    const done = upkeepPass(databasePath, abort.signal)
-      .then(line => { if (line !== undefined) log(line); })
+    const done = upkeepPass(databasePath, abort.signal, report)
       .catch((error: unknown) => log(`rerail daemon: keeping history within its limits failed: ${error instanceof Error ? error.message : String(error)}\n`))
       .finally(() => { running = undefined; });
     running = { done, abort };
