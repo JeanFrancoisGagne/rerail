@@ -781,6 +781,9 @@ describe("one database for every repository", () => {
     store.openSession(session, 1);
     store.recordSteer(session, "sent", ["a", "b"]);
     const writer = closeAfterTest(new Database(path));
+    // Move the session before it claims an audit so a location refresh cannot repair a missed claim.
+    writer.exec(`UPDATE events SET observed_at = 600000 WHERE session_id = 'recent';
+      UPDATE sessions SET checkout_path = '/selected' WHERE session_id = 'recent'`);
     writer.exec(`INSERT INTO audits (audit_id, session_id, workspace_root, scope, mode, revision, rule_revisions_json,
       rule_provenance_json, paths_json, started_at, finished_at, status, violations_json, failures_json)
       VALUES ('check', 'recent', '/workspace', 'repository', 'steer', 1, '[]', '[]', '[]', 1, 2, 'completed',
@@ -803,7 +806,7 @@ describe("one database for every repository", () => {
     }
     for (let i = 2; i <= 8; i++) store.openSession({ ...session, sessionId: `old-${i}` }, i);
     // Only the newest and oldest belong to the selected checkout. The finding is in another checkout.
-    writer.exec(`UPDATE sessions SET checkout_path = '/selected' WHERE session_id IN ('recent', 'old-2')`);
+    writer.exec(`UPDATE sessions SET checkout_path = '/selected' WHERE session_id = 'old-2'`);
     store.append({ sessionId: session.sessionId, eventId: "next", kind: "turn-end", observedAt: 10, payload: {} });
     // The detail read needs the event count, not the events.
     expect(reader.session(session.sessionId)?.eventCount).toBe(2);
@@ -826,6 +829,7 @@ describe("one database for every repository", () => {
     // A scrub on another connection changes both the receipt count and the cached delivery count.
     writer.exec(`UPDATE events SET payload_json = '{}' WHERE kind = 'steering-delivered'`);
     expect(reader.sessionPage({ limit: 1 }, [repositoryId, "alias"]).sessions[0]).toMatchObject({ steers: 1, violationCount: 2, deliveredViolations: 0 });
+    expect(reader.sessionPage({ limit: 1, checkout: "/selected", since: 600_000 }, [repositoryId]).total).toBe(0);
     const claimed = { limit: 1, checkout: "/claimed" };
     expect(reader.sessionPage(claimed)).toMatchObject({ total: 1, sessions: [{ sessionId: "recent" }] });
     writer.exec("DELETE FROM audits WHERE audit_id = 'tie'");
