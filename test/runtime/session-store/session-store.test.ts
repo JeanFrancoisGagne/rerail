@@ -12,6 +12,7 @@ import { createConversationRulesExtension } from "../../../src/hosts/omp/index.j
 import { RerailRuntime } from "../../../src/runtime/runtime.js";
 import {
   defaultRerailDatabasePath,
+  SqliteAuditReader,
   openRerailDatabase,
   resetRepositoryHistory,
   loadRuleCatalog,
@@ -753,6 +754,44 @@ describe("SQLite session persistence", () => {
 
 });
 
+// Find the connection on first open. A refresh can reuse an already prepared statement.
+function readerConnection(open: () => void): Database.Database {
+  const watch = vi.spyOn(Database.prototype, "prepare");
+  try {
+    open();
+    const db = watch.mock.contexts.at(-1);
+    if (!(db instanceof Database)) throw new Error("Reader did not open the database");
+    return db;
+  } finally {
+    watch.mockRestore();
+  }
+}
+
+async function activityFixture() {
+  await temporaryDirectory();
+  const path = defaultRerailDatabasePath();
+  const writer = closeAfterTest(openRerailDatabase(path).$client);
+  // Only the first two sessions are in this checkout by location. Register the nested checkout after they open.
+  writer.exec(`INSERT INTO sessions (session_id, host, repository_id, started_at, cwd, checkout_path) VALUES
+      ('root', 'omp', 'repo', 1, '/else', '/w/sub'), ('fallback', 'omp', 'repo', 2, '/w/sub/src', NULL),
+      ('owner', 'omp', 'repo', 3, '/else', '/else'), ('claimant', 'omp', 'repo', 4, '/else', '/else'),
+      ('sibling', 'omp', 'repo', 5, '/w', '/w'), ('other', 'omp', 'other', 6, '/w/sub', '/w/sub');
+    INSERT INTO repositories (repository_key, display_name, created_at, updated_at) VALUES ('repo', 'repo', 0, 0);
+    INSERT INTO checkouts (checkout_path, repository_key, clone_id, created_at, last_seen_at) VALUES ('/w/sub', 'repo', 'c', 0, 0);
+    INSERT INTO audits (audit_id, session_id, repository_id, attribution, workspace_root, scope, mode, revision,
+      rule_provenance_json, paths_json, started_at, finished_at, status, violations_json, failures_json) VALUES
+      ('own', 'owner', NULL, 'writer', '/w/sub', 'repository', 'steer', 1, '[]', '[]', 7, 8, 'completed',
+        '[{"ruleId":"a","path":"a.ts","code":"x"}]', '[]'),
+      ('tie', NULL, 'repo', 'tie', '/w/sub', 'repository', 'steer', 1, '[]', '[]', 7, 8, 'completed',
+        '[{"ruleId":"a","path":"b.ts","code":"x"}]', '[]');
+    INSERT INTO audit_claimants (audit_id, session_id) VALUES ('tie', 'claimant');
+    INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
+      SELECT session_id, 'receipt', 'steering-delivered', 9, '{"ruleIds":["a"]}' FROM sessions;
+    INSERT INTO steer_feedback (id, rule_id, session_id, repository_id, reason, rerail_version, recorded_at)
+      VALUES ('note', 'a', 'claimant', 'repo', 'wrong', '1', 10)`);
+  return { path, writer, reader: closeAfterTest(new SqliteSessionReader(path)) };
+}
+
 describe("one database for every repository", () => {
   it("lists and aggregates only the scoped repository while by-id reads find any session", async () => {
     const root = await temporaryDirectory();
@@ -776,6 +815,60 @@ describe("one database for every repository", () => {
     expect(alpha.sessions().map(session => session.sessionId)).toEqual(["alpha-session"]);
   });
 
+  it("keeps recorded roots, nested fallbacks, own audits and claims consistent with the original checkout filter", async () => {
+    const { writer } = await activityFixture();
+    // The read-time sessionInCheckout predicate, independent of the triggers and the stored rows.
+    const original = writer.prepare(`WITH paths AS (SELECT *, coalesce(canonical_cwd, cwd) AS path FROM sessions)
+      SELECT session_id FROM paths s WHERE checkout_path = @root
+      OR (checkout_path IS NULL AND (path = @root OR substr(path, 1, length(@root)+1) IN (@root||'/', @root||'\\'))
+        AND NOT EXISTS (SELECT 1 FROM checkouts nested WHERE length(nested.checkout_path) > length(@root)
+          AND substr(nested.checkout_path, 1, length(@root)+1) IN (@root||'/', @root||'\\')
+          AND (path = nested.checkout_path OR substr(path, 1, length(nested.checkout_path)+1)
+            IN (nested.checkout_path||'/', nested.checkout_path||'\\'))))
+      OR EXISTS (SELECT 1 FROM audits a WHERE a.session_id = s.session_id AND origin = 'ongoing' AND workspace_root = @root)
+      OR EXISTS (SELECT 1 FROM audit_claimants c JOIN audits a USING (audit_id) WHERE c.session_id = s.session_id
+        AND a.session_id IS NULL AND origin = 'ongoing' AND workspace_root = @root) ORDER BY session_id`).pluck();
+    const stored = writer.prepare("SELECT session_id FROM session_checkouts WHERE checkout_path = ? ORDER BY session_id").pluck();
+    for (const root of ["/w", "/w/sub", "/w/sub/src", "/else"]) {
+      expect(stored.all(root), root).toEqual(original.all({ root }));
+    }
+  });
+
+  it.each([["repository", undefined, 5], ["checkout", "/w/sub", 4]] as const)(
+    "reads rule activity for a %s without visiting more rows as sessions without steers accumulate",
+    async (_, checkout, count) => {
+      const { reader, writer, path } = await activityFixture();
+      const audits = closeAfterTest(new SqliteAuditReader(path));
+      const visits = { sessions: 0, session_checkouts: 0, events: 0 };
+      for (const db of [readerConnection(() => reader.session("root")), readerConnection(() => audits.ruleActivity(0))]) {
+        for (const table of ["sessions", "session_checkouts", "events"] as const) {
+          db.function(`visit_${table}`, () => ++visits[table]);
+          db.exec(`CREATE TEMP VIEW ${table} AS SELECT * FROM main.${table} WHERE visit_${table}()`);
+        }
+      }
+      const scope = [0, ["repo"], checkout] as const;
+      const refresh = (extra: number) => {
+        visits.sessions = visits.session_checkouts = visits.events = 0;
+        expect(reader.sessionCount(...scope)).toBe(count + extra);
+        expect(reader.activeSessionCount(...scope)).toBe(count + extra);
+        expect(reader.steerCount(...scope)).toBe(count);
+        expect(reader.steersByRule(...scope).get("a")).toBe(count);
+        expect(reader.deliveredByRule(...scope).get("a")).toEqual({ delivered: 2, alsoDeclined: 1 });
+        expect(reader.declinedByRule(...scope).get("a")).toBe(1);
+        expect(audits.ruleActivity(...scope).get("a")).toMatchObject({ sessions: 2, violations: 2 });
+        expect(audits.sessionsWithViolations(...scope)).toBe(2);
+        return { ...visits };
+      };
+      const before = refresh(0);
+      expect(before.events).toBeGreaterThan(0);
+      writer.exec(`INSERT INTO sessions (session_id, host, repository_id, started_at, cwd, checkout_path)
+        SELECT 'quiet-' || session_id, host, 'repo', 1, '/w/sub', '/w/sub' FROM sessions;
+        INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
+        SELECT session_id, 'turn', 'turn-end', 10, '{}' FROM sessions WHERE session_id LIKE 'quiet-%'`);
+      expect(refresh(6)).toEqual(before);
+    },
+  );
+
   it("refreshes a session page without reading older sessions or recounting its history", async () => {
     const { store, reader, session, path, repositoryId } = await hudFixture("recent");
     store.openSession(session, 1);
@@ -793,12 +886,7 @@ describe("one database for every repository", () => {
         VALUES ('tie', 'alias', 'tie', '/claimed', 'repository', 'steer', 1, '[]', '[]', 1, 2, 'completed',
           '[{"ruleId":"b","path":"b.ts","code":"x"}]', '[]');
       INSERT INTO audit_claimants (audit_id, session_id) VALUES ('tie', 'recent')`);
-    // Find the connection on first open. A refresh can reuse an already prepared statement.
-    const watch = vi.spyOn(Database.prototype, "prepare");
-    reader.sessionPage({ limit: 1 });
-    const db = watch.mock.contexts.at(-1);
-    watch.mockRestore();
-    if (!(db instanceof Database)) throw new Error("Session reader did not open the database");
+    const db = readerConnection(() => reader.sessionPage({ limit: 1 }));
     const reads = { sessions: 0, events: 0, audit_violations: 0 };
     for (const table of ["sessions", "events", "audit_violations"] as const) {
       db.function(`visit_${table}`, () => ++reads[table]);
