@@ -17,7 +17,8 @@ import { physicalPath } from "../catalog/checkout-control.js";
 import { filePlacementInputs, fileText, isBareCommonDirectory, worktreeGitFolderGone } from "../catalog/checkouts/git-placement.js";
 import type { RerailDatabase } from "./database.js";
 import { schemaMigrations } from "./schema.js";
-import { activityInterval } from "./session-history.js";
+import { RERAIL_SCHEMA_STATEMENTS } from "./schema-sql.generated.js";
+import { activityInterval, sessionCheckoutSources } from "./session-history.js";
 
 type Say = (message: string, source: { requestId: string } | { auditId: string }) => void;
 
@@ -516,6 +517,23 @@ export const RERAIL_MIGRATIONS: readonly Migration[] = [
         UNION ALL
         SELECT repository_id, ${sql.raw(activityInterval("sessions"))}, count(*) FROM sessions
         WHERE repository_id IS NOT NULL GROUP BY 1, 2`);
+    },
+  },
+  {
+    id: "checkout-session-totals",
+    up(database) {
+      if (!database.get(sql`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions'`)) return;
+      // The baseline predates claimants. Create the inputs and the total trigger before inserting one row per
+      // membership. The remaining DDL, including the two ordered indexes, runs after the backfill.
+      for (const statement of RERAIL_SCHEMA_STATEMENTS) {
+        if (/^CREATE (?:TABLE|TRIGGER) IF NOT EXISTS `(audits|checkouts|audit_claimants|session_checkouts|checkout_session_totals|checkout_total_insert)`/u.test(statement)) {
+          database.run(sql.raw(statement));
+        }
+      }
+      database.run(sql`INSERT INTO session_checkouts (session_id, checkout_path, repository_id, active_at, sources)
+        SELECT s.session_id, edge.root, s.repository_id, coalesce(s.last_event_at, s.ended_at, s.started_at), count(*)
+        FROM (${sql.raw(sessionCheckoutSources("1"))}) edge JOIN sessions s ON s.session_id = edge.sid
+        GROUP BY edge.sid, edge.root`);
     },
   },
 ];

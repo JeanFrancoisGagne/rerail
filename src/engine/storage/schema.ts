@@ -446,6 +446,23 @@ export const repositorySessionTotals = sqliteTable("repository_session_totals", 
   total: integer("total").notNull(),
 }, table => [primaryKey({ columns: [table.repositoryId, table.intervalStart] })]);
 
+/** A session belongs to a checkout once, even if several audits or agents put it there. */
+export const sessionCheckouts = sqliteTable("session_checkouts", {
+  sessionId: text("session_id").notNull(),
+  checkoutPath: text("checkout_path").notNull(),
+  repositoryId: text("repository_id"),
+  activeAt: integer("active_at").notNull(),
+  sources: integer("sources").notNull(),
+}, table => [primaryKey({ columns: [table.sessionId, table.checkoutPath] })]);
+
+/** Keep sessions without a repository distinct from every repository key, including the empty string. */
+export const checkoutSessionTotals = sqliteTable("checkout_session_totals", {
+  checkoutPath: text("checkout_path").notNull(),
+  repositoryKey: text("repository_key").notNull(),
+  intervalStart: integer("interval_start").notNull(),
+  total: integer("total").notNull(),
+}, table => [primaryKey({ columns: [table.checkoutPath, table.repositoryKey, table.intervalStart] })]);
+
 export const events = sqliteTable(
   "events",
   {

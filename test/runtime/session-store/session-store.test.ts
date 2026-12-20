@@ -784,7 +784,12 @@ describe("one database for every repository", () => {
     writer.exec(`INSERT INTO audits (audit_id, session_id, workspace_root, scope, mode, revision, rule_revisions_json,
       rule_provenance_json, paths_json, started_at, finished_at, status, violations_json, failures_json)
       VALUES ('check', 'recent', '/workspace', 'repository', 'steer', 1, '[]', '[]', '[]', 1, 2, 'completed',
-        '[{"ruleId":"a","path":"a.ts","code":"x"}]', '[]')`);
+        '[{"ruleId":"a","path":"a.ts","code":"x"}]', '[]');
+      INSERT INTO audits (audit_id, repository_id, attribution, workspace_root, scope, mode, revision,
+        rule_provenance_json, paths_json, started_at, finished_at, status, violations_json, failures_json)
+        VALUES ('tie', 'alias', 'tie', '/claimed', 'repository', 'steer', 1, '[]', '[]', 1, 2, 'completed',
+          '[{"ruleId":"b","path":"b.ts","code":"x"}]', '[]');
+      INSERT INTO audit_claimants (audit_id, session_id) VALUES ('tie', 'recent')`);
     // Find the connection on first open. A refresh can reuse an already prepared statement.
     const watch = vi.spyOn(Database.prototype, "prepare");
     reader.sessionPage({ limit: 1 });
@@ -804,9 +809,10 @@ describe("one database for every repository", () => {
     expect(reader.session(session.sessionId)?.eventCount).toBe(2);
     expect.soft(reads.events).toBe(0);
     for (const [scope, query, total, deliveredViolations] of [
-      [undefined, { limit: 1 }, 8, 1], [[repositoryId], { limit: 1 }, 8, 1],
+      [undefined, { limit: 1 }, 8, 2], [[repositoryId], { limit: 1 }, 8, 1],
       [[repositoryId], { limit: 1, checkout: "/selected" }, 2, 0],
-      [[repositoryId, "alias"], { limit: 1 }, 8, 1], [[repositoryId, "alias"], { limit: 1, since: 0 }, 8, 1],
+      [[repositoryId], { limit: 1, checkout: "/selected", since: 0 }, 2, 0],
+      [[repositoryId, "alias"], { limit: 1 }, 8, 2], [[repositoryId, "alias"], { limit: 1, since: 0 }, 8, 2],
     ] as const) {
       if (scope) reader.sessionPage(query, scope);
       reads.sessions = reads.events = reads.audit_violations = 0;
@@ -819,7 +825,11 @@ describe("one database for every repository", () => {
     for (const table of Object.keys(reads)) db.exec(`DROP VIEW temp.${table}`);
     // A scrub on another connection changes both the receipt count and the cached delivery count.
     writer.exec(`UPDATE events SET payload_json = '{}' WHERE kind = 'steering-delivered'`);
-    expect(reader.sessionPage({ limit: 1 }, [repositoryId, "alias"]).sessions[0]).toMatchObject({ steers: 1, violationCount: 1, deliveredViolations: 0 });
+    expect(reader.sessionPage({ limit: 1 }, [repositoryId, "alias"]).sessions[0]).toMatchObject({ steers: 1, violationCount: 2, deliveredViolations: 0 });
+    const claimed = { limit: 1, checkout: "/claimed" };
+    expect(reader.sessionPage(claimed)).toMatchObject({ total: 1, sessions: [{ sessionId: "recent" }] });
+    writer.exec("DELETE FROM audits WHERE audit_id = 'tie'");
+    expect(reader.sessionPage(claimed).total).toBe(0);
   });
 
   it("refreshes shared findings, claims, audit finishes and feedback on an open page", async () => {

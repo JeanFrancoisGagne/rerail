@@ -254,6 +254,8 @@ export {
   sessions,
   sessionTotals,
   repositorySessionTotals,
+  sessionCheckouts,
+  checkoutSessionTotals,
   steerFeedback,
   workLinks,
 } from "./storage/schema.js";

@@ -22,9 +22,11 @@ const affected = (row: string) => `${mark(`session_id = ${row}.session_id`)}
 
 // The Overview rounds its sliding window down to ten minutes. No interval starts at -1, the all-time total.
 export const SESSION_INTERVAL = 600_000;
-export function activityInterval(row: "NEW" | "OLD" | "sessions"): string {
-  const at = `coalesce(${row}.last_event_at, ${row}.ended_at, ${row}.started_at)`;
+function interval(at: string): string {
   return `(${at} - ((${at} % ${SESSION_INTERVAL} + ${SESSION_INTERVAL}) % ${SESSION_INTERVAL}))`;
+}
+export function activityInterval(row: "NEW" | "OLD" | "sessions"): string {
+  return interval(`coalesce(${row}.last_event_at, ${row}.ended_at, ${row}.started_at)`);
 }
 
 const addSession = `INSERT INTO repository_session_totals (repository_id, interval_start, total)
@@ -35,9 +37,116 @@ const oldTotals = `repository_id = OLD.repository_id AND interval_start IN (-1, 
 const removeSession = `UPDATE repository_session_totals SET total = total - 1 WHERE ${oldTotals};
     DELETE FROM repository_session_totals WHERE ${oldTotals} AND total = 0;`;
 
+// Keep the four sources in sessionInCheckout distinct on writes. Removing a claim must not remove a session
+// that still belongs through another agent, another audit or its own location. Audits can outlive a session.
+function addSources(source: string): string {
+  return `INSERT INTO session_checkouts (session_id, checkout_path, repository_id, active_at, sources)
+    SELECT s.session_id, edge.root, s.repository_id, coalesce(s.last_event_at, s.ended_at, s.started_at), 1
+    FROM (${source}) edge CROSS JOIN sessions s ON s.session_id = edge.sid WHERE edge.root IS NOT NULL
+    ON CONFLICT DO UPDATE SET sources = sources + 1;`;
+}
+
+function dropSources(source: string): string {
+  return `UPDATE session_checkouts SET sources = sources - removed.n
+    FROM (SELECT sid, root, count(*) AS n FROM (${source}) GROUP BY sid, root) removed
+    WHERE session_id = removed.sid AND checkout_path = removed.root;`;
+}
+
+// A reader can ask for an unregistered path. For an unrooted session keep every directory prefix down to and
+// including the deepest registered root. A session recorded with a root never falls back, even after pruning.
+export function sessionCheckoutSources(filter: string): string {
+  return `WITH RECURSIVE selected AS (SELECT * FROM sessions WHERE ${filter}),
+    parents(sid, path, n) AS (
+      SELECT session_id, coalesce(canonical_cwd, cwd), length(coalesce(canonical_cwd, cwd)) FROM selected WHERE checkout_path IS NULL
+      UNION ALL
+      SELECT sid, path, n - 1 FROM parents WHERE n > 1 AND NOT EXISTS (
+        SELECT 1 FROM checkouts WHERE checkout_path = substr(path, 1, n)
+          AND (n = length(path) OR substr(path, n + 1, 1) IN ('/', '\\')))
+    )
+    SELECT sid, substr(path, 1, n) AS root FROM parents WHERE n = length(path) OR substr(path, n + 1, 1) IN ('/', '\\')
+    UNION ALL SELECT session_id, checkout_path FROM selected WHERE checkout_path IS NOT NULL
+    UNION ALL SELECT a.session_id, a.workspace_root FROM selected s CROSS JOIN audits a ON a.session_id = s.session_id WHERE a.origin = 'ongoing'
+    UNION ALL SELECT c.session_id, a.workspace_root FROM selected s CROSS JOIN audit_claimants c ON c.session_id = s.session_id
+      JOIN audits a ON a.audit_id = c.audit_id WHERE a.session_id IS NULL AND a.origin = 'ongoing'`;
+}
+
+// A checkout registration changes only the fallback for previously unrooted sessions under that path.
+function refreshLocations(root: string): string {
+  const path = "coalesce(canonical_cwd, cwd)";
+  const filter = `checkout_path IS NULL AND (${path} = ${root} OR substr(${path}, 1, length(${root}) + 1) IN (${root} || '/', ${root} || '\\'))`;
+  return `DELETE FROM session_checkouts WHERE session_id IN (SELECT session_id FROM sessions WHERE ${filter});
+    ${addSources(sessionCheckoutSources(filter))}`;
+}
+
+const auditSources = (row: string) => `SELECT ${row}.session_id AS sid, ${row}.workspace_root AS root
+    WHERE ${row}.origin = 'ongoing' AND ${row}.session_id IS NOT NULL
+    UNION ALL SELECT session_id, ${row}.workspace_root FROM audit_claimants WHERE audit_id = ${row}.audit_id
+      AND ${row}.origin = 'ongoing' AND ${row}.session_id IS NULL`;
+const claimSource = (row: string) => `SELECT ${row}.session_id AS sid, workspace_root AS root FROM audits
+    WHERE audit_id = ${row}.audit_id AND origin = 'ongoing' AND session_id IS NULL`;
+const newSession = addSources(sessionCheckoutSources("session_id = NEW.session_id"));
+
+// A prefix distinguishes a real key from the empty bucket for a session with no repository.
+const addCheckout = `INSERT INTO checkout_session_totals (checkout_path, repository_key, interval_start, total)
+    VALUES (NEW.checkout_path, coalesce(':' || NEW.repository_id, ''), -1, 1),
+      (NEW.checkout_path, coalesce(':' || NEW.repository_id, ''), ${interval("NEW.active_at")}, 1)
+    ON CONFLICT DO UPDATE SET total = total + 1;`;
+const oldCheckout = `checkout_path = OLD.checkout_path AND repository_key = coalesce(':' || OLD.repository_id, '')
+    AND interval_start IN (-1, ${interval("OLD.active_at")})`;
+const removeCheckout = `UPDATE checkout_session_totals SET total = total - 1 WHERE ${oldCheckout};
+    DELETE FROM checkout_session_totals WHERE ${oldCheckout} AND total = 0;`;
+
+const checkoutHistory = [
+  "CREATE INDEX IF NOT EXISTS `checkout_repository_activity` ON session_checkouts (checkout_path, repository_id, active_at DESC, session_id)",
+  "CREATE INDEX IF NOT EXISTS `checkout_activity` ON session_checkouts (checkout_path, active_at DESC, session_id)",
+  `CREATE TRIGGER IF NOT EXISTS \`checkout_total_insert\` AFTER INSERT ON session_checkouts BEGIN ${addCheckout} END`,
+  `CREATE TRIGGER IF NOT EXISTS \`checkout_total_delete\` AFTER DELETE ON session_checkouts BEGIN ${removeCheckout} END`,
+  `CREATE TRIGGER IF NOT EXISTS \`checkout_total_move\` AFTER UPDATE OF repository_id, active_at ON session_checkouts
+    WHEN OLD.repository_id IS NOT NEW.repository_id OR ${interval("OLD.active_at")} <> ${interval("NEW.active_at")} BEGIN
+    ${removeCheckout}
+    ${addCheckout}
+  END`,
+  `CREATE TRIGGER IF NOT EXISTS \`checkout_last_source\` AFTER UPDATE OF sources ON session_checkouts WHEN NEW.sources = 0 BEGIN
+    DELETE FROM session_checkouts WHERE session_id = NEW.session_id AND checkout_path = NEW.checkout_path;
+  END`,
+  `CREATE TRIGGER IF NOT EXISTS \`session_checkout_insert\` AFTER INSERT ON sessions BEGIN ${newSession} END`,
+  `CREATE TRIGGER IF NOT EXISTS \`session_checkout_delete\` AFTER DELETE ON sessions BEGIN
+    DELETE FROM session_checkouts WHERE session_id = OLD.session_id;
+  END`,
+  `CREATE TRIGGER IF NOT EXISTS \`session_checkout_location\` AFTER UPDATE OF checkout_path, canonical_cwd, cwd ON sessions
+    WHEN OLD.checkout_path IS NOT NEW.checkout_path OR OLD.canonical_cwd IS NOT NEW.canonical_cwd OR OLD.cwd <> NEW.cwd BEGIN
+    DELETE FROM session_checkouts WHERE session_id = OLD.session_id;
+    ${newSession}
+  END`,
+  `CREATE TRIGGER IF NOT EXISTS \`session_checkout_move\` AFTER UPDATE OF repository_id, last_event_at, ended_at, started_at ON sessions BEGIN
+    UPDATE session_checkouts SET repository_id = NEW.repository_id, active_at = coalesce(NEW.last_event_at, NEW.ended_at, NEW.started_at)
+    WHERE session_id = NEW.session_id;
+  END`,
+  `CREATE TRIGGER IF NOT EXISTS \`checkout_register\` AFTER INSERT ON checkouts BEGIN ${refreshLocations("NEW.checkout_path")} END`,
+  `CREATE TRIGGER IF NOT EXISTS \`checkout_forget\` AFTER DELETE ON checkouts BEGIN ${refreshLocations("OLD.checkout_path")} END`,
+  `CREATE TRIGGER IF NOT EXISTS \`checkout_rename\` AFTER UPDATE OF checkout_path ON checkouts WHEN OLD.checkout_path <> NEW.checkout_path BEGIN
+    ${refreshLocations("OLD.checkout_path")}
+    ${refreshLocations("NEW.checkout_path")}
+  END`,
+  // Read the departing audit's claimants before the cascade. Their delete trigger then sees no parent audit.
+  `CREATE TRIGGER IF NOT EXISTS \`checkout_audit_delete\` BEFORE DELETE ON audits BEGIN ${dropSources(auditSources("OLD"))} END`,
+  `CREATE TRIGGER IF NOT EXISTS \`checkout_audit_insert\` AFTER INSERT ON audits BEGIN ${addSources(auditSources("NEW"))} END`,
+  `CREATE TRIGGER IF NOT EXISTS \`checkout_audit_update\` AFTER UPDATE OF session_id, workspace_root, origin ON audits BEGIN
+    ${dropSources(auditSources("OLD"))}
+    ${addSources(auditSources("NEW"))}
+  END`,
+  `CREATE TRIGGER IF NOT EXISTS \`checkout_claim_delete\` AFTER DELETE ON audit_claimants BEGIN ${dropSources(claimSource("OLD"))} END`,
+  `CREATE TRIGGER IF NOT EXISTS \`checkout_claim_insert\` AFTER INSERT ON audit_claimants BEGIN ${addSources(claimSource("NEW"))} END`,
+  `CREATE TRIGGER IF NOT EXISTS \`checkout_claim_update\` AFTER UPDATE OF session_id, audit_id ON audit_claimants BEGIN
+    ${dropSources(claimSource("OLD"))}
+    ${addSources(claimSource("NEW"))}
+  END`,
+];
+
 /** Activity, page total and the inputs to violation, delivery and decline counts. The other session columns used
  * in the order are part of the index expression, so closing or reopening a session with no event moves it too. */
 export const SESSION_HISTORY_STATEMENTS = [
+  ...checkoutHistory,
   "CREATE INDEX IF NOT EXISTS `sessions_activity` ON sessions (coalesce(last_event_at, ended_at, started_at) DESC, session_id)",
   "CREATE INDEX IF NOT EXISTS `sessions_repository_activity` ON sessions (repository_id, coalesce(last_event_at, ended_at, started_at) DESC, session_id)",
   `CREATE TRIGGER IF NOT EXISTS \`sessions_repository_insert\` AFTER INSERT ON sessions BEGIN

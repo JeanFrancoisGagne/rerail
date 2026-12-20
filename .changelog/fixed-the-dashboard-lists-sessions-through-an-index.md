@@ -1,1 +1,1 @@
-The dashboard now reads the latest sessions in activity order instead of sorting your whole history on each refresh. The first time you open an existing database, Rerail builds the index and counts each session's events and steers.
+The dashboard now reads the latest sessions in activity order, even when you select one checkout. On the first open of an existing database, Rerail builds the indexes and counts sessions, events and steers. That first open can take longer.
