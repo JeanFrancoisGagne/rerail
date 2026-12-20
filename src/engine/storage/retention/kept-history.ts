@@ -18,7 +18,7 @@ type Repository = string | readonly string[] | undefined;
 /**
  * A count alone cannot distinguish a reopened session or a finding seen again (decision 0793). Pack each distinct
  * set together: repeated path prefixes, checkout names and spans compress together, without a hash collision or a
- * second copy in an index. Only the keeper and Since install need these functions, never a hook recording a row.
+ * second copy in an index. Upkeep, history reads and reset need these functions, never a hook recording a row.
  */
 const registered = new WeakSet<Database.Database>();
 const unpack = (members: Buffer): string => inflateRawSync(members).toString("utf8");
@@ -145,8 +145,21 @@ export function keptSessionTotals(database: RerailDatabase, since: number | unde
     FROM kept_sessions kept WHERE ${receiptScope(repositoryIds, checkout, "checkout_path")}`) ?? { sessions: 0, steers: 0 };
 }
 
+/** After the session goes, scope its retained checkout audit by the original repository, not whoever uses the folder now. */
+export function keptRepositoryAudit(database: RerailDatabase, repositoryIds: string | readonly string[]): SQL {
+  if (!holdsTable(database.$client, "kept_sessions")) return sql`0`;
+  registerKeptSets(database.$client);
+  return sql`NOT EXISTS (SELECT 1 FROM sessions WHERE session_id = repository_audits.session_id)
+    AND EXISTS (SELECT 1 FROM kept_sessions kept WHERE kept.checkout_path IS NULL
+      AND kept.part = kept_part(repository_audits.session_id) AND ${inRepositories(sql`kept.repository_id`, repositoryIds)}
+      AND repository_audits.session_id IN (SELECT value FROM json_each(kept_members(kept.session_ids))))`;
+}
+
 /** Removes the kept history of `repositoryId`, as `rerail reset` removes the rest of its history. */
 export function forgetKeptHistory(database: RerailDatabase, repositoryId: string): void {
+  const kept = keptRepositoryAudit(database, repositoryId);
+  database.run(sql`DELETE FROM audits WHERE audit_id IN (SELECT audit_id FROM repository_audits WHERE ${kept})`);
+  database.run(sql`DELETE FROM repository_audits WHERE ${kept}`);
   database.run(sql`DELETE FROM kept_violations WHERE repository_id = ${repositoryId} OR session_repository_id = ${repositoryId}`);
   database.run(sql`DELETE FROM kept_rule_counts WHERE repository_id = ${repositoryId}`);
   database.run(sql`DELETE FROM kept_sessions WHERE repository_id = ${repositoryId}`);

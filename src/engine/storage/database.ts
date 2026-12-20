@@ -2,7 +2,7 @@ import { accessSync, constants, existsSync, mkdirSync } from "node:fs";
 import Database from "better-sqlite3";
 import { openObservedSqlite } from "./damage/observed-sqlite.js";
 import { basename, dirname } from "node:path";
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import { drizzle, type BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import * as schema from "./schema.js";
 import { RERAIL_BASELINE_SCHEMA_VERSION, RERAIL_MIGRATIONS, migrate, pendingMigrations, schemaVersionOf, type Migration } from "./migrations.js";
@@ -627,6 +627,13 @@ export function resetRepositoryHistory(path: string, repositoryId: string): Hist
   }
 }
 
+/** Reset and upkeep delete ownership and delivered notes with the ended sessions, under the same write lock. */
+export function deleteEndedSessions(database: RerailDatabase, ended: SQL): number {
+  database.run(sql`DELETE FROM ${schema.policySessionOwners} WHERE ${schema.policySessionOwners.sessionId} IN (${ended})`);
+  database.run(sql`DELETE FROM ${schema.mergeAssistState} WHERE ${schema.mergeAssistState.key} IN (SELECT 'delivered:' || session_id FROM (${ended}))`);
+  return database.run(sql`DELETE FROM ${schema.sessions} WHERE ${schema.sessions.sessionId} IN (${ended})`).changes;
+}
+
 /**
  * Delete the execution history recorded under `repositoryIds` (one repository's key, aliases and clone ids) in ONE
  * write transaction. Events, work links, steer feedback notes, audits, audit requests, and repository audits of those
@@ -651,11 +658,7 @@ export function resetRepositoryHistoryIn(database: RerailDatabase, repositoryIds
       database.run(sql`DELETE FROM ${schema.steerFeedback} WHERE ${schema.steerFeedback.repositoryId} = ${repositoryId}`);
       // So do the audits the repository owns, which name no session.
       database.run(sql`DELETE FROM ${schema.audits} WHERE ${schema.audits.sessionId} IS NULL AND ${schema.audits.repositoryId} = ${repositoryId}`);
-      const ended = schema.sessionsOfRepository(repositoryId, { ended: true });
-      database.run(sql`DELETE FROM ${schema.policySessionOwners} WHERE ${schema.policySessionOwners.sessionId} IN (${ended})`);
-      // Merge Assist's record of the conflict notes each of those sessions was handed (`delivered:<session id>`).
-      database.run(sql`DELETE FROM ${schema.mergeAssistState} WHERE ${schema.mergeAssistState.key} IN (SELECT 'delivered:' || session_id FROM (${ended}))`);
-      database.run(sql`DELETE FROM ${schema.sessions} WHERE ${schema.sessions.sessionId} IN (${ended})`);
+      deleteEndedSessions(database, schema.sessionsOfRepository(repositoryId, { ended: true }));
       // And what the history upkeep kept of the history it removed, which Since install counts (`kept-history.ts`).
       forgetKeptHistory(database, repositoryId);
       sessions += counts.ended;

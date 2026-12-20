@@ -2,13 +2,12 @@
  * How much history a Rerail database keeps, and the upkeep that holds it there.
  *
  * `keepDays` and `keepMegabytes` tell the daemon when to remove ended sessions, not how large the file can get.
- * The dashboard's Settings changes both (`readHistoryLimits`). Upkeep removes, oldest first, the whole
- * history of each session that ended before the window: its events, its audits (and the violation history derived from
- * them, through the triggers on `audits`), work links, audit requests and provenance claims, its runtime ownership and
- * its feedback and its row. It removes finished audits and feedback without a session by age too. While the pages
- * hold more than the cap, it removes eligible history regardless of age. Open sessions keep their history, and a
- * session that a new event opens again keeps what is left of it. Rules, settings and each checkout's first audit
- * record stay. When these and the counts Since install needs exceed the cap, the daemon and status say how to free space.
+ * Settings changes both limits. Upkeep removes ended sessions oldest first, with their events, audits, feedback,
+ * work links, audit requests, provenance claims and runtime ownership. Audit triggers remove derived violations.
+ * Each checkout keeps its first audit and its entries. An audit waiting for its session row keeps the full window
+ * after it finishes. Size pressure can remove other finished repository audits and unowned feedback early.
+ * Open sessions keep their history. A session that a new event opens again keeps what is left of it. When the
+ * remaining rows exceed the limit, the daemon and status say how to free space.
  *
  * Each batch is one write transaction on the upkeep's own connection, sized to hold the write lock about `BATCH_MS`,
  * after a pause, so other writers commit between batches; the daemon runs it on a thread of its own
@@ -24,8 +23,8 @@
 import { existsSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import type Database from "better-sqlite3";
-import { getTableName } from "drizzle-orm";
-import { eraseFreedPages, openRerailDatabase, type RerailDatabase } from "../database.js";
+import { getTableName, sql } from "drizzle-orm";
+import { deleteEndedSessions, eraseFreedPages, openRerailDatabase, type RerailDatabase } from "../database.js";
 import { historyLimits, PRUNED_SESSION_HISTORY_TABLES } from "../schema.js";
 import { isBusy } from "../sqlite-wal.js";
 import { holdsTable } from "../table-probe.js";
@@ -188,8 +187,8 @@ const overCap = (pages: Pages, limits: HistoryLimits): boolean => pages.used * p
 
 /** The same remedy in the daemon log and in `rerail status`, including outside a checkout. */
 export function historyLimitWarning(keepMegabytes: number): string {
-  return `Rerail database: over the ${keepMegabytes} MB history limit. End open sessions so their history can expire, `
-    + "or run rerail reset in a repository to erase its history and Since install counts.";
+  return `Rerail database: over the ${keepMegabytes} MB history limit. The daemon ends sessions that stay suspended past the day limit in Settings. `
+    + "To free space now, run rerail reset in a repository to erase its history and Since install counts.";
 }
 
 /** Read live page use so that closing sessions or resetting a repository can clear a warning without a restart. */
@@ -204,11 +203,8 @@ const ENDED = "(SELECT ended_at FROM sessions WHERE session_id = @session) IS NO
 /** The tables that hold a session's history by its id, a batch of rows at a time. */
 const SESSION_TABLES = PRUNED_SESSION_HISTORY_TABLES.map(table => getTableName(table));
 
-/** The session's last rows, once its history is gone, in one transaction: as `rerail reset` removes an ended session. */
-const SESSION_LAST = [
-  "DELETE FROM policy_session_owners WHERE session_id = @session",
-  "DELETE FROM merge_assist_state WHERE key = 'delivered:' || @session",
-];
+/** The checkout record keeps its entries through both the session pass and later passes without a session. */
+const UNREFERENCED = "audit_id NOT IN (SELECT audit_id FROM repository_audits WHERE audit_id IS NOT NULL)";
 
 /** The oldest ended session that is due: ended before `cutoff`, or any while the pages are over the cap. */
 function nextSession(client: Database.Database, cutoff: number, limits: HistoryLimits): string | undefined {
@@ -251,12 +247,9 @@ function removeBatch(pass: Pass, { table, select, values, before }: Picked): (li
 }
 
 /** Only the final DELETE can tell whether this pass removed a session. A writer can reopen it between batches. */
-function finishSession(client: Database.Database, session: string): number {
-  return client.transaction(() => {
-    if (client.prepare(`SELECT ${ENDED}`).pluck().get({ session }) !== 1) return 0;
-    for (const statement of SESSION_LAST) client.prepare(statement).run({ session });
-    return client.prepare("DELETE FROM sessions WHERE session_id = @session").run({ session }).changes;
-  }).immediate();
+function finishSession(database: RerailDatabase, session: string): number {
+  const ended = sql`SELECT session_id FROM sessions WHERE session_id = ${session} AND ended_at IS NOT NULL`;
+  return database.transaction(() => deleteEndedSessions(database, ended), { behavior: "immediate" });
 }
 
 /** Removes `session` and its history in batches, keeping the counts first. */
@@ -266,11 +259,12 @@ async function removeSession(pass: Pass, session: string): Promise<number | type
   let kept = false;
   const before = (): void => { if (!kept) pass.keeper.keep(pass.database, { kind: "session", session }); };
   for (const table of SESSION_TABLES) {
-    const select = `SELECT rowid FROM ${table} WHERE session_id = @session AND ${ENDED} ORDER BY rowid LIMIT @limit`;
+    const eligible = table === "audits" ? `${ENDED} AND ${UNREFERENCED}` : ENDED;
+    const select = `SELECT rowid FROM ${table} WHERE session_id = @session AND ${eligible} ORDER BY rowid LIMIT @limit`;
     const batch = removeBatch(pass, { table, select, values: { session }, before });
     if (await batches.drain(limit => { const removed = batch(limit); kept = true; return removed; }) === STOPPED) return STOPPED;
   }
-  return await batches.once(() => finishSession(pass.database.$client, session));
+  return await batches.once(() => finishSession(pass.database, session));
 }
 
 /** Removes the due ended sessions, oldest first: how many, or `STOPPED`. */
@@ -285,8 +279,10 @@ async function removeEndedSessions(pass: Pass, cutoff: number, limits: HistoryLi
   return removed;
 }
 
-// An evaluator may finish before a session writer records its owner, or without one ever doing so.
-const FINISHED_AUDIT = "finished_at IS NOT NULL AND status <> 'running' AND NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.session_id = audits.session_id)";
+// A session writer can arrive after evaluation finishes. Give it the full window even under size pressure.
+const FINISHED_AUDIT = `finished_at IS NOT NULL AND status <> 'running' AND ${UNREFERENCED}
+  AND (session_id IS NULL OR finished_at < @cutoff)
+  AND NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.session_id = audits.session_id)`;
 const UNOWNED_NOTE = "NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.session_id = steer_feedback.session_id)";
 
 /** Check page use again between batches. Do not lose a running evaluator's row or an open session's notes. */

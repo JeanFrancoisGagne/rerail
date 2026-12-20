@@ -7,7 +7,7 @@ import { decodeCursor, encodeCursor } from "../storage/page-cursor.js";
 import { flushRecordWrites, openRecordWriter, type RecordWriter } from "../storage/record-writes.js";
 import { holdsTable } from "../storage/table-probe.js";
 import { violationIdentity } from "../storage/audit-history.js";
-import { keptAt, keptAudited, keptPlaces, keptReach, keptRecorded, keptSessionsWithViolations } from "../storage/retention/kept-history.js";
+import { keptAt, keptAudited, keptPlaces, keptReach, keptRecorded, keptRepositoryAudit, keptSessionsWithViolations } from "../storage/retention/kept-history.js";
 import { isStoredItem, ITEMS, nameOnce, storedList, type StoredItem, type StoredListLog } from "../storage/stored-list.js";
 import type { CodeRuleViolation } from "../code-rule/code-rule.js";
 import { scrubValueBut } from "../secret-scrub.js";
@@ -458,9 +458,16 @@ const EXACT_FILTER_COLUMNS = {
 } as const;
 const EXACT_FILTERS = Object.keys(EXACT_FILTER_COLUMNS) as Array<keyof typeof EXACT_FILTER_COLUMNS>;
 
-function conditions(query: AuditQuery, repositoryId: Repository): SQL | undefined {
+/** Include just the audit each checkout still names, without giving a missing session access to any other history. */
+function scopedAudits(database: RerailDatabase, repositoryId: Repository): SQL {
+  if (repositoryId === undefined) return sql`1 = 1`;
+  return sql`(${scopedOwner(audits.sessionId, audits.repositoryId, repositoryId)} OR ${audits.auditId} IN
+    (SELECT audit_id FROM repository_audits WHERE ${keptRepositoryAudit(database, repositoryId)}))`;
+}
+
+function conditions(database: RerailDatabase, query: AuditQuery, repositoryId: Repository): SQL | undefined {
   return and(
-    repositoryId === undefined ? undefined : scopedOwner(audits.sessionId, audits.repositoryId, repositoryId),
+    scopedAudits(database, repositoryId),
     ...EXACT_FILTERS.map(filter => (query[filter] === undefined ? undefined : eq(EXACT_FILTER_COLUMNS[filter], query[filter]))),
   );
 }
@@ -561,7 +568,7 @@ function claimantRows(auditId: string, input: AuditInput): Array<typeof auditCla
 
 function listAudits(source: AuditSource, query: AuditQuery = {}, repositoryId?: Repository): AuditPage {
   const { database } = source;
-  const where = conditions(query, repositoryId);
+  const where = conditions(database, query, repositoryId);
   const { limit, offset } = paging(query);
   const total = database.select({ total: count() }).from(audits).where(where).get()!.total;
   const rows = database
@@ -700,7 +707,7 @@ function listRepositoryAudits(
     total: number;
   }>(sql`
     WITH repositories AS (
-      SELECT workspace_root FROM ${audits} WHERE ${scopedOwner(audits.sessionId, audits.repositoryId, repositoryId)}
+      SELECT workspace_root FROM ${audits} WHERE ${scopedAudits(database, repositoryId)}
       UNION
       SELECT workspace_root FROM ${repositoryAudits} WHERE ${scopedSessions(repositoryAudits.sessionId, repositoryId)}
     ),

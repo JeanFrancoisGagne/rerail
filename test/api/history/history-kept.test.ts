@@ -151,6 +151,7 @@ describe("Since install after the history upkeep", () => {
 
     expect(await prune()).toMatchObject({ sessions: 1 });
     expect(auditStore.listRepositoryAuditEntries({ auditId })).toEqual({ entries: [{ kind: "violation", payload: finding }], total: 1 });
+    expect(auditStore.listRepositoryAudits({}, ["repo"]).repositories).toMatchObject([{ audit: { auditId, violationCount: 1 } }]);
     expect(auditStore.list({ auditId }, ["repo"]).total).toBe(1);
     expect(auditStore.list({ auditId }, ["other"]).total).toBe(0);
 
