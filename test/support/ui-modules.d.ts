@@ -648,6 +648,7 @@ declare module "*/ui/views/merge.js" {
 }
 
 declare module "*/ui/views/settings.js" {
+  export function render(root: unknown): void;
   /** Settings' controls by `data-act`: the footer's switch, Follow .gitignore's and History kept's two choices. */
   export const actions: {
     presence(value: "compact" | "silent"): Promise<void>;

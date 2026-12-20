@@ -4,7 +4,8 @@ import { loadRepoRuleCounts, repoRuleCounts } from "../../ui/repo-rule-counts.js
 import { repoLine, repoTag, ruleCountsOf } from "../../ui/repo-rules.js";
 import { agentStatus, availableRelease, installedLabel, isNewerVersion, preReleaseNote, promotedNote, releaseHeadline, releaseUrl } from "../../ui/settings-model.js";
 import { data } from "../../ui/state.js";
-import { actions as settingsActions } from "../../ui/views/settings.js";
+import { actions as settingsActions, render } from "../../ui/views/settings.js";
+import { installDom } from "./support/dom-stub.js";
 import type * as Shell from "../../ui/shell.js";
 
 const { toast } = vi.hoisted(() => ({ toast: vi.fn() }));
@@ -270,6 +271,19 @@ describe("a Settings switch after its write", () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it("shows the new history limit without leaving Settings or waiting for another poll", async () => {
+    const root = installDom();
+    const selected = () => root.findButtons("keepsize").filter(button => button.getAttribute("aria-pressed") === "true").map(button => button.textContent);
+    render(root);
+    expect(selected()).toEqual(["2 GB"]);
+
+    answer = { status: 200, body: { keepDays: 30, keepMegabytes: 5_120 } };
+    await settingsActions.keepsize("5120");
+    render(root);
+
+    expect(selected()).toEqual(["5 GB"]);
   });
 
   const switches = [
