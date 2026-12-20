@@ -234,6 +234,24 @@ describe("rerail status", () => {
     expect(problems[0]).not.toContain(own);
   });
 
+  it("names the database size limit and how to free the space even outside a repository", async () => {
+    const own = realpathSync(mkdtempSync(join(tmpdir(), "rerail-history-")));
+    users.push(own);
+    const { $client } = openRerailDatabase(join(own, RERAIL_DATABASE_FILE));
+    try {
+      $client.exec(`INSERT INTO history_limits (id, keep_days, keep_megabytes, updated_at) VALUES (1, 30, 1, 0);
+        INSERT INTO sessions (session_id, host, cwd, started_at) VALUES ('open', 'codex', '/work', 1);
+        INSERT INTO events (session_id, event_id, kind, observed_at, payload_json) VALUES ('open', 'e', 'tool-call', 2, json_quote(hex(zeroblob(524288))))`);
+    } finally {
+      $client.close();
+    }
+
+    const { lines } = await commandHere(own);
+    expect(lines.filter(line => line.startsWith("Rerail database:"))).toEqual([
+      "Rerail database: over the 1 MB history limit. End open sessions so their history can expire, or run rerail reset in a repository to erase its history and Since install counts.",
+    ]);
+  });
+
   it("reset clears upgrade notices only for the history it removes", async () => {
     const own = realpathSync(mkdtempSync(join(tmpdir(), "rerail-notices-")));
     users.push(own);
