@@ -848,7 +848,8 @@ describe("one database for every repository", () => {
           VALUES (?, 'extra', 'steering-delivered', ?, '{"ruleIds":["a"]}')`).run(id, at);
       });
       history("root", 4);
-      const tables = ["sessions", "session_checkouts", "events", "rule_violation_rollup", "audit_rule_set_uses", "steer_feedback"];
+      const tables = ["sessions", "session_checkouts", "steer_sessions", "events", "steer_feedback",
+        "audit_scopes", "audit_violations", "rule_violation_rollup", "audit_rule_set_uses"];
       let visits: Record<string, number> = {};
       for (const db of [readerConnection(() => reader.session("root")), readerConnection(() => audits.ruleActivity(0))]) {
         for (const table of tables) {
@@ -874,6 +875,7 @@ describe("one database for every repository", () => {
       };
       const before = refresh(0);
       expect(before.events).toBeGreaterThan(0);
+      expect(before.audit_violations).toBeGreaterThan(0);
       writer.exec(`INSERT INTO sessions (session_id, host, repository_id, started_at, cwd, checkout_path)
         SELECT 'quiet-' || session_id, host, 'repo', 1, '/w/sub', '/w/sub' FROM sessions;
         INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
@@ -881,8 +883,7 @@ describe("one database for every repository", () => {
       expect(refresh(0, 6)).toEqual(before);
       const recent = refresh(7);
       history("other", 11);
-      expect.soft(refresh(0, 6)).toEqual(before);
-      expect.soft(refresh(7)).toEqual(recent);
+      expect([refresh(0, 6), refresh(7)]).toEqual([before, recent]);
     },
   );
 
@@ -909,8 +910,8 @@ describe("one database for every repository", () => {
   it("refreshes a session page without reading older sessions or recounting its history", async () => {
     const { reader, writer, store, session, repositoryId } = await pageFixture();
     const db = readerConnection(() => reader.sessionPage({ limit: 1 }));
-    const reads = { sessions: 0, events: 0, audit_violations: 0 };
-    for (const table of ["sessions", "events", "audit_violations"] as const) {
+    const reads = { sessions: 0, session_checkouts: 0, events: 0, audit_violations: 0 };
+    for (const table of ["sessions", "session_checkouts", "events", "audit_violations"] as const) {
       db.function(`visit_${table}`, () => ++reads[table]);
       db.exec(`CREATE TEMP VIEW ${table} AS SELECT rowid AS rowid, * FROM main.${table} WHERE visit_${table}()`);
     }
@@ -928,11 +929,13 @@ describe("one database for every repository", () => {
       [[repositoryId, "alias"], { limit: 1 }, 9, 2], [[repositoryId, "alias"], { limit: 1, since: 0 }, 9, 2],
     ] as const) {
       if (scope) reader.sessionPage(query, scope);
-      reads.sessions = reads.events = reads.audit_violations = 0;
+      reads.sessions = reads.session_checkouts = reads.events = reads.audit_violations = 0;
       const page = reader.sessionPage(query, scope);
       expect(page.total).toBe(total);
       expect(page.sessions[0]).toMatchObject({ sessionId: "recent", lastEventAt: 10, eventCount: 2, steers: 2, deliveredViolations });
-      expect.soft(reads, JSON.stringify([scope, query])).toEqual({ sessions: query.limit + 1, events: 0, audit_violations: 0 });
+      expect.soft(reads, JSON.stringify([scope, query])).toEqual({
+        sessions: query.limit + 1, session_checkouts: "checkout" in query ? query.limit + 1 : 0, events: 0, audit_violations: 0,
+      });
       if ("checkout" in query) {
         expect(page.sessions.map(s => s.sessionId)).toEqual(["recent", "old-8"]);
         const next = reader.sessionPage({ ...query, cursor: page.nextCursor ?? "" }, scope);
@@ -1120,7 +1123,7 @@ describe("resetRepositoryHistory", () => {
     // Reset removes ended sessions and their owners. Session triggers drop their checkout rows but keep running sessions' locations.
     // Audit triggers drop derived history and the foreign key removes claimants.
     const handled = new Set<SQLiteTable>([
-      schema.sessions, schema.policySessionOwners, schema.sessionCheckouts, ...schema.DERIVED_AUDIT_HISTORY_TABLES, schema.auditClaimants,
+      schema.sessions, schema.policySessionOwners, schema.sessionCheckouts, schema.steerSessions, ...schema.DERIVED_AUDIT_HISTORY_TABLES, schema.auditClaimants,
     ]);
     const exported: unknown[] = Object.values(schema);
     const tables = exported.filter((value): value is SQLiteTable => is(value, SQLiteTable));
@@ -1182,6 +1185,7 @@ describe("resetRepositoryHistory", () => {
       expect(reader.sessionPage({ limit: 1, checkout: root }, ["alpha"])).toMatchObject({ total: 1, sessions: [{ sessionId: "running" }] });
       expect(reader.workLinks("finished")).toEqual([]);
       expect(rules.select({ id: schema.steerFeedback.id }).from(schema.steerFeedback).all()).toEqual([{ id: "kept" }]);
+      expect(rules.$client.prepare("SELECT DISTINCT session_id FROM steer_sessions").pluck().all()).toEqual(["elsewhere"]);
 
       // The running session keeps recording through its existing connection.
       writer.append({ sessionId: "running", eventId: "before", kind: "user-prompt", observedAt: 130, payload: { text: "again" } });

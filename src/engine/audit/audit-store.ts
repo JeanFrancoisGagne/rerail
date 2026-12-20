@@ -43,6 +43,7 @@ import {
   checkouts,
   ruleViolationRollup,
   sessions,
+  inRepositories,
   ownedByRepository,
   sessionInScope,
   type AuditRow,
@@ -874,8 +875,39 @@ function listRepositoryAuditEntries(
   };
 }
 
+/** An ongoing audit belongs to its own checkout, even when its session belongs to several.
+ * Probe that audit's findings and rule set by id, not every owner's findings after the cutoff. */
+function scopedAudits(since: number, repositoryId: Repository, checkout?: string): SQL {
+  const repository = repositoryId === undefined ? undefined : inRepositories(sql`repository_id`, repositoryId);
+  const root = checkout === undefined ? undefined : sql`checkout_path = ${checkout}`;
+  return sql`selected AS MATERIALIZED (
+      SELECT audit_id FROM audit_scopes WHERE ${and(repository, root, sql`started_at >= ${since}`)}
+    ),
+    findings AS MATERIALIZED (
+      SELECT v.* FROM selected CROSS JOIN ${auditViolations} v ON v.audit_id = selected.audit_id
+    )`;
+}
+
+function scopedActivity(since: number, repositoryId: Repository, checkout?: string): SQL {
+  return sql`${scopedAudits(since, repositoryId, checkout)},
+    recorded AS MATERIALIZED (
+      SELECT f.rule_id AS ruleId, ${violationIdentity("f")} AS violation, f.logged, f.session_id AS sessionId,
+        f.started_at AS startedAt, f.audit_id AS auditId
+      FROM findings f WHERE f.rule_id IS NOT NULL AND f.attribution IS NOT 'unattributed'
+    ),
+    claimed AS (
+      SELECT f.ruleId, claim.session_id AS sessionId, f.startedAt
+      FROM recorded f CROSS JOIN ${auditClaimants} claim ON claim.audit_id = f.auditId
+      WHERE f.sessionId IS NULL AND ${sessionInScope(sql`claim.session_id`, repositoryId, checkout)}
+    ),
+    uses AS (
+      SELECT u.rule_set_id AS ruleSetId, count(*) AS audits
+      FROM selected CROSS JOIN ${auditRuleSetUses} u ON u.audit_id = selected.audit_id GROUP BY u.rule_set_id
+    )`;
+}
+
 /**
- * Per-rule evidence from the audits in one time range, keyed by `ruleId` — which is the catalog
+ * Per-rule evidence from the audits in one time range, keyed by `ruleId`, the catalog
  * rule id byte-for-byte. Rules with no evidence at all are absent; the caller reconciles against
  * the catalog so that absence never has to be inferred from a missing row. Read from the derived
  * tables (`audit-history.ts`): a range `[since, now)` holds a violation exactly when its rollup row
@@ -885,29 +917,26 @@ function listRepositoryAuditEntries(
  * one: a rule broken at one place in one file in one checkout (`violationIdentity`). Only a person may change that
  * decision; a coding agent must not change this count to contradict it, and stops to ask a maintainer if a change
  * seems to need it. Every finding of a violation in range is one violation however many audits recorded it, or
- * sessions it was reported to; it is Log only when every finding of it in range was. The rollup rows in range drive
- * the read, each an `audit_violations_key` probe for its owner's findings, so the unattributed findings, most of a long
- * history, are not read; a session's findings and the repository's are probed apart, each with `=`
- * (`audit-history.ts`).
+ * sessions it was reported to; it is Log only when every finding of it in range was. For one repository or checkout,
+ * start at its audits in range and read each audit's findings and rule set by id. Across the whole machine, start
+ * at the rollup for attributed findings and use the place index for the separate unattributed count.
  *
  * A rule's sessions are those whose audits recorded one, and those that claimed a tie that did (`audit_claimants`; an
  * unattributed audit has no claimant): a tie belongs to no session, and each session that claimed it was steered for it.
  * In one repository's figures, both the tie and the session are that repository's.
  *
  * Unattributed violations have no rollup row and their audits no rule set use; they are counted apart, from
- * `audit_violations` (its `audit_violations_place` index, which holds what the count reads), by the same identity: the
+ * `audit_violations`, by the same identity: the
  * repository's own check records an unfixed violation again every time it runs, which adds no violation, and one an
  * agent's audit found in range is that violation, counted with the rule's others, so a place counts here only when
  * every finding of it in range is unattributed.
  */
 function ruleActivity(database: RerailDatabase, since: number, repositoryId?: Repository, checkout?: string): Map<string, RuleActivityTotals> {
-  const inCheckout = (alias: string) => (checkout === undefined ? sql`` : sql` AND ${sql.raw(`${alias}.workspace_root`)} = ${checkout}`);
-  const reachSource = checkout === undefined
-    ? sql`SELECT ruleId, sessionId, lastSeenAt FROM seen UNION ALL SELECT ruleId, sessionId, NULL FROM claimed`
-    : sql`SELECT ruleId, sessionId, startedAt AS lastSeenAt FROM recorded UNION ALL SELECT ruleId, sessionId, startedAt AS lastSeenAt FROM claimed`;
-  const usesJoin = checkout === undefined
-    ? sql``
-    : sql` JOIN ${audits} ON ${audits.auditId} = ${auditRuleSetUses.auditId} AND ${audits.workspaceRoot} = ${checkout}`;
+  const scoped = repositoryId !== undefined || checkout !== undefined;
+  const reachSource = scoped
+    ? sql`SELECT ruleId, sessionId, startedAt AS lastSeenAt FROM recorded`
+    : sql`SELECT ruleId, sessionId, lastSeenAt FROM seen`;
+  const places = scoped ? sql`findings found` : sql`${auditViolations} found INDEXED BY audit_violations_place`;
   const rows = database.all<{
     ruleId: string;
     violations: number;
@@ -917,30 +946,34 @@ function ruleActivity(database: RerailDatabase, since: number, repositoryId?: Re
     loggedViolations: number;
     unattributedViolations: number;
   }>(sql`
-    WITH seen AS MATERIALIZED (
-      SELECT
-        ${ruleViolationRollup.ruleId} AS ruleId,
-        ${ruleViolationRollup.violationKey} AS violationKey,
-        ${ruleViolationRollup.sessionId} AS sessionId,
-        ${ruleViolationRollup.repositoryId} AS repositoryId,
-        ${ruleViolationRollup.lastSeenAt} AS lastSeenAt
-      FROM ${ruleViolationRollup}
-      WHERE ${ruleViolationRollup.lastSeenAt} >= ${since} AND ${scopedOwner(ruleViolationRollup.sessionId, ruleViolationRollup.repositoryId, repositoryId, checkout)}
+    WITH ${scoped ? scopedActivity(since, repositoryId, checkout) : sql`seen AS MATERIALIZED (
+      SELECT rule_id AS ruleId, violation_key AS violationKey, session_id AS sessionId, repository_id AS repositoryId, last_seen_at AS lastSeenAt
+      FROM ${ruleViolationRollup} WHERE last_seen_at >= ${since}
     ),
     recorded AS MATERIALIZED (
-      SELECT seen.ruleId AS ruleId, ${violationIdentity("violation")} AS violation, violation.logged AS logged,
-        violation.session_id AS sessionId, violation.started_at AS startedAt
+      SELECT seen.ruleId AS ruleId, ${violationIdentity("violation")} AS violation, violation.logged AS logged
       FROM seen CROSS JOIN ${auditViolations} violation
         ON violation.session_id = seen.sessionId AND violation.rule_id = seen.ruleId
           AND violation.violation_key = seen.violationKey AND violation.started_at >= ${since}
-      WHERE seen.sessionId IS NOT NULL${inCheckout("violation")}
+      WHERE seen.sessionId IS NOT NULL
       UNION ALL
-      SELECT seen.ruleId, ${violationIdentity("violation")}, violation.logged, NULL, violation.started_at
+      SELECT seen.ruleId, ${violationIdentity("violation")}, violation.logged
       FROM seen CROSS JOIN ${auditViolations} violation
         ON violation.session_id IS NULL AND violation.rule_id = seen.ruleId
           AND violation.violation_key = seen.violationKey AND violation.started_at >= ${since}
-      WHERE seen.sessionId IS NULL AND violation.repository_id = seen.repositoryId AND violation.attribution IS NOT 'unattributed'${inCheckout("violation")}
+      WHERE seen.sessionId IS NULL AND violation.repository_id = seen.repositoryId AND violation.attribution IS NOT 'unattributed'
     ),
+    claimed AS (
+      SELECT DISTINCT seen.ruleId, claim.session_id AS sessionId
+      FROM seen CROSS JOIN ${auditViolations} violation
+        ON violation.session_id IS NULL AND violation.rule_id = seen.ruleId
+          AND violation.violation_key = seen.violationKey AND violation.started_at >= ${since}
+      JOIN ${auditClaimants} claim ON claim.audit_id = violation.audit_id
+      WHERE seen.sessionId IS NULL AND violation.repository_id = seen.repositoryId
+    ),
+    uses AS (
+      SELECT rule_set_id AS ruleSetId, count(*) AS audits FROM ${auditRuleSetUses} WHERE started_at >= ${since} GROUP BY rule_set_id
+    )`},
     -- One row for each violation: Log only when every finding of it in range was logged.
     decided AS (
       SELECT ruleId, violation, min(logged) AS logged FROM recorded GROUP BY ruleId, violation
@@ -948,36 +981,20 @@ function ruleActivity(database: RerailDatabase, since: number, repositoryId?: Re
     violations AS (
       SELECT ruleId, count(*) AS violations, sum(logged) AS loggedViolations FROM decided GROUP BY ruleId
     ),
-    claimed AS (
-      SELECT DISTINCT seen.ruleId AS ruleId, claim.session_id AS sessionId, violation.started_at AS startedAt
-      FROM seen CROSS JOIN ${auditViolations} violation
-        ON violation.session_id IS NULL AND violation.rule_id = seen.ruleId
-          AND violation.violation_key = seen.violationKey AND violation.started_at >= ${since}
-      JOIN ${auditClaimants} claim ON claim.audit_id = violation.audit_id
-      WHERE seen.sessionId IS NULL AND violation.repository_id = seen.repositoryId AND ${sessionInScope(sql`claim.session_id`, repositoryId, checkout)}${inCheckout("violation")}
-    ),
     reach AS (
       SELECT ruleId, count(DISTINCT sessionId) AS sessions, max(lastSeenAt) AS lastSeenAt
-      FROM (${reachSource})
+      FROM (${reachSource} UNION ALL SELECT ruleId, sessionId, NULL FROM claimed)
       GROUP BY ruleId
     ),
-    -- Each violation in range no agent's audit found: its findings, read in place order from the place index alone.
+    -- Each violation in range no agent's audit found.
     unattributed AS (
       SELECT ruleId, count(*) AS unattributedViolations FROM (
-        SELECT found.rule_id AS ruleId
-        FROM ${auditViolations} found INDEXED BY audit_violations_place
+        SELECT found.rule_id AS ruleId FROM ${places}
         WHERE found.rule_id IS NOT NULL AND found.started_at >= ${since}
-          AND ${scopedOwner(sql`found.session_id`, sql`found.repository_id`, repositoryId, checkout)}${inCheckout("found")}
         GROUP BY found.rule_id, found.workspace_root, found.violation_key
         HAVING max(found.attribution IS NOT 'unattributed') = 0
       )
       GROUP BY ruleId
-    ),
-    uses AS (
-      SELECT ${auditRuleSetUses.ruleSetId} AS ruleSetId, count(*) AS audits
-      FROM ${auditRuleSetUses}${usesJoin}
-      WHERE ${auditRuleSetUses.startedAt} >= ${since} AND ${scopedOwner(auditRuleSetUses.sessionId, auditRuleSetUses.repositoryId, repositoryId, checkout)}
-      GROUP BY ${auditRuleSetUses.ruleSetId}
     ),
     audited AS (
       SELECT ${auditRuleSetRules.ruleId} AS ruleId, sum(uses.audits) AS audits
@@ -1024,18 +1041,17 @@ function ruleActivity(database: RerailDatabase, since: number, repositoryId?: Re
  * they count for no session.
  */
 function sessionsWithViolations(database: RerailDatabase, since: number, repositoryId?: Repository, checkout?: string): number {
-  if (checkout !== undefined) {
+  if (checkout !== undefined || repositoryId !== undefined) {
+    // Outside a checkout the original count includes only ties with a named rule, as the rollup does.
+    const named = checkout === undefined ? sql` AND violation.rule_id IS NOT NULL` : sql``;
     return database.all<{ sessions: number }>(sql`
+      WITH ${scopedAudits(since, repositoryId, checkout)}
       SELECT count(*) AS sessions FROM (
-        SELECT violation.session_id AS session_id FROM ${auditViolations} violation
-        WHERE violation.started_at >= ${since} AND violation.workspace_root = ${checkout}
-          AND violation.session_id IS NOT NULL AND ${sessionInScope(sql`violation.session_id`, repositoryId, checkout)}
+        SELECT session_id FROM findings WHERE session_id IS NOT NULL
         UNION
-        SELECT claim.session_id FROM ${auditViolations} violation
-        JOIN ${auditClaimants} claim ON claim.audit_id = violation.audit_id
-        WHERE violation.started_at >= ${since} AND violation.workspace_root = ${checkout}
-          AND violation.session_id IS NULL AND violation.attribution IS NOT 'unattributed'
-          AND ${scopedOwner(sql`violation.session_id`, sql`violation.repository_id`, repositoryId, checkout)}
+        SELECT claim.session_id FROM findings violation
+        CROSS JOIN ${auditClaimants} claim ON claim.audit_id = violation.audit_id
+        WHERE violation.session_id IS NULL AND violation.attribution IS NOT 'unattributed'${named}
           AND ${sessionInScope(sql`claim.session_id`, repositoryId, checkout)}
       )
     `)[0]?.sessions ?? 0;

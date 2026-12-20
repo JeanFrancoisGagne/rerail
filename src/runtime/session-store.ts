@@ -251,10 +251,18 @@ const steerTotal = (where: SQL) => sql`(
   SELECT coalesce(sum(${sql.raw(receiptSize("events.payload_json"))}), 0)
   FROM ${events} WHERE ${where})`;
 
-// Use the partial receipt index even for a repository with no steers. Ordinary turns need no membership probe.
+// A checkout includes receipts from every session that belongs to it, not just those opened there.
+function steerOwners(scope: Scope, checkout: string | undefined, evidence: SQL): SQL {
+  const key = checkout === undefined ? "" : `:${checkout}`;
+  const repository = scope === undefined ? undefined : inRepositories(sql`repository_id`, scope);
+  return sql`SELECT session_id FROM steer_sessions WHERE ${and(sql`checkout_key = ${key}`, repository, evidence)}`;
+}
+
 function receiptsSince(since: number, scope: Scope, checkout?: string): SQL {
-  return sql`${events.kind} = 'steering-delivered' AND ${events.observedAt} >= ${since}
-    AND ${sessionInScope(events.sessionId, scope, checkout)}`;
+  const range = sql`${events.kind} = 'steering-delivered' AND ${events.observedAt} >= ${since}`;
+  if (scope === undefined && checkout === undefined) return range;
+  const owners = steerOwners(scope, checkout, sql`last_receipt_at >= ${since}`);
+  return sql`${events.sessionId} IN (${owners}) AND ${range}`;
 }
 
 /** How many violations of `session`'s findings (`sessionFindings`) `where` holds of some finding. */
@@ -294,6 +302,28 @@ const declinedAudit = (ties: SQL) => sql`(
 const DECLINED_AUDIT = declinedAudit(CLAIMED_TIES);
 const PAGE_TIES = sql`page_ties tied`;
 
+// Place a note against all ties its session claimed, including ties another repository owns. Filter
+// the resulting findings afterwards. No tie of an unrelated session needs to enter this read.
+function requestedTies(owners: SQL): SQL {
+  return sql`requested(session_id) AS MATERIALIZED (${owners}),
+    page_ties AS MATERIALIZED (
+      SELECT DISTINCT claim.session_id AS sessionId, tied.rowid AS seq, tied.audit_id AS auditId, tied.rule_id AS ruleId,
+        tied.started_at AS startedAt, tied.logged, tied.repository_id AS repositoryId, tied.workspace_root AS workspaceRoot,
+        ${violationIdentity("tied")} AS violation
+      FROM requested CROSS JOIN ${auditClaimants} claim ON claim.session_id = requested.session_id
+      CROSS JOIN ${auditViolations} tied ON tied.audit_id = claim.audit_id
+      -- Probe by audit id, not the session index's range of all ties.
+      WHERE +tied.session_id IS NULL AND tied.attribution IS NOT 'unattributed'
+    )`;
+}
+
+function steerActivity(scope: Scope, checkout?: string, since?: number) {
+  if (scope === undefined && checkout === undefined) return { prefix: sql``, notes: sql`1 = 1`, ties: CLAIMED_TIES };
+  const feedback = steerOwners(scope, checkout, sql`has_feedback = 1`);
+  const owners = since === undefined ? feedback : sql`${feedback} UNION ${steerOwners(scope, checkout, sql`last_receipt_at >= ${since}`)}`;
+  return { prefix: sql`${requestedTies(owners)},`, notes: sql`note.session_id IN (${feedback})`, ties: PAGE_TIES };
+}
+
 /** Each audit and rule (`auditId`, `ruleId`) of `session` whose steer a note declined (`DECLINED_AUDIT`). */
 const declinedSteersOf = (session: SQL, ties: SQL) => sql`SELECT ${declinedAudit(ties)} AS auditId, note.rule_id AS ruleId FROM ${steerFeedback} note WHERE note.session_id = ${session}`;
 
@@ -322,9 +352,9 @@ const declinedViolationCount = (session: SQL, scope: Scope, ties: SQL, checkout?
  * The `declined_steers` table of a read: each audit and rule (`auditId`, `ruleId`) of a steer a note declined
  * (`DECLINED_AUDIT`), once however many notes name it. `notes` scopes the notes. Notes are few, so they drive a read.
  */
-const declinedSteers = (notes: SQL) => sql`
+const declinedSteers = (notes: SQL, ties: SQL) => sql`
   declined_steers AS (
-    SELECT DISTINCT ${DECLINED_AUDIT} AS auditId, note.rule_id AS ruleId
+    SELECT DISTINCT ${declinedAudit(ties)} AS auditId, note.rule_id AS ruleId
     FROM ${steerFeedback} note WHERE ${notes}
   )`;
 
@@ -363,8 +393,8 @@ const deliveredAudits = (receipts: SQL | undefined, valid: SQL, ties = CLAIMED_T
   return sql`
     SELECT steered.audit_id AS auditId, steered.rule_id AS ruleId
     FROM ${latest}
-    JOIN ${auditViolations} steered ON steered.session_id = receipt.sessionId AND steered.rule_id = receipt.ruleId AND steered.logged = 0
-    JOIN ${audits} audit ON audit.audit_id = steered.audit_id AND audit.finished_at <= receipt.lastAt
+    CROSS JOIN ${auditViolations} steered ON steered.session_id = receipt.sessionId AND steered.rule_id = receipt.ruleId AND steered.logged = 0
+    CROSS JOIN ${audits} audit ON audit.audit_id = steered.audit_id AND audit.finished_at <= receipt.lastAt
     UNION
     SELECT tied.auditId, tied.ruleId
     FROM ${latest}
@@ -594,16 +624,7 @@ function sessionPageRows(database: RerailDatabase, scope: Scope, page: ReturnTyp
 function pageViolations(database: RerailDatabase, ids: string[], scope: Scope, checkout?: string) {
   const id = sql`page.session_id`;
   return database.all<ViolationCounts & { sessionId: string }>(sql`
-    WITH requested(session_id) AS MATERIALIZED (SELECT value FROM json_each(${JSON.stringify(ids)})),
-    page_ties AS MATERIALIZED (
-      SELECT DISTINCT claim.session_id AS sessionId, tied.rowid AS seq, tied.audit_id AS auditId, tied.rule_id AS ruleId,
-        tied.started_at AS startedAt, tied.logged, tied.repository_id AS repositoryId, tied.workspace_root AS workspaceRoot,
-        ${violationIdentity("tied")} AS violation
-      FROM requested CROSS JOIN ${auditClaimants} claim ON claim.session_id = requested.session_id
-      CROSS JOIN ${auditViolations} tied ON tied.audit_id = claim.audit_id
-      -- Probe by audit id, not the session index's range of all ties.
-      WHERE +tied.session_id IS NULL AND tied.attribution IS NOT 'unattributed'
-    )
+    WITH ${requestedTies(sql`SELECT value FROM json_each(${JSON.stringify(ids)})`)}
     SELECT page.session_id AS sessionId,
       ${sessionViolationCount(id, scope, sql`1 = 1`, checkout)} AS violationCount,
       ${sessionViolationCount(id, scope, sql`found.logged = 0`, checkout)} AS steeredViolations,
@@ -1600,9 +1621,10 @@ export class SqliteSessionReader {
     if (database === undefined) return new Map();
     const scope = repositoryIds ?? this.#repositoryIds;
     const receipts = receiptsSince(since, scope, checkout);
+    const { prefix, notes, ties } = steerActivity(scope, checkout, since);
     const rows = readPastDamage({ database, log: this.#log }, receipts, valid => database.all<DeliveredViolations & { ruleId: string }>(sql`
-      WITH delivered_steers AS (${deliveredAudits(receipts, valid)}),
-      ${declinedSteers(sessionInScope(sql`note.session_id`, scope, checkout))},
+      WITH ${prefix} delivered_steers AS (${deliveredAudits(receipts, valid, ties)}),
+      ${declinedSteers(notes, ties)},
       declined_violations AS MATERIALIZED (
         SELECT DISTINCT ${violationIdentity("violation")} AS violation FROM ${violationsOfSteers("declined_steers", since, scope, checkout)}
       )
@@ -1623,8 +1645,9 @@ export class SqliteSessionReader {
     const database = this.#database.open();
     if (database === undefined) return new Map();
     const scope = repositoryIds ?? this.#repositoryIds;
+    const { prefix, notes, ties } = steerActivity(scope, checkout);
     const rows = database.all<{ ruleId: string; declined: number }>(sql`
-      WITH ${declinedSteers(sessionInScope(sql`note.session_id`, scope, checkout))}
+      WITH ${prefix} ${declinedSteers(notes, ties)}
       SELECT violation.rule_id AS ruleId, count(DISTINCT ${violationIdentity("violation")}) AS declined
       FROM ${violationsOfSteers("declined_steers", since, scope, checkout)}
       GROUP BY violation.rule_id

@@ -18,7 +18,7 @@ import { filePlacementInputs, fileText, isBareCommonDirectory, worktreeGitFolder
 import type { RerailDatabase } from "./database.js";
 import { schemaMigrations } from "./schema.js";
 import { RERAIL_SCHEMA_STATEMENTS } from "./schema-sql.generated.js";
-import { activityInterval, interval, sessionCheckoutSources } from "./session-history.js";
+import { activityInterval, indexAudits, indexSteers, interval, sessionCheckoutSources } from "./session-history.js";
 
 type Say = (message: string, source: { requestId: string } | { auditId: string }) => void;
 
@@ -538,6 +538,20 @@ export const RERAIL_MIGRATIONS: readonly Migration[] = [
         SELECT s.session_id, edge.root, s.repository_id, coalesce(s.last_event_at, s.ended_at, s.started_at), s.started_at, count(*)
         FROM (${sql.raw(sessionCheckoutSources("1"))}) edge JOIN sessions s ON s.session_id = edge.sid
         GROUP BY edge.sid, edge.root`);
+    },
+  },
+  {
+    id: "scoped-rule-activity",
+    up(database) {
+      if (!database.get(sql`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions'`)) return;
+      // Create the two seek indexes before probing by session. Older files may have no feedback table yet.
+      for (const statement of RERAIL_SCHEMA_STATEMENTS) {
+        if (/^CREATE (?:TABLE|INDEX) IF NOT EXISTS `(events|steer_feedback|steer_sessions|audit_scopes|events_receipts_session|steer_feedback_session)`/u.test(statement)) {
+          database.run(sql.raw(statement));
+        }
+      }
+      database.run(sql.raw(indexSteers("1")));
+      database.run(sql.raw(indexAudits("1")));
     },
   },
 ];

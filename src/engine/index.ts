@@ -255,6 +255,8 @@ export {
   sessionTotals,
   repositorySessionTotals,
   sessionCheckouts,
+  steerSessions,
+  auditScopes,
   checkoutSessionTotals,
   steerFeedback,
   workLinks,

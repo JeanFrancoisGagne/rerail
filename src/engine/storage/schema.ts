@@ -466,6 +466,32 @@ export const checkoutSessionTotals = sqliteTable("checkout_session_totals", {
   starts: integer("starts").notNull(),
 }, table => [primaryKey({ columns: [table.checkoutPath, table.repositoryKey, table.intervalStart] })]);
 
+/** Only sessions with receipts or feedback. The empty key selects the whole repository, a prefixed path one membership. */
+export const steerSessions = sqliteTable("steer_sessions", {
+  sessionId: text("session_id").notNull(),
+  checkoutKey: text("checkout_key").notNull(),
+  repositoryId: text("repository_id"),
+  lastReceiptAt: integer("last_receipt_at"),
+  hasFeedback: integer("has_feedback").notNull(),
+}, table => [
+  primaryKey({ columns: [table.sessionId, table.checkoutKey] }),
+  index("steers_scope").on(table.checkoutKey, table.repositoryId, table.lastReceiptAt, table.sessionId),
+  index("steers_checkout").on(table.checkoutKey, table.lastReceiptAt, table.sessionId),
+  index("feedback_scope").on(table.checkoutKey, table.repositoryId, table.sessionId).where(sql`${table.hasFeedback} = 1`),
+]);
+
+/** An ongoing audit's own checkout and the repository of its session, or its direct owner for a tie or unattributed audit. */
+export const auditScopes = sqliteTable("audit_scopes", {
+  auditId: text("audit_id").primaryKey(),
+  repositoryId: text("repository_id"),
+  checkoutPath: text("checkout_path").notNull(),
+  startedAt: integer("started_at").notNull(),
+}, table => [
+  index("activity_repository").on(table.repositoryId, table.startedAt, table.auditId),
+  index("activity_checkout_repository").on(table.checkoutPath, table.repositoryId, table.startedAt, table.auditId),
+  index("activity_checkout").on(table.checkoutPath, table.startedAt, table.auditId),
+]);
+
 export const events = sqliteTable(
   "events",
   {
@@ -483,6 +509,7 @@ export const events = sqliteTable(
     index("events_session_sequence").on(table.sessionId, table.sequence),
     index("events_session_kind_sequence").on(table.sessionId, table.kind, table.sequence),
     index("events_receipts_observed").on(table.observedAt, table.sessionId).where(sql`${table.kind} = 'steering-delivered'`),
+    index("events_receipts_session").on(table.sessionId, table.observedAt).where(sql`${table.kind} = 'steering-delivered'`),
   ],
 );
 

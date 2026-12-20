@@ -159,10 +159,76 @@ const checkoutHistory = [
   END`,
 ];
 
+// Keep only the last receipt time, not the payload. It can move backwards after a deletion or replay.
+// The empty checkout key is the session itself. A new checkout membership can copy that row directly.
+export function indexSteers(filter: string): string {
+  return `INSERT INTO steer_sessions (session_id, checkout_key, repository_id, last_receipt_at, has_feedback)
+    WITH evidence AS MATERIALIZED (
+      SELECT s.session_id, s.repository_id,
+        (SELECT max(observed_at) FROM events WHERE session_id = s.session_id AND kind = 'steering-delivered') AS last_at,
+        EXISTS (SELECT 1 FROM steer_feedback WHERE session_id = s.session_id) AS notes
+      FROM sessions s WHERE ${filter}
+    ), active AS (SELECT * FROM evidence WHERE last_at IS NOT NULL OR notes)
+    SELECT session_id, '', repository_id, last_at, notes FROM active
+    UNION ALL SELECT a.session_id, ':' || c.checkout_path, a.repository_id, a.last_at, a.notes
+      FROM active a CROSS JOIN session_checkouts c ON c.session_id = a.session_id WHERE 1
+    ON CONFLICT DO UPDATE SET last_receipt_at = excluded.last_receipt_at, has_feedback = excluded.has_feedback;`;
+}
+
+// A session may arrive after its audits. Until it does, only repository-owned audits have a scope.
+export function indexAudits(filter: string): string {
+  return `INSERT INTO audit_scopes (audit_id, repository_id, checkout_path, started_at)
+    SELECT a.audit_id, CASE WHEN a.session_id IS NULL THEN a.repository_id ELSE s.repository_id END, a.workspace_root, a.started_at
+    FROM audits a LEFT JOIN sessions s ON s.session_id = a.session_id
+    WHERE a.origin = 'ongoing' AND (a.session_id IS NULL OR s.session_id IS NOT NULL) AND ${filter};`;
+}
+
+const newSteers = indexSteers("s.session_id = NEW.session_id");
+const oldSteers = `DELETE FROM steer_sessions WHERE session_id = OLD.session_id;
+    ${indexSteers("s.session_id = OLD.session_id")}`;
+const newAudit = indexAudits("a.audit_id = NEW.audit_id");
+const oldAudit = "DELETE FROM audit_scopes WHERE audit_id = OLD.audit_id;";
+const sessionAudits = "audit_id IN (SELECT audit_id FROM audits WHERE session_id = OLD.session_id)";
+
+const activityHistory = [
+  `CREATE TRIGGER IF NOT EXISTS \`scope_session_insert\` AFTER INSERT ON sessions BEGIN
+    ${newSteers}
+    ${indexAudits("a.session_id = NEW.session_id")}
+  END`,
+  `CREATE TRIGGER IF NOT EXISTS \`scope_session_delete\` AFTER DELETE ON sessions BEGIN
+    DELETE FROM steer_sessions WHERE session_id = OLD.session_id;
+    DELETE FROM audit_scopes WHERE ${sessionAudits};
+  END`,
+  `CREATE TRIGGER IF NOT EXISTS \`scope_session_move\` AFTER UPDATE OF repository_id ON sessions
+  WHEN OLD.repository_id IS NOT NEW.repository_id BEGIN
+    UPDATE steer_sessions SET repository_id = NEW.repository_id WHERE session_id = OLD.session_id;
+    UPDATE audit_scopes SET repository_id = NEW.repository_id WHERE ${sessionAudits};
+  END`,
+  `CREATE TRIGGER IF NOT EXISTS \`scope_checkout_insert\` AFTER INSERT ON session_checkouts BEGIN
+    INSERT INTO steer_sessions SELECT session_id, ':' || NEW.checkout_path, repository_id, last_receipt_at, has_feedback
+    FROM steer_sessions WHERE session_id = NEW.session_id AND checkout_key = '';
+  END`,
+  `CREATE TRIGGER IF NOT EXISTS \`scope_checkout_delete\` AFTER DELETE ON session_checkouts BEGIN
+    DELETE FROM steer_sessions WHERE session_id = OLD.session_id AND checkout_key = ':' || OLD.checkout_path;
+  END`,
+  `CREATE TRIGGER IF NOT EXISTS \`scope_audit_insert\` AFTER INSERT ON audits BEGIN ${newAudit} END`,
+  `CREATE TRIGGER IF NOT EXISTS \`scope_audit_delete\` AFTER DELETE ON audits BEGIN ${oldAudit} END`,
+  `CREATE TRIGGER IF NOT EXISTS \`scope_audit_update\` AFTER UPDATE OF audit_id, repository_id, session_id, workspace_root, started_at, origin ON audits
+    BEGIN ${oldAudit} ${newAudit} END`,
+  `CREATE TRIGGER IF NOT EXISTS \`scope_receipt_insert\` AFTER INSERT ON events WHEN NEW.kind = 'steering-delivered' BEGIN ${newSteers} END`,
+  `CREATE TRIGGER IF NOT EXISTS \`scope_receipt_delete\` AFTER DELETE ON events WHEN OLD.kind = 'steering-delivered' BEGIN ${oldSteers} END`,
+  `CREATE TRIGGER IF NOT EXISTS \`scope_receipt_update\` AFTER UPDATE OF session_id, kind, observed_at ON events
+    WHEN OLD.kind = 'steering-delivered' OR NEW.kind = 'steering-delivered' BEGIN ${oldSteers} ${newSteers} END`,
+  `CREATE TRIGGER IF NOT EXISTS \`scope_feedback_insert\` AFTER INSERT ON steer_feedback BEGIN ${newSteers} END`,
+  `CREATE TRIGGER IF NOT EXISTS \`scope_feedback_delete\` AFTER DELETE ON steer_feedback BEGIN ${oldSteers} END`,
+  `CREATE TRIGGER IF NOT EXISTS \`scope_feedback_update\` AFTER UPDATE OF session_id ON steer_feedback BEGIN ${oldSteers} ${newSteers} END`,
+];
+
 /** Activity, page total and the inputs to violation, delivery and decline counts. The other session columns used
  * in the order are part of the index expression, so closing or reopening a session with no event moves it too. */
 export const SESSION_HISTORY_STATEMENTS = [
   ...checkoutHistory,
+  ...activityHistory,
   "CREATE INDEX IF NOT EXISTS `sessions_activity` ON sessions (coalesce(last_event_at, ended_at, started_at) DESC, session_id)",
   "CREATE INDEX IF NOT EXISTS `sessions_repository_activity` ON sessions (repository_id, coalesce(last_event_at, ended_at, started_at) DESC, session_id)",
   `CREATE TRIGGER IF NOT EXISTS \`sessions_repository_insert\` AFTER INSERT ON sessions BEGIN
