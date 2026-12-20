@@ -1,4 +1,4 @@
-import { inArray, sql, type SQL } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import { blob, check, index, integer, primaryKey, sqliteTable, text, unique, uniqueIndex, type SQLiteColumn } from "drizzle-orm/sqlite-core";
 import { ADAPTER_CAPABILITIES, type RerailHost, type SteerStrategy } from "../adapter-contract.js";
 import type { CodeRuleViolation } from "../code-rule/code-rule.js";
@@ -444,6 +444,7 @@ export const repositorySessionTotals = sqliteTable("repository_session_totals", 
   repositoryId: text("repository_id").notNull(),
   intervalStart: integer("interval_start").notNull(),
   total: integer("total").notNull(),
+  starts: integer("starts").notNull(),
 }, table => [primaryKey({ columns: [table.repositoryId, table.intervalStart] })]);
 
 /** A session belongs to a checkout once, even if several audits or agents put it there. */
@@ -452,6 +453,7 @@ export const sessionCheckouts = sqliteTable("session_checkouts", {
   checkoutPath: text("checkout_path").notNull(),
   repositoryId: text("repository_id"),
   activeAt: integer("active_at").notNull(),
+  startedAt: integer("started_at").notNull(),
   sources: integer("sources").notNull(),
 }, table => [primaryKey({ columns: [table.sessionId, table.checkoutPath] })]);
 
@@ -461,6 +463,7 @@ export const checkoutSessionTotals = sqliteTable("checkout_session_totals", {
   repositoryKey: text("repository_key").notNull(),
   intervalStart: integer("interval_start").notNull(),
   total: integer("total").notNull(),
+  starts: integer("starts").notNull(),
 }, table => [primaryKey({ columns: [table.checkoutPath, table.repositoryKey, table.intervalStart] })]);
 
 export const events = sqliteTable(
@@ -479,6 +482,7 @@ export const events = sqliteTable(
     unique("events_session_event").on(table.sessionId, table.eventId),
     index("events_session_sequence").on(table.sessionId, table.sequence),
     index("events_session_kind_sequence").on(table.sessionId, table.kind, table.sequence),
+    index("events_receipts_observed").on(table.observedAt, table.sessionId).where(sql`${table.kind} = 'steering-delivered'`),
   ],
 );
 
@@ -941,77 +945,21 @@ export interface HistoryScope {
   readonly checkout?: string | undefined;
 }
 
-/** Whether `column` equals `root` or sits inside it (POSIX `/` or Windows `\`). */
-function pathWithinCheckout(column: SQL | SQLiteColumn, root: string): SQL {
-  const prefixLen = root.length + 1;
-  return sql`(${column} = ${root} OR substr(${column}, 1, ${prefixLen}) IN (${`${root}/`}, ${`${root}\\`}))`;
+/** A receipt, note or finding already names its session. Seek that id in the page's source rather than
+ * listing every session in activity order. The writer keeps one row per session and checkout. */
+export function sessionInScope(session: SQL | SQLiteColumn, repositoryIds: HistoryScope["repositoryIds"], checkout?: string): SQL {
+  if (repositoryIds === undefined && checkout === undefined) return sql`1 = 1`;
+  const source = checkout === undefined ? sessions : sessionCheckouts;
+  const repository = repositoryIds === undefined ? sql`` : sql` AND ${inRepositories(sql`scope_session.repository_id`, repositoryIds)}`;
+  const root = checkout === undefined ? sql`` : sql` AND scope_session.checkout_path = ${checkout}`;
+  return sql`EXISTS (SELECT 1 FROM ${source} scope_session WHERE scope_session.session_id = ${session}${root}${repository})`;
 }
 
-/**
- * Whether a session belongs to the checkout at canonical `checkoutPath`:
- * 1. Its canonical `checkout_path` equals `checkoutPath` (the only match for sessions recorded under a checkout root,
- *    so a pruned nested worktree's historical sessions never leak into an enclosing checkout), OR
- * 2. Its `checkout_path` is `NULL` (opened before any recorded checkout matched it, or a legacy row) and its canonical
- *    fallback path (`coalesce(canonical_cwd, cwd)`) falls inside `checkoutPath` and not inside a deeper recorded
- *    checkout nested under `checkoutPath`, OR
- * 3. It ran an ongoing audit whose canonical `workspace_root` equals `checkoutPath`, OR
- * 4. It claimed (via `audit_claimants`) a repository-owned ongoing audit whose canonical `workspace_root` equals
- *    `checkoutPath` (keeping session counts, `sessions_list`, and `sessionsWithViolations` consistent).
- */
-export function sessionInCheckout(checkoutPath: string): SQL {
-  const fallbackPath = sql`coalesce(${sessions.canonicalCwd}, ${sessions.cwd})`;
-  return sql`(${sessions.checkoutPath} = ${checkoutPath}
-    OR (${sessions.checkoutPath} IS NULL AND ${pathWithinCheckout(fallbackPath, checkoutPath)} AND NOT EXISTS (
-      SELECT 1 FROM ${checkouts} nested
-      WHERE nested.checkout_path <> ${checkoutPath}
-        AND length(nested.checkout_path) > ${checkoutPath.length}
-        AND ${pathWithinCheckout(sql`nested.checkout_path`, checkoutPath)}
-        AND (${fallbackPath} = nested.checkout_path
-          OR substr(${fallbackPath}, 1, length(nested.checkout_path) + 1) IN (nested.checkout_path || '/', nested.checkout_path || '\\'))
-    ))
-    OR EXISTS (
-      SELECT 1 FROM ${audits}
-      WHERE ${audits.sessionId} = ${sessions.sessionId}
-        AND ${audits.origin} = 'ongoing'
-        AND ${audits.workspaceRoot} = ${checkoutPath}
-    )
-    OR EXISTS (
-      SELECT 1 FROM ${auditClaimants} claim
-      JOIN ${audits} claimed_audit ON claimed_audit.audit_id = claim.audit_id
-      WHERE claim.session_id = ${sessions.sessionId}
-        AND claimed_audit.session_id IS NULL
-        AND claimed_audit.origin = 'ongoing'
-        AND claimed_audit.workspace_root = ${checkoutPath}
-    ))`;
-}
-
-/**
- * The ids of the sessions recorded under any of `repositoryIds` (a repository key, its aliases and the
- * clone ids of its checkouts), as a subquery for `session_id IN (...)`; `ended` narrows it to sessions
- * that have finished, and `checkout` narrows it to sessions belonging to that checkout.
- * An empty list matches nothing.
- */
-export function sessionsOfRepository(
-  repositoryIds: string | readonly string[],
-  { ended = false, checkout }: { ended?: boolean; checkout?: string } = {},
-): SQL {
-  const ids = typeof repositoryIds === "string" ? [repositoryIds] : [...repositoryIds];
-  const matches = ids.length === 0 ? sql`0` : inArray(sessions.repositoryId, ids);
-  return sql`SELECT ${sessions.sessionId} FROM ${sessions} WHERE ${matches}${
+/** Reset needs every session of the repository, or only those that have finished. */
+export function sessionsOfRepository(repositoryIds: string | readonly string[], { ended = false }: { ended?: boolean } = {}): SQL {
+  return sql`SELECT ${sessions.sessionId} FROM ${sessions} WHERE ${inRepositories(sessions.repositoryId, repositoryIds)}${
     ended ? sql` AND ${sessions.endedAt} IS NOT NULL` : sql``
-  }${checkout === undefined ? sql`` : sql` AND ${sessionInCheckout(checkout)}`}`;
-}
-
-/**
- * Subquery selecting `session_id`s matching `repositoryIds` and/or `checkout`; undefined when neither filters.
- */
-export function sessionsMatchingScope(
-  repositoryIds: string | readonly string[] | undefined,
-  checkout?: string,
-): SQL | undefined {
-  if (repositoryIds !== undefined) return sessionsOfRepository(repositoryIds, checkout === undefined ? {} : { checkout });
-  if (checkout === undefined) return undefined;
-  return sql`SELECT ${sessions.sessionId} FROM ${sessions} WHERE ${sessionInCheckout(checkout)}`;
+  }`;
 }
 
 /**

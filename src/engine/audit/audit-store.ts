@@ -44,7 +44,7 @@ import {
   ruleViolationRollup,
   sessions,
   ownedByRepository,
-  sessionsOfRepository,
+  sessionInScope,
   type AuditRow,
 } from "../storage/schema.js";
 
@@ -440,14 +440,11 @@ export interface AuditReader {
  */
 type Repository = string | readonly string[] | undefined;
 
-function scopedSessions(column: SQLiteColumn | SQL, repositoryId: Repository): SQL {
-  return repositoryId === undefined ? sql`1 = 1` : sql`${column} IN (${sessionsOfRepository(repositoryId)})`;
-}
-
-/** `scopedSessions` for a table whose rows a session or the repository owns (`audits` and the history derived from it). */
-function scopedOwner(session: SQLiteColumn | SQL, repository: SQLiteColumn | SQL, repositoryId: Repository): SQL {
-  if (repositoryId === undefined) return sql`1 = 1`;
-  return sql`(${scopedSessions(session, repositoryId)} OR ${ownedByRepository(session, repository, repositoryId)})`;
+/** A repository can own an audit directly. Only rows owned by a session need its membership. */
+function scopedOwner(session: SQLiteColumn | SQL, repository: SQLiteColumn | SQL, repositoryId: Repository, checkout?: string): SQL {
+  if (repositoryId === undefined && checkout === undefined) return sql`1 = 1`;
+  const direct = repositoryId === undefined ? sql`${session} IS NULL` : ownedByRepository(session, repository, repositoryId);
+  return sql`(${sessionInScope(session, repositoryId, checkout)} OR ${direct})`;
 }
 
 /** The column each `AuditQuery` filter matches exactly. */
@@ -701,7 +698,7 @@ function listRepositoryAudits(
     WITH repositories AS (
       SELECT workspace_root FROM ${audits} WHERE ${scopedOwner(audits.sessionId, audits.repositoryId, repositoryId)}
       UNION
-      SELECT workspace_root FROM ${repositoryAudits} WHERE ${scopedSessions(repositoryAudits.sessionId, repositoryId)}
+      SELECT workspace_root FROM ${repositoryAudits} WHERE ${sessionInScope(repositoryAudits.sessionId, repositoryId)}
     ),
     lengths AS MATERIALIZED (
       SELECT ${audits.auditId} AS audit_id, ${listLengths()} FROM ${audits}
@@ -928,7 +925,7 @@ function ruleActivity(database: RerailDatabase, since: number, repositoryId?: Re
         ${ruleViolationRollup.repositoryId} AS repositoryId,
         ${ruleViolationRollup.lastSeenAt} AS lastSeenAt
       FROM ${ruleViolationRollup}
-      WHERE ${ruleViolationRollup.lastSeenAt} >= ${since} AND ${scopedOwner(ruleViolationRollup.sessionId, ruleViolationRollup.repositoryId, repositoryId)}
+      WHERE ${ruleViolationRollup.lastSeenAt} >= ${since} AND ${scopedOwner(ruleViolationRollup.sessionId, ruleViolationRollup.repositoryId, repositoryId, checkout)}
     ),
     recorded AS MATERIALIZED (
       SELECT seen.ruleId AS ruleId, ${violationIdentity("violation")} AS violation, violation.logged AS logged,
@@ -957,7 +954,7 @@ function ruleActivity(database: RerailDatabase, since: number, repositoryId?: Re
         ON violation.session_id IS NULL AND violation.rule_id = seen.ruleId
           AND violation.violation_key = seen.violationKey AND violation.started_at >= ${since}
       JOIN ${auditClaimants} claim ON claim.audit_id = violation.audit_id
-      WHERE seen.sessionId IS NULL AND violation.repository_id = seen.repositoryId AND ${scopedSessions(sql`claim.session_id`, repositoryId)}${inCheckout("violation")}
+      WHERE seen.sessionId IS NULL AND violation.repository_id = seen.repositoryId AND ${sessionInScope(sql`claim.session_id`, repositoryId, checkout)}${inCheckout("violation")}
     ),
     reach AS (
       SELECT ruleId, count(DISTINCT sessionId) AS sessions, max(lastSeenAt) AS lastSeenAt
@@ -970,7 +967,7 @@ function ruleActivity(database: RerailDatabase, since: number, repositoryId?: Re
         SELECT found.rule_id AS ruleId
         FROM ${auditViolations} found INDEXED BY audit_violations_place
         WHERE found.rule_id IS NOT NULL AND found.started_at >= ${since}
-          AND ${scopedOwner(sql`found.session_id`, sql`found.repository_id`, repositoryId)}${inCheckout("found")}
+          AND ${scopedOwner(sql`found.session_id`, sql`found.repository_id`, repositoryId, checkout)}${inCheckout("found")}
         GROUP BY found.rule_id, found.workspace_root, found.violation_key
         HAVING max(found.attribution IS NOT 'unattributed') = 0
       )
@@ -979,7 +976,7 @@ function ruleActivity(database: RerailDatabase, since: number, repositoryId?: Re
     uses AS (
       SELECT ${auditRuleSetUses.ruleSetId} AS ruleSetId, count(*) AS audits
       FROM ${auditRuleSetUses}${usesJoin}
-      WHERE ${auditRuleSetUses.startedAt} >= ${since} AND ${scopedOwner(auditRuleSetUses.sessionId, auditRuleSetUses.repositoryId, repositoryId)}
+      WHERE ${auditRuleSetUses.startedAt} >= ${since} AND ${scopedOwner(auditRuleSetUses.sessionId, auditRuleSetUses.repositoryId, repositoryId, checkout)}
       GROUP BY ${auditRuleSetUses.ruleSetId}
     ),
     audited AS (
@@ -1032,14 +1029,14 @@ function sessionsWithViolations(database: RerailDatabase, since: number, reposit
       SELECT count(*) AS sessions FROM (
         SELECT violation.session_id AS session_id FROM ${auditViolations} violation
         WHERE violation.started_at >= ${since} AND violation.workspace_root = ${checkout}
-          AND violation.session_id IS NOT NULL AND ${scopedSessions(sql`violation.session_id`, repositoryId)}
+          AND violation.session_id IS NOT NULL AND ${sessionInScope(sql`violation.session_id`, repositoryId, checkout)}
         UNION
         SELECT claim.session_id FROM ${auditViolations} violation
         JOIN ${auditClaimants} claim ON claim.audit_id = violation.audit_id
         WHERE violation.started_at >= ${since} AND violation.workspace_root = ${checkout}
           AND violation.session_id IS NULL AND violation.attribution IS NOT 'unattributed'
-          AND ${scopedOwner(sql`violation.session_id`, sql`violation.repository_id`, repositoryId)}
-          AND ${scopedSessions(sql`claim.session_id`, repositoryId)}
+          AND ${scopedOwner(sql`violation.session_id`, sql`violation.repository_id`, repositoryId, checkout)}
+          AND ${sessionInScope(sql`claim.session_id`, repositoryId, checkout)}
       )
     `)[0]?.sessions ?? 0;
   }
@@ -1047,11 +1044,11 @@ function sessionsWithViolations(database: RerailDatabase, since: number, reposit
     SELECT count(*) AS sessions FROM (
       SELECT ${ruleViolationRollup.sessionId} AS session_id FROM ${ruleViolationRollup}
       WHERE ${ruleViolationRollup.lastSeenAt} >= ${since} AND ${ruleViolationRollup.sessionId} IS NOT NULL
-        AND ${scopedSessions(ruleViolationRollup.sessionId, repositoryId)}
+        AND ${sessionInScope(ruleViolationRollup.sessionId, repositoryId)}
       UNION
       SELECT ${auditViolations.sessionId} FROM ${auditViolations}
       WHERE ${auditViolations.ruleId} IS NULL AND ${auditViolations.startedAt} >= ${since} AND ${auditViolations.sessionId} IS NOT NULL
-        AND ${scopedSessions(auditViolations.sessionId, repositoryId)}
+        AND ${sessionInScope(auditViolations.sessionId, repositoryId)}
       UNION
       SELECT claim.session_id FROM ${ruleViolationRollup} seen
       CROSS JOIN ${auditViolations} violation
@@ -1059,7 +1056,7 @@ function sessionsWithViolations(database: RerailDatabase, since: number, reposit
           AND violation.violation_key = seen.violation_key AND violation.started_at >= ${since}
       JOIN ${auditClaimants} claim ON claim.audit_id = violation.audit_id
       WHERE seen.last_seen_at >= ${since} AND seen.session_id IS NULL
-        AND ${scopedOwner(sql`seen.session_id`, sql`seen.repository_id`, repositoryId)} AND ${scopedSessions(sql`claim.session_id`, repositoryId)}
+        AND ${scopedOwner(sql`seen.session_id`, sql`seen.repository_id`, repositoryId)} AND ${sessionInScope(sql`claim.session_id`, repositoryId, checkout)}
     )
   `)[0]?.sessions ?? 0;
 }

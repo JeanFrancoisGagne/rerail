@@ -19,7 +19,7 @@ import { flushRecordWrites, openRecordWriter, type RecordWrite, type RecordWrite
 import { nameOnce, type StoredListLog } from "../engine/storage/stored-list.js";
 import { ruleConfigurationSignature } from "../engine/catalog/rule-configuration.js";
 import type { RuleCatalog } from "../engine/catalog/repository-model.js";
-import { auditClaimants, audits, auditViolations, checkouts, events, inRepositories, ownedByRepository, ruleViolationRollup, sessionInCheckout, sessions, sessionsMatchingScope, steerFeedback, workLinks, type WorkLinkRow } from "../engine/storage/schema.js";
+import { auditClaimants, audits, auditViolations, checkouts, events, inRepositories, ownedByRepository, ruleViolationRollup, sessionInScope, sessions, steerFeedback, workLinks, type WorkLinkRow } from "../engine/storage/schema.js";
 import { violationIdentity } from "../engine/storage/audit-history.js";
 import { receiptSize, SESSION_INTERVAL } from "../engine/storage/session-history.js";
 import { stableJsonText } from "../engine/stable-json.js";
@@ -249,7 +249,13 @@ const sessionFindings = (session: SQL, scope: Scope, checkout?: string) => sql`(
  */
 const steerTotal = (where: SQL) => sql`(
   SELECT coalesce(sum(${sql.raw(receiptSize("events.payload_json"))}), 0)
-  FROM ${events} WHERE ${events.kind} = 'steering-delivered' AND ${where})`;
+  FROM ${events} WHERE ${where})`;
+
+// Use the partial receipt index even for a repository with no steers. Ordinary turns need no membership probe.
+function receiptsSince(since: number, scope: Scope, checkout?: string): SQL {
+  return sql`${events.kind} = 'steering-delivered' AND ${events.observedAt} >= ${since}
+    AND ${sessionInScope(events.sessionId, scope, checkout)}`;
+}
 
 /** How many violations of `session`'s findings (`sessionFindings`) `where` holds of some finding. */
 const sessionViolationCount = (session: SQL, scope: Scope, where: SQL = sql`1 = 1`, checkout?: string) => sql`(
@@ -396,10 +402,9 @@ export function violationOutcomeQuery({ outcome }: {
   if (outcome === undefined) return {};
   if (outcome === "logged") return { outcomeFilter: () => ({ kind: outcome }) };
   const outcomeFilter: NonNullable<ViolationHistoryQuery["outcomeFilter"]> = (repositoryIds, { ruleId, sessionId }) => {
-    const matchedSessions = sessionsMatchingScope(repositoryIds);
     const scoped = (session: SQL) => and(
       sessionId === null ? undefined : sql`${session} = ${sessionId}`,
-      matchedSessions === undefined ? undefined : sql`${session} IN (${matchedSessions})`,
+      sessionInScope(session, repositoryIds),
     );
     const notes = and(scoped(sql`note.session_id`), ruleId === null ? undefined : sql`note.rule_id = ${ruleId}`) ?? sql`1 = 1`;
     const declined = sql`SELECT ${DECLINED_AUDIT} AS auditId, note.rule_id AS ruleId FROM ${steerFeedback} note WHERE ${notes}`;
@@ -635,31 +640,33 @@ function repositoryTotalRange(since?: number): SQL | undefined {
   return undefined;
 }
 
-function checkoutTotal(database: RerailDatabase, scope: Scope, checkout: string, since?: number): number {
+function checkoutTotal(database: RerailDatabase, scope: Scope, checkout: string, since?: number, column: "total" | "starts" = "total"): number {
   const keys = typeof scope === "string" ? [scope] : scope;
   const repository = keys === undefined ? undefined : inRepositories(sql`repository_key`, keys.map(key => `:${key}`));
   const boundary = since === undefined ? undefined : Math.ceil(since / SESSION_INTERVAL) * SESSION_INTERVAL;
   const complete = and(sql`checkout_path = ${checkout}`, repository, repositoryTotalRange(boundary));
-  const total = database.get<{ total: number }>(sql`SELECT coalesce(sum(total), 0) AS total FROM checkout_session_totals WHERE ${complete}`).total;
+  const total = database.get<{ total: number }>(sql`SELECT coalesce(sum(${sql.raw(column)}), 0) AS total FROM checkout_session_totals WHERE ${complete}`).total;
   if (since === boundary) return total;
-  // For a caller between two boundaries, count just the remainder of the first interval in the membership index.
-  const partial = and(sql`checkout_path = ${checkout} AND active_at >= ${since} AND active_at < ${boundary}`,
+  // Only the first interval can straddle the cutoff. Its rows use the same clock as the complete intervals.
+  const at = sql.raw({ starts: "started_at", total: "active_at" }[column]);
+  const partial = and(sql`checkout_path = ${checkout} AND ${at} >= ${since} AND ${at} < ${boundary}`,
     scope === undefined ? undefined : inRepositories(sql`repository_id`, scope));
   return total + database.get<{ total: number }>(sql`SELECT count(*) AS total FROM session_checkouts WHERE ${partial}`).total;
 }
 
-function sessionPageTotal(database: RerailDatabase, scope: Scope, since?: number, checkout?: string): number {
-  if (checkout !== undefined) return checkoutTotal(database, scope, checkout, since);
+function sessionPageTotal(database: RerailDatabase, scope: Scope, since?: number, checkout?: string, column: "total" | "starts" = "total"): number {
+  if (checkout !== undefined) return checkoutTotal(database, scope, checkout, since, column);
   const range = repositoryTotalRange(since);
   if (scope !== undefined && range !== undefined) {
-    return database.get<{ total: number }>(sql`SELECT coalesce(sum(total), 0) AS total FROM repository_session_totals
+    return database.get<{ total: number }>(sql`SELECT coalesce(sum(${sql.raw(column)}), 0) AS total FROM repository_session_totals
       WHERE ${inRepositories(sql`repository_id`, scope)} AND ${range}`).total;
   }
-  return exactSessionTotal(database, scope, since);
+  return exactSessionTotal(database, scope, since, column);
 }
 
-function exactSessionTotal(database: RerailDatabase, scope: Scope, since?: number): number {
-  const matching = and(since === undefined ? undefined : sql`${lastActiveAt} >= ${since}`, repositoryFilter(scope));
+function exactSessionTotal(database: RerailDatabase, scope: Scope, since: number | undefined, column: "total" | "starts"): number {
+  const at = column === "starts" ? sessions.startedAt : lastActiveAt;
+  const matching = and(since === undefined ? undefined : sql`${at} >= ${since}`, repositoryFilter(scope));
   if (matching === undefined) return database.get<{ total: number }>(sql`SELECT total FROM session_totals WHERE id = 1`)?.total ?? 0;
   return database.select({ total: count() }).from(sessions).where(matching).get()?.total ?? 0;
 }
@@ -906,7 +913,7 @@ function sessionConflictFooter(database: RerailDatabase, sessionId: string, owne
 
 /**
  * Resolves the canonical `physicalPath(cwd)` and the deepest recorded checkout containing it (`null` when no recorded
- * checkout contains `cwd` yet, so `sessionInCheckout`'s `checkout_path IS NULL` fallback matches canonical-to-canonical
+ * checkout contains `cwd` yet, so the `checkout_path IS NULL` fallback matches canonical-to-canonical
  * via `canonical_cwd` once the checkout is recorded while keeping recorded checkout roots equality-matched).
  */
 function resolveSessionLocation(database: RerailDatabase, cwd: string): { readonly checkoutPath: string | null; readonly canonicalCwd: string } {
@@ -1591,12 +1598,10 @@ export class SqliteSessionReader {
     const database = this.#database.open();
     if (database === undefined) return new Map();
     const scope = repositoryIds ?? this.#repositoryIds;
-    const matchedSessions = sessionsMatchingScope(scope, checkout);
-    const scoped = (column: SQL) => (matchedSessions === undefined ? sql`1 = 1` : sql`${column} IN (${matchedSessions})`);
-    const receipts = and(eq(events.kind, "steering-delivered"), gte(events.observedAt, since), scoped(sql`${events.sessionId}`));
+    const receipts = receiptsSince(since, scope, checkout);
     const rows = readPastDamage({ database, log: this.#log }, receipts, valid => database.all<DeliveredViolations & { ruleId: string }>(sql`
       WITH delivered_steers AS (${deliveredAudits(receipts, valid)}),
-      ${declinedSteers(scoped(sql`note.session_id`))},
+      ${declinedSteers(sessionInScope(sql`note.session_id`, scope, checkout))},
       declined_violations AS MATERIALIZED (
         SELECT DISTINCT ${violationIdentity("violation")} AS violation FROM ${violationsOfSteers("declined_steers", since, scope, checkout)}
       )
@@ -1617,10 +1622,8 @@ export class SqliteSessionReader {
     const database = this.#database.open();
     if (database === undefined) return new Map();
     const scope = repositoryIds ?? this.#repositoryIds;
-    const matchedSessions = sessionsMatchingScope(scope, checkout);
-    const scoped = (column: SQL) => (matchedSessions === undefined ? sql`1 = 1` : sql`${column} IN (${matchedSessions})`);
     const rows = database.all<{ ruleId: string; declined: number }>(sql`
-      WITH ${declinedSteers(scoped(sql`note.session_id`))}
+      WITH ${declinedSteers(sessionInScope(sql`note.session_id`, scope, checkout))}
       SELECT violation.rule_id AS ruleId, count(DISTINCT ${violationIdentity("violation")}) AS declined
       FROM ${violationsOfSteers("declined_steers", since, scope, checkout)}
       GROUP BY violation.rule_id
@@ -1685,12 +1688,7 @@ export class SqliteSessionReader {
   sessionCount(since: number, repositoryIds: readonly string[] | undefined = undefined, checkout?: string): number {
     const database = this.#database.open();
     if (database === undefined) return 0;
-    return database.select({ total: count() }).from(sessions)
-      .where(and(
-        gte(sessions.startedAt, since),
-        repositoryFilter(repositoryIds ?? this.#repositoryIds),
-        checkout === undefined ? undefined : sessionInCheckout(checkout),
-      )).get()?.total ?? 0;
+    return sessionPageTotal(database, repositoryIds ?? this.#repositoryIds, since, checkout, "starts");
   }
 
   /** How many sessions were active at or after `since` (`lastActiveAt`), however long ago they started. */
@@ -1707,9 +1705,8 @@ export class SqliteSessionReader {
   steerCount(since: number, repositoryIds: readonly string[] | undefined = undefined, checkout?: string): number {
     const database = this.#database.open();
     if (database === undefined) return 0;
-    const matchedSessions = sessionsMatchingScope(repositoryIds ?? this.#repositoryIds, checkout);
-    const inRange = and(gte(events.observedAt, since), matchedSessions === undefined ? undefined : sql`${events.sessionId} IN (${matchedSessions})`);
-    return database.get<{ steers: number }>(sql`SELECT ${steerTotal(inRange ?? sql`1 = 1`)} AS steers`)?.steers ?? 0;
+    const receipts = receiptsSince(since, repositoryIds ?? this.#repositoryIds, checkout);
+    return database.get<{ steers: number }>(sql`SELECT ${steerTotal(receipts)} AS steers`).steers;
   }
 
   /**
@@ -1720,12 +1717,7 @@ export class SqliteSessionReader {
   steersByRule(since: number, repositoryIds: readonly string[] | undefined = undefined, checkout?: string): Map<string, number> {
     const database = this.#database.open();
     if (database === undefined) return new Map();
-    const matchedSessions = sessionsMatchingScope(repositoryIds ?? this.#repositoryIds, checkout);
-    const receipts = and(
-      eq(events.kind, "steering-delivered"),
-      gte(events.observedAt, since),
-      matchedSessions === undefined ? undefined : sql`${events.sessionId} IN (${matchedSessions})`,
-    );
+    const receipts = receiptsSince(since, repositoryIds ?? this.#repositoryIds, checkout);
     const rows = readPastDamage({ database, log: this.#log }, receipts, valid => database.all<{ ruleId: string; deliveries: number }>(sql`
       SELECT rule.value AS ruleId, count(DISTINCT ${events.sequence}) AS deliveries
       FROM ${events}, ${receiptRules(valid)}

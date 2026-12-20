@@ -22,26 +22,36 @@ const affected = (row: string) => `${mark(`session_id = ${row}.session_id`)}
 
 // The Overview rounds its sliding window down to ten minutes. No interval starts at -1, the all-time total.
 export const SESSION_INTERVAL = 600_000;
-function interval(at: string): string {
+export function interval(at: string): string {
   return `(${at} - ((${at} % ${SESSION_INTERVAL} + ${SESSION_INTERVAL}) % ${SESSION_INTERVAL}))`;
 }
 export function activityInterval(row: "NEW" | "OLD" | "sessions"): string {
   return interval(`coalesce(${row}.last_event_at, ${row}.ended_at, ${row}.started_at)`);
 }
 
-const addSession = `INSERT INTO repository_session_totals (repository_id, interval_start, total)
-    SELECT NEW.repository_id, -1, 1 WHERE NEW.repository_id IS NOT NULL UNION ALL
-    SELECT NEW.repository_id, ${activityInterval("NEW")}, 1 WHERE NEW.repository_id IS NOT NULL
-    ON CONFLICT DO UPDATE SET total = total + 1;`;
-const oldTotals = `repository_id = OLD.repository_id AND interval_start IN (-1, ${activityInterval("OLD")})`;
-const removeSession = `UPDATE repository_session_totals SET total = total - 1 WHERE ${oldTotals};
-    DELETE FROM repository_session_totals WHERE ${oldTotals} AND total = 0;`;
+// A session can start in one interval and last appear in another. Keep both counters even when the
+// intervals coincide. The all-time row counts each session once, regardless of its timestamps.
+const increment = `ON CONFLICT DO UPDATE SET total = total + excluded.total, starts = starts + excluded.starts;`;
+const addSession = `INSERT INTO repository_session_totals (repository_id, interval_start, total, starts)
+    SELECT NEW.repository_id, -1, 1, 0 WHERE NEW.repository_id IS NOT NULL UNION ALL
+    SELECT NEW.repository_id, ${activityInterval("NEW")}, 1, 0 WHERE NEW.repository_id IS NOT NULL UNION ALL
+    SELECT NEW.repository_id, ${interval("NEW.started_at")}, 0, 1 WHERE NEW.repository_id IS NOT NULL
+    ${increment}`;
 
-// Keep the four sources in sessionInCheckout distinct on writes. Removing a claim must not remove a session
+function removeTotals(table: string, scope: string, activity: string): string {
+  const start = interval("OLD.started_at");
+  const rows = `${scope} AND interval_start IN (-1, ${activity}, ${start})`;
+  return `UPDATE ${table} SET total = total - (interval_start IN (-1, ${activity})),
+      starts = starts - (interval_start = ${start}) WHERE ${rows};
+    DELETE FROM ${table} WHERE ${rows} AND total = 0 AND starts = 0;`;
+}
+const removeSession = removeTotals("repository_session_totals", "repository_id = OLD.repository_id", activityInterval("OLD"));
+
+// Keep the four checkout sources distinct on writes. Removing a claim must not remove a session
 // that still belongs through another agent, another audit or its own location. Audits can outlive a session.
 function addSources(source: string): string {
-  return `INSERT INTO session_checkouts (session_id, checkout_path, repository_id, active_at, sources)
-    SELECT s.session_id, edge.root, s.repository_id, coalesce(s.last_event_at, s.ended_at, s.started_at), 1
+  return `INSERT INTO session_checkouts (session_id, checkout_path, repository_id, active_at, started_at, sources)
+    SELECT s.session_id, edge.root, s.repository_id, coalesce(s.last_event_at, s.ended_at, s.started_at), s.started_at, 1
     FROM (${source}) edge CROSS JOIN sessions s ON s.session_id = edge.sid WHERE edge.root IS NOT NULL
     ON CONFLICT DO UPDATE SET sources = sources + 1;`;
 }
@@ -87,22 +97,23 @@ const claimSource = (row: string) => `SELECT ${row}.session_id AS sid, workspace
 const newSession = addSources(sessionCheckoutSources("session_id = NEW.session_id"));
 
 // A prefix distinguishes a real key from the empty bucket for a session with no repository.
-const addCheckout = `INSERT INTO checkout_session_totals (checkout_path, repository_key, interval_start, total)
-    VALUES (NEW.checkout_path, coalesce(':' || NEW.repository_id, ''), -1, 1),
-      (NEW.checkout_path, coalesce(':' || NEW.repository_id, ''), ${interval("NEW.active_at")}, 1)
-    ON CONFLICT DO UPDATE SET total = total + 1;`;
-const oldCheckout = `checkout_path = OLD.checkout_path AND repository_key = coalesce(':' || OLD.repository_id, '')
-    AND interval_start IN (-1, ${interval("OLD.active_at")})`;
-const removeCheckout = `UPDATE checkout_session_totals SET total = total - 1 WHERE ${oldCheckout};
-    DELETE FROM checkout_session_totals WHERE ${oldCheckout} AND total = 0;`;
+const addCheckout = `INSERT INTO checkout_session_totals (checkout_path, repository_key, interval_start, total, starts)
+    VALUES (NEW.checkout_path, coalesce(':' || NEW.repository_id, ''), -1, 1, 0),
+      (NEW.checkout_path, coalesce(':' || NEW.repository_id, ''), ${interval("NEW.active_at")}, 1, 0),
+      (NEW.checkout_path, coalesce(':' || NEW.repository_id, ''), ${interval("NEW.started_at")}, 0, 1)
+    ${increment}`;
+const oldCheckout = `checkout_path = OLD.checkout_path AND repository_key = coalesce(':' || OLD.repository_id, '')`;
+const removeCheckout = removeTotals("checkout_session_totals", oldCheckout, interval("OLD.active_at"));
 
 const checkoutHistory = [
   "CREATE INDEX IF NOT EXISTS `checkout_repository_activity` ON session_checkouts (checkout_path, repository_id, active_at DESC, session_id)",
   "CREATE INDEX IF NOT EXISTS `checkout_activity` ON session_checkouts (checkout_path, active_at DESC, session_id)",
+  "CREATE INDEX IF NOT EXISTS `checkout_starts` ON session_checkouts (checkout_path, started_at, repository_id)",
   `CREATE TRIGGER IF NOT EXISTS \`checkout_total_insert\` AFTER INSERT ON session_checkouts BEGIN ${addCheckout} END`,
   `CREATE TRIGGER IF NOT EXISTS \`checkout_total_delete\` AFTER DELETE ON session_checkouts BEGIN ${removeCheckout} END`,
-  `CREATE TRIGGER IF NOT EXISTS \`checkout_total_move\` AFTER UPDATE OF repository_id, active_at ON session_checkouts
-    WHEN OLD.repository_id IS NOT NEW.repository_id OR ${interval("OLD.active_at")} <> ${interval("NEW.active_at")} BEGIN
+  `CREATE TRIGGER IF NOT EXISTS \`checkout_total_move\` AFTER UPDATE OF repository_id, active_at, started_at ON session_checkouts
+    WHEN OLD.repository_id IS NOT NEW.repository_id OR ${interval("OLD.active_at")} <> ${interval("NEW.active_at")}
+      OR ${interval("OLD.started_at")} <> ${interval("NEW.started_at")} BEGIN
     ${removeCheckout}
     ${addCheckout}
   END`,
@@ -118,9 +129,14 @@ const checkoutHistory = [
     DELETE FROM session_checkouts WHERE session_id = OLD.session_id;
     ${newSession}
   END`,
-  `CREATE TRIGGER IF NOT EXISTS \`session_checkout_move\` AFTER UPDATE OF repository_id, last_event_at, ended_at, started_at ON sessions BEGIN
-    UPDATE session_checkouts SET repository_id = NEW.repository_id, active_at = coalesce(NEW.last_event_at, NEW.ended_at, NEW.started_at)
+  // Moving activity must not rewrite the start index on every hook.
+  `CREATE TRIGGER IF NOT EXISTS \`session_checkout_move\` AFTER UPDATE OF last_event_at, ended_at, started_at ON sessions BEGIN
+    UPDATE session_checkouts SET active_at = coalesce(NEW.last_event_at, NEW.ended_at, NEW.started_at)
     WHERE session_id = NEW.session_id;
+  END`,
+  `CREATE TRIGGER IF NOT EXISTS \`session_checkout_start\` AFTER UPDATE OF repository_id, started_at ON sessions
+    WHEN OLD.repository_id IS NOT NEW.repository_id OR OLD.started_at <> NEW.started_at BEGIN
+    UPDATE session_checkouts SET repository_id = NEW.repository_id, started_at = NEW.started_at WHERE session_id = NEW.session_id;
   END`,
   `CREATE TRIGGER IF NOT EXISTS \`checkout_register\` AFTER INSERT ON checkouts BEGIN ${refreshLocations("NEW.checkout_path")} END`,
   `CREATE TRIGGER IF NOT EXISTS \`checkout_forget\` AFTER DELETE ON checkouts BEGIN ${refreshLocations("OLD.checkout_path")} END`,
@@ -157,7 +173,8 @@ export const SESSION_HISTORY_STATEMENTS = [
   END`,
   // Most events move a session within one interval. Leave the totals alone on those writes.
   `CREATE TRIGGER IF NOT EXISTS \`sessions_repository_move\` AFTER UPDATE OF repository_id, last_event_at, ended_at, started_at ON sessions
-  WHEN OLD.repository_id IS NOT NEW.repository_id OR ${activityInterval("OLD")} <> ${activityInterval("NEW")} BEGIN
+  WHEN OLD.repository_id IS NOT NEW.repository_id OR ${activityInterval("OLD")} <> ${activityInterval("NEW")}
+    OR ${interval("OLD.started_at")} <> ${interval("NEW.started_at")} BEGIN
     ${removeSession}
     ${addSession}
   END`,

@@ -1,1 +1,1 @@
-The dashboard now reads the latest sessions in activity order, even when you select one checkout. On the first open of an existing database, Rerail builds the indexes and counts sessions, events and steers. That first open can take longer.
+The dashboard now reads the latest sessions in activity order and shows rule activity without listing every session in the repository, even when you select one checkout. On the first open of an existing database, Rerail builds the indexes and counts sessions, events and steers. That first open can take longer.

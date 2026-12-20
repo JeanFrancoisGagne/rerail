@@ -18,7 +18,7 @@ import { filePlacementInputs, fileText, isBareCommonDirectory, worktreeGitFolder
 import type { RerailDatabase } from "./database.js";
 import { schemaMigrations } from "./schema.js";
 import { RERAIL_SCHEMA_STATEMENTS } from "./schema-sql.generated.js";
-import { activityInterval, sessionCheckoutSources } from "./session-history.js";
+import { activityInterval, interval, sessionCheckoutSources } from "./session-history.js";
 
 type Say = (message: string, source: { requestId: string } | { auditId: string }) => void;
 
@@ -476,7 +476,7 @@ export const RERAIL_MIGRATIONS: readonly Migration[] = [
   },
   {
     // Stores `physicalPath(cwd)` for sessions opened before any recorded checkout matched them, so
-    // `sessionInCheckout`'s `checkout_path IS NULL` fallback preserves canonical Windows case and macOS symlinks
+    // the `checkout_path IS NULL` fallback preserves canonical Windows case and macOS symlinks
     // without letting pruned nested checkouts' historical `checkout_path` rows leak into an enclosing checkout.
     // No floor: an older build ignores the column and inserts NULL.
     id: "sessions-canonical-cwd",
@@ -510,13 +510,17 @@ export const RERAIL_MIGRATIONS: readonly Migration[] = [
     up(database) {
       if (!database.get(sql`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions'`)) return;
       database.run(sql`CREATE TABLE IF NOT EXISTS repository_session_totals (
-        repository_id text NOT NULL, interval_start integer NOT NULL, total integer NOT NULL,
+        repository_id text NOT NULL, interval_start integer NOT NULL, total integer NOT NULL, starts integer NOT NULL,
         PRIMARY KEY(repository_id, interval_start))`);
       database.run(sql`INSERT OR REPLACE INTO repository_session_totals
-        SELECT repository_id, -1, count(*) FROM sessions WHERE repository_id IS NOT NULL GROUP BY repository_id
+        SELECT repository_id, -1, count(*), 0 FROM sessions WHERE repository_id IS NOT NULL GROUP BY repository_id
         UNION ALL
-        SELECT repository_id, ${sql.raw(activityInterval("sessions"))}, count(*) FROM sessions
+        SELECT repository_id, ${sql.raw(activityInterval("sessions"))}, count(*), 0 FROM sessions
         WHERE repository_id IS NOT NULL GROUP BY 1, 2`);
+      database.run(sql`INSERT INTO repository_session_totals
+        SELECT repository_id, ${sql.raw(interval("started_at"))}, 0, count(*) FROM sessions
+        WHERE repository_id IS NOT NULL GROUP BY 1, 2
+        ON CONFLICT DO UPDATE SET starts = excluded.starts`);
     },
   },
   {
@@ -530,8 +534,8 @@ export const RERAIL_MIGRATIONS: readonly Migration[] = [
           database.run(sql.raw(statement));
         }
       }
-      database.run(sql`INSERT INTO session_checkouts (session_id, checkout_path, repository_id, active_at, sources)
-        SELECT s.session_id, edge.root, s.repository_id, coalesce(s.last_event_at, s.ended_at, s.started_at), count(*)
+      database.run(sql`INSERT INTO session_checkouts (session_id, checkout_path, repository_id, active_at, started_at, sources)
+        SELECT s.session_id, edge.root, s.repository_id, coalesce(s.last_event_at, s.ended_at, s.started_at), s.started_at, count(*)
         FROM (${sql.raw(sessionCheckoutSources("1"))}) edge JOIN sessions s ON s.session_id = edge.sid
         GROUP BY edge.sid, edge.root`);
     },
