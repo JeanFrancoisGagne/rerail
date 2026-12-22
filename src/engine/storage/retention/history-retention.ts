@@ -12,14 +12,15 @@
  *
  * Each batch is one write transaction on the upkeep's own connection, sized to hold the write lock about `BATCH_MS`,
  * after a pause, so other writers commit between batches; the daemon runs it on a thread of its own
- * (`keepHistoryInWorker` in `daemon/history-upkeep.ts`), so no hook waits for it. It never waits inside SQLite for
- * another connection: it pauses and tries again.
+ * (`keepHistoryInWorker` in `daemon/history-upkeep.ts`), so no hook waits for it. It waits inside SQLite for another
+ * connection only to copy the log a rebuild filled (`rebuild`); elsewhere it pauses and tries again.
  *
  * A file whose `auto_vacuum` is INCREMENTAL, as every file this build creates (`database.ts`), gives the pages the
  * deletes freed back to the file system, in batches (`incremental_vacuum`). A file an earlier build made cannot, until
  * it is rebuilt once: when as many of its pages are free as in use, no hook event came for 5 minutes (`quietSpell`),
  * and its disks have room for the copy and the log the rebuild writes (`roomShort`), upkeep turns INCREMENTAL on and
- * rebuilds it with `VACUUM` (`eraseFreedPages`), which holds the write lock while it runs. A pass that finds no quiet
+ * rebuilds it with `VACUUM` (`eraseFreedPages`), which holds the write lock while it runs, then copies the rebuilt file
+ * from the log into the database file on its own thread before giving the lock back. A pass that finds no quiet
  * spell within 55 minutes, or too little room, changes nothing, and says how much room it needs; the next pass looks
  * again.
  */
@@ -30,7 +31,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type Database from "better-sqlite3";
 import { getTableName, sql } from "drizzle-orm";
 import type { AdapterEvent } from "../../adapter-contract.js";
-import { deleteEndedSessions, eraseFreedPages, openRerailDatabase, type RerailDatabase } from "../database.js";
+import { BUSY_TIMEOUT_MS, deleteEndedSessions, eraseFreedPages, openRerailDatabase, type RerailDatabase } from "../database.js";
 import { historyLimits, PRUNED_SESSION_HISTORY_TABLES } from "../schema.js";
 import { isBusy } from "../sqlite-wal.js";
 import { holdsTable } from "../table-probe.js";
@@ -93,6 +94,8 @@ export interface HistoryUpkeepOptions {
   readonly disk?: (path: string) => Disk;
   /** Waits one quiet spell (`QUIET_MS`) before a rebuild looks again for hook events, rejecting once stopped; tests pass their own. */
   readonly quietSpell?: () => Promise<void>;
+  /** How long the copy of a rebuilt file's log waits inside SQLite for a read of the file before it (`REBUILT_LOG_WAIT_MS`); tests pass their own. */
+  readonly logWaitMs?: number;
 }
 
 /** The disk that holds a path: which one (its device), and the bytes free on it for this user. */
@@ -449,14 +452,58 @@ async function giveBackPages(database: RerailDatabase, options: HistoryUpkeepOpt
   }
   // The rebuild's write lock lasts as long as it copies the pages in use; fewer free pages would not repay it.
   if (pages.free < pages.used || !await quietSpell(client, options)) return undefined;
-  const rebuilt = await new Batches(options).once(() => {
+  return await rebuild(database, options);
+}
+
+/**
+ * How long the copy of a rebuilt file's log waits inside SQLite for each read of the file as it was before the rebuild,
+ * as every Rerail connection waits for a lock. It holds the write lock and the checkpoint lock meanwhile, so the daemon's
+ * writes wait in memory, as during the rebuild, and its next commit finds the log copied. Else SQLite's automatic
+ * checkpoint after that commit copies the whole rebuilt file on the thread that answers hooks: 3.5 s with 2 GB kept,
+ * 13 s with 6 GB, measured.
+ */
+const REBUILT_LOG_WAIT_MS = BUSY_TIMEOUT_MS;
+/** How many times a pass copies a rebuilt file's log, each after a pause, while a read outlasts the wait. */
+const REBUILT_LOG_TRIES = 3;
+
+/** Copies the log into the database file and empties it (`wal_checkpoint(TRUNCATE)`): whether no read or writer stopped it. */
+const logEmptied = (client: Database.Database): boolean => (client.pragma("wal_checkpoint(TRUNCATE)") as Array<{ busy: number }>)[0]?.busy === 0;
+
+/** `step`, with `client` waiting up to `waitMs` inside SQLite for another connection's lock, then as it waited before. */
+function waitingInSqlite<T>(client: Database.Database, waitMs: number, step: () => T): T {
+  const before = Number(client.pragma("busy_timeout", { simple: true }));
+  client.pragma(`busy_timeout = ${waitMs}`);
+  try {
+    return step();
+  } finally {
+    client.pragma(`busy_timeout = ${before}`);
+  }
+}
+
+/**
+ * Turns INCREMENTAL on and rebuilds the file once its disks have room (`roomShort`), copying the log the rebuild filled
+ * into the file on this connection before any other writer meets it (`REBUILT_LOG_WAIT_MS`), and again after a pause
+ * while a read outlasts the wait. What a disk lacks, when one does.
+ */
+async function rebuild(database: RerailDatabase, options: HistoryUpkeepOptions): Promise<RebuildRoom | undefined> {
+  const client = database.$client;
+  const batches = new Batches(options);
+  const waitMs = options.logWaitMs ?? REBUILT_LOG_WAIT_MS;
+  const rebuilt = await batches.once(() => {
     const short = roomShort(client.name, pagesOf(client), options.disk ?? readDisk);
     if (short !== undefined) return short;
     client.pragma("auto_vacuum = INCREMENTAL");
-    eraseFreedPages(database);
-    return undefined;
+    return waitingInSqlite(client, waitMs, () => eraseFreedPages(database));
   });
-  return rebuilt === STOPPED ? undefined : rebuilt;
+  if (rebuilt === false) await copyRebuiltLog(client, batches, waitMs);
+  return typeof rebuilt === "object" ? rebuilt : undefined;
+}
+
+/** The copy of a rebuilt file's log, tried again after a pause while a read of the file before it outlasted the wait. */
+async function copyRebuiltLog(client: Database.Database, batches: Batches, waitMs: number): Promise<void> {
+  for (let tries = 1; tries < REBUILT_LOG_TRIES; tries += 1) {
+    if (await batches.once(() => waitingInSqlite(client, waitMs, () => logEmptied(client))) !== false) return;
+  }
 }
 
 /**
@@ -512,15 +559,15 @@ const LOG_TRIES = 200;
 async function emptyLog(client: Database.Database, options: HistoryUpkeepOptions): Promise<void> {
   const batches = new Batches(options);
   for (let tries = 0; tries < LOG_TRIES; tries += 1) {
-    const emptied = await batches.once(() => (client.pragma("wal_checkpoint(TRUNCATE)") as Array<{ busy: number }>)[0]?.busy === 0);
+    const emptied = await batches.once(() => logEmptied(client));
     if (emptied !== false) return;
   }
 }
 
 /**
  * {@link keepHistoryWithin} on a connection of its own to the file at `path`, which waits for no other connection inside
- * SQLite, then empties the log the pass filled (`emptyLog`), also after a rebuild a full disk ended: SQLite undid it,
- * and the log still held what it had written. Nothing for a file not there yet.
+ * SQLite but to copy a rebuilt file's log, then empties the log the pass filled (`emptyLog`), also after a rebuild a
+ * full disk ended: SQLite undid it, and the log still held what it had written. Nothing for a file not there yet.
  */
 export async function keepHistoryWithinFile(path: string, options: HistoryUpkeepOptions): Promise<HistoryUpkeep | undefined> {
   if (!existsSync(path)) return undefined;

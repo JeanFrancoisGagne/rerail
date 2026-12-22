@@ -294,6 +294,35 @@ describe("keepHistoryWithinFile", () => {
     }
   });
 
+  it("copies the log its rebuild filled on its own connection, before the pass ends, once a read of the file as it was lets go", async () => {
+    const path = await earlierBuildFile();
+    const database = openRerailDatabase(path);
+    const daemon = new Database(path, { readonly: true });
+    const probe = new Database(path, { readonly: true });
+    try {
+      session(database, "open", NOW - DAY, null, 100);
+      session(database, "old", NOW - 41 * DAY, NOW - 40 * DAY, 600);
+      // As keepHistoryWithinFile sets it: no wait inside SQLite but the one for the rebuilt file's log.
+      database.$client.pragma("busy_timeout = 0");
+      // The daemon reads the file as it was through the removal, the rebuild and the first copy, and lets go at the
+      // first pause after the rebuild. No other connection writes, so none but the pass's can copy the log.
+      daemon.exec("BEGIN");
+      daemon.prepare("SELECT count(*) FROM events").get();
+      const pause = async (): Promise<void> => {
+        if (daemon.inTransaction && probe.pragma("auto_vacuum", { simple: true }) === 2) daemon.exec("COMMIT");
+        await noPause();
+      };
+
+      await keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause, quietSpell: noPause, logWaitMs: 0 });
+
+      expect([daemon.inTransaction, statSync(`${path}-wal`).size]).toEqual([false, 0]);
+    } finally {
+      probe.close();
+      daemon.close();
+      database.$client.close();
+    }
+  });
+
   it("empties the log it filled once another connection's read lets go of it", async () => {
     const path = await databaseFile();
     const database = openRerailDatabase(path);
