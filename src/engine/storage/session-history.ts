@@ -3,16 +3,6 @@ export function receiptSize(payload: string): string {
   return `CASE WHEN json_valid(${payload}) THEN max(1, coalesce(json_array_length(${payload}, '$.ruleIds'), 0)) ELSE 0 END`;
 }
 
-// Re-read only the end of the sequence index. A replay can carry an earlier timestamp than its predecessor.
-function eventChange(row: "NEW" | "OLD", sign: "+" | "-"): string {
-  return `UPDATE sessions SET
-      last_event_at = (SELECT observed_at FROM events WHERE session_id = ${row}.session_id ORDER BY sequence DESC LIMIT 1),
-      event_count = event_count ${sign} 1,
-      steer_count = steer_count ${sign} CASE WHEN ${row}.kind = 'steering-delivered' THEN ${receiptSize(`${row}.payload_json`)} ELSE 0 END,
-      violation_stamp = CASE WHEN ${row}.kind = 'steering-delivered' THEN hex(randomblob(16)) ELSE violation_stamp END
-    WHERE session_id = ${row}.session_id;`;
-}
-
 // The reader counts distinct violations once per changed session. Invalidate in the writer's transaction, including
 // writes from older builds. A new stamp on insert also distinguishes a session id re-used after a reset.
 const mark = (where: string) => `UPDATE sessions SET violation_stamp = hex(randomblob(16)) WHERE ${where};`;
@@ -25,9 +15,38 @@ export const SESSION_INTERVAL = 600_000;
 export function interval(at: string): string {
   return `(${at} - ((${at} % ${SESSION_INTERVAL} + ${SESSION_INTERVAL}) % ${SESSION_INTERVAL}))`;
 }
-export function activityInterval(row: "NEW" | "OLD" | "sessions"): string {
-  return interval(`coalesce(${row}.last_event_at, ${row}.ended_at, ${row}.started_at)`);
+
+/** The key the activity indexes order by: the interval of the newest event, else the end, else the start. A session with
+ * no event keeps its exact time there, which falls in the same interval as the interval's start. */
+export function activityKey(row: string): string {
+  return `coalesce(${row}.last_event_interval, ${row}.ended_at, ${row}.started_at)`;
 }
+export function activityInterval(row: "NEW" | "OLD" | "sessions"): string {
+  return interval(activityKey(row));
+}
+
+// The newest event by sequence, as main orders a session's history: a replay can carry an earlier time.
+const newestInterval = (session: string) =>
+  `(SELECT ${interval("observed_at")} FROM events WHERE session_id = ${session} ORDER BY sequence DESC LIMIT 1)`;
+const moveInterval = (session: string) => `UPDATE sessions SET last_event_interval = ${newestInterval(session)}
+    WHERE session_id = ${session} AND last_event_interval IS NOT ${newestInterval(session)};`;
+
+// The stored counts cover the events up to counted_sequence; the reader adds the ones after it. An event at or under it
+// changes the stored counts as it comes, goes or changes.
+const steerSize = (row: string) => `CASE WHEN ${row}.kind = 'steering-delivered' THEN ${receiptSize(`${row}.payload_json`)} ELSE 0 END`;
+const countOne = (row: "NEW" | "OLD", sign: "+" | "-") => `UPDATE sessions SET event_count = event_count ${sign} 1,
+      steer_count = steer_count ${sign} ${steerSize(row)}
+    WHERE session_id = ${row}.session_id AND ${row}.sequence <= counted_sequence;`;
+const after = "FROM events WHERE session_id = sessions.session_id AND sequence > sessions.counted_sequence";
+// Fold the uncounted events in while the row is written anyway, so the reader's part stays within one interval.
+const countForward = `UPDATE sessions SET event_count = event_count + (SELECT count(*) ${after}),
+      steer_count = steer_count + (SELECT coalesce(sum(${receiptSize("payload_json")}), 0) ${after} AND kind = 'steering-delivered'),
+      counted_sequence = max(counted_sequence, coalesce((SELECT max(sequence) FROM events WHERE session_id = NEW.session_id), 0))
+    WHERE session_id = NEW.session_id;`;
+// An event, a receipt included, inside its session's interval writes no session row. The page reader tells a new
+// receipt by the session's newest receipt's sequence.
+const eventMoves = `(SELECT NEW.sequence <= counted_sequence OR last_event_interval IS NOT ${interval("NEW.observed_at")}
+    FROM sessions WHERE session_id = NEW.session_id)`;
 
 // A session can start in one interval and last appear in another. Keep both counters even when the
 // intervals coincide. The all-time row counts each session once, regardless of its timestamps.
@@ -51,7 +70,7 @@ const removeSession = removeTotals("repository_session_totals", "repository_id =
 // that still belongs through another agent, another audit or its own location. Audits can outlive a session.
 function addSources(source: string): string {
   return `INSERT INTO session_checkouts (session_id, checkout_path, repository_id, active_at, started_at, sources)
-    SELECT s.session_id, edge.root, s.repository_id, coalesce(s.last_event_at, s.ended_at, s.started_at), s.started_at, 1
+    SELECT s.session_id, edge.root, s.repository_id, ${activityKey("s")}, s.started_at, 1
     FROM (${source}) edge CROSS JOIN sessions s ON s.session_id = edge.sid WHERE edge.root IS NOT NULL
     ON CONFLICT DO UPDATE SET sources = sources + 1;`;
 }
@@ -128,10 +147,10 @@ const checkoutHistory = [
     DELETE FROM session_checkouts WHERE session_id = OLD.session_id;
     ${newSession}
   END`,
-  // Moving activity must not rewrite the start index on every hook.
-  `CREATE TRIGGER IF NOT EXISTS \`session_checkout_move\` AFTER UPDATE OF last_event_at, ended_at, started_at ON sessions BEGIN
-    UPDATE session_checkouts SET active_at = coalesce(NEW.last_event_at, NEW.ended_at, NEW.started_at)
-    WHERE session_id = NEW.session_id;
+  // Moving activity must not rewrite the start index, and an end after an event moves nothing.
+  `CREATE TRIGGER IF NOT EXISTS \`session_checkout_move\` AFTER UPDATE OF last_event_interval, ended_at, started_at ON sessions
+    WHEN ${activityKey("OLD")} IS NOT ${activityKey("NEW")} BEGIN
+    UPDATE session_checkouts SET active_at = ${activityKey("NEW")} WHERE session_id = NEW.session_id;
   END`,
   `CREATE TRIGGER IF NOT EXISTS \`session_checkout_start\` AFTER UPDATE OF repository_id, started_at ON sessions
     WHEN OLD.repository_id IS NOT NEW.repository_id OR OLD.started_at <> NEW.started_at BEGIN
@@ -158,21 +177,26 @@ const checkoutHistory = [
   END`,
 ];
 
-// Keep only the last receipt time, not the payload. It can move backwards after a deletion or replay.
+// Keep only the interval of the last receipt, not the payload, so a receipt in the same interval writes no row here.
+// It can move backwards after a deletion or replay.
 // The empty checkout key is the session itself. A new checkout membership can copy that row directly.
 export function indexSteers(filter: string): string {
-  return `INSERT INTO steer_sessions (session_id, checkout_key, repository_id, last_receipt_at, has_feedback)
+  return `INSERT INTO steer_sessions (session_id, checkout_key, repository_id, last_receipt_interval, has_feedback)
     WITH evidence AS MATERIALIZED (
       SELECT s.session_id, s.repository_id,
         (SELECT max(observed_at) FROM events WHERE session_id = s.session_id AND kind = 'steering-delivered') AS last_at,
         EXISTS (SELECT 1 FROM steer_feedback WHERE session_id = s.session_id) AS notes
       FROM sessions s WHERE ${filter}
-    ), active AS (SELECT * FROM evidence WHERE last_at IS NOT NULL OR notes)
+    ), active AS (SELECT session_id, repository_id, ${interval("last_at")} AS last_at, notes FROM evidence WHERE last_at IS NOT NULL OR notes)
     SELECT session_id, '', repository_id, last_at, notes FROM active
     UNION ALL SELECT a.session_id, ':' || c.checkout_path, a.repository_id, a.last_at, a.notes
       FROM active a CROSS JOIN session_checkouts c ON c.session_id = a.session_id WHERE 1
-    ON CONFLICT DO UPDATE SET last_receipt_at = excluded.last_receipt_at, has_feedback = excluded.has_feedback;`;
+    ON CONFLICT DO UPDATE SET last_receipt_interval = excluded.last_receipt_interval, has_feedback = excluded.has_feedback;`;
 }
+
+// A receipt whose interval the session's newest receipt already reached changes no row.
+const newReceiptInterval = `NOT EXISTS (SELECT 1 FROM steer_sessions WHERE session_id = NEW.session_id AND checkout_key = ''
+    AND last_receipt_interval >= ${interval("NEW.observed_at")})`;
 
 // A session may arrive after its audits. Until it does, only repository-owned audits have a scope.
 export function indexAudits(filter: string): string {
@@ -204,7 +228,7 @@ const activityHistory = [
     UPDATE audit_scopes SET repository_id = NEW.repository_id WHERE ${sessionAudits};
   END`,
   `CREATE TRIGGER IF NOT EXISTS \`scope_checkout_insert\` AFTER INSERT ON session_checkouts BEGIN
-    INSERT INTO steer_sessions SELECT session_id, ':' || NEW.checkout_path, repository_id, last_receipt_at, has_feedback
+    INSERT INTO steer_sessions SELECT session_id, ':' || NEW.checkout_path, repository_id, last_receipt_interval, has_feedback
     FROM steer_sessions WHERE session_id = NEW.session_id AND checkout_key = '';
   END`,
   `CREATE TRIGGER IF NOT EXISTS \`scope_checkout_delete\` AFTER DELETE ON session_checkouts BEGIN
@@ -214,7 +238,8 @@ const activityHistory = [
   `CREATE TRIGGER IF NOT EXISTS \`scope_audit_delete\` AFTER DELETE ON audits BEGIN ${oldAudit} END`,
   `CREATE TRIGGER IF NOT EXISTS \`scope_audit_update\` AFTER UPDATE OF audit_id, repository_id, session_id, workspace_root, started_at, origin ON audits
     BEGIN ${oldAudit} ${newAudit} END`,
-  `CREATE TRIGGER IF NOT EXISTS \`scope_receipt_insert\` AFTER INSERT ON events WHEN NEW.kind = 'steering-delivered' BEGIN ${newSteers} END`,
+  `CREATE TRIGGER IF NOT EXISTS \`scope_receipt_insert\` AFTER INSERT ON events WHEN NEW.kind = 'steering-delivered'
+    AND ${newReceiptInterval} BEGIN ${newSteers} END`,
   `CREATE TRIGGER IF NOT EXISTS \`scope_receipt_delete\` AFTER DELETE ON events WHEN OLD.kind = 'steering-delivered' BEGIN ${oldSteers} END`,
   `CREATE TRIGGER IF NOT EXISTS \`scope_receipt_update\` AFTER UPDATE OF session_id, kind, observed_at ON events
     WHEN OLD.kind = 'steering-delivered' OR NEW.kind = 'steering-delivered' BEGIN ${oldSteers} ${newSteers} END`,
@@ -223,13 +248,15 @@ const activityHistory = [
   `CREATE TRIGGER IF NOT EXISTS \`scope_feedback_update\` AFTER UPDATE OF session_id ON steer_feedback BEGIN ${oldSteers} ${newSteers} END`,
 ];
 
+const receipt = (row: "NEW" | "OLD") => mark(`session_id = ${row}.session_id AND ${row}.kind = 'steering-delivered'`);
+
 /** Activity, page total and the inputs to violation, delivery and decline counts. The other session columns used
  * in the order are part of the index expression, so closing or reopening a session with no event moves it too. */
 export const SESSION_HISTORY_STATEMENTS = [
   ...checkoutHistory,
   ...activityHistory,
-  "CREATE INDEX IF NOT EXISTS `sessions_activity` ON sessions (coalesce(last_event_at, ended_at, started_at) DESC, session_id)",
-  "CREATE INDEX IF NOT EXISTS `sessions_repository_activity` ON sessions (repository_id, coalesce(last_event_at, ended_at, started_at) DESC, session_id)",
+  `CREATE INDEX IF NOT EXISTS \`sessions_activity\` ON sessions (${activityKey("sessions")} DESC, session_id)`,
+  `CREATE INDEX IF NOT EXISTS \`sessions_repository_activity\` ON sessions (repository_id, ${activityKey("sessions")} DESC, session_id)`,
   `CREATE TRIGGER IF NOT EXISTS \`sessions_repository_insert\` AFTER INSERT ON sessions BEGIN
     ${addSession}
   END`,
@@ -237,7 +264,7 @@ export const SESSION_HISTORY_STATEMENTS = [
     ${removeSession}
   END`,
   // Most events move a session within one interval. Leave the totals alone on those writes.
-  `CREATE TRIGGER IF NOT EXISTS \`sessions_repository_move\` AFTER UPDATE OF repository_id, last_event_at, ended_at, started_at ON sessions
+  `CREATE TRIGGER IF NOT EXISTS \`sessions_repository_move\` AFTER UPDATE OF repository_id, last_event_interval, ended_at, started_at ON sessions
   WHEN OLD.repository_id IS NOT NEW.repository_id OR ${activityInterval("OLD")} <> ${activityInterval("NEW")}
     OR ${interval("OLD.started_at")} <> ${interval("NEW.started_at")} BEGIN
     ${removeSession}
@@ -250,17 +277,25 @@ export const SESSION_HISTORY_STATEMENTS = [
   `CREATE TRIGGER IF NOT EXISTS \`sessions_page_delete\` AFTER DELETE ON sessions BEGIN
     UPDATE session_totals SET total = total - 1 WHERE id = 1;
   END`,
-  `CREATE TRIGGER IF NOT EXISTS \`events_page_insert\` AFTER INSERT ON events BEGIN
-    ${eventChange("NEW", "+")}
+  `CREATE TRIGGER IF NOT EXISTS \`events_page_insert\` AFTER INSERT ON events WHEN ${eventMoves} BEGIN
+    ${countOne("NEW", "+")}
+    ${countForward}
+    ${moveInterval("NEW.session_id")}
   END`,
   `CREATE TRIGGER IF NOT EXISTS \`events_page_delete\` AFTER DELETE ON events BEGIN
-    ${eventChange("OLD", "-")}
+    ${countOne("OLD", "-")}
+    ${moveInterval("OLD.session_id")}
+    ${receipt("OLD")}
   END`,
   `CREATE TRIGGER IF NOT EXISTS \`events_page_update\` AFTER UPDATE OF session_id, sequence, observed_at, kind, payload_json ON events
   WHEN OLD.kind = 'steering-delivered' OR NEW.kind = 'steering-delivered' OR OLD.session_id <> NEW.session_id
     OR OLD.sequence <> NEW.sequence OR OLD.observed_at <> NEW.observed_at BEGIN
-    ${eventChange("OLD", "-")}
-    ${eventChange("NEW", "+")}
+    ${countOne("OLD", "-")}
+    ${countOne("NEW", "+")}
+    ${moveInterval("OLD.session_id")}
+    ${moveInterval("NEW.session_id")}
+    ${receipt("OLD")}
+    ${receipt("NEW")}
   END`,
   `CREATE TRIGGER IF NOT EXISTS \`audits_page_finish\` AFTER UPDATE OF finished_at ON audits
   WHEN OLD.finished_at IS NOT NEW.finished_at AND EXISTS (SELECT 1 FROM audit_violations WHERE audit_id = NEW.audit_id) BEGIN

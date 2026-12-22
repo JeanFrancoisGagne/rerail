@@ -9,6 +9,7 @@ import { nativeGitAccess } from "../engine/native/git-access.js";
 import type { NativeGitIgnoreMatcher } from "../engine/native/native.js";
 import { defaultRerailDatabasePath, openRerailDatabase, type RerailDatabase } from "../engine/storage/database.js";
 import { events, sessions } from "../engine/storage/schema.js";
+import { SESSION_INTERVAL } from "../engine/storage/session-history.js";
 import { callNamesDeniedPath } from "../engine/transcript-boundary.js";
 import { hasHelpFlag, writeCommandUsage } from "./usage/usage.js";
 
@@ -326,10 +327,13 @@ function emptyEvidence(name: string, days: number, standards: string[]): RuleEvi
 /**
  * The repository's sessions active at or after `since`: those that started then, and those that started earlier and
  * whose last event came then, such as a session still running or one resumed. Events are stamped with the time they
- * are written, so a session's last event, the one written last, is its newest.
+ * are written, so a session's last event, the one written last, is its newest. The session row holds that event's
+ * ten-minute interval, so only sessions whose interval reaches `since` read their newest event.
  */
 function activeSince(historyIds: readonly string[], since: number): SQL | undefined {
-  return and(inArray(sessions.repositoryId, [...historyIds]), or(gte(sessions.startedAt, since), gte(sessions.lastEventAt, since)));
+  const newest = sql`(SELECT ${events.observedAt} FROM ${events} WHERE ${events.sessionId} = ${sessions.sessionId} ORDER BY ${events.sequence} DESC LIMIT 1)`;
+  const recent = and(gte(sessions.lastEventInterval, since - SESSION_INTERVAL + 1), gte(newest, since));
+  return and(inArray(sessions.repositoryId, [...historyIds]), or(gte(sessions.startedAt, since), recent));
 }
 
 /**

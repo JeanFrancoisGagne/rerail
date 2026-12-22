@@ -18,7 +18,7 @@ import { filePlacementInputs, fileText, isBareCommonDirectory, worktreeGitFolder
 import type { RerailDatabase } from "./database.js";
 import { schemaMigrations } from "./schema.js";
 import { RERAIL_SCHEMA_STATEMENTS } from "./schema-sql.generated.js";
-import { activityInterval, indexAudits, indexSteers, interval, sessionCheckoutSources } from "./session-history.js";
+import { activityInterval, activityKey, indexAudits, indexSteers, interval, sessionCheckoutSources } from "./session-history.js";
 
 type Say = (message: string, source: { requestId: string } | { auditId: string }) => void;
 
@@ -489,7 +489,8 @@ export const RERAIL_MIGRATIONS: readonly Migration[] = [
     // Count through the session index and read payloads only for receipts, not every event in a long transcript.
     id: "session-page-activity",
     up(database) {
-      addColumn(database, "sessions", "last_event_at", "integer");
+      addColumn(database, "sessions", "last_event_interval", "integer");
+      addColumn(database, "sessions", "counted_sequence", "integer DEFAULT 0 NOT NULL");
       addColumn(database, "sessions", "event_count", "integer DEFAULT 0 NOT NULL");
       addColumn(database, "sessions", "steer_count", "integer DEFAULT 0 NOT NULL");
       addColumn(database, "sessions", "violation_stamp", "text DEFAULT '' NOT NULL");
@@ -498,7 +499,9 @@ export const RERAIL_MIGRATIONS: readonly Migration[] = [
       database.run(sql`INSERT OR REPLACE INTO session_totals SELECT 1, count(*) FROM sessions`);
       if (!database.get(sql`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'`)) return;
       database.run(sql`UPDATE sessions SET
-        last_event_at = (SELECT observed_at FROM events WHERE session_id = sessions.session_id ORDER BY sequence DESC LIMIT 1),
+        last_event_interval = (SELECT ${sql.raw(interval("observed_at"))} FROM events WHERE session_id = sessions.session_id
+          ORDER BY sequence DESC LIMIT 1),
+        counted_sequence = coalesce((SELECT max(sequence) FROM events WHERE session_id = sessions.session_id), 0),
         event_count = (SELECT count(*) FROM events WHERE session_id = sessions.session_id),
         steer_count = (SELECT coalesce(sum(CASE WHEN json_valid(payload_json)
           THEN max(1, coalesce(json_array_length(payload_json, '$.ruleIds'), 0)) ELSE 0 END), 0)
@@ -535,7 +538,7 @@ export const RERAIL_MIGRATIONS: readonly Migration[] = [
         }
       }
       database.run(sql`INSERT INTO session_checkouts (session_id, checkout_path, repository_id, active_at, started_at, sources)
-        SELECT s.session_id, edge.root, s.repository_id, coalesce(s.last_event_at, s.ended_at, s.started_at), s.started_at, count(*)
+        SELECT s.session_id, edge.root, s.repository_id, ${sql.raw(activityKey("s"))}, s.started_at, count(*)
         FROM (${sql.raw(sessionCheckoutSources("1"))}) edge JOIN sessions s ON s.session_id = edge.sid
         GROUP BY edge.sid, edge.root`);
     },

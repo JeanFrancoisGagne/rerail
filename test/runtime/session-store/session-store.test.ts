@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { type EncodingOption, mkdirSync, type PathLike, realpathSync, writeFileSync } from "node:fs";
+import { type EncodingOption, mkdirSync, type PathLike, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { chmod, mkdtemp, mkdir, readFile, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -65,6 +65,17 @@ function closeAfterTest<T extends { close(): void }>(connection: T): T {
   return connection;
 }
 
+/** The owner (`dbstat`) of each page `path`'s WAL holds, sorted: the pages the commits since its last reset wrote. */
+function walPageOwners(database: Database.Database, path: string): string[] {
+  const owners = new Map((database.prepare("SELECT pageno, name FROM dbstat").all() as Array<{ pageno: number; name: string }>).map(row => [row.pageno, row.name]));
+  const pageSize = database.pragma("page_size", { simple: true }) as number;
+  const wal = readFileSync(`${path}-wal`);
+  const pages: string[] = [];
+  // A 32-byte header, then each frame: 24 bytes whose first four name its page, then the page.
+  for (let at = 32; at < wal.length; at += 24 + pageSize) pages.push(owners.get(wal.readUInt32BE(at)) ?? `page ${wal.readUInt32BE(at)}`);
+  return pages.sort();
+}
+
 async function hudFixture(sessionId: string) {
   const root = await temporaryDirectory();
   const path = defaultRerailDatabasePath();
@@ -76,6 +87,22 @@ async function hudFixture(sessionId: string) {
 }
 
 describe("SQLite session persistence", () => {
+  // Each page a commit writes is a WAL frame. The session list keeps a session's ten-minute interval, so an event or a
+  // receipt inside the interval of the session's last one writes the event's own pages and none of the list's.
+  it.each([["an event", "result"], ["a steer receipt", "steering-delivered"]])(
+    "writes no page of the session list for %s in its session's interval", async (_, kind) => {
+      const root = await temporaryDirectory();
+      const path = join(root, "rerail.sqlite");
+      const store = closeAfterTest(new SqliteSessionStore(path, { repositoryId: "repo" }));
+      store.openSession({ host: "omp", sessionId: "session-1", cwd: "/workspace" }, 100);
+      store.append({ sessionId: "session-1", eventId: "event-1", kind, observedAt: 110, payload: { ruleIds: ["a"] } });
+      const database = closeAfterTest(new Database(path));
+      database.pragma("wal_checkpoint(TRUNCATE)");
+      store.append({ sessionId: "session-1", eventId: "event-2", kind, observedAt: 120, payload: { ruleIds: ["a"] } });
+      expect(walPageOwners(database, path).filter(owner => !/^(events|sqlite_)/u.test(owner))).toEqual([]);
+    },
+  );
+
   it("stores ordered full-fidelity events idempotently in a private database", async () => {
     const root = await temporaryDirectory();
     const path = join(root, "private", "rerail.sqlite");
@@ -767,6 +794,112 @@ function readerConnection(open: () => void): Database.Database {
   }
 }
 
+/** A seeded generator (mulberry32): a failing history replays from its seed. */
+function seeded(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), state | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * Writes picked at random over twelve sessions, each call going on from the last: events inside and across intervals,
+ * replays with an older time, steer receipts, ends with and without events, moves to another repository, and, as a
+ * scrub and the ageing of old events do, an event's update and the deletion of a session's oldest or newest events.
+ */
+function randomHistory(path: string, random: () => number) {
+  const store = closeAfterTest(new SqliteSessionStore(path, { repositoryId: "repo" }));
+  const raw = closeAfterTest(new Database(path));
+  const pick = <T,>(items: readonly T[]): T => items[Math.floor(random() * items.length)]!;
+  const cwds = ["/w/a", "/w/a/src", "/w/b"];
+  const opened: string[] = [];
+  let [at, step] = [6_000_000, 0];
+  const event = (sessionId: string, kind: string, observedAt: number, payload: unknown = {}) =>
+    store.append({ sessionId, eventId: `e${step}`, kind, observedAt, payload });
+  const writes: Array<(sessionId: string) => unknown> = [
+    sessionId => event(sessionId, pick(["call", "result", "turn-end"]), at),
+    sessionId => event(sessionId, "turn-end", at),
+    sessionId => event(sessionId, "user-prompt", at - Math.floor(random() * 1_500_000)),
+    sessionId => event(sessionId, "steering-delivered", at, { ruleIds: pick([[], ["a"], ["a", "b"]]) }),
+    sessionId => store.closeSession(sessionId, at),
+    sessionId => store.openSession({ host: "omp", sessionId, cwd: pick(cwds) }, at - 100_000, pick(["repo", "alias"])),
+    sessionId => raw.prepare(`UPDATE events SET observed_at = observed_at - ?, payload_json = ? WHERE sequence =
+      (SELECT sequence FROM events WHERE session_id = ? ORDER BY sequence DESC LIMIT 1 OFFSET ?)`)
+      .run(Math.floor(random() * 900_000), pick(["{}", '{"ruleIds":["a","b","c"]}']), sessionId, Math.floor(random() * 3)),
+    sessionId => raw.prepare(`DELETE FROM events WHERE sequence IN (SELECT sequence FROM events WHERE session_id = ?
+      ORDER BY sequence ${pick(["", "DESC"])} LIMIT ?)`).run(sessionId, 1 + Math.floor(random() * 3)),
+  ];
+  const open = () => {
+    opened.push(`s${opened.length}`);
+    store.openSession({ host: "omp", sessionId: opened.at(-1)!, cwd: pick(cwds) }, at, pick(["repo", "alias", null]));
+  };
+  const history = (steps: number) => {
+    for (const end = step + steps; step < end; step += 1) {
+      at += Math.floor(random() * 300_000);
+      if (opened.length === 0 || (opened.length < 12 && random() < 0.1)) open();
+      else pick(writes)(pick(opened));
+    }
+    return at;
+  };
+  return Object.assign(history, { raw });
+}
+
+const RECEIPT_SIZE = "CASE WHEN json_valid(payload_json) THEN max(1, coalesce(json_array_length(payload_json, '$.ruleIds'), 0)) ELSE 0 END";
+
+/** The rows of `sessions` and its derived columns in `scope` and `checkout`, as SQL over the stored rows. */
+function scopeFilter(scope: readonly string[] | undefined, checkout: string | undefined): { where: string; params: string[] } {
+  const repositories = scope === undefined ? "1" : `repository_id IN (${scope.map(() => "?").join(", ")})`;
+  const members = checkout === undefined ? "1" : "session_id IN (SELECT session_id FROM session_checkouts WHERE checkout_path = ?)";
+  return { where: `${repositories} AND ${members}`, params: [...(scope ?? []), ...(checkout === undefined ? [] : [checkout])] };
+}
+
+/** Main's answer for a session page, recounted from the events: newest event by sequence, else end, else start. */
+function recountedSessions(raw: Database.Database, scope: readonly string[] | undefined, checkout: string | undefined, since: number | undefined) {
+  const { where, params } = scopeFilter(scope, checkout);
+  return raw.prepare(`SELECT sessionId, lastEventAt, eventCount, steers FROM (
+      SELECT s.session_id, s.session_id AS sessionId, s.repository_id, s.ended_at, s.started_at,
+        (SELECT observed_at FROM events e WHERE e.session_id = s.session_id ORDER BY sequence DESC LIMIT 1) AS lastEventAt,
+        (SELECT count(*) FROM events e WHERE e.session_id = s.session_id) AS eventCount,
+        (SELECT coalesce(sum(${RECEIPT_SIZE}), 0) FROM events e WHERE e.session_id = s.session_id AND kind = 'steering-delivered') AS steers
+      FROM sessions s)
+    WHERE ${where} AND coalesce(lastEventAt, ended_at, started_at) >= ?
+    ORDER BY coalesce(lastEventAt, ended_at, started_at) DESC, sessionId`).all(...params, since ?? Number.MIN_SAFE_INTEGER);
+}
+
+function recountedStarts(raw: Database.Database, scope: readonly string[] | undefined, checkout: string | undefined, since: number): number {
+  const { where, params } = scopeFilter(scope, checkout);
+  return (raw.prepare(`SELECT count(*) AS n FROM sessions WHERE ${where} AND started_at >= ?`).get(...params, since) as { n: number }).n;
+}
+
+function recountedSteers(raw: Database.Database, scope: readonly string[] | undefined, checkout: string | undefined, since: number): number {
+  const { where, params } = scopeFilter(scope, checkout);
+  return (raw.prepare(`SELECT coalesce(sum(${RECEIPT_SIZE}), 0) AS n FROM events JOIN sessions USING (session_id)
+    WHERE kind = 'steering-delivered' AND observed_at >= ? AND ${where}`).get(since, ...params) as { n: number }).n;
+}
+
+function recountedEvents(raw: Database.Database, scope: readonly string[] | undefined): Array<[string, number]> {
+  const { where, params } = scopeFilter(scope, undefined);
+  return raw.prepare(`SELECT session_id, (SELECT count(*) FROM events e WHERE e.session_id = s.session_id) FROM sessions s
+    WHERE ${where} ORDER BY started_at, session_id`).raw().all(...params) as Array<[string, number]>;
+}
+
+/** Every page of a query, three sessions a page, walked by its cursors. */
+function pagedSessions(reader: SqliteSessionReader, scope: readonly string[] | undefined, checkout: string | undefined, since: number | undefined) {
+  const rows: unknown[] = [];
+  const totals = new Set<number>();
+  let cursor: string | undefined;
+  do {
+    const page = reader.sessionPage({ limit: 3, ...(since === undefined ? {} : { since }), ...(checkout === undefined ? {} : { checkout }), ...(cursor === undefined ? {} : { cursor }) }, scope);
+    rows.push(...page.sessions.map(({ sessionId, lastEventAt, eventCount, steers }) => ({ sessionId, lastEventAt, eventCount, steers })));
+    totals.add(page.total);
+    cursor = page.nextCursor ?? undefined;
+  } while (cursor !== undefined);
+  return { rows, total: totals.size === 1 ? [...totals][0] : [...totals] };
+}
+
 async function activityFixture() {
   await temporaryDirectory();
   const path = defaultRerailDatabasePath();
@@ -939,7 +1072,7 @@ describe("one database for every repository", () => {
     return { reader, writer, store, session, repositoryId };
   }
 
-  it("refreshes a session page without reading older sessions or recounting its history", async () => {
+  it("refreshes a session page from its intervals alone, without recounting its history", async () => {
     const { reader, writer, store, session, repositoryId } = await pageFixture();
     const db = readerConnection(() => reader.sessionPage({ limit: 1 }));
     const reads = { sessions: 0, session_checkouts: 0, events: 0, audit_violations: 0 };
@@ -948,35 +1081,44 @@ describe("one database for every repository", () => {
       db.exec(`CREATE TEMP VIEW ${table} AS SELECT rowid AS rowid, * FROM main.${table} WHERE visit_${table}()`);
     }
     for (let i = 2; i <= 9; i++) store.openSession({ ...session, sessionId: `old-${i}` }, i);
-    // Eight members. A repository scan also visits old-9 between the first two, and a checkout scan another
-    // repository's session there.
+    // Eight members in the first interval, beside one session of the repository outside the checkout and another
+    // repository's session in it.
     writer.exec(`UPDATE sessions SET checkout_path = '/selected' WHERE session_id <> 'old-9';
       INSERT INTO sessions (session_id, host, cwd, checkout_path, repository_id, started_at)
         VALUES ('across', 'omp', '/selected', '/selected', 'elsewhere', 9)`);
     store.append({ sessionId: session.sessionId, eventId: "next", kind: "turn-end", observedAt: 10, payload: {} });
-    // The detail read needs the event count, not the events.
+    // The detail read counts only the events after the stored count, and there are none.
     expect(reader.session(session.sessionId)?.eventCount).toBe(2);
     expect.soft(reads.events).toBe(0);
-    for (const [scope, query, total, deliveredViolations] of [
+    const queries = [
       [undefined, { limit: 1 }, 10, 2], [[repositoryId], { limit: 1 }, 9, 1],
       [[repositoryId], { limit: 2, checkout: "/selected" }, 8, 0],
       [[repositoryId], { limit: 2, checkout: "/selected", since: 0 }, 8, 0],
       [[repositoryId, "alias"], { limit: 1 }, 9, 2], [[repositoryId, "alias"], { limit: 1, since: 0 }, 9, 2],
-    ] as const) {
+    ] as const;
+    const refresh = () => queries.map(([scope, query]) => {
       if (scope) reader.sessionPage(query, scope);
       reads.sessions = reads.session_checkouts = reads.events = reads.audit_violations = 0;
-      const page = reader.sessionPage(query, scope);
+      return { page: reader.sessionPage(query, scope), reads: { ...reads } };
+    });
+    const before = refresh();
+    for (const [n, [scope, query, total, deliveredViolations]] of queries.entries()) {
+      const { page, reads: read } = before[n]!;
       expect(page.total).toBe(total);
       expect(page.sessions[0]).toMatchObject({ sessionId: "recent", lastEventAt: 10, eventCount: 2, steers: 2, deliveredViolations });
-      expect.soft(reads, JSON.stringify([scope, query])).toEqual({
-        sessions: query.limit + 1, session_checkouts: "checkout" in query ? query.limit + 1 : 0, events: 0, audit_violations: 0,
-      });
+      // The violation counts are kept. Each session of the interval seeks its newest event, and `recent` its newest receipt.
+      expect.soft(read, JSON.stringify([scope, query])).toMatchObject({ events: 2, audit_violations: 0 });
       if ("checkout" in query) {
         expect(page.sessions.map(s => s.sessionId)).toEqual(["recent", "old-8"]);
         const next = reader.sessionPage({ ...query, cursor: page.nextCursor ?? "" }, scope);
         expect(next.sessions.map(s => s.sessionId)).toEqual(["old-7", "old-6"]);
       }
     }
+    // Sessions of an older interval, in the repository and the checkout, add no read.
+    writer.exec(`WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 20)
+      INSERT INTO sessions (session_id, host, cwd, checkout_path, repository_id, started_at)
+      SELECT 'older-' || v, 'omp', '/selected', '/selected', '${repositoryId}', v - 600000 FROM n`);
+    expect(refresh().map(({ reads: read }) => read)).toEqual(before.map(({ reads: read }) => read));
   });
 
   it("refreshes cached deliveries after a scrub on another connection", async () => {
@@ -1126,6 +1268,64 @@ describe("one database for every repository", () => {
     expect(reader.sessionPage({ limit: 1, cursor: first.nextCursor ?? "" }, keys)).toMatchObject({ total: 4, sessions: [{ sessionId: "long" }] });
     expect(reader.sessionPage({ limit: 1, since: 600_000 }, keys).total).toBe(1);
     expect(reader.sessionPage({ limit: 1, since: 311 }, keys).total).toBe(2);
+  });
+
+  // Seed 1816. Every write the stored facts follow, in the newest interval and across intervals.
+  it("pages, counts and totals sessions as a recount of a random history does", async () => {
+    await temporaryDirectory();
+    const path = defaultRerailDatabasePath();
+    closeAfterTest(openRerailDatabase(path).$client)
+      .exec("INSERT INTO checkouts (checkout_path, repository_key, clone_id, created_at, last_seen_at) VALUES ('/w/a', 'repo', 'c', 0, 0)");
+    const history = randomHistory(path, seeded(1816));
+    const reader = closeAfterTest(new SqliteSessionReader(path));
+    for (let round = 0; round < 6; round += 1) {
+      const at = history(50);
+      for (const scope of [undefined, ["repo"], ["repo", "alias"]]) {
+        for (const checkout of [undefined, "/w/a"]) {
+          for (const since of [undefined, at - 1_200_000 - (at % 600_000), at - 700_001]) {
+            const recounted = recountedSessions(history.raw, scope, checkout, since);
+            const read = [JSON.stringify([round, scope, checkout, since])];
+            expect(pagedSessions(reader, scope, checkout, since), ...read).toEqual({ rows: recounted, total: recounted.length });
+            expect(reader.activeSessionCount(since ?? 0, scope, checkout), ...read).toBe(recountedSessions(history.raw, scope, checkout, since ?? 0).length);
+            expect(reader.sessionCount(since ?? 0, scope, checkout), ...read).toBe(recountedStarts(history.raw, scope, checkout, since ?? 0));
+            expect(reader.steerCount(since ?? 0, scope, checkout), ...read).toBe(recountedSteers(history.raw, scope, checkout, since ?? 0));
+          }
+        }
+        expect(reader.sessions(scope).map(row => [row.sessionId, row.eventCount])).toEqual(recountedEvents(history.raw, scope));
+      }
+    }
+  });
+
+  it("reads only the newest interval's sessions for a page, however many it holds", async () => {
+    await temporaryDirectory();
+    const path = defaultRerailDatabasePath();
+    const writer = closeAfterTest(openRerailDatabase(path).$client);
+    const add = writer.transaction((from: number, count: number, at: number) => {
+      for (let n = from; n < from + count; n += 1) {
+        writer.prepare("INSERT INTO sessions (session_id, host, repository_id, started_at, cwd) VALUES (?, 'omp', 'repo', ?, '/w')").run(`s${n}`, at);
+        writer.prepare("INSERT INTO events (session_id, event_id, kind, observed_at, payload_json) VALUES (?, 'e', 'turn-end', ?, '{}')").run(`s${n}`, at + n);
+      }
+    });
+    // 200 sessions active at once, in one interval.
+    add(0, 200, 6_000_000);
+    const reader = closeAfterTest(new SqliteSessionReader(path));
+    const db = readerConnection(() => reader.session("s0"));
+    const reads = { sessions: 0, events: 0 };
+    for (const table of ["sessions", "events"] as const) {
+      db.function(`visit_${table}`, () => ++reads[table]);
+      db.exec(`CREATE TEMP VIEW ${table} AS SELECT rowid AS rowid, * FROM main.${table} WHERE visit_${table}()`);
+    }
+    const page = (scope?: string[]) => {
+      reads.sessions = reads.events = 0;
+      const ids = reader.sessionPage({ limit: 50 }, scope).sessions.map(row => row.sessionId);
+      return { first: ids[0], last: ids.at(-1), reads: { ...reads } };
+    };
+    const before = [page(), page(["repo"])];
+    // The boundary's 51 keys, the interval's 200 sessions with one seek of each one's newest event, and the 50 listed.
+    expect(before.map(read => read.reads)).toEqual([{ sessions: 301, events: 200 }, { sessions: 301, events: 200 }]);
+    expect(before[0]).toMatchObject({ first: "s199", last: "s150" });
+    add(200, 300, 600_000);
+    expect([page(), page(["repo"])]).toEqual(before);
   });
 
   it("records the agent that started a session, keeps it when a later open does not tell it, and pages it", async () => {

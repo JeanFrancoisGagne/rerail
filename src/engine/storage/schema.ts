@@ -452,8 +452,10 @@ export const sessions = sqliteTable(
     endedAt: integer("ended_at"),
     dispatchedBySessionId: text("dispatched_by_session_id"),
     dispatchedByAgentId: text("dispatched_by_agent_id"),
-    // The session history triggers maintain these even for writes by older builds.
-    lastEventAt: integer("last_event_at"),
+    // The session history triggers maintain these even for writes by older builds. Each changes only when the newest
+    // event leaves its ten-minute interval or a receipt comes: the counts hold the events up to counted_sequence.
+    lastEventInterval: integer("last_event_interval"),
+    countedSequence: integer("counted_sequence").notNull().default(0),
     eventCount: integer("event_count").notNull().default(0),
     steerCount: integer("steer_count").notNull().default(0),
     violationStamp: text("violation_stamp").notNull().default(""),
@@ -502,11 +504,12 @@ export const steerSessions = sqliteTable("steer_sessions", {
   sessionId: text("session_id").notNull(),
   checkoutKey: text("checkout_key").notNull(),
   repositoryId: text("repository_id"),
-  lastReceiptAt: integer("last_receipt_at"),
+  /** The ten-minute interval of the newest receipt. */
+  lastReceiptInterval: integer("last_receipt_interval"),
   hasFeedback: integer("has_feedback").notNull(),
 }, table => [
   primaryKey({ columns: [table.sessionId, table.checkoutKey] }),
-  index("steers_scope").on(table.checkoutKey, table.repositoryId, table.lastReceiptAt, table.sessionId),
+  index("steers_scope").on(table.checkoutKey, table.repositoryId, table.lastReceiptInterval, table.sessionId),
   index("feedback_scope").on(table.checkoutKey, table.repositoryId, table.sessionId).where(sql`${table.hasFeedback} = 1`),
 ]);
 
