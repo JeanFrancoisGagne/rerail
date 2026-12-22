@@ -43,7 +43,8 @@ test("a pack page shows its rules when they answer after a failed read, while th
     const rulesAnswered = page.waitForResponse(response => new URL(response.url()).pathname === "/api/repository/rules");
     releaseRules.resolve();
     await (await rulesAnswered).finished();
-    await expect(toggle).toBeVisible();
+    // The paused clock runs the short wait before a landed read is drawn only as the test moves it on.
+    await expect.poll(async () => { await page.clock.runFor(100); return toggle.isVisible(); }).toBe(true);
     await expect(page.locator("#statusText")).toHaveText("Reconnecting…");
   } finally {
     releaseRules.resolve();

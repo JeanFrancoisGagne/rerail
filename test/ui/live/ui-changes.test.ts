@@ -213,15 +213,16 @@ afterEach(() => {
 });
 
 describe("the dashboard following the daemon's change stream", () => {
-  it("reads at the stream's first message, drawing once as one read is left out and once as it answers, then nothing for a minute of beats with nothing new", async () => {
+  it("reads at the stream's first message, drawing once as its reads answer together, then nothing for a minute of beats with nothing new", async () => {
     expect(readsOf("/api/repositories")).toBe(0);
 
     stream().send("t1");
     await settle();
+    await after(100);
 
     expect(readsOf("/api/repositories")).toBe(1);
     expect(data.loaded).toBe(true);
-    expect(renders).toEqual([true, true]);
+    expect(renders).toEqual([true]);
     const readsBefore = reads.length;
     for (let beat = 0; beat < 12; beat += 1) {
       await after(5_000);
@@ -359,7 +360,7 @@ describe("the dashboard following the daemon's change stream", () => {
     expect(vi.getTimerCount()).toBe(1);
   });
 
-  it("draws the rules that answer alone after another read failed, while no other poll begins", async () => {
+  it("draws the rules that answer alone after another read failed a short wait after they land, while no other poll begins", async () => {
     // As through a proxy that holds the stream: no message begins another poll, and the packs read stays out.
     const repositories = Promise.withResolvers<Response>();
     const rules = Promise.withResolvers<void>();
@@ -380,7 +381,7 @@ describe("the dashboard following the daemon's change stream", () => {
       repositories.reject(new TypeError("fetch failed"));
       await settle();
       rules.resolve();
-      await settle();
+      await after(100);
 
       expect(data.disconnected).toBe(true);
       expect(drawnRules.at(-1)).toBe(1);
@@ -393,23 +394,35 @@ describe("the dashboard following the daemon's change stream", () => {
     }
   });
 
-  it("draws a pack page's rules and packs on its first load while its repositories read is held, with no read failed", async () => {
+  it("draws a pack page's first load a short wait after its rules and packs land, while its repositories and activity reads are held with none failed, then each held read as it answers", async () => {
     const repositories = Promise.withResolvers<void>();
+    const activity = Promise.withResolvers<void>();
     readsThrough(async path => {
       if (path === "/api/repositories") await repositories.promise;
+      if (path === "/api/rules/activity") await activity.promise;
       if (path === "/api/rule-packs") return json({ packs: [{ id: "typescript", name: "TypeScript", rules: [{ id: "no-any" }] }] });
       if (path !== "/api/repository/rules") return undefined;
       return json({ rules: [{ rule: { id: "no-any" }, folder: "", on: true, source: { kind: "pack", id: "typescript" } }], unavailable: [] });
     });
-    const drawn: Array<[number, number]> = [];
-    atEachDraw(() => drawn.push([data.rules.size, data.packs.length]));
+    const drawn: Array<[number, number, boolean]> = [];
+    atEachDraw(() => drawn.push([data.rules.size, data.packs.length, data.loaded]));
 
     try {
       await openOn("pack");
+      await after(100);
+      expect([data.disconnected, drawn]).toEqual([false, [[1, 1, false]]]);
 
-      expect([data.disconnected, drawn.at(-1)]).toEqual([false, [1, 1]]);
+      activity.resolve();
+      await after(100);
+      expect(drawn).toEqual([[1, 1, false], [1, 1, true]]);
+
+      // The last read answers: the poll's own draw.
+      repositories.resolve();
+      await settle();
+      expect(drawn).toHaveLength(3);
     } finally {
       repositories.resolve();
+      activity.resolve();
       await settle();
     }
   });
@@ -429,11 +442,35 @@ describe("the dashboard following the daemon's change stream", () => {
       await settle();
       renderFails = true;
       rules.resolve();
-      await settle();
+      await after(100);
 
       expect(warn).toHaveBeenCalledWith("late draw failed", new Error("render failed"));
     } finally {
       rules.resolve();
+      await settle();
+    }
+  });
+
+  // A browser hides a page it leaves, so a page left ends its wait as a hidden one does.
+  it.each([
+    { left: "hides", leave: () => setHidden(true) },
+    { left: "shows another repository", leave: () => changeScope({ repository: "A", checkout: "/work/b" }) },
+  ])("draws nothing for the reads that landed once the page $left within the wait", async ({ leave }) => {
+    const repositories = Promise.withResolvers<void>();
+    readsThrough(async path => {
+      if (path === "/api/repositories") await repositories.promise;
+      return undefined;
+    });
+
+    try {
+      void refreshNow();
+      await settle();
+      leave();
+      await after(100);
+
+      expect(renders).toEqual([]);
+    } finally {
+      repositories.resolve();
       await settle();
     }
   });
@@ -463,7 +500,7 @@ describe("the dashboard following the daemon's change stream", () => {
       expect(new Set(loadedAtDraw)).toEqual(new Set([false]));
 
       rules.resolve();
-      await settle();
+      await after(100);
       expect(loadedAtDraw.at(-1)).toBe(true);
     } finally {
       rules.resolve();
@@ -491,10 +528,11 @@ describe("the dashboard following the daemon's change stream", () => {
     void refreshNow();
     await settle();
     repositories.reject(new TypeError("fetch failed"));
-    await settle();
+    await after(100);
 
+    // Its other reads landed within the wait: the failed poll's draw is the one draw.
     expect(data.disconnected).toBe(true);
-    expect(shown.at(-1)).toEqual([true, ["no-any-copy"]]);
+    expect(shown).toEqual([[true, ["no-any-copy"]]]);
   });
 
   it("shows a repository the daemon does not know as before, and Loading once the daemon then stops answering", async () => {
@@ -527,7 +565,7 @@ describe("the dashboard following the daemon's change stream", () => {
       expect(data.disconnected).toBe(true);
       expect(shown.filter(([, loaded]) => loaded)).toEqual([]);
       repositories.resolve();
-      await settle();
+      await after(100);
 
       expect(shown.at(-1)).toEqual([1, true]);
     } finally {
@@ -545,6 +583,7 @@ describe("the dashboard following the daemon's change stream", () => {
     atEachDraw(() => loadedAtDraw.push(data.loaded));
 
     await openOn("overview");
+    await after(100);
 
     expect([data.disconnected, loadedAtDraw.at(-1)]).toEqual([true, true]);
   });
@@ -571,7 +610,7 @@ describe("the dashboard following the daemon's change stream", () => {
       await settle();
       expect(data.disconnected).toBe(true);
       held.resolve();
-      await settle();
+      await after(100);
 
       expect(seen.at(-1)).toBe(drawn);
     } finally {

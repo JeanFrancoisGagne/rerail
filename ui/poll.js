@@ -935,35 +935,38 @@ async function scopedJobs(since, health, asked) {
 
 /**
  * One read (`read`) of the poll `asked`, given back as it is. As it lands, the page needs it brings (`needs`, null for
- * none) are in (`answered`) and the page is drawn (`drawLanded`); its failure is the poll's to report.
+ * none) are in (`answered`) and what it brought is drawn (`landed`); its failure is the poll's to report.
  */
 function landing(asked, read, needs) {
-  asked.out += 1;
-  void read.then(changed => {
-    asked.out -= 1;
-    if (asked.generation === generation) landed(asked, changed, needs);
-  }, () => { asked.out -= 1; });
+  void read.then(changed => { if (asked.generation === generation) landed(asked, changed, needs); }, () => undefined);
   return read;
 }
 
-/** A read of the poll `asked` answered: the needs it brings are in, and what it brought is drawn (`drawLanded`). */
-function landed(asked, changed, needs) {
-  if (needs !== null) answered(needs, asked.range);
-  asked.undrawn ||= changed;
-  drawLanded(asked);
-}
+/** How long a read that brought a change waits for its poll's own draw before it is drawn alone (`landedTimer`). */
+const LANDED_WAIT = 100;
+let landedTimer = null;
 
 /**
- * Draws what the reads of the poll `asked` brought, once the others answered: when one read is still out, and as each
- * lands after the poll failed. So a read held without failing holds the others' answers back only while another read is
- * still out beside it, and a poll whose reads start together and all answer draws once before its own draw as it ends
- * (`pollAnswered`). A listener that throws is reported, as at the poll's draw.
+ * A read of the poll `asked` answered: the needs it brings are in. A change it brings is drawn with the poll's own draw
+ * when the poll ends within `LANDED_WAIT` of the first read not drawn yet, else when that wait is over (`drawLanded`),
+ * whatever else is still out; a read that lands after its poll failed is drawn the same way.
  */
-function drawLanded(asked) {
-  if (!asked.undrawn || (!asked.ended && asked.out !== 1)) return;
-  asked.undrawn = false;
+function landed(asked, changed, needs) {
+  if (needs !== null) answered(needs, asked.range);
+  if (changed) landedTimer ??= setTimeout(drawLanded, LANDED_WAIT);
+}
+
+/** The wait is over: draws what the reads brought. A listener that throws is reported, as at the poll's draw. */
+function drawLanded() {
+  landedTimer = null;
   data.loaded = loadedNow();
   try { onChange(true); } catch (error) { console.warn("late draw failed", error); }
+}
+
+/** The poll draws what its reads brought, so no draw waits for them (`landedTimer`). */
+function landedDrawn() {
+  clearTimeout(landedTimer);
+  landedTimer = null;
 }
 
 /**
@@ -981,7 +984,7 @@ function answered(needs, range) {
 
 async function poll() {
   const since = sinceFor();
-  const asked = { generation, needs: pageNeeds(), range: ui.range, out: 0, undrawn: false, ended: false };
+  const asked = { generation, needs: pageNeeds(), range: ui.range };
   try {
     // Every read is under the one `Promise.all` from the start: a context read that fails while the shared reads are
     // still out must not leave their failures unhandled.
@@ -991,7 +994,6 @@ async function poll() {
     if (asked.generation !== generation) return;
     pollAnswered(results, since);
   } catch (error) {
-    asked.ended = true;
     if (asked.generation === generation) pollFailed(error);
   }
 }
@@ -1005,6 +1007,7 @@ function pollAnswered(results, since) {
   data.missing = false;
   data.loaded = loadedNow();
   backoff = INTERVAL;
+  landedDrawn();
   onChange(results.some(Boolean));
 }
 
@@ -1023,6 +1026,7 @@ function pollFailed(error) {
   backoff = data.disconnected ? failedPause() : INTERVAL;
   // A refused browser or an unknown repository is an answer the page shows; only a daemon that did not answer warns.
   if (data.disconnected) console.warn("poll failed", error);
+  landedDrawn();
   onChange(data.missing);
 }
 
@@ -1325,8 +1329,8 @@ function endChanges() {
   const open = stream;
   stream = null;
   open?.abort();
-  for (const timer of [retryTimer, paceTimer, stallTimer, githubTimer]) clearTimeout(timer);
-  retryTimer = paceTimer = stallTimer = githubTimer = null;
+  for (const timer of [retryTimer, paceTimer, stallTimer, githubTimer, landedTimer]) clearTimeout(timer);
+  retryTimer = paceTimer = stallTimer = githubTimer = landedTimer = null;
 }
 
 /**
