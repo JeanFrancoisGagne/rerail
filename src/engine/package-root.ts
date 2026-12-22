@@ -30,6 +30,8 @@ export const ENTRY_POINTS = {
   cli: "dist/cli/cli.js",
   daemon: "dist/cli/daemon-entry.js",
   ruleProvenanceMoveWorker: "dist/engine/storage/rule-provenance-move-worker.js",
+  /** The daemon's history upkeep thread (`src/daemon/history-upkeep.ts`). */
+  historyUpkeepWorker: "dist/daemon/history-upkeep-worker.js",
   publishedPacksWorker: "dist/setup/published-packs-worker.js",
   eventStream: "dist/harness/event-stream.js",
   hookEmbedded: "dist/harness/hook-embedded.js",

@@ -4,12 +4,20 @@
  * Its own thread only reads whether a pass has anything to do (`historyUpkeepDue`), and starts none when not.
  */
 import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { Worker } from "node:worker_threads";
+import { ENTRY_POINTS, PACKAGE_ROOT } from "../engine/package-root.js";
 import { openRerailDatabase } from "../engine/storage/database.js";
 import { historyLimitWarning, historyUpkeepDue, type HistoryUpkeep, type RebuildRoom } from "../engine/storage/retention/history-retention.js";
 
 /** What `keepHistoryInWorker` posts to stop the upkeep's thread (`history-upkeep-worker.ts`). */
 export const UPKEEP_STOP = "rerail-history-upkeep-stop";
+
+/** The compiled thread stays under dist/daemon even when this module runs inside the daemon's bundle. */
+function upkeepWorker(path: string): Worker {
+  if (!import.meta.url.endsWith(".ts")) return new Worker(join(PACKAGE_ROOT, ENTRY_POINTS.historyUpkeepWorker), { workerData: { path } });
+  return new Worker(new URL("./history-upkeep-worker.ts", import.meta.url), { workerData: { path }, execArgv: ["--import", "tsx"] });
+}
 
 /**
  * Runs one upkeep pass over the file at `path` on a worker thread (`history-upkeep-worker.ts`), so its batches, the
@@ -18,9 +26,7 @@ export const UPKEEP_STOP = "rerail-history-upkeep-stop";
  * threw.
  */
 export function keepHistoryInWorker(path: string, signal?: AbortSignal): Promise<HistoryUpkeep | undefined> {
-  const fromSource = new URL(import.meta.url).pathname.endsWith(".ts");
-  const entry = new URL(`./history-upkeep-worker.${fromSource ? "ts" : "js"}`, import.meta.url);
-  const worker = new Worker(entry, { workerData: { path }, ...(fromSource ? { execArgv: ["--import", "tsx"] } : {}) });
+  const worker = upkeepWorker(path);
   const stop = (): void => worker.postMessage(UPKEEP_STOP);
   signal?.addEventListener("abort", stop, { once: true });
   return new Promise<HistoryUpkeep | undefined>((resolve, reject) => {

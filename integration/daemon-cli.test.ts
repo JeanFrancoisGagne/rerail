@@ -7,7 +7,7 @@ import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { describe, expect, test, vi } from "vitest";
-import { ENTRY_POINTS, openRerailDatabase, setUpRepository } from "../src/engine/index.js";
+import { ENTRY_POINTS, openRerailDatabase, sessions, setUpRepository } from "../src/engine/index.js";
 import type { DaemonState } from "../src/runtime/index.js";
 import { startTestRepository } from "../test/support/started-repository.js";
 import { selfSignedCertificate } from "../test/support/self-signed-certificate.js";
@@ -66,6 +66,44 @@ describe("Rerail daemon CLI", () => {
       await rm(root, { recursive: true, force: true });
     }
   }, 15_000);
+
+  // The daemon runs as one bundle, dist/cli/daemon-entry.js; the upkeep's thread is a file of its own under dist/daemon.
+  test("removes, as it starts, a session that ended before the day limit, on the history upkeep's built thread", async () => {
+    const root = await mkdtemp(join(tmpdir(), "rerail-daemon-cli-"));
+    const path = join(root, "rerail.sqlite");
+    const seeded = openRerailDatabase(path);
+    const ended = Date.now() - 40 * 86_400_000;
+    seeded.insert(sessions).values({ sessionId: "ended-40-days-ago", host: "claude-code", cwd: root, startedAt: ended - 1, endedAt: ended }).run();
+    seeded.$client.close();
+    const remaining = (): number => {
+      const database = openRerailDatabase(path, { readonly: true });
+      try {
+        return database.select({ id: sessions.sessionId }).from(sessions).all().length;
+      } finally {
+        database.$client.close();
+      }
+    };
+    let child: ChildProcess | undefined;
+    try {
+      child = spawn(process.execPath, [join(process.cwd(), ENTRY_POINTS.daemon), "--dev", "--port", "0", "--state-file", join(root, "daemon.json")], {
+        stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, RERAIL_HOME: root },
+      });
+      let stderr = "";
+      child.stderr!.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+      await Promise.race([
+        once(child.stdout!, "data"),
+        once(child, "close").then(([code]) => { throw new Error(`daemon exited with code ${code}`); }),
+      ]);
+
+      await vi.waitFor(() => expect(remaining(), stderr).toBe(0), { timeout: 10_000, interval: 50 });
+    } finally {
+      if (child?.exitCode === null) {
+        child.kill("SIGKILL");
+        await once(child, "close");
+      }
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 20_000);
 
   test("refuses to bind off loopback unless --allow-remote is passed, before spawning anything", async () => {
     const root = await mkdtemp(join(tmpdir(), "rerail-daemon-cli-"));
