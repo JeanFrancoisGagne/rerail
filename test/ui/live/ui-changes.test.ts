@@ -514,8 +514,11 @@ describe("the dashboard following the daemon's change stream", () => {
     { path: "/api/repositories", body: { repositories: [{ repositoryKey: "A", name: "app" }] }, shown: () => data.repositories.length, drawn: 1 },
   ])("draws what $path brings as it lands after the poll's rules read failed", async ({ path, body, shown, drawn }) => {
     const held = Promise.withResolvers<void>();
+    const count = Promise.withResolvers<void>();
     readsThrough(async read => {
       if (read === "/api/repository/rules") throw new TypeError("fetch failed");
+      // The sidebar's conflict count, read after the health read, stays out: its own answer would draw the page.
+      if (read === "/api/merge-assist") await count.promise;
       if (read !== path) return undefined;
       await held.promise;
       return json(body);
@@ -533,6 +536,7 @@ describe("the dashboard following the daemon's change stream", () => {
       expect(seen.at(-1)).toBe(drawn);
     } finally {
       held.resolve();
+      count.resolve();
       await settle();
     }
   });
