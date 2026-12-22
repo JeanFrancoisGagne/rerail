@@ -935,8 +935,9 @@ function expectRecounted(reader: SqliteSessionReader, raw: Database.Database, re
   expect(reader.steerCount(at, scope, checkout), read).toBe(recountedSteers(raw, scope, checkout, at));
 }
 
-/** A visit count without the events, which a kept all-time read walks once for those written since it was kept. */
-function withoutEvents({ events: _events, ...visits }: Record<string, number>): Record<string, number> {
+/** A visit count without the walk a kept all-time read makes once after a write: the events written since, and the
+ * owner of each receipt among them. */
+function withoutWalk({ events: _events, steer_sessions: _owners, ...visits }: Record<string, number>): Record<string, number> {
   return visits;
 }
 
@@ -1073,8 +1074,8 @@ describe("one database for every repository", () => {
         SELECT 'quiet-' || session_id, host, 'repo', 86400000 * (1 + rowid % 3), '/w/sub', '/w/sub' FROM sessions;
         INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
         SELECT session_id, 'turn', 'turn-end', started_at + 900000, '{}' FROM sessions WHERE session_id LIKE 'quiet-%'`);
-      // The first all-time refresh after a write walks the events written since and nothing else; the next reads none.
-      expect(withoutEvents(refresh(0, 6))).toEqual(withoutEvents(before));
+      // The first all-time refresh after a write reads the events written since and their receipts' owners; the next none.
+      expect(withoutWalk(refresh(0, 6))).toEqual(withoutWalk(before));
       expect([refresh(0, 6), refresh(7)]).toEqual([before, recent]);
       // Another repository's new session at the same path, with a steer, a finding and a note.
       writer.exec(`INSERT INTO sessions (session_id, host, repository_id, started_at, cwd, checkout_path)
@@ -1082,7 +1083,7 @@ describe("one database for every repository", () => {
         INSERT INTO steer_feedback (id, rule_id, session_id, repository_id, reason, rerail_version, recorded_at)
           VALUES ('elsewhere', 'a', 'elsewhere', 'other', 'wrong', '1', 12)`);
       history("elsewhere", 11);
-      expect(withoutEvents(refresh(0, 6))).toEqual(withoutEvents(before));
+      expect(withoutWalk(refresh(0, 6))).toEqual(withoutWalk(before));
       expect([refresh(0, 6), refresh(7)]).toEqual([before, recent]);
       // Steers in an interval before the cutoff's, in the repository's sessions, quiet ones included: a session is read
       // for the receipts of its newest receipt's interval. The note's own session reads its earlier steers to place the

@@ -453,11 +453,14 @@ function receiptOwner({ repositoryIds, checkout }: ActivityScope): SQL | undefin
   return and(sql`owner.session_id = e.session_id`, key, repository);
 }
 
-/** Whether a receipt of the scope came after `sequence`: a walk of the events written since, one row each. The `+`
- * keeps SQLite off the receipt indexes, which hold every receipt of the history. */
+/**
+ * Whether a receipt of the scope came after `sequence`: a walk of the events written since, one row each, and one probe
+ * of the owner of each receipt among them. The kind is tested inside the CASE, so SQLite neither takes the receipt
+ * indexes, which hold every receipt of the history, nor probes an owner for an ordinary event.
+ */
 function receiptsSince(database: RerailDatabase, scope: ActivityScope, sequence: number): boolean {
   const owner = receiptOwner(scope);
-  const scoped = owner === undefined ? sql`` : sql` AND EXISTS (SELECT 1 FROM steer_sessions owner WHERE ${owner})`;
+  const scoped = owner === undefined ? sql`1` : sql`EXISTS (SELECT 1 FROM steer_sessions owner WHERE ${owner})`;
   return database.get<{ found: number } | undefined>(sql`SELECT 1 AS found FROM events e
-    WHERE e.sequence > ${sequence} AND +e.kind = 'steering-delivered'${scoped} LIMIT 1`) !== undefined;
+    WHERE e.sequence > ${sequence} AND CASE WHEN e.kind = 'steering-delivered' THEN ${scoped} ELSE 0 END LIMIT 1`) !== undefined;
 }
