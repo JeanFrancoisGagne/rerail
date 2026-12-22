@@ -1033,8 +1033,6 @@ const loadedNow = () => data.missing || (ui.panel !== null && data.loaded)
  * that hangs ends Live as a missed poll did.
  */
 export async function refresh() {
-  // A view switch asks for a read and draws before any poll ends, so the flag follows what the page needs now.
-  data.loaded = loadedNow();
   if (inFlight) { queued = true; return inFlight; }
   const asked = Date.now();
   data.readingSince = asked;
@@ -1333,6 +1331,8 @@ export function startPolling(listener) {
 
 /** A user action that changes what to fetch (view, range, selected session) wants data now. */
 export async function refreshNow() {
+  // A view switch draws before any poll ends, so the flag follows what the page needs now.
+  data.loaded = loadedNow();
   await refresh();
 }
 
