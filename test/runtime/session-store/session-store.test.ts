@@ -1036,10 +1036,11 @@ describe("one database for every repository", () => {
           VALUES ('elsewhere', 'a', 'elsewhere', 'other', 'wrong', '1', 12)`);
       history("elsewhere", 11);
       expect([refresh(0, 6), refresh(7)]).toEqual([before, recent]);
-      // Steers before the cutoff in the repository's sessions, quiet ones included. The note's own session reads its
-      // earlier steers to place the note, so it gets none.
+      // Steers in an interval before the cutoff's, in the repository's sessions, quiet ones included: a session is read
+      // for the receipts of its newest receipt's interval. The note's own session reads its earlier steers to place the
+      // note, so it gets none.
       writer.exec(`INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
-        SELECT session_id, 'expired', 'steering-delivered', 1, '{"ruleIds":["a"]}' FROM sessions
+        SELECT session_id, 'expired', 'steering-delivered', -599999, '{"ruleIds":["a"]}' FROM sessions
         WHERE repository_id = 'repo' AND session_id <> 'claimant'`);
       expect(refresh(7)).toEqual(recent);
     },
