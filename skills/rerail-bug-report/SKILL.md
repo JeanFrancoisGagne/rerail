@@ -78,7 +78,8 @@ leaves their computer until they say so.
    - `rerail status` warns that the database exceeds the history limit. Active sessions, recent suspensions, sessions a
      daemon restart ended within the days in Settings and Since install counts can exceed it. A session suspended longer
      than the days in Settings expires even without an end event. Check again after the next hourly cleanup. Do not reset
-     the person's history for them.
+     the person's history for them. A database an earlier version made shrinks only through one rebuild, once half its
+     pages are free and its disk has room; until then `~/.rerail/daemon.log` says how much space the rebuild needs.
    - `rerail status` says a coding agent's session recorded this checkout by its remote alone: no rule runs until the
      person runs `rerail start` here, in a terminal of their own.
    - The file is named like one holding secrets (`.env`, `secrets.yaml`, under `.ssh/`): `.rerail` rules and rules an
