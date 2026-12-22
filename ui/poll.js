@@ -934,12 +934,37 @@ async function scopedJobs(since, health) {
 
 /**
  * One read of a poll, given back as it is. A poll draws once, as it ends, and a failed one ends at its first failed
- * read: what the reads still out then, or a later poll's, bring would wait for the next draw. So while the page shows
- * the daemon as not answering, a read that brings a change draws it as it lands; its failure is the poll's to report.
+ * read: what the reads still out then, or a later poll's, bring would wait for the next draw. So a read that brings a
+ * change draws it as it lands, if the page then shows the daemon as not answering; its failure is the poll's to report.
  */
 function drawnWhileDisconnected(read) {
-  void Promise.resolve(read).then(changed => { if (changed && data.disconnected) onChange(true); }, () => {});
+  void Promise.resolve(read).then(changed => { if (changed) drawLate(); }, () => {});
   return read;
+}
+
+/** Draws the page while it shows the daemon as not answering; a render that throws is reported, as the poll's is. */
+function drawLate() {
+  if (!data.disconnected) return;
+  try { onChange(true); } catch (error) { console.warn("late draw failed", error); }
+}
+
+/**
+ * The scope generation whose page has had its first load: the reads it shows all answered once, whatever became of
+ * the poll's other reads. A later failed poll leaves what they brought on the page (`pollFailed`).
+ */
+let loadedIn = -1;
+
+/**
+ * Once the reads the page shows answer (the scoped repository's, or with none in scope the repositories list), its
+ * lists are in, though the poll's other reads failed or are still out.
+ */
+function loadedOnceRead(started, repositories, scoped) {
+  void (ui.scope === null ? repositories : scoped).then(() => {
+    if (started !== generation) return;
+    loadedIn = started;
+    data.loaded = true;
+    drawLate();
+  }, () => {});
 }
 
 async function poll() {
@@ -950,7 +975,9 @@ async function poll() {
     // still out must not leave their failures unhandled.
     const health = drawnWhileDisconnected(loadHealth());
     const scoped = ui.scope === null ? [] : scopedJobs(since, health).then(jobs => Promise.all(jobs));
-    const results = (await Promise.all([drawnWhileDisconnected(loadRepositories()), health, scoped])).flat();
+    const repositories = drawnWhileDisconnected(loadRepositories());
+    loadedOnceRead(started, repositories, scoped);
+    const results = (await Promise.all([repositories, health, scoped])).flat();
     if (started !== generation) return;
     pollAnswered(results, since);
   } catch (error) {
@@ -979,7 +1006,7 @@ function pollFailed(error) {
   data.accessRequired = error.name === "AccessRequired";
   data.missing = !data.accessRequired && /^\/api\/repository(\/rules)?\?.* answered 404$/u.test(error.message);
   data.disconnected = !data.missing && !data.accessRequired;
-  data.loaded = data.missing;
+  data.loaded = loadedAfterFailure();
   // Only a daemon that did not answer is asked less often. One that refused this browser is asked at the usual pace,
   // so the page that asks to connect it continues soon after `rerail manage` does.
   backoff = data.disconnected ? failedPause() : INTERVAL;
@@ -987,6 +1014,12 @@ function pollFailed(error) {
   if (data.disconnected) console.warn("poll failed", error);
   onChange(data.missing);
 }
+
+/**
+ * Whether the page shows its lists after a failed poll: the daemon's answer that it does not know the repository is
+ * shown as such, and a page that had its first load keeps what its reads brought, the top bar saying how old it is.
+ */
+const loadedAfterFailure = () => data.missing || loadedIn === generation;
 
 /**
  * One poll: everything the current view needs, in parallel. A call during a poll joins it and

@@ -1,1 +1,1 @@
-The dashboard shows a pack's rules as soon as they arrive after a failed read, instead of leaving the page on Loading until the daemon's next update.
+When one of the dashboard's reads fails, the page now shows what the others bring as they arrive: a pack's rules no longer wait for the daemon's next update, and the Overview's lists and a pack page's notice of edited rules no longer go back to Loading until a whole refresh answers.

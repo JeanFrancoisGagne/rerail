@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { changeScope, refreshNow, setNeeds, startPolling } from "../../../ui/poll.js";
-import { data, setScope, ui } from "../../../ui/state.js";
+import { data, packById, setScope, ui } from "../../../ui/state.js";
+import { editedIn } from "../../../ui/render/rule-changes.js";
 import { currentNeeds } from "../../../ui/views/index.js";
 import type { MergeAssistStatus } from "../../../src/engine/index.js";
 import { sampleStatus } from "../../support/merge-assist/status.js";
@@ -102,6 +103,28 @@ const after = async (ms: number): Promise<void> => {
 };
 const readsOf = (path: string): number => reads.filter(p => p === path).length;
 
+/** Answers each read from `read` first, by path: what it gives or throws, or the daemon's own answer for `undefined`. */
+function readsThrough(read: (path: string) => Promise<Response | undefined>): void {
+  const daemon = globalThis.fetch;
+  vi.stubGlobal("fetch", async (input: URL, init?: RequestInit) => (await read(new URL(input).pathname)) ?? daemon(input, init));
+}
+
+/** Runs `seen` at each draw of the page. */
+function atEachDraw(seen: () => void): void {
+  const listened = renders.push.bind(renders);
+  renders.push = (changed: boolean) => { seen(); return listened(changed); };
+}
+
+/** TypeScript's no-any, turned off where its edited copy runs in its place, and what the pack page's notice names. */
+const editedRules = {
+  rules: [
+    { rule: { id: "no-any" }, folder: "", on: false, source: { kind: "pack", id: "typescript" } },
+    { rule: { id: "no-any-copy" }, folder: "", on: true, source: { kind: "library_rule", id: "no-any-copy" }, copiedFromRuleId: "no-any" },
+  ],
+  unavailable: [],
+};
+const notice = (): string[] => editedIn(packById("typescript") ?? null).map(edit => edit.copy.rule.id);
+
 function setHidden(hidden: boolean): void {
   vi.stubGlobal("document", { hidden, addEventListener: (_: string, listener: () => void) => visibility.push(listener) });
   for (const listener of visibility) listener();
@@ -167,7 +190,7 @@ afterEach(() => {
 });
 
 describe("the dashboard following the daemon's change stream", () => {
-  it("reads at the stream's first message, then nothing for a minute of beats with nothing new", async () => {
+  it("reads at the stream's first message, drawing once as that read answers, then nothing for a minute of beats with nothing new", async () => {
     expect(readsOf("/api/repositories")).toBe(0);
 
     stream().send("t1");
@@ -175,6 +198,7 @@ describe("the dashboard following the daemon's change stream", () => {
 
     expect(readsOf("/api/repositories")).toBe(1);
     expect(data.loaded).toBe(true);
+    expect(renders).toEqual([true]);
     const readsBefore = reads.length;
     for (let beat = 0; beat < 12; beat += 1) {
       await after(5_000);
@@ -312,47 +336,155 @@ describe("the dashboard following the daemon's change stream", () => {
     expect(vi.getTimerCount()).toBe(1);
   });
 
-  it("draws the rules that answer after another read failed, though the next poll still waits, and nothing of a poll before it fails", async () => {
-    // The first repositories read fails once the poll's other reads have answered; every later one is held.
-    const firstRepositories = Promise.withResolvers<Response>();
-    const laterRepositories = Promise.withResolvers<void>();
-    const rulesAnswer = Promise.withResolvers<void>();
-    let repositoriesReads = 0;
-    vi.stubGlobal("fetch", async (input: URL) => {
-      const url = new URL(input);
-      if (url.pathname === "/api/repositories") {
-        repositoriesReads += 1;
-        if (repositoriesReads === 1) return firstRepositories.promise;
-        await laterRepositories.promise;
-        return answer(url);
-      }
-      if (url.pathname !== "/api/repository/rules") return answer(url);
-      await rulesAnswer.promise;
+  it("draws the rules that answer alone after another read failed, while no other poll begins", async () => {
+    // As through a proxy that holds the stream: no message begins another poll, and the packs read stays out.
+    const repositories = Promise.withResolvers<Response>();
+    const rules = Promise.withResolvers<void>();
+    const packs = Promise.withResolvers<void>();
+    readsThrough(async path => {
+      if (path === "/api/repositories") return repositories.promise;
+      if (path === "/api/rule-packs") await packs.promise;
+      if (path !== "/api/repository/rules") return undefined;
+      await rules.promise;
       return json({ rules: [{ rule: { id: "no-any" }, folder: "", on: true, source: { kind: "pack", id: "typescript" } }], unavailable: [] });
     });
     const drawnRules: number[] = [];
-    const listened = renders.push.bind(renders);
-    renders.push = (changed: boolean) => { drawnRules.push(data.rules.size); return listened(changed); };
+    atEachDraw(() => drawnRules.push(data.rules.size));
 
     try {
       void refreshNow();
       await settle();
-      expect(drawnRules).toEqual([]);
-      firstRepositories.reject(new TypeError("fetch failed"));
+      repositories.reject(new TypeError("fetch failed"));
       await settle();
-      // The stream's first message begins the next poll, whose repositories read stays out.
-      stream().send("t1");
-      await settle();
-      rulesAnswer.resolve();
+      rules.resolve();
       await settle();
 
       expect(data.disconnected).toBe(true);
       expect(drawnRules.at(-1)).toBe(1);
     } finally {
       // Every read answers, so no poll is left out for the next case.
-      firstRepositories.reject(new TypeError("fetch failed"));
-      rulesAnswer.resolve();
+      repositories.reject(new TypeError("fetch failed"));
+      rules.resolve();
+      packs.resolve();
+      await settle();
+    }
+  });
+
+  it("warns of a render that throws as a read lands after its poll failed", async () => {
+    const rules = Promise.withResolvers<void>();
+    readsThrough(async path => {
+      if (path === "/api/repositories") throw new TypeError("fetch failed");
+      if (path === "/api/repository/rules") await rules.promise;
+      return undefined;
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    onTestFinished(() => warn.mockRestore());
+
+    try {
+      void refreshNow();
+      await settle();
+      renderFails = true;
+      rules.resolve();
+      await settle();
+
+      expect(warn).toHaveBeenCalledWith("late draw failed", new Error("render failed"));
+    } finally {
+      rules.resolve();
+      await settle();
+    }
+  });
+
+  it("shows Loading on a scope's first load until its own reads answer, then its lists, though its first repositories read failed and the next is held", async () => {
+    const rules = Promise.withResolvers<void>();
+    const laterRepositories = Promise.withResolvers<void>();
+    let repositoriesReads = 0;
+    readsThrough(async path => {
+      if (path === "/api/repository/rules") await rules.promise;
+      if (path !== "/api/repositories") return undefined;
+      repositoriesReads += 1;
+      if (repositoriesReads === 1) throw new TypeError("fetch failed");
+      await laterRepositories.promise;
+      return undefined;
+    });
+    const loadedAtDraw: boolean[] = [];
+    atEachDraw(() => loadedAtDraw.push(data.loaded));
+
+    try {
+      changeScope({ repository: "A", checkout: "/work/b" });
+      await settle();
+      // The stream's first message begins the next poll, whose repositories read stays out.
+      stream().send("t1");
+      await settle();
+      expect(data.disconnected).toBe(true);
+      expect(new Set(loadedAtDraw)).toEqual(new Set([false]));
+
+      rules.resolve();
+      await settle();
+      expect(loadedAtDraw.at(-1)).toBe(true);
+    } finally {
+      rules.resolve();
       laterRepositories.resolve();
+      await settle();
+    }
+  });
+
+  it("keeps a loaded page's lists and a pack's edited-copy notice through a failed poll", async () => {
+    let repositoriesReads = 0;
+    readsThrough(async path => {
+      if (path === "/api/repository/rules") return json(editedRules);
+      if (path === "/api/rule-packs") return json({ packs: [{ id: "typescript", name: "TypeScript", rules: [{ id: "no-any" }] }] });
+      if (path !== "/api/repositories") return undefined;
+      repositoriesReads += 1;
+      if (repositoriesReads > 1) throw new TypeError("fetch failed");
+      return undefined;
+    });
+    stream().send("t1");
+    await settle();
+    expect(notice()).toEqual(["no-any-copy"]);
+    const shown: Array<[boolean, string[]]> = [];
+    atEachDraw(() => shown.push([data.loaded, notice()]));
+
+    void refreshNow();
+    await settle();
+
+    expect(data.disconnected).toBe(true);
+    expect(shown.at(-1)).toEqual([true, ["no-any-copy"]]);
+  });
+
+  it("shows a repository the daemon does not know as before, and Loading once the daemon then stops answering", async () => {
+    readsThrough(async path => (path === "/api/repository" && up ? json({ error: "not-found" }, 404) : undefined));
+    changeScope({ repository: "A", checkout: "/work/b" });
+    await settle();
+    expect([data.missing, data.loaded]).toEqual([true, true]);
+
+    up = false;
+    void refreshNow();
+    await settle();
+
+    expect([data.disconnected, data.loaded]).toEqual([true, false]);
+  });
+
+  it("shows the repositories that answer after the health read failed, with no repository in scope", async () => {
+    const repositories = Promise.withResolvers<void>();
+    readsThrough(async path => {
+      if (path === "/healthz") throw new TypeError("fetch failed");
+      if (path !== "/api/repositories") return undefined;
+      await repositories.promise;
+      return json({ repositories: [{ repositoryKey: "A", name: "app" }] });
+    });
+    const shown: Array<[number, boolean]> = [];
+    atEachDraw(() => shown.push([data.repositories.length, data.loaded]));
+
+    try {
+      changeScope(null);
+      await settle();
+      expect(data.disconnected).toBe(true);
+      repositories.resolve();
+      await settle();
+
+      expect(shown.at(-1)).toEqual([1, true]);
+    } finally {
+      repositories.resolve();
       await settle();
     }
   });

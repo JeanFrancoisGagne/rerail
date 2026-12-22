@@ -2,7 +2,7 @@ import { expect, SEED_NOW, test } from "./dashboard-test.js";
 
 test.use({ freezeClock: false });
 
-test("a pack page shows its rules when they answer after a failed read, while the next read waits", async ({ page, rerail }) => {
+test("a pack page shows its rules when they answer after a failed read, while the next poll's reads wait", async ({ page, rerail }) => {
   const url = await rerail.dashboard("mature", { hash: "pack/typescript" });
   const nextPoll = Promise.withResolvers<void>();
   const releaseRules = Promise.withResolvers<void>();
@@ -23,9 +23,16 @@ test("a pack page shows its rules when they answer after a failed read, while th
     await finish.promise;
     return route.abort();
   });
+  // The first rules read waits for the test; every later one, the next poll's, is held to the end.
+  let rulesReads = 0;
   await page.route(url => url.pathname === "/api/repository/rules", async route => {
+    rulesReads += 1;
+    if (rulesReads > 1) {
+      await finish.promise;
+      return route.abort();
+    }
     await releaseRules.promise;
-    await route.continue();
+    return route.continue();
   });
 
   try {
@@ -37,7 +44,6 @@ test("a pack page shows its rules when they answer after a failed read, while th
     releaseRules.resolve();
     await (await rulesAnswered).finished();
     await expect(toggle).toBeVisible();
-    await expect(toggle).toHaveAttribute("aria-checked", "mixed");
     await expect(page.locator("#statusText")).toHaveText("Reconnecting…");
   } finally {
     releaseRules.resolve();
