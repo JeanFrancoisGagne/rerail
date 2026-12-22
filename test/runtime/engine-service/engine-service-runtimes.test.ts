@@ -728,8 +728,8 @@ describe("the engine service's idle close", () => {
 
   // The stop ends the session in use at its close and the suspended one as of its suspension, though neither agent
   // ended it: the next daemon's pass over the size limit took both, oldest first, with their whole history.
-  it("keeps the history of the sessions a stop ended under size pressure until their day limit passes, and removes one its agent ended", async () => {
-    const { clock, databasePath, service, session, send, start, prompt, nextService } = await idleService();
+  it("keeps the history of the sessions a stop ended under size pressure until each one's day limit passes, and removes one its agent ended", async () => {
+    const { clock, databasePath, service, session, send, start, prompt, ended, nextService } = await idleService();
     const end = (sessionId: string) => send({ kind: "session-end", eventId: `${sessionId}:end`, sessionId, session: session(sessionId) });
     await start("quiet");
     clock.now += 60_000;
@@ -742,9 +742,13 @@ describe("the engine service's idle close", () => {
     await start("busy");
     await prompt("busy", "again");
     await end("done");
+    clock.now += 60_000;
     services.splice(services.indexOf(service), 1);
     await service.close();
     await nextService(() => clock.now);
+    // `quiet` ended as of its suspension, `busy` at the stop, later.
+    const [quietEnd, busyEnd] = [ended("quiet")!, ended("busy")!];
+    expect([quietEnd, busyEnd > quietEnd]).toEqual([quietAt, true]);
     const database = openRerailDatabase(databasePath);
     try {
       database.insert(historyLimits).values({ id: 1, keepDays: 1, keepMegabytes: 1, updatedAt: clock.now }).run();
@@ -753,9 +757,12 @@ describe("the engine service's idle close", () => {
       const kept = () => database.select({ id: sessions.sessionId }).from(sessions).orderBy(sessions.sessionId).all().map(({ id }) => id);
       expect(await pass()).toMatchObject({ sessions: 1, overLimit: true });
       expect(kept()).toEqual(["busy", "quiet"]);
-      clock.now = quietAt + 86_400_000 + 1;
+      clock.now = quietEnd + 86_400_000 + 1;
       expect(await pass()).toMatchObject({ sessions: 1, overLimit: true });
       expect(kept()).toEqual(["busy"]);
+      clock.now = busyEnd + 86_400_000 + 1;
+      expect(await pass()).toMatchObject({ sessions: 1 });
+      expect(kept()).toEqual([]);
     } finally {
       database.$client.close();
     }

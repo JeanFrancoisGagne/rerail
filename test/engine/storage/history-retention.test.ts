@@ -71,6 +71,12 @@ describe("keepHistoryWithin", () => {
       // An evaluator can record its audit before the session writer creates a row, or without one ever arriving.
       audit(database, "no-recorder", "missing", NOW - 40 * DAY);
       audit(database, "awaiting-recorder", "missing", NOW);
+      for (const id of ["ended-40-days-ago", "ended-yesterday"]) {
+        database.$client.exec(`INSERT INTO work_links (session_id, kind, reference, created_at) VALUES ('${id}', 'pull-request', 'r', 0);
+          INSERT INTO audit_requests (id, session_id, workspace_root, scope, mode, paths_json, status, created_at, audit_ids_json)
+            VALUES ('${id}', '${id}', '/work', 'touched-files', 'log', '[]', 'completed', 0, '[]');
+          INSERT INTO provenance_claims (session_id, path, from_at, source, created_at) VALUES ('${id}', 'a.ts', 0, 'write', 0)`);
+      }
 
       const kept = await keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause });
 
@@ -78,6 +84,8 @@ describe("keepHistoryWithin", () => {
       expect(sessionIds(database)).toEqual(["ended-yesterday", "open-for-60-days"]);
       expect(eventSessions(database)).toEqual(["ended-yesterday", "open-for-60-days"]);
       expect(auditIds(database)).toEqual(["awaiting-recorder", "repository-yesterday"]);
+      expect(database.$client.prepare(`SELECT session_id FROM work_links UNION ALL SELECT session_id FROM audit_requests
+        UNION ALL SELECT session_id FROM provenance_claims`).pluck().all()).toEqual(["ended-yesterday", "ended-yesterday", "ended-yesterday"]);
     } finally {
       database.$client.close();
     }
