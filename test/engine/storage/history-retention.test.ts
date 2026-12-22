@@ -1,5 +1,5 @@
-import { statSync } from "node:fs";
-import { mkdtemp } from "node:fs/promises";
+import { statfsSync, statSync } from "node:fs";
+import { mkdtemp, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import Database from "better-sqlite3";
@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { openRerailDatabase, type RerailDatabase, resetRepositoryHistory } from "../../../src/engine/storage/database.js";
 import { keptRepositoryAudit, registerKeptSets } from "../../../src/engine/storage/retention/kept-history.js";
 import * as schema from "../../../src/engine/storage/schema.js";
-import { type Disk, type HistoryKeeper, keepHistoryWithin, keepHistoryWithinFile, writeHistoryLimits } from "../../../src/engine/storage/retention/history-retention.js";
+import { type Disk, type HistoryKeeper, keepHistoryWithin, keepHistoryWithinFile, readDisk, writeHistoryLimits } from "../../../src/engine/storage/retention/history-retention.js";
 import { audits, events, sessions, steerFeedback } from "../../../src/engine/storage/schema.js";
 import { removeFolder } from "../../support/platform/remove-folder.js";
 
@@ -290,5 +290,23 @@ describe("keepHistoryWithinFile", () => {
       probe.close();
       reader.close();
     }
+  });
+});
+
+describe("readDisk", () => {
+  it("reads the free space of its folder's disk with a separator after it, and the same through a link to the folder", async () => {
+    const target = await mkdtemp(join(tmpdir(), "rerail-disk-"));
+    const links = await mkdtemp(join(tmpdir(), "rerail-disk-link-"));
+    folders.push(links, target);
+    const link = join(links, "history");
+    // A junction on Windows, which any user may make; a symbolic link elsewhere.
+    await symlink(target, link, "junction");
+    const { bavail, bsize } = statfsSync(target);
+
+    const [direct, linked] = [readDisk(`${target}${sep}`), readDisk(`${link}${sep}`)];
+
+    expect(direct.free).toBeGreaterThan(0);
+    for (const free of [bavail * bsize, linked.free]) expect(Math.abs(free - direct.free)).toBeLessThanOrEqual(direct.free * 0.05);
+    expect(linked.id).toBe(direct.id);
   });
 });

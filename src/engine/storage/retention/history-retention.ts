@@ -358,7 +358,8 @@ function vacuumed(client: Database.Database, limit: number): number {
   return free - pagesOf(client).free;
 }
 
-const readDisk = (path: string): Disk => {
+/** The disk that holds `path`, as a rebuild reads it (`roomShort`) unless a test passes its own. */
+export const readDisk = (path: string): Disk => {
   const { bavail, bsize } = statfsSync(path);
   return { id: statSync(path).dev, free: bavail * bsize };
 };
