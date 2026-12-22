@@ -104,6 +104,20 @@ fn local_result_workspace(
     (workspace, candidate_catalog(label))
 }
 
+/// A write-ahead log going away (removed while a handle is open, as SQLite removes it at the last connection's close)
+/// holds no bytes: the store's size is read, not refused.
+#[cfg(windows)]
+#[test]
+fn a_side_file_going_away_counts_no_bytes() {
+    let store = ContentStore::open_ephemeral().unwrap();
+    let before = store.capacity().unwrap().bytes;
+    let wal = std::path::PathBuf::from(format!("{}-wal", store.database_path.display()));
+    let held = segments::removed_while_open(&wal);
+    let capacity = store.capacity().map(|c| c.bytes).map_err(|e| e.to_string());
+    drop(held);
+    assert_eq!(capacity, Ok(before));
+}
+
 #[test]
 fn sparse_wal_enforces_real_capacity_states_and_write_rejection() {
     let (path, store) = store("disk-pressure");

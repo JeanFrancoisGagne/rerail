@@ -143,15 +143,37 @@ fn highest_number(dir: &Path, from: i64, number: impl Fn(&str) -> Option<i64>) -
     Ok(last)
 }
 
-/// Whether a stat of a name says a file holds it: one is there, or, on Windows (`windows`), a removed one whose last
-/// handle is still open (ERROR_ACCESS_DENIED, ERROR_DELETE_PENDING).
+/// Whether a stat of a name says a file holds it: one is there, or a removed one is going away (`going_away`).
 fn occupied(stat: std::io::Result<()>, windows: bool) -> StoreResult<bool> {
     match stat {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) if windows && matches!(e.raw_os_error(), Some(5 | 303)) => Ok(true),
+        Err(e) if going_away(&e, windows) => Ok(true),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Whether a stat's error `e` says the name's file was removed and is going away: on Windows (`windows`), a file
+/// removed while a handle to it is open keeps its name until the last handle closes, and a stat of it answers
+/// ERROR_ACCESS_DENIED or ERROR_DELETE_PENDING.
+pub fn going_away(e: &std::io::Error, windows: bool) -> bool {
+    windows && matches!(e.raw_os_error(), Some(5 | 303))
+}
+
+/// A file made at `path` and removed while the returned handle keeps it open (opened for DELETE, shared for delete,
+/// its delete disposition set): Windows keeps the name until that handle closes. For the cases of a name going away.
+#[cfg(all(windows, any(test, feature = "test-hooks")))]
+pub fn removed_while_open(path: &Path) -> std::fs::File {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem as fs;
+    std::fs::write(path, []).expect("a file to remove");
+    let share = fs::FILE_SHARE_READ | fs::FILE_SHARE_WRITE | fs::FILE_SHARE_DELETE;
+    let file = std::fs::OpenOptions::new().access_mode(fs::DELETE).share_mode(share).open(path).expect("the file opened for DELETE");
+    let info = fs::FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: the handle is open across the call, and `info` lives across it with its size given.
+    let set = unsafe { fs::SetFileInformationByHandle(file.as_raw_handle(), fs::FileDispositionInfo, (&raw const info).cast(), size_of_val(&info) as u32) };
+    assert_ne!(set, 0, "the delete disposition: {}", std::io::Error::last_os_error());
+    file
 }
 
 impl SegmentKind<'_> {
@@ -695,6 +717,17 @@ mod tests {
             assert!(matches!(occupied(pending(), false), Err(StoreError::Io(_))), "{code}");
             assert!(occupied(pending(), true).unwrap(), "{code}");
         }
+    }
+
+    /// A name a removed file still holds is a taken name: the new number comes after it.
+    #[cfg(windows)]
+    #[test]
+    fn a_name_a_removed_file_holds_is_stepped_over() {
+        let tmp = tempfile::tempdir().unwrap();
+        let held = removed_while_open(&segment_path(tmp.path(), 1));
+        let seg = free_number(tmp.path(), 1, &segment_path(tmp.path(), 1), |name| name.strip_suffix(".seg")?.parse().ok());
+        drop(held);
+        assert_eq!(seg.map_err(|e| e.to_string()), Ok(2));
     }
 
     /// The errors by which a file system says it has no exclusive move (`unsupported`).
