@@ -232,7 +232,7 @@ describe("keepHistoryWithinFile", () => {
     database.$client.close();
     const before = statSync(path).size;
 
-    expect(await keepHistoryWithinFile(path, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause })).toMatchObject({ sessions: 1, overLimit: true });
+    expect(await keepHistoryWithinFile(path, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause, quietSpell: noPause })).toMatchObject({ sessions: 1, overLimit: true });
 
     expect(before - statSync(path).size).toBeGreaterThan(600 * 4_000);
   });
@@ -248,7 +248,7 @@ describe("keepHistoryWithinFile", () => {
       session(database, "open", NOW - DAY, null, 100);
       session(database, "old", NOW - 41 * DAY, NOW - 40 * DAY, 600);
       let disks = (_path: string): Disk[] => [{ id: 1, free: Number.MAX_SAFE_INTEGER }, { id: 2, free: 0 }];
-      const pass = () => keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause, disk: at => disks(at)[at === `${copies}${sep}` ? 1 : 0]! });
+      const pass = () => keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause, quietSpell: noPause, disk: at => disks(at)[at === `${copies}${sep}` ? 1 : 0]! });
       const first = await pass();
       const each = Math.ceil((pragma(database, "page_count") - pragma(database, "freelist_count")) * pragma(database, "page_size") * 1.25);
       expect(first.roomShort).toEqual({ folder: copies, needed: each, free: 0 });
@@ -262,6 +262,35 @@ describe("keepHistoryWithinFile", () => {
     } finally {
       database.$client.close();
       vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([
+    { spells: "an event in the first two", event: (spell: number) => spell <= 2, stop: false, looked: 3, autoVacuum: 2 },
+    { spells: "an event in each", event: () => true, stop: false, looked: 11, autoVacuum: 0 },
+    { spells: "a stop in the first", event: () => false, stop: true, looked: 1, autoVacuum: 0 },
+  ])("rebuilds only after a 5-minute spell with no hook event, looking for 55 minutes: $spells", async ({ event, stop, looked, autoVacuum }) => {
+    const path = await earlierBuildFile();
+    const database = openRerailDatabase(path);
+    try {
+      session(database, "open", NOW - DAY, null, 100);
+      session(database, "old", NOW - 41 * DAY, NOW - 40 * DAY, 600);
+      let clock = NOW;
+      let spell = 0;
+      // Each spell moves the clock 5 minutes; an agent's hook event comes during the spells `event` names. A stop ends a
+      // spell as the daemon's does, rejecting. A pass that looked on past the hour ends here instead of looping.
+      const quietSpell = async (): Promise<void> => {
+        clock += 5 * 60_000;
+        spell += 1;
+        if (stop || spell > 30) throw new Error(stop ? "stopped" : "looked on past the hour");
+        if (event(spell)) database.insert(events).values({ sessionId: "open", eventId: `late-${spell}`, kind: "tool-call", observedAt: clock, payloadJson: "{}" }).run();
+      };
+
+      await keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => clock, pause: noPause, quietSpell });
+
+      expect([spell, pragma(database, "auto_vacuum")]).toEqual([looked, autoVacuum]);
+    } finally {
+      database.$client.close();
     }
   });
 

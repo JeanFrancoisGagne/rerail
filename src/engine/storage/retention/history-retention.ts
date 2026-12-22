@@ -17,10 +17,11 @@
  *
  * A file whose `auto_vacuum` is INCREMENTAL, as every file this build creates (`database.ts`), gives the pages the
  * deletes freed back to the file system, in batches (`incremental_vacuum`). A file an earlier build made cannot, until
- * it is rebuilt once: when as many of its pages are free as in use, and its disks have room for the copy and the log
- * the rebuild writes (`roomShort`), upkeep turns INCREMENTAL on and rebuilds it with `VACUUM` (`eraseFreedPages`),
- * which holds the write lock while it runs. A pass that finds too little room changes nothing and says how much it
- * needs; the next pass looks again.
+ * it is rebuilt once: when as many of its pages are free as in use, no hook event came for 5 minutes (`quietSpell`),
+ * and its disks have room for the copy and the log the rebuild writes (`roomShort`), upkeep turns INCREMENTAL on and
+ * rebuilds it with `VACUUM` (`eraseFreedPages`), which holds the write lock while it runs. A pass that finds no quiet
+ * spell within 55 minutes, or too little room, changes nothing, and says how much room it needs; the next pass looks
+ * again.
  */
 import { accessSync, constants, existsSync, statfsSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -90,6 +91,8 @@ export interface HistoryUpkeepOptions {
   readonly most?: number;
   /** Reads the disk that holds a path, before a rebuild; tests pass their own. */
   readonly disk?: (path: string) => Disk;
+  /** Waits one quiet spell (`QUIET_MS`) before a rebuild looks again for hook events, rejecting once stopped; tests pass their own. */
+  readonly quietSpell?: () => Promise<void>;
 }
 
 /** The disk that holds a path: which one (its device), and the bytes free on it for this user. */
@@ -408,8 +411,34 @@ function roomShort(path: string, pages: Pages, read: (path: string) => Disk): Re
 }
 
 /**
+ * A rebuild starts only once no hook event came for this long, so that the write lock it holds while it copies the
+ * pages in use meets no agent at work; a pass looks again after each spell.
+ */
+const QUIET_MS = 5 * 60_000;
+/** How long one pass looks for a quiet spell, ending before the next hourly pass starts, which looks again. */
+const LOOKING_MS = 55 * 60_000;
+
+/** The newest hook event's number, which every event recorded moves. */
+const newestEvent = (client: Database.Database): unknown => client.prepare("SELECT max(sequence) FROM events").pluck().get();
+
+/** Whether a whole quiet spell passed with no hook event, looking after each spell for `LOOKING_MS`; false once stopped. */
+async function quietSpell(client: Database.Database, options: HistoryUpkeepOptions): Promise<boolean> {
+  const now = options.now ?? Date.now;
+  const spell = options.quietSpell ?? (() => sleep(QUIET_MS, undefined, { signal: options.signal }));
+  const until = now() + LOOKING_MS;
+  for (let seen = newestEvent(client); now() < until;) {
+    if (!await spell().then(() => true, () => false)) return false;
+    const newest = newestEvent(client);
+    if (newest === seen) return true;
+    seen = newest;
+  }
+  return false;
+}
+
+/**
  * Gives the freed pages back: in batches for an INCREMENTAL file; for a file an earlier build made, by one rebuild as
- * INCREMENTAL once as many of its pages are free as in use and its disks have room. What a disk lacks, when one does.
+ * INCREMENTAL once as many of its pages are free as in use, a quiet spell has passed and its disks have room. What a
+ * disk lacks, when one does.
  */
 async function giveBackPages(database: RerailDatabase, options: HistoryUpkeepOptions): Promise<RebuildRoom | undefined> {
   const client = database.$client;
@@ -419,7 +448,7 @@ async function giveBackPages(database: RerailDatabase, options: HistoryUpkeepOpt
     return undefined;
   }
   // The rebuild's write lock lasts as long as it copies the pages in use; fewer free pages would not repay it.
-  if (pages.free < pages.used) return undefined;
+  if (pages.free < pages.used || !await quietSpell(client, options)) return undefined;
   const rebuilt = await new Batches(options).once(() => {
     const short = roomShort(client.name, pagesOf(client), options.disk ?? readDisk);
     if (short !== undefined) return short;
