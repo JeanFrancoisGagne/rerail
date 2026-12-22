@@ -298,18 +298,18 @@ describe("keepHistoryWithinFile", () => {
     const path = await earlierBuildFile();
     const database = openRerailDatabase(path);
     const daemon = new Database(path, { readonly: true });
-    const probe = new Database(path, { readonly: true });
     try {
       session(database, "open", NOW - DAY, null, 100);
       session(database, "old", NOW - 41 * DAY, NOW - 40 * DAY, 600);
       // As keepHistoryWithinFile sets it: no wait inside SQLite but the one for the rebuilt file's log.
       database.$client.pragma("busy_timeout = 0");
       // The daemon reads the file as it was through the removal, the rebuild and the first copy, and lets go at the
-      // first pause after the rebuild. No other connection writes, so none but the pass's can copy the log.
+      // first pause after the rebuild, which the pass's own connection reads. No other connection writes, so none but
+      // the pass's can copy the log.
       daemon.exec("BEGIN");
       daemon.prepare("SELECT count(*) FROM events").get();
       const pause = async (): Promise<void> => {
-        if (daemon.inTransaction && probe.pragma("auto_vacuum", { simple: true }) === 2) daemon.exec("COMMIT");
+        if (daemon.inTransaction && pragma(database, "auto_vacuum") === 2) daemon.exec("COMMIT");
         await noPause();
       };
 
@@ -317,7 +317,6 @@ describe("keepHistoryWithinFile", () => {
 
       expect([daemon.inTransaction, statSync(`${path}-wal`).size]).toEqual([false, 0]);
     } finally {
-      probe.close();
       daemon.close();
       database.$client.close();
     }
