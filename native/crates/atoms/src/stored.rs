@@ -8,6 +8,7 @@
 //! its size, is started; the roll-up writes them into one base.
 
 use super::Sym;
+use rerail_store_base::content_store::segments;
 use rerail_store_base::content_store::{StoreError, StoreResult};
 use rerail_blocks::atoms::{AtomRead, AtomsV, AtomsW};
 use rusqlite::Connection;
@@ -69,6 +70,20 @@ pub fn atoms_dir(database: &Path) -> PathBuf {
 
 fn io(error: std::io::Error) -> StoreError {
     StoreError::Corrupt(format!("atoms blocks: {error}"))
+}
+
+/// Block number `next` of a kind (`d` a delta, `b` a base), or, where a file holds its name, one after every block
+/// file of `dir` (`segments::free_number`).
+fn free_block(dir: &Path, next: i64, kind: char) -> StoreResult<i64> {
+    let path = dir.join(format!("{kind}{next}.blk"));
+    segments::free_number(dir, next, &path, |name| name.strip_suffix(".blk")?.strip_prefix(['b', 'd'])?.parse().ok())
+}
+
+/// The block made at `made` moved to its name `dest`, never over a file there (`segments::publish`), and the name on
+/// the disk as `flush` says (`sync_dir`).
+fn publish_block(made: &Path, dest: &Path, flush: rerail_blocks::block::Flush) -> StoreResult<()> {
+    rerail_store_base::content_store::private_files::retry_held_file_io(|| segments::publish(made, dest)).map_err(io)?;
+    sync_dir(dest.parent().expect("a block is in the atoms directory"), flush).map_err(io)
 }
 
 /// A block this process knows of: its number, file name, first id and tag.
@@ -302,17 +317,15 @@ impl Stored {
                 };
                 let bytes = bytes.max(s.len() as u64 * 2);
                 private_dir(&dir).map_err(io)?;
+                next_seq = free_block(&dir, next_seq, 'd')?;
                 let name = format!("d{next_seq}.blk");
                 let tag = new_tag();
-                // Made under a name of its own, then renamed into place: a file left at the name (a rolled-back
-                // transaction's, a deleted store's) may be mapped by a process still reading it, and is never
-                // truncated under it.
+                // Made under a name of its own, then moved into place: a file left at a name (a rolled-back
+                // transaction's, a deleted store's) may be mapped by a process still reading it, so a block takes a
+                // number no file holds and is never moved over one.
                 let made = dir.join(format!("{name}.{tag:016x}.new"));
                 let w = AtomsW::create(&made, id, tag, cap, bytes, rerail_store_base::content_store::flush_of(connection)).map_err(io)?;
-                let dest = dir.join(&name);
-                clear_readonly(&dest);
-                rerail_store_base::content_store::private_files::retry_held_file_io(|| std::fs::rename(&made, &dest)).map_err(io)?;
-                sync_dir(&dir, rerail_store_base::content_store::flush_of(connection)).map_err(io)?;
+                publish_block(&made, &dir.join(&name), rerail_store_base::content_store::flush_of(connection))?;
                 connection
                     .prepare_cached("INSERT INTO main.atom_blocks(seq, name, first, upto, tag, bytes) VALUES (?1, ?2, ?3, ?3, ?4, ?5)")?
                     .execute(rusqlite::params![next_seq, name, i64::from(id), tag as i64, rerail_store_base::content_store::segments::file_bytes(&dir.join(&name)) as i64])?;
@@ -348,7 +361,7 @@ impl Stored {
         for id in 1..end {
             bytes += all.str(id).ok_or_else(|| StoreError::Corrupt(format!("stored atom {id} is in no block")))?.len() as u64;
         }
-        let seq = rows.iter().map(|r| r.seq).max().unwrap_or(0) + 1;
+        let seq = free_block(&dir, rows.iter().map(|r| r.seq).max().unwrap_or(0) + 1, 'b')?;
         let (name, tag) = (format!("b{seq}.blk"), new_tag());
         let made = dir.join(format!("{name}.{tag:016x}.new"));
         let mut w = AtomsW::create(&made, 1, tag, (end - 1).max(1), bytes.max(1), rerail_store_base::content_store::flush_of(connection)).map_err(io)?;
@@ -359,10 +372,7 @@ impl Stored {
             }
         }
         w.freeze().map_err(io)?;
-        let dest = dir.join(&name);
-        clear_readonly(&dest);
-        rerail_store_base::content_store::private_files::retry_held_file_io(|| std::fs::rename(&made, &dest)).map_err(io)?;
-        sync_dir(&dir, rerail_store_base::content_store::flush_of(connection)).map_err(io)?;
+        publish_block(&made, &dir.join(&name), rerail_store_base::content_store::flush_of(connection))?;
         connection.prepare_cached("DELETE FROM main.atom_blocks")?.execute([])?;
         connection
             .prepare_cached("INSERT INTO main.atom_blocks(seq, name, first, upto, tag, bytes) VALUES (?1, ?2, 1, ?3, ?4, ?5)")?
@@ -545,4 +555,23 @@ pub fn every_stored(connection: &Connection) -> StoreResult<Vec<String>> {
         out.push(stored.str(id).ok_or_else(|| StoreError::Corrupt(format!("stored atom {id} is in no block")))?.to_owned());
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    /// A block is never moved over a file at its name: the move fails at once, and the file keeps its bytes.
+    #[test]
+    fn an_atom_block_cannot_replace_an_occupied_name() {
+        let dir = std::env::temp_dir().join(format!("rerail-atom-name-{:016x}", super::new_tag()));
+        std::fs::create_dir(&dir).unwrap();
+        let (made, dest) = (dir.join("d1.blk.new"), dir.join("d1.blk"));
+        std::fs::write(&made, b"new").unwrap();
+        std::fs::write(&dest, b"old").unwrap();
+        let published = super::publish_block(&made, &dest, rerail_blocks::block::Flush::None);
+        let bytes = std::fs::read(&dest).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let exists = std::io::Error::from_raw_os_error(if cfg!(windows) { 183 } else { 17 });
+        assert_eq!(published.unwrap_err().to_string(), format!("corrupt content store: atoms blocks: {exists}"));
+        assert_eq!(bytes, b"old");
+    }
 }

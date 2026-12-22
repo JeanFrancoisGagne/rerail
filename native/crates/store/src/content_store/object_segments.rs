@@ -98,10 +98,8 @@ impl Placing {
         if self.segments.is_none() {
             return Ok(None);
         }
-        let seg: i64 = t.query_row("SELECT coalesce(max(seg), 0) + 1 FROM object_segments", [], |r| r.get(0))?;
         let bytes = self.segments.as_ref().and_then(|s| s.files().first().map(|f| super::segments::file_bytes(f))).unwrap_or(0);
-        t.execute("INSERT INTO object_segments(seg, bytes) VALUES (?1, ?2)", [seg, bytes as i64])?;
-        Ok(Some(seg))
+        Ok(Some(object_kind(&self.dir).register(t, bytes)?))
     }
     /// Entry `i`'s place, in the segment numbered `seg`.
     pub(super) fn place(&self, seg: i64, i: usize) -> Place {
@@ -313,13 +311,12 @@ impl ContentStore {
         segments.write_back(self.connection.flush())?;
         let files = segments.files();
         let segs: &SealedSegments = segments;
+        let dir = object_dir(&self.database_path);
         let (ids, numbers) = self.immediate_transaction(|t| {
             let created = generation(t)?;
             let mut numbers: Vec<i64> = Vec::with_capacity(files.len());
             for file in &files {
-                let seg: i64 = t.query_row("SELECT coalesce(max(seg), 0) + 1 FROM object_segments", [], |r| r.get(0))?;
-                t.execute("INSERT INTO object_segments(seg, bytes) VALUES (?1, ?2)", [seg, super::segments::file_bytes(file) as i64])?;
-                numbers.push(seg);
+                numbers.push(object_kind(&dir).register(t, super::segments::file_bytes(file))?);
             }
             let place = |i: usize| {
                 let (s, at, len) = segs.placed(i);
@@ -339,7 +336,7 @@ impl ContentStore {
             }
             Ok((ids, numbers))
         })?;
-        segments.name(&object_dir(&self.database_path), &numbers)?;
+        segments.name(&dir, &numbers)?;
         Ok(ids)
     }
 
@@ -365,9 +362,7 @@ impl ContentStore {
             let created = generation(t)?;
             let mut numbers: Vec<i64> = Vec::with_capacity(files.len());
             for file in &files {
-                let seg: i64 = t.query_row("SELECT coalesce(max(seg), 0) + 1 FROM object_segments", [], |r| r.get(0))?;
-                t.execute("INSERT INTO object_segments(seg, bytes) VALUES (?1, ?2)", [seg, super::segments::file_bytes(file) as i64])?;
-                numbers.push(seg);
+                numbers.push(object_kind(&dir).register(t, super::segments::file_bytes(file))?);
             }
             let mut ids = Vec::with_capacity(sources.len());
             let mut k = 0;
@@ -666,6 +661,26 @@ mod tests {
         for (id, source) in ids.iter().zip(&sources) {
             assert_eq!(&store.get_source(*id).unwrap(), source, "source {id:?} read from its segment");
         }
+    }
+
+    /// A batch that rolls back after naming its segment leaves the file with no row: the next write's segment takes a
+    /// number after it, and the file keeps its bytes.
+    #[test]
+    fn a_rolled_back_batchs_segment_keeps_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ContentStore::open(&dir.path().join("store.sqlite")).unwrap();
+        let rolled_back = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> StoreResult<()> {
+            store.in_one_transaction(|| {
+                store.put_source(&[1; 64], &[]).unwrap();
+                panic!("the batch rolls back")
+            })
+        }));
+        assert!(rolled_back.is_err());
+        let left = object_dir(&store.database_path).join("1.seg");
+        let bytes = std::fs::read(&left).unwrap();
+        store.put_source(&[2; 64], &[]).unwrap();
+        let numbers: Vec<i64> = store.connection.lock().unwrap().prepare("SELECT seg FROM object_segments").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+        assert_eq!((numbers, std::fs::read(&left).unwrap() == bytes), (vec![2], true), "the new segment's number, and the left file's bytes kept");
     }
 
     /// Decision 0394: sources put placed are kept in one new segment, uncompressed, and read there by alias, mapped:

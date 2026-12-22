@@ -122,7 +122,49 @@ pub struct SegmentKind<'a> {
     pub dir: &'a Path,
 }
 
+/// `next`, or, where a file holds `path` (its name), one after the highest number `number` reads in the names of
+/// `dir`'s files. A batch that rolls back after naming its files leaves them with no row, and a reader may still map
+/// one: a new file never takes such a number, and publication never replaces a file (`publish`).
+pub fn free_number(dir: &Path, next: i64, path: &Path, number: impl Fn(&str) -> Option<i64>) -> StoreResult<i64> {
+    if !occupied(std::fs::symlink_metadata(path).map(drop), cfg!(windows))? {
+        return Ok(next);
+    }
+    let mut last = next;
+    for entry in std::fs::read_dir(dir)? {
+        if let Some(n) = entry?.file_name().to_str().and_then(&number) {
+            last = last.max(n);
+        }
+    }
+    Ok(last + 1)
+}
+
+/// Whether a stat of a name says a file holds it: one is there, or, on Windows (`windows`), a removed one whose last
+/// handle is still open (ERROR_ACCESS_DENIED, ERROR_DELETE_PENDING).
+fn occupied(stat: std::io::Result<()>, windows: bool) -> StoreResult<bool> {
+    match stat {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) if windows && matches!(e.raw_os_error(), Some(5 | 303)) => Ok(true),
+        Err(e) => Err(e.into()),
+    }
+}
+
 impl SegmentKind<'_> {
+    /// A new segment of the kind, its file of `bytes`, registered in the writer's transaction `t`: its number, one
+    /// after the kind's last unless a file holds that name (`register_at`).
+    pub fn register(&self, t: &rusqlite::Connection, bytes: u64) -> StoreResult<i64> {
+        let next = t.query_row_cached(&format!("SELECT coalesce(max({c}), 0) + 1 FROM {t}", c = self.column, t = self.table), [], |r| r.get(0))?;
+        self.register_at(t, next, bytes)
+    }
+
+    /// A new segment registered as number `next`, or after every numbered file of the kind's directory where a file
+    /// holds that name (`free_number`).
+    fn register_at(&self, t: &rusqlite::Connection, next: i64, bytes: u64) -> StoreResult<i64> {
+        let seg = free_number(self.dir, next, &segment_path(self.dir, next), |name| name.strip_suffix(".seg")?.parse().ok())?;
+        t.execute_cached(&format!("INSERT INTO {}({}, bytes) VALUES (?1, ?2)", self.table, self.column), [seg, bytes as i64])?;
+        Ok(seg)
+    }
+
     /// Its segments' numbers, oldest first.
     pub(super) fn numbers(&self, t: &rusqlite::Connection) -> rusqlite::Result<Vec<i64>> {
         let sql = format!("SELECT {c} FROM {t} ORDER BY {c}", c = self.column, t = self.table);
@@ -211,8 +253,8 @@ fn mapped<K>(dir: &Path, entries: Vec<Moved<K>>, mut lost: impl FnMut(&K) -> rus
     Ok(kept)
 }
 
-/// `kept`'s bytes written as segment `seg` of `kind`, each row pointed there (`moved`), and the segment named. Bytes
-/// several rows name (one place) are written once, each row pointed at the copy.
+/// `kept`'s bytes written as segment `seg` of `kind` (or after it, `register_at`), each row pointed there (`moved`),
+/// and the segment named. Bytes several rows name (one place) are written once, each row pointed at the copy.
 fn install<K>(t: &rusqlite::Connection, kind: &SegmentKind<'_>, seg: i64, kept: &[(Moved<K>, SegmentBytes)], mut moved: impl FnMut(&K, i64, i64) -> rusqlite::Result<()>) -> StoreResult<()> {
     let mut entries: Vec<(&[u8], i64, &[u8; 32])> = Vec::with_capacity(kept.len());
     let mut entry_of: HashMap<(i64, u64, usize), usize> = HashMap::new();
@@ -229,8 +271,7 @@ fn install<K>(t: &rusqlite::Connection, kind: &SegmentKind<'_>, seg: i64, kept: 
     if placed.files().len() != 1 {
         return Err(StoreError::Invalid(format!("the compaction of {} made more than one segment", kind.table)));
     }
-    let bytes = placed.files().first().map_or(0, |f| file_bytes(f)) as i64;
-    t.execute(&format!("INSERT INTO {}({}, bytes) VALUES (?1, ?2)", kind.table, kind.column), [seg, bytes])?;
+    let seg = kind.register_at(t, seg, placed.files().first().map_or(0, |f| file_bytes(f)))?;
     for ((m, _), &i) in kept.iter().zip(&entry) {
         moved(&m.key, seg, placed.placed(i).1 as i64)?;
     }
@@ -489,11 +530,56 @@ impl SealedSegments {
         self.named = true;
         for (file, seg) in self.files().iter().zip(numbers) {
             let dest = segment_path(dir, *seg);
-            clear_readonly(&dest);
-            super::private_files::retry_held_file_io(|| std::fs::rename(file, &dest))?;
+            // The rows name `dest`, so no other name can serve: a move Windows refuses for a moment (another program
+            // holds the file) is tried again. A file at `dest` is never replaced (`publish`).
+            super::private_files::retry_held_file_io(|| publish(file, &dest))?;
         }
         Ok(())
     }
+}
+
+/// Moves `file` to `dest`, never over a file there: an occupied `dest` fails at once (`AlreadyExists`) and both files
+/// stay as they were. A reader may map the file at `dest`, which Windows refuses to replace. Neither file's read-only
+/// attribute changes.
+#[cfg(windows)]
+pub fn publish(file: &Path, dest: &Path) -> std::io::Result<()> {
+    let (from, to) = (move_path(file)?, move_path(dest)?);
+    // SAFETY: both paths end in a NUL and live across the call. MoveFileW never replaces a file.
+    if unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// `path` as MoveFileW takes it: absolute, and verbatim from MAX_PATH on (of a new name only the folder exists, so
+/// the folder is the part made verbatim).
+#[cfg(windows)]
+fn move_path(path: &Path) -> std::io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut full = std::path::absolute(path)?;
+    if full.as_os_str().len() >= 260 {
+        let dir = full.parent().expect("a segment has a folder");
+        full = std::fs::canonicalize(dir)?.join(full.file_name().expect("a segment has a name"));
+    }
+    Ok(full.as_os_str().encode_wide().chain([0]).collect())
+}
+
+/// [`publish`] where the system has no atomic move that refuses a taken name: a hard link, which does, then the old name
+/// removed.
+#[cfg(target_family = "wasm")]
+pub fn publish(file: &Path, dest: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(file, dest)?;
+    std::fs::remove_file(file)
+}
+
+/// [`publish`] on Unix: a rename that refuses a taken name where the kernel has one, else a hard link and the old
+/// name removed. A refused file stays where it is, as a refused rename leaves it.
+#[cfg(not(any(windows, target_family = "wasm")))]
+pub fn publish(file: &Path, dest: &Path) -> std::io::Result<()> {
+    tempfile::TempPath::try_from_path(file)?.persist_noclobber(dest).map_err(|refused| {
+        let _ = refused.path.keep();
+        refused.error
+    })
 }
 
 impl Drop for SealedSegments {
@@ -507,8 +593,8 @@ impl Drop for SealedSegments {
     }
 }
 
-/// Clears the read-only attribute on a frozen segment file on Windows so overwriting an orphaned segment (left by a
-/// rolled-back batch or crash) or removing a retired segment does not fail with `ERROR_ACCESS_DENIED` (os error 5).
+/// Clears the read-only attribute on a frozen segment file on Windows so removing a retired segment, or a batch's file
+/// no row names, does not fail with `ERROR_ACCESS_DENIED` (os error 5).
 fn clear_readonly(path: &Path) {
     #[cfg(windows)]
     if let Ok(meta) = std::fs::metadata(path) {
@@ -536,6 +622,35 @@ pub fn write_segments(dir: &Path, entries: &[(&[u8], i64, &[u8; 32])], flush: re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A segment's file is never replaced, though a later batch is named with its number: the publication fails at
+    /// once, and a reader's mapping and the file keep the first batch's bytes.
+    #[test]
+    fn a_mapped_segment_cannot_be_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("private");
+        let batch = |bytes: &[u8]| write_segments(&dir, &[(bytes, 1, &[0; 32])], rerail_blocks::block::Flush::None).unwrap();
+        let mut first = batch(b"first");
+        let (_, at, len) = first.placed(0);
+        first.name(&dir, &[1]).unwrap();
+        let named = std::fs::read(dir.join("1.seg")).unwrap();
+        let held = SegmentMaps::new(dir.clone()).at(Place { seg: 1, at: at as u64, len }).unwrap();
+        let error = batch(b"second").name(&dir, &[1]).unwrap_err();
+        let exists = std::io::Error::from_raw_os_error(if cfg!(windows) { 183 } else { 17 });
+        assert_eq!(error.to_string(), format!("content store I/O error: {exists}"));
+        assert_eq!((held.bytes(), std::fs::read(dir.join("1.seg")).unwrap()), (&b"first"[..], named));
+    }
+
+    /// Windows answers a stat of a name a removed file still holds with ERROR_ACCESS_DENIED or ERROR_DELETE_PENDING:
+    /// there it is a taken name; elsewhere such an error is the stat's failure.
+    #[test]
+    fn only_windows_reads_a_name_a_removed_file_holds_as_occupied() {
+        for code in [5, 303] {
+            let pending = || Err(std::io::Error::from_raw_os_error(code));
+            assert!(matches!(occupied(pending(), false), Err(StoreError::Io(_))), "{code}");
+            assert!(occupied(pending(), true).unwrap(), "{code}");
+        }
+    }
 
     #[test]
     fn an_underestimated_batch_grows_segment_directories() {

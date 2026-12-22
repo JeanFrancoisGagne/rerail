@@ -68,11 +68,6 @@ fn old_pack_path(database: &Path, pack: i64) -> PathBuf {
     pack_dir(database).join(format!("{pack}.pack"))
 }
 
-/// The next segment's number.
-fn next_segment(t: &rusqlite::Connection) -> rusqlite::Result<i64> {
-    t.query_row_cached("SELECT coalesce(max(pack), 0) + 1 FROM memo_packs", [], |r| r.get(0))
-}
-
 /// An entry of a batch, as `put_memo_segments` records it: what finds it (its part, path, content and document
 /// key), and whether it is kept over the entry stored at its part (`MemoPut::over`).
 pub struct MemoRow {
@@ -253,9 +248,7 @@ impl ContentStore {
         let done = self.immediate_transaction_once(|t| {
             let mut numbers = Vec::with_capacity(files.len());
             for file in &files {
-                let seg = next_segment(t)?;
-                t.execute_cached("INSERT INTO memo_packs(pack, bytes) VALUES (?1, ?2)", [seg, super::super::segments::file_bytes(file) as i64])?;
-                numbers.push(seg);
+                numbers.push(memo_kind(&pack_dir(&database)).register(t, super::super::segments::file_bytes(file))?);
             }
             // The parts whose entry took what is kept over it.
             let mut kept_over = HashSet::new();

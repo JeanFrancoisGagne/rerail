@@ -1,0 +1,1 @@
+Rerail's store no longer writes a new file over one that an interrupted write left behind: the new file takes a number no file holds. On Windows, writing over such a file while another process still read it could fail a rule's check with "content store I/O error: Access is denied. (os error 5)".

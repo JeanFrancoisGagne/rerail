@@ -372,6 +372,7 @@ fn an_append_not_committed_is_not_the_stores() {
     assert_eq!(other.intern_atoms(&["c"]).unwrap(), [1]);
     drop(other);
     assert_eq!(stored(&copy), ["", "c"], "appended over the rolled-back bytes");
+    assert_eq!(blocks(&copy), [("d2.blk".to_owned(), 1, 2)], "in a block numbered after the rolled-back one's file");
     store.flush_atoms().unwrap();
     assert_eq!(stored(&path), ["", "a", "b"]);
 }
