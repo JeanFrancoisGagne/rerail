@@ -929,7 +929,17 @@ function neededJobs(since, health) {
 /** The scoped repository's context (first, when its key is not known yet), then what the page needs. */
 async function scopedJobs(since, health) {
   const context = data.repository === null ? [await loadContext()] : [loadContext()];
-  return [...context, ...neededJobs(since, health)];
+  return [...context, ...neededJobs(since, health)].map(drawnWhileDisconnected);
+}
+
+/**
+ * One read of a poll, given back as it is. A poll draws once, as it ends, and a failed one ends at its first failed
+ * read: what the reads still out then, or a later poll's, bring would wait for the next draw. So while the page shows
+ * the daemon as not answering, a read that brings a change draws it as it lands; its failure is the poll's to report.
+ */
+function drawnWhileDisconnected(read) {
+  void Promise.resolve(read).then(changed => { if (changed && data.disconnected) onChange(true); }, () => {});
+  return read;
 }
 
 async function poll() {
@@ -938,9 +948,9 @@ async function poll() {
   try {
     // Every read is under the one `Promise.all` from the start: a context read that fails while the shared reads are
     // still out must not leave their failures unhandled.
-    const health = loadHealth();
+    const health = drawnWhileDisconnected(loadHealth());
     const scoped = ui.scope === null ? [] : scopedJobs(since, health).then(jobs => Promise.all(jobs));
-    const results = (await Promise.all([loadRepositories(), health, scoped])).flat();
+    const results = (await Promise.all([drawnWhileDisconnected(loadRepositories()), health, scoped])).flat();
     if (started !== generation) return;
     pollAnswered(results, since);
   } catch (error) {

@@ -312,6 +312,40 @@ describe("the dashboard following the daemon's change stream", () => {
     expect(vi.getTimerCount()).toBe(1);
   });
 
+  it("draws the rules that answer after another read failed, though the next poll still waits, and nothing of a poll before it fails", async () => {
+    // The first repositories read fails once the poll's other reads have answered; every later one is held.
+    const firstRepositories = Promise.withResolvers<Response>();
+    const rulesAnswer = Promise.withResolvers<void>();
+    let repositoriesReads = 0;
+    vi.stubGlobal("fetch", async (input: URL) => {
+      const url = new URL(input);
+      if (url.pathname === "/api/repositories") {
+        repositoriesReads += 1;
+        return repositoriesReads === 1 ? firstRepositories.promise : new Promise<Response>(() => {});
+      }
+      if (url.pathname !== "/api/repository/rules") return answer(url);
+      await rulesAnswer.promise;
+      return json({ rules: [{ rule: { id: "no-any" }, folder: "", on: true, source: { kind: "pack", id: "typescript" } }], unavailable: [] });
+    });
+    const drawnRules: number[] = [];
+    const listened = renders.push.bind(renders);
+    renders.push = (changed: boolean) => { drawnRules.push(data.rules.size); return listened(changed); };
+
+    void refreshNow();
+    await settle();
+    expect(drawnRules).toEqual([]);
+    firstRepositories.reject(new TypeError("fetch failed"));
+    await settle();
+    // The stream's first message begins the next poll, whose repositories read stays out.
+    stream().send("t1");
+    await settle();
+    rulesAnswer.resolve();
+    await settle();
+
+    expect(data.disconnected).toBe(true);
+    expect(drawnRules.at(-1)).toBe(1);
+  });
+
   it("opens the stream again after the pause once the daemon answers, and reads at its first message", async () => {
     stream().send("t1");
     await settle();
