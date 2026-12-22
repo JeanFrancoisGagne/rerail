@@ -10,7 +10,8 @@ import { ApiError, defineOperation, writtenWhenFree, type Operation } from "./op
 const historyLimitsSchema = z.object({
   keepDays: z.number().int().min(1).max(3_650).describe("Days to keep a session after it ends or while it stays suspended."),
   keepMegabytes: z.number().int().min(64).max(1_048_576)
-    .describe("Above this many megabytes in use, the daemon removes the oldest ended sessions. Open sessions and Since install records can exceed it."),
+    .describe("Above this many megabytes in use, the daemon removes the oldest sessions their agent ended. Open sessions, sessions "
+      + "the daemon ended within the day limit and Since install records can exceed it."),
 }).strict();
 
 export const historyLimitsOperations: readonly Operation[] = [
