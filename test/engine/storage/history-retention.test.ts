@@ -6,8 +6,8 @@ import Database from "better-sqlite3";
 import { sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
-import { openRerailDatabase, type RerailDatabase, resetRepositoryHistoryIn } from "../../../src/engine/storage/database.js";
-import { keptRepositoryAudit } from "../../../src/engine/storage/retention/kept-history.js";
+import { openRerailDatabase, type RerailDatabase, resetRepositoryHistory } from "../../../src/engine/storage/database.js";
+import { keptRepositoryAudit, registerKeptSets } from "../../../src/engine/storage/retention/kept-history.js";
 import * as schema from "../../../src/engine/storage/schema.js";
 import { type HistoryKeeper, keepHistoryWithin, keepHistoryWithinFile, writeHistoryLimits } from "../../../src/engine/storage/retention/history-retention.js";
 import { audits, events, sessions, steerFeedback } from "../../../src/engine/storage/schema.js";
@@ -149,7 +149,7 @@ describe("keepHistoryWithin", () => {
 });
 
 describe("keepHistoryWithinFile", () => {
-  it("lets a plain SQLite connection write findings and events, read the checkout scope and reset history after upgrade", async () => {
+  it("lets a plain SQLite connection write findings and read the first audit of a removed session after upgrade, and rerail reset remove it", async () => {
     const path = await databaseFile();
     const earlier = openRerailDatabase(path);
     earlier.$client.exec("DROP TABLE kept_sessions; DROP TABLE kept_rule_counts; DROP TABLE kept_violations; DROP TABLE history_limits").close();
@@ -157,15 +157,22 @@ describe("keepHistoryWithinFile", () => {
     const client = new Database(path);
     try {
       const plain = drizzle(client, { schema });
+      // The checkout's first audit outlived its session `gone`, which the upkeep removed and kept, as it does, on its own connection.
       client.exec(`INSERT INTO sessions (session_id, host, cwd, repository_id, started_at, ended_at) VALUES ('s', 'codex', '/work', 'repo', 1, 2);
         INSERT INTO events (session_id, event_id, kind, observed_at, payload_json) VALUES ('s', 'e', 'tool-call', 1, '{}');
         INSERT INTO audits (audit_id, session_id, workspace_root, scope, mode, revision, rule_provenance_json, paths_json,
           started_at, finished_at, status, violations_json, failures_json)
-          VALUES ('a', 's', '/work', 'touched-files', 'log', 1, '[]', '[]', 1, 2, 'completed', '[{"ruleId":"rule"}]', '[]')`);
+          VALUES ('a', 's', '/work', 'touched-files', 'log', 1, '[]', '[]', 1, 2, 'completed', '[{"ruleId":"rule"}]', '[]'),
+            ('first', 'gone', '/work', 'repository', 'log', 1, '[]', '[]', 1, 2, 'completed', '[]', '[]');
+        INSERT INTO repository_audits (workspace_root, session_id, audit_id, status, started_at, finished_at) VALUES ('/work', 'gone', 'first', 'completed', 1, 2)`);
+      registerKeptSets(writer.$client);
+      writer.$client.exec(`INSERT INTO kept_sessions (repository_id, checkout_path, part, sessions, session_ids, steers)
+        VALUES ('repo', NULL, kept_part('gone'), 1, kept_pack(json_array('gone')), 0)`);
       expect(client.prepare("SELECT rule_id FROM audit_violations").pluck().all()).toEqual(["rule"]);
       // The page and reset share this predicate. Preparing it on another connection must not need the writer's functions.
-      expect(plain.all(sql`SELECT audit_id FROM repository_audits WHERE ${keptRepositoryAudit(writer, "repo")}`)).toEqual([]);
-      expect(resetRepositoryHistoryIn(plain, ["repo"])).toEqual({ sessions: 1, openSessions: 0 });
+      expect(plain.all(sql`SELECT audit_id FROM repository_audits WHERE ${keptRepositoryAudit(writer, "repo")}`)).toEqual([{ audit_id: "first" }]);
+      // `rerail reset` opens a connection of its own, which never registered them.
+      expect(resetRepositoryHistory(path, "repo")).toEqual({ sessions: 1, openSessions: 0 });
       expect(client.prepare("SELECT audit_id FROM audits UNION ALL SELECT audit_id FROM audit_violations UNION ALL SELECT event_id FROM events").all()).toEqual([]);
     } finally {
       client.close();

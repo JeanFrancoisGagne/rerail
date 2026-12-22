@@ -136,7 +136,7 @@ describe("Since install after the history upkeep", () => {
     expect(await sinceInstall()).toEqual(before);
   });
 
-  it("still lists the checkout's first audit entries after its session goes, until reset", async () => {
+  it("still lists the checkout's first audit entries after its session goes, in its own repository", async () => {
     const sessionId = "first";
     sessionStore.openSession({ host: "codex", sessionId, cwd: root }, T0, "repo");
     stores.auditControls().claimRepositoryAudit(sessionId, root);
@@ -154,10 +154,6 @@ describe("Since install after the history upkeep", () => {
     expect(auditStore.listRepositoryAudits({}, ["repo"]).repositories).toMatchObject([{ audit: { auditId, violationCount: 1 } }]);
     expect(auditStore.list({ auditId }, ["repo"]).total).toBe(1);
     expect(auditStore.list({ auditId }, ["other"]).total).toBe(0);
-
-    resetRepositoryHistoryIn(database, ["repo"]);
-    expect(auditStore.listRepositoryAuditEntries({ auditId })).toBeUndefined();
-    expect(auditStore.list({ auditId }).total).toBe(0);
   });
 
   it("keeps one counter per place and rule across sessions and resets only the named repository", async () => {
