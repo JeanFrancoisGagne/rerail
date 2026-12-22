@@ -980,12 +980,16 @@ describe("one database for every repository", () => {
       OR EXISTS (SELECT 1 FROM audit_claimants c JOIN audits a USING (audit_id) WHERE c.session_id = s.session_id
         AND a.session_id IS NULL AND origin = 'ongoing' AND workspace_root = @root) ORDER BY session_id`).pluck();
     const stored = writer.prepare("SELECT session_id FROM session_checkouts WHERE checkout_path = ? ORDER BY session_id").pluck();
-    const agree = () => ["/w", "/w/sub", "/w/sub/src", "/else"].map(root => [root, stored.all(root), original.all({ root })]);
-    expect(agree().filter(([, mine, theirs]) => JSON.stringify(mine) !== JSON.stringify(theirs))).toEqual([]);
-    // An audit moved to another checkout and a claim withdrawn take back the memberships they gave.
-    writer.exec(`UPDATE audits SET workspace_root = '/w' WHERE audit_id = 'own';
-      DELETE FROM audit_claimants WHERE audit_id = 'tie' AND session_id = 'claimant'`);
-    expect(agree().filter(([, mine, theirs]) => JSON.stringify(mine) !== JSON.stringify(theirs))).toEqual([]);
+    const differ = () => ["/w", "/w/sub", "/w/sub/src", "/else"].map(root => [root, stored.all(root), original.all({ root })])
+      .filter(([, mine, theirs]) => JSON.stringify(mine) !== JSON.stringify(theirs));
+    expect(differ()).toEqual([]);
+    // An audit moved to another checkout, a claim handed to another session and then withdrawn take back the
+    // memberships they gave.
+    for (const write of [`UPDATE audits SET workspace_root = '/w' WHERE audit_id = 'own';
+      UPDATE audit_claimants SET session_id = 'sibling' WHERE audit_id = 'tie'`, "DELETE FROM audit_claimants WHERE audit_id = 'tie'"]) {
+      writer.exec(write);
+      expect(differ(), write).toEqual([]);
+    }
   });
 
   it.each([["repository", undefined, 5], ["checkout", "/w/sub", 4]] as const)(
