@@ -30,6 +30,10 @@
 # - The Linux Rust tests use each commit's native-test-legs.mjs to build once and run the checked partitions.
 #   The plan names the expected results up front so a missing report keeps the comparison incomplete.
 #   Windows adds --no-fail-fast so a failing test binary does not hide the binaries after it.
+# - ci.yml builds the Linux Rust tests on a 16-core runner, whose disk is many times a standard runner's. Here the
+#   build runs on a standard runner, so it has no debug information (no test reads it; line tables are about 72% of
+#   each engine test binary) and always removes the runner's unused toolchains first. A leg whose side's build
+#   handed over no binaries records "not run: the test build failed" and runs nothing.
 # - Check steps after a failed check step of the same job still run, so each check reports.
 #
 # Main's results are kept: once every check at `base` has given a result, the keep job saves them in the Actions cache
@@ -806,19 +810,27 @@ jobs:
             task: clippy
             name: fmt, clippy
             run: npm run check:native
+            debug: line-tables-only
+          # With line tables the workspace's linked test binaries, examples and tools come to about 96 GB, more than
+          # a standard runner has free (50 GB or more). Without debug information they keep about 28% of that, and a
+          # panic still names its file and line, which the compiler writes into the code.
           - id: rust-tests-build
             task: test
             name: test build
             run: node scripts/check/ci/native-test-legs.mjs build "$RUNNER_TEMP/native-tests"
+            debug: "0"
     env:
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_DEV_DEBUG: ${{ matrix.leg.debug }}
       CARGO_INCREMENTAL: "0"
     steps:
-      - &rust-disk
-        id: disk
+      # The test build needs the room whatever the runner holds at its start; clippy only below 50 GB, as ci.yml.
+      - id: disk
         name: Free runner disk space
+        env:
+          TASK: ${{ matrix.leg.task }}
         run: |
-          if [ "$(df -BG --output=avail / | tail -1 | tr -dc '0-9')" -lt 50 ]; then
+          df -h /
+          if [ "$TASK" = test ] || [ "$(df -BG --output=avail / | tail -1 | tr -dc '0-9')" -lt 50 ]; then
             sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           fi
           df -h /
@@ -876,11 +888,41 @@ jobs:
           node-version: "24"
           package-manager-cache: false
 
+      # A full disk kills the runner before it writes its own log, so the build runs in a process group of its own and
+      # the disk is read every 5 seconds: under 5 GB free the group is stopped with a line that names the disk. The
+      # disk is printed before the build, when the archive starts (the binaries are built and listed) and at the end.
       - id: check
         name: Run ${{ matrix.leg.name }}
+        env:
+          LEG_NAME: ${{ matrix.leg.name }}
         run: |
           mkdir -p "$RUNNER_TEMP/fork-ci"
-          ${{ matrix.leg.run }} 2>&1 | tee "$RUNNER_TEMP/fork-ci/check.cargo.log"
+          log="$RUNNER_TEMP/fork-ci/check.cargo.log"
+          archive="$RUNNER_TEMP/native-tests/native-tests.tar.zst"
+          echo "Disk before the build:"; df -h /
+          set -m
+          { ${{ matrix.leg.run }} 2>&1 | tee "$log"; } &
+          build=$!
+          set +m
+          packing=""
+          while kill -0 "$build" 2>/dev/null; do
+            if [ -z "$packing" ] && [ -e "$archive" ]; then
+              packing=1; echo "Disk after the build, as the archive starts:"; df -h /
+            fi
+            free=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+            if [ -n "$free" ] && [ "$free" -lt 5 ]; then
+              kill -TERM -- "-$build" 2>/dev/null || true
+              wait "$build" || true
+              line="the runner's disk / has $free GB free, under 5 GB: stopped $LEG_NAME before the runner dies"
+              echo "::error::$line"; echo "$line" >> "$log"; df -h /
+              exit 1
+            fi
+            sleep 5
+          done
+          status=0; wait "$build" || status=$?
+          if [ -e "$archive" ]; then echo "Disk after the archive:"; else echo "Disk at the end:"; fi
+          df -h /
+          exit "$status"
 
       - id: coverage
         name: Check the planned legs against the build
@@ -980,7 +1022,13 @@ jobs:
           - id: rust-test-b
             name: tests, the rest
     steps:
-      - *rust-disk
+      - id: disk
+        name: Free runner disk space
+        run: |
+          if [ "$(df -BG --output=avail / | tail -1 | tr -dc '0-9')" -lt 50 ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          fi
+          df -h /
       - *rust-checkout
       - id: lfs
         uses: ./.github/actions/lfs
@@ -1030,16 +1078,26 @@ jobs:
           uv python install 3.13
           dirname "$(uv python find 3.13)" >> "$GITHUB_PATH"
 
+      # Every build of this run has ended before this job starts, so a side with no archive is a side whose build
+      # failed: its legs record that and run nothing, and the build's failure is read once, not in each leg.
       - id: binaries
         name: Take the test binaries
         env:
           GH_TOKEN: ${{ github.token }}
-        run: >-
-          node scripts/check/ci/download-artifact.mjs --run "$GITHUB_RUN_ID" --name native-tests-${{ matrix.side.sha }}
-          --dest "$RUNNER_TEMP/native-tests" --timeout 600 --attempt-timeout 120 --retries 4 --parallel 4
+        run: |
+          held=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100&name=native-tests-${{ matrix.side.sha }}" --jq '[.artifacts[] | select(.expired | not)] | length')
+          if [ "$held" = 0 ]; then
+            echo "not run: the test build failed (this run holds no native-tests-${{ matrix.side.sha }})"
+            echo "handed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          node scripts/check/ci/download-artifact.mjs --run "$GITHUB_RUN_ID" --name native-tests-${{ matrix.side.sha }} \
+            --dest "$RUNNER_TEMP/native-tests" --timeout 600 --attempt-timeout 120 --retries 4 --parallel 4
+          echo "handed=true" >> "$GITHUB_OUTPUT"
 
       - id: check
         name: Run ${{ matrix.leg.name }}
+        if: steps.binaries.outputs.handed == 'true'
         env:
           NATIVE_LEG: ${{ fromJSON(needs.plan.outputs.rust-legs)[matrix.leg.id] }}
         run: |
@@ -1055,6 +1113,7 @@ jobs:
           SIDES: ${{ matrix.side.name }}
           SHA: ${{ matrix.side.sha }}
           STEPS: ${{ toJSON(steps) }}
+          EXTRA: ${{ steps.binaries.outputs.handed == 'false' && '{"not_run":"the test build failed"}' || '{}' }}
         run: node -e "$FORK_CI_RECORD"
 
       - name: Upload the result
