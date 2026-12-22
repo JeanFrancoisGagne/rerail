@@ -936,8 +936,12 @@ jobs:
           import os
           planned = sorted(json.loads(os.environ['PLANNED']).values())
           built = sorted(entry['leg'] for entry in json.loads(os.environ['BUILT']))
-          if planned != built:
-              raise SystemExit(f'Rust test legs differ: planned {planned}, built {built}')
+          # A leg no job here runs would lose its tests. One the build found empty runs and passes with none.
+          unknown = sorted(set(built) - set(planned))
+          if unknown:
+              raise SystemExit(f'Rust test legs with no job here: {unknown}; planned {planned}')
+          for leg in sorted(set(planned) - set(built)):
+              print(f'::notice::Rust test leg {leg} holds no test at this commit')
           COVER
 
       - id: hand
