@@ -886,18 +886,32 @@ function recountedEvents(raw: Database.Database, scope: readonly string[] | unde
     WHERE ${where} ORDER BY started_at, session_id`).raw().all(...params) as Array<[string, number]>;
 }
 
+function pageQuery(since: number | undefined, checkout: string | undefined, cursor: string | undefined) {
+  return { limit: 3, ...(since === undefined ? {} : { since }), ...(checkout === undefined ? {} : { checkout }), ...(cursor === undefined ? {} : { cursor }) };
+}
+
 /** Every page of a query, three sessions a page, walked by its cursors. */
 function pagedSessions(reader: SqliteSessionReader, scope: readonly string[] | undefined, checkout: string | undefined, since: number | undefined) {
   const rows: unknown[] = [];
   const totals = new Set<number>();
   let cursor: string | undefined;
   do {
-    const page = reader.sessionPage({ limit: 3, ...(since === undefined ? {} : { since }), ...(checkout === undefined ? {} : { checkout }), ...(cursor === undefined ? {} : { cursor }) }, scope);
+    const page = reader.sessionPage(pageQuery(since, checkout, cursor), scope);
     rows.push(...page.sessions.map(({ sessionId, lastEventAt, eventCount, steers }) => ({ sessionId, lastEventAt, eventCount, steers })));
     totals.add(page.total);
     cursor = page.nextCursor ?? undefined;
   } while (cursor !== undefined);
   return { rows, total: totals.size === 1 ? [...totals][0] : [...totals] };
+}
+
+/** Each read of the session list at one scope, checkout and cutoff against a recount of the rows. */
+function expectRecounted(reader: SqliteSessionReader, raw: Database.Database, read: string, [scope, checkout, since]: readonly [string[] | undefined, string | undefined, number | undefined]) {
+  const recounted = recountedSessions(raw, scope, checkout, since);
+  expect(pagedSessions(reader, scope, checkout, since), read).toEqual({ rows: recounted, total: recounted.length });
+  const at = since ?? 0;
+  expect(reader.activeSessionCount(at, scope, checkout), read).toBe(recountedSessions(raw, scope, checkout, at).length);
+  expect(reader.sessionCount(at, scope, checkout), read).toBe(recountedStarts(raw, scope, checkout, at));
+  expect(reader.steerCount(at, scope, checkout), read).toBe(recountedSteers(raw, scope, checkout, at));
 }
 
 async function activityFixture() {
@@ -1309,12 +1323,7 @@ describe("one database for every repository", () => {
       for (const scope of [undefined, ["repo"], ["repo", "alias"]]) {
         for (const checkout of [undefined, "/w/a"]) {
           for (const since of [undefined, at - 1_200_000 - (at % 600_000), at - 700_001]) {
-            const recounted = recountedSessions(history.raw, scope, checkout, since);
-            const read = [JSON.stringify([round, scope, checkout, since])];
-            expect(pagedSessions(reader, scope, checkout, since), ...read).toEqual({ rows: recounted, total: recounted.length });
-            expect(reader.activeSessionCount(since ?? 0, scope, checkout), ...read).toBe(recountedSessions(history.raw, scope, checkout, since ?? 0).length);
-            expect(reader.sessionCount(since ?? 0, scope, checkout), ...read).toBe(recountedStarts(history.raw, scope, checkout, since ?? 0));
-            expect(reader.steerCount(since ?? 0, scope, checkout), ...read).toBe(recountedSteers(history.raw, scope, checkout, since ?? 0));
+            expectRecounted(reader, history.raw, JSON.stringify([round, scope, checkout, since]), [scope, checkout, since]);
           }
         }
         expect(reader.sessions(scope).map(row => [row.sessionId, row.eventCount])).toEqual(recountedEvents(history.raw, scope));

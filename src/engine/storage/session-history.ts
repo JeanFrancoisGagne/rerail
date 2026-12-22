@@ -17,9 +17,10 @@ export function interval(at: string): string {
 }
 
 /** The key the activity indexes order by: the interval of the newest event, else the end, else the start. A session with
- * no event keeps its exact time there, which falls in the same interval as the interval's start. */
-export function activityKey(row: string): string {
-  return `coalesce(${row}.last_event_interval, ${row}.ended_at, ${row}.started_at)`;
+ * no event keeps its exact time there, which falls in the same interval. Unqualified for an index expression. */
+export function activityKey(row?: string): string {
+  const of = row === undefined ? "" : `${row}.`;
+  return `coalesce(${of}last_event_interval, ${of}ended_at, ${of}started_at)`;
 }
 export function activityInterval(row: "NEW" | "OLD" | "sessions"): string {
   return interval(activityKey(row));
@@ -255,8 +256,8 @@ const receipt = (row: "NEW" | "OLD") => mark(`session_id = ${row}.session_id AND
 export const SESSION_HISTORY_STATEMENTS = [
   ...checkoutHistory,
   ...activityHistory,
-  `CREATE INDEX IF NOT EXISTS \`sessions_activity\` ON sessions (${activityKey("sessions")} DESC, session_id)`,
-  `CREATE INDEX IF NOT EXISTS \`sessions_repository_activity\` ON sessions (repository_id, ${activityKey("sessions")} DESC, session_id)`,
+  `CREATE INDEX IF NOT EXISTS \`sessions_activity\` ON sessions (${activityKey()} DESC, session_id)`,
+  `CREATE INDEX IF NOT EXISTS \`sessions_repository_activity\` ON sessions (repository_id, ${activityKey()} DESC, session_id)`,
   `CREATE TRIGGER IF NOT EXISTS \`sessions_repository_insert\` AFTER INSERT ON sessions BEGIN
     ${addSession}
   END`,
