@@ -809,6 +809,7 @@ function seeded(seed: number): () => number {
  * Writes picked at random over twelve sessions, each call going on from the last: events inside and across intervals,
  * replays with an older time, steer receipts, ends with and without events, moves to another repository, and, as a
  * scrub and the ageing of old events do, an event's update and the deletion of a session's oldest or newest events.
+ * Times fall on a one-minute grid, so sessions tie on their last activity and a cutoff falls on an event.
  */
 function randomHistory(path: string, random: () => number) {
   const store = closeAfterTest(new SqliteSessionStore(path, { repositoryId: "repo" }));
@@ -822,13 +823,13 @@ function randomHistory(path: string, random: () => number) {
   const writes: Array<(sessionId: string) => unknown> = [
     sessionId => event(sessionId, pick(["call", "result", "turn-end"]), at),
     sessionId => event(sessionId, "turn-end", at),
-    sessionId => event(sessionId, "user-prompt", at - Math.floor(random() * 1_500_000)),
+    sessionId => event(sessionId, "user-prompt", at - 60_000 * Math.floor(random() * 25)),
     sessionId => event(sessionId, "steering-delivered", at, { ruleIds: pick([[], ["a"], ["a", "b"]]) }),
     sessionId => store.closeSession(sessionId, at),
     sessionId => store.openSession({ host: "omp", sessionId, cwd: pick(cwds) }, at - 100_000, pick(["repo", "alias"])),
     sessionId => raw.prepare(`UPDATE events SET observed_at = observed_at - ?, payload_json = ? WHERE sequence =
       (SELECT sequence FROM events WHERE session_id = ? ORDER BY sequence DESC LIMIT 1 OFFSET ?)`)
-      .run(Math.floor(random() * 900_000), pick(["{}", '{"ruleIds":["a","b","c"]}']), sessionId, Math.floor(random() * 3)),
+      .run(60_000 * Math.floor(random() * 15), pick(["{}", '{"ruleIds":["a","b","c"]}']), sessionId, Math.floor(random() * 3)),
     sessionId => raw.prepare(`DELETE FROM events WHERE sequence IN (SELECT sequence FROM events WHERE session_id = ?
       ORDER BY sequence ${pick(["", "DESC"])} LIMIT ?)`).run(sessionId, 1 + Math.floor(random() * 3)),
   ];
@@ -838,7 +839,7 @@ function randomHistory(path: string, random: () => number) {
   };
   const history = (steps: number) => {
     for (const end = step + steps; step < end; step += 1) {
-      at += Math.floor(random() * 300_000);
+      at += 60_000 * Math.floor(random() * 5);
       if (opened.length === 0 || (opened.length < 12 && random() < 0.1)) open();
       else pick(writes)(pick(opened));
     }
@@ -1323,7 +1324,7 @@ describe("one database for every repository", () => {
       const at = history(50);
       for (const scope of [undefined, ["repo"], ["repo", "alias"]]) {
         for (const checkout of [undefined, "/w/a"]) {
-          for (const since of [undefined, at - 1_200_000 - (at % 600_000), at - 700_001]) {
+          for (const since of [undefined, at - 1_200_000 - (at % 600_000), at - 700_001, at - 120_000]) {
             expectRecounted(reader, history.raw, JSON.stringify([round, scope, checkout, since]), [scope, checkout, since]);
           }
         }
