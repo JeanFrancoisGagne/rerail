@@ -141,6 +141,12 @@ function enter(view: View): boolean {
   void refreshNow();
   return data.loaded;
 }
+/** Picks the range of `days` as the range control does: it asks for a read, and draws before any poll ends; what that draw reads. */
+function pick(days: number): boolean {
+  ui.range = days;
+  void refreshNow();
+  return data.loaded;
+}
 
 function setHidden(hidden: boolean): void {
   vi.stubGlobal("document", { hidden, addEventListener: (_: string, listener: () => void) => visibility.push(listener) });
@@ -626,6 +632,41 @@ describe("the dashboard following the daemon's change stream", () => {
     await settle();
 
     expect([data.disconnected, data.loaded]).toEqual([true, true]);
+  });
+
+  it("shows the Overview as loading when another range is picked while the daemon does not answer, until that range's reads answer", async () => {
+    await openOn("overview");
+    up = false;
+    void refreshNow();
+    await settle();
+
+    expect(pick(30)).toBe(false);
+    await settle();
+    expect(data.loaded).toBe(false);
+    up = true;
+    void refreshNow();
+    await settle();
+    expect(data.loaded).toBe(true);
+  });
+
+  it("keeps the Overview's lists while a range picked on a page whose daemon answers is read, and shows Loading once that read fails", async () => {
+    await openOn("overview");
+    const held = Promise.withResolvers<void>();
+    let activityReads = 0;
+    // The next poll's first activity read answers once the daemon has stopped; the range picked meanwhile is read after it.
+    readsThrough(async path => {
+      if (path !== "/api/rules/activity" || (activityReads += 1) > 1) return undefined;
+      await held.promise;
+      return json({ rules: {}, sessions: 0 });
+    });
+    void refreshNow();
+    await settle();
+
+    expect(pick(30)).toBe(true);
+    up = false;
+    held.resolve();
+    await settle();
+    expect([data.disconnected, data.loaded]).toEqual([true, false]);
   });
 
   it("opens the stream again after the pause once the daemon answers, and reads at its first message", async () => {
