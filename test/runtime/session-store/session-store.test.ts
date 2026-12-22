@@ -887,6 +887,27 @@ describe("one database for every repository", () => {
     },
   );
 
+  it("does not revisit expired receipts for machine activity", async () => {
+    const { reader, writer } = await activityFixture();
+    const db = readerConnection(() => reader.session("root"));
+    let visits = 0;
+    db.function("visit_events", () => ++visits);
+    db.exec("CREATE TEMP VIEW events AS SELECT rowid AS rowid, * FROM main.events WHERE visit_events()");
+    const recent = () => {
+      visits = 0;
+      expect(reader.steerCount(7)).toBe(6);
+      const count = visits;
+      expect(reader.deliveredByRule(7).get("a")).toEqual({ delivered: 2, alsoDeclined: 1 });
+      return { count, deliveries: visits - count };
+    };
+    const before = recent();
+    expect(before.count).toBeGreaterThan(0);
+    expect(before.deliveries).toBeGreaterThan(0);
+    writer.exec(`INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
+      SELECT session_id, 'early', 'steering-delivered', 1, '{"ruleIds":["a"]}' FROM sessions WHERE session_id <> 'claimant'`);
+    expect(recent()).toEqual(before);
+  });
+
   async function pageFixture() {
     const { store, reader, session, path, repositoryId } = await hudFixture("recent");
     store.openSession(session, 1);
