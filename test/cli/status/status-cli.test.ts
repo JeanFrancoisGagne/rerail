@@ -247,10 +247,9 @@ describe("rerail status", () => {
     }
 
     const { lines } = await commandHere(own);
-    const warnings = lines.filter(line => line.startsWith("Rerail database:"));
-    expect(warnings).toHaveLength(1);
-    expect(warnings[0]).toContain("over the 1 MB history limit");
-    expect(warnings[0]).toContain("run rerail reset in a repository");
+    expect(lines.filter(line => line.startsWith("Rerail database:"))).toEqual([
+      "Rerail database: over the 1 MB history limit. The daemon ends sessions that stay suspended past the day limit in Settings. To free space now, run rerail reset in a repository to erase its history and Since install counts.",
+    ]);
   });
 
   it("reset clears upgrade notices only for the history it removes", async () => {
