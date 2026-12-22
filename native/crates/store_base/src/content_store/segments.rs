@@ -129,13 +129,18 @@ pub fn free_number(dir: &Path, next: i64, path: &Path, number: impl Fn(&str) -> 
     if !occupied(std::fs::symlink_metadata(path).map(drop), cfg!(windows))? {
         return Ok(next);
     }
-    let mut last = next;
+    Ok(highest_number(dir, next, number)? + 1)
+}
+
+/// The highest of `from` and every number `number` reads in the names of `dir`'s files.
+fn highest_number(dir: &Path, from: i64, number: impl Fn(&str) -> Option<i64>) -> StoreResult<i64> {
+    let mut last = from;
     for entry in std::fs::read_dir(dir)? {
         if let Some(n) = entry?.file_name().to_str().and_then(&number) {
             last = last.max(n);
         }
     }
-    Ok(last + 1)
+    Ok(last)
 }
 
 /// Whether a stat of a name says a file holds it: one is there, or, on Windows (`windows`), a removed one whose last
@@ -573,13 +578,53 @@ pub fn publish(file: &Path, dest: &Path) -> std::io::Result<()> {
 }
 
 /// [`publish`] on Unix: a rename that refuses a taken name where the kernel has one, else a hard link and the old
-/// name removed. A refused file stays where it is, as a refused rename leaves it.
+/// name removed. A refused file stays where it is, as a refused rename leaves it. A file system with neither gets a
+/// rename once a look finds the name free (`publish_by`).
 #[cfg(not(any(windows, target_family = "wasm")))]
 pub fn publish(file: &Path, dest: &Path) -> std::io::Result<()> {
-    tempfile::TempPath::try_from_path(file)?.persist_noclobber(dest).map_err(|refused| {
-        let _ = refused.path.keep();
-        refused.error
+    publish_by(file, dest, |file, dest| {
+        tempfile::TempPath::try_from_path(file)?.persist_noclobber(dest).map_err(|refused| {
+            let _ = refused.path.keep();
+            refused.error
+        })
     })
+}
+
+/// `file` moved to `dest` by `exclusive`, a move that never replaces a file, or, where it answers that the file
+/// system has no such move (`unsupported`), by a rename once a look finds no file at `dest` (`rename_to_free`).
+#[cfg(not(any(windows, target_family = "wasm")))]
+fn publish_by(file: &Path, dest: &Path, exclusive: impl FnOnce(&Path, &Path) -> std::io::Result<()>) -> std::io::Result<()> {
+    match exclusive(file, dest) {
+        Err(e) if unsupported(&e) => rename_to_free(file, dest),
+        moved => moved,
+    }
+}
+
+/// `file` renamed to `dest` unless a file holds that name (EEXIST, as the exclusive move answers). Each caller
+/// publishes a number its own row reserves, inside the store's write transaction or after it commits
+/// (`SegmentKind::register`, the atoms' blocks), so no writer of the store takes the name between the look and the
+/// rename; only a program outside the store could.
+#[cfg(not(any(windows, target_family = "wasm")))]
+fn rename_to_free(file: &Path, dest: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(dest) {
+        Ok(_) => Err(std::io::Error::from_raw_os_error(libc::EEXIST)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::rename(file, dest),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether the exclusive move's error says the file system has none. tempfile tries `renameat2(RENAME_NOREPLACE)`
+/// (Linux) or `renameatx_np(RENAME_EXCL)` (macOS) and, after EINVAL or ENOSYS, a hard link. Linux's link(2) answers
+/// EPERM on a file system with no hard links; macOS's rename(2) and link(2) answer ENOTSUP where the file system has
+/// neither. ENOSYS and EOPNOTSUPP name an operation not implemented or not supported. Every other error, EEXIST first,
+/// is the move's own answer.
+#[cfg(not(any(windows, target_family = "wasm")))]
+fn unsupported(e: &std::io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    let codes = [libc::EPERM, libc::ENOSYS, libc::EOPNOTSUPP];
+    #[cfg(not(target_os = "linux"))]
+    let codes = [libc::ENOTSUP, libc::ENOSYS, libc::EOPNOTSUPP];
+    e.raw_os_error().is_some_and(|code| codes.contains(&code))
 }
 
 impl Drop for SealedSegments {
@@ -649,6 +694,60 @@ mod tests {
             let pending = || Err(std::io::Error::from_raw_os_error(code));
             assert!(matches!(occupied(pending(), false), Err(StoreError::Io(_))), "{code}");
             assert!(occupied(pending(), true).unwrap(), "{code}");
+        }
+    }
+
+    /// The errors by which a file system says it has no exclusive move (`unsupported`).
+    #[cfg(target_os = "linux")]
+    const NO_EXCLUSIVE_MOVE: [i32; 3] = [libc::EPERM, libc::ENOSYS, libc::EOPNOTSUPP];
+    #[cfg(all(unix, not(target_os = "linux")))]
+    const NO_EXCLUSIVE_MOVE: [i32; 3] = [libc::ENOTSUP, libc::ENOSYS, libc::EOPNOTSUPP];
+
+    #[cfg(unix)]
+    fn refused(code: i32) -> std::io::Result<()> {
+        Err(std::io::Error::from_raw_os_error(code))
+    }
+
+    /// A file system with no exclusive move (each error that says so, standing in for the move) still takes a batch's
+    /// segment at its number.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_system_with_no_exclusive_move_still_names_a_batch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("private");
+        for (seg, code) in (1..).zip(NO_EXCLUSIVE_MOVE) {
+            let batch = write_segments(&dir, &[(b"batch", 1, &[0; 32])], rerail_blocks::block::Flush::None).unwrap();
+            let (file, dest) = (batch.files()[0].clone(), segment_path(&dir, seg));
+            let bytes = std::fs::read(&file).unwrap();
+            assert_eq!(publish_by(&file, &dest, |_, _| refused(code)).map_err(|e| e.to_string()), Ok(()), "{code}");
+            assert_eq!(std::fs::read(&dest).unwrap(), bytes, "{code}");
+        }
+    }
+
+    /// There, a name a file holds is refused as the exclusive move refuses it, and the file keeps its bytes.
+    #[cfg(unix)]
+    #[test]
+    fn with_no_exclusive_move_a_taken_name_is_not_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (made, dest) = (tmp.path().join("1.seg.new"), tmp.path().join("1.seg"));
+        std::fs::write(&made, b"new").unwrap();
+        std::fs::write(&dest, b"old").unwrap();
+        let published = publish_by(&made, &dest, |_, _| refused(NO_EXCLUSIVE_MOVE[0])).map_err(|e| e.to_string());
+        assert_eq!(published, Err(std::io::Error::from_raw_os_error(libc::EEXIST).to_string()));
+        assert_eq!((std::fs::read(&made).unwrap(), std::fs::read(&dest).unwrap()), (b"new".to_vec(), b"old".to_vec()));
+    }
+
+    /// Any other error of the exclusive move is its answer: the file stays under its writer's name.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_missing_exclusive_move_takes_the_plain_rename() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (made, dest) = (tmp.path().join("1.seg.new"), tmp.path().join("1.seg"));
+        std::fs::write(&made, b"new").unwrap();
+        for code in [libc::EEXIST, libc::EACCES] {
+            let published = publish_by(&made, &dest, |_, _| refused(code)).map_err(|e| e.to_string());
+            assert_eq!(published, Err(std::io::Error::from_raw_os_error(code).to_string()));
+            assert!(!dest.exists(), "{code}");
         }
     }
 
