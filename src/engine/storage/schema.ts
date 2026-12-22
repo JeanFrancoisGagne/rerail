@@ -507,7 +507,6 @@ export const steerSessions = sqliteTable("steer_sessions", {
 }, table => [
   primaryKey({ columns: [table.sessionId, table.checkoutKey] }),
   index("steers_scope").on(table.checkoutKey, table.repositoryId, table.lastReceiptAt, table.sessionId),
-  index("steers_checkout").on(table.checkoutKey, table.lastReceiptAt, table.sessionId),
   index("feedback_scope").on(table.checkoutKey, table.repositoryId, table.sessionId).where(sql`${table.hasFeedback} = 1`),
 ]);
 
@@ -520,7 +519,6 @@ export const auditScopes = sqliteTable("audit_scopes", {
 }, table => [
   index("activity_repository").on(table.repositoryId, table.startedAt, table.auditId),
   index("activity_checkout_repository").on(table.checkoutPath, table.repositoryId, table.startedAt, table.auditId),
-  index("activity_checkout").on(table.checkoutPath, table.startedAt, table.auditId),
 ]);
 
 export const events = sqliteTable(

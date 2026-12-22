@@ -107,7 +107,6 @@ const removeCheckout = removeTotals("checkout_session_totals", oldCheckout, inte
 
 const checkoutHistory = [
   "CREATE INDEX IF NOT EXISTS `checkout_repository_activity` ON session_checkouts (checkout_path, repository_id, active_at DESC, session_id)",
-  "CREATE INDEX IF NOT EXISTS `checkout_activity` ON session_checkouts (checkout_path, active_at DESC, session_id)",
   "CREATE INDEX IF NOT EXISTS `checkout_starts` ON session_checkouts (checkout_path, started_at, repository_id)",
   `CREATE TRIGGER IF NOT EXISTS \`checkout_total_insert\` AFTER INSERT ON session_checkouts BEGIN ${addCheckout} END`,
   `CREATE TRIGGER IF NOT EXISTS \`checkout_total_delete\` AFTER DELETE ON session_checkouts BEGIN ${removeCheckout} END`,

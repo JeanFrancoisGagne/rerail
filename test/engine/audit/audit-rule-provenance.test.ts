@@ -607,8 +607,9 @@ describe("audit rule provenance", () => {
       // holds the file.
       expect(statSync(`${path}-wal`).size).toBe(0);
       readsAsWritten();
-      // The upgrade adds tables and indexes of its own to a baseline file, hence the margin.
-      expect(before - bytesInUse(path)).toBeGreaterThan(0.7 * extra);
+      // The upgrade adds tables, indexes and triggers of its own to a baseline file, hence the margin: the session
+      // history's alone take 37 pages (151,552 bytes) of every file.
+      expect(before - bytesInUse(path)).toBeGreaterThan(0.6 * extra);
 
       // A later audit of the same rules takes no copy of its own.
       const upgraded = bytesInUse(path);
@@ -1052,7 +1053,8 @@ describe("audit rule provenance", () => {
     expect(statSync(path).size).toBe(moved);
 
     // `rerail scrub` rewrites the file (`eraseFreedPages`): it shrinks to its pages in use, a small part of what it
-    // was.
+    // was. The schema's own pages stay: the session history's tables, indexes and triggers take 37 of them (151,552
+    // bytes), hence a quarter.
     const scrub = openRerailDatabase(path);
     try {
       expect(eraseFreedPages(scrub)).toBe(true);
@@ -1061,7 +1063,7 @@ describe("audit rule provenance", () => {
     }
     expect(pageBytes(path).free).toBe(0);
     expect(statSync(path).size).toBe(bytesInUse(path));
-    expect(statSync(path).size).toBeLessThan(before / 5);
+    expect(statSync(path).size).toBeLessThan(before / 4);
   });
 
   it("takes no write lock once nothing is left to move", async () => {

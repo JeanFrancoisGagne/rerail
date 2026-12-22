@@ -882,8 +882,19 @@ describe("one database for every repository", () => {
         SELECT session_id, 'turn', 'turn-end', 10, '{}' FROM sessions WHERE session_id LIKE 'quiet-%'`);
       expect(refresh(0, 6)).toEqual(before);
       const recent = refresh(7);
-      history("other", 11);
+      // Another repository's new session at the same path, with a steer, a finding and a note.
+      writer.exec(`INSERT INTO sessions (session_id, host, repository_id, started_at, cwd, checkout_path)
+          VALUES ('elsewhere', 'omp', 'other', 11, '/w/sub', '/w/sub');
+        INSERT INTO steer_feedback (id, rule_id, session_id, repository_id, reason, rerail_version, recorded_at)
+          VALUES ('elsewhere', 'a', 'elsewhere', 'other', 'wrong', '1', 12)`);
+      history("elsewhere", 11);
       expect([refresh(0, 6), refresh(7)]).toEqual([before, recent]);
+      // Steers before the cutoff in the repository's sessions, quiet ones included. The note's own session reads its
+      // earlier steers to place the note, so it gets none.
+      writer.exec(`INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
+        SELECT session_id, 'expired', 'steering-delivered', 1, '{"ruleIds":["a"]}' FROM sessions
+        WHERE repository_id = 'repo' AND session_id <> 'claimant'`);
+      expect(refresh(7)).toEqual(recent);
     },
   );
 
@@ -937,14 +948,17 @@ describe("one database for every repository", () => {
       db.exec(`CREATE TEMP VIEW ${table} AS SELECT rowid AS rowid, * FROM main.${table} WHERE visit_${table}()`);
     }
     for (let i = 2; i <= 9; i++) store.openSession({ ...session, sessionId: `old-${i}` }, i);
-    // Eight members. A repository scan also visits old-9 between the first two.
-    writer.exec(`UPDATE sessions SET checkout_path = '/selected' WHERE session_id <> 'old-9'`);
+    // Eight members. A repository scan also visits old-9 between the first two, and a checkout scan another
+    // repository's session there.
+    writer.exec(`UPDATE sessions SET checkout_path = '/selected' WHERE session_id <> 'old-9';
+      INSERT INTO sessions (session_id, host, cwd, checkout_path, repository_id, started_at)
+        VALUES ('across', 'omp', '/selected', '/selected', 'elsewhere', 9)`);
     store.append({ sessionId: session.sessionId, eventId: "next", kind: "turn-end", observedAt: 10, payload: {} });
     // The detail read needs the event count, not the events.
     expect(reader.session(session.sessionId)?.eventCount).toBe(2);
     expect.soft(reads.events).toBe(0);
     for (const [scope, query, total, deliveredViolations] of [
-      [undefined, { limit: 1 }, 9, 2], [[repositoryId], { limit: 1 }, 9, 1],
+      [undefined, { limit: 1 }, 10, 2], [[repositoryId], { limit: 1 }, 9, 1],
       [[repositoryId], { limit: 2, checkout: "/selected" }, 8, 0],
       [[repositoryId], { limit: 2, checkout: "/selected", since: 0 }, 8, 0],
       [[repositoryId, "alias"], { limit: 1 }, 9, 2], [[repositoryId, "alias"], { limit: 1, since: 0 }, 9, 2],
@@ -990,7 +1004,21 @@ describe("one database for every repository", () => {
       ('after', 'omp', '/w', '/w', 'repo', 101), ('next', 'omp', '/w', '/w', 'repo', 600000),
       ('other', 'omp', '/w', '/w', 'other', 101)`);
     expect(reader.sessionPage({ checkout: "/w", since: 100, limit: 1 }, ["repo"]).total).toBe(3);
-    expect(reader.sessionCount(100, ["repo"], "/w")).toBe(3);
+    const db = readerConnection(() => reader.session("at"));
+    let members = 0;
+    db.function("visit_members", () => ++members);
+    db.exec("CREATE TEMP VIEW session_checkouts AS SELECT rowid AS rowid, * FROM main.session_checkouts WHERE visit_members()");
+    const started = () => {
+      members = 0;
+      expect(reader.sessionCount(100, ["repo"], "/w")).toBe(3);
+      return members;
+    };
+    const read = started();
+    expect(read).toBeGreaterThan(0);
+    // Sessions that started before the cutoff are not read to count the ones after it.
+    writer.exec(`INSERT INTO sessions (session_id, host, cwd, checkout_path, repository_id, started_at) VALUES
+      ('old-1', 'omp', '/w', '/w', 'repo', 1), ('old-2', 'omp', '/w', '/w', 'repo', 2)`);
+    expect(started()).toBe(read);
   });
 
   it("includes a session in the checkout of a repository audit it claims", async () => {
