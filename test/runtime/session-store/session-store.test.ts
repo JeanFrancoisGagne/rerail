@@ -811,7 +811,8 @@ function seeded(seed: number): () => number {
 /**
  * Writes picked at random over twelve sessions, each call going on from the last: events inside and across intervals,
  * replays with an older time, steer receipts, ends with and without events, moves to another repository, and, as a
- * scrub and the ageing of old events do, an event's update and the deletion of a session's oldest or newest events.
+ * scrub and the ageing of old events do, an event's update and the deletion of a session's oldest or newest events,
+ * and a start moved earlier, which no build writes but the stored lower bound of every start must follow.
  * Times fall on a one-minute grid, so sessions tie on their last activity and a cutoff falls on an event.
  */
 function randomHistory(path: string, random: () => number) {
@@ -835,6 +836,7 @@ function randomHistory(path: string, random: () => number) {
       .run(60_000 * Math.floor(random() * 15), pick(["{}", '{"ruleIds":["a","b","c"]}']), sessionId, Math.floor(random() * 3)),
     sessionId => raw.prepare(`DELETE FROM events WHERE sequence IN (SELECT sequence FROM events WHERE session_id = ?
       ORDER BY sequence ${pick(["", "DESC"])} LIMIT ?)`).run(sessionId, 1 + Math.floor(random() * 3)),
+    sessionId => raw.prepare("UPDATE sessions SET started_at = started_at - ? WHERE session_id = ?").run(60_000 * (1 + Math.floor(random() * 30)), sessionId),
   ];
   const open = () => {
     opened.push(`s${opened.length}`);
@@ -1179,31 +1181,42 @@ describe("one database for every repository", () => {
   );
 
   // Each write that changes what the dashboard's all-time request reports, made on another connection to a reader that
-  // kept its answer.
+  // kept its answer after `setup`.
+  const tieClaim = "INSERT INTO audit_claimants (audit_id, session_id) VALUES ('tie', 'root')";
+  const plainAudit = `${auditColumns} VALUES ('plain', 'root', '/w/sub', 'repository', 'steer', 1,
+    '[{"ruleId":"a","revision":1}]', '[]', '[]', 11, 12, 'completed', '[]', '[]')`;
+  const emptyTie = `INSERT INTO audits (audit_id, session_id, repository_id, attribution, workspace_root, scope, mode, revision,
+    rule_provenance_json, paths_json, started_at, finished_at, status, violations_json, failures_json)
+    VALUES ('empty', NULL, 'repo', 'tie', '/w/sub', 'repository', 'steer', 1, '[]', '[]', 11, 12, 'completed', '[]', '[]')`;
   it.each([
-    ["an audit moves to another checkout", "UPDATE audits SET workspace_root = '/w' WHERE audit_id = 'own'"],
-    ["an audit finishes after its steer", "UPDATE audits SET finished_at = 20 WHERE audit_id = 'tie'"],
-    ["a finding is added", `UPDATE audits SET violations_json = '[{"ruleId":"a","path":"a.ts","code":"x"},{"ruleId":"a","path":"c.ts","code":"x"}]'
+    ["an audit moves to another checkout", "", "UPDATE audits SET workspace_root = '/w' WHERE audit_id = 'own'"],
+    ["an audit moves to another repository", "", "UPDATE audits SET repository_id = 'other' WHERE audit_id = 'tie'"],
+    ["an audit finishes after its steer", "", "UPDATE audits SET finished_at = 20 WHERE audit_id = 'tie'"],
+    ["a finding is added", "", `UPDATE audits SET violations_json = '[{"ruleId":"a","path":"a.ts","code":"x"},{"ruleId":"a","path":"c.ts","code":"x"}]'
       WHERE audit_id = 'own'`],
-    ["a finding is removed", "UPDATE audits SET violations_json = '[]' WHERE audit_id = 'own'"],
-    ["an audit with no finding comes", `${auditColumns} VALUES ('plain', 'root', '/w/sub', 'repository', 'steer', 1,
-      '[{"ruleId":"a","revision":1}]', '[]', '[]', 11, 12, 'completed', '[]', '[]')`],
-    ["a note is added", `INSERT INTO steer_feedback (id, rule_id, session_id, repository_id, reason, rerail_version, recorded_at)
+    ["a finding is removed", "", "UPDATE audits SET violations_json = '[]' WHERE audit_id = 'own'"],
+    ["an audit with no finding comes", "", plainAudit],
+    ["an audit with no finding goes", plainAudit, "DELETE FROM audits WHERE audit_id = 'plain'"],
+    ["a note is added", "", `INSERT INTO steer_feedback (id, rule_id, session_id, repository_id, reason, rerail_version, recorded_at)
       VALUES ('second', 'a', 'owner', 'repo', 'wrong', '1', 11)`],
-    ["a note moves to another session", "UPDATE steer_feedback SET session_id = 'sibling' WHERE id = 'note'"],
-    ["a note is removed", "DELETE FROM steer_feedback WHERE id = 'note'"],
-    ["a claim is added", "INSERT INTO audit_claimants (audit_id, session_id) VALUES ('tie', 'sibling')"],
-    ["a claim moves to another repository's session", "UPDATE audit_claimants SET session_id = 'other' WHERE audit_id = 'tie'"],
-    ["a claim is withdrawn", "DELETE FROM audit_claimants WHERE audit_id = 'tie'"],
-    ["a receipt comes in its session's interval", `INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
+    ["a note moves to another session", "", "UPDATE steer_feedback SET session_id = 'sibling' WHERE id = 'note'"],
+    ["a note is removed", "", "DELETE FROM steer_feedback WHERE id = 'note'"],
+    ["a claim is added", "", tieClaim],
+    ["a claim moves to another repository's session", tieClaim, "UPDATE audit_claimants SET session_id = 'other' WHERE session_id = 'root'"],
+    ["a claim is withdrawn", tieClaim, "DELETE FROM audit_claimants WHERE session_id = 'root'"],
+    ["a claim takes its session into the checkout", emptyTie, "INSERT INTO audit_claimants (audit_id, session_id) VALUES ('empty', 'sibling')"],
+    ["a claim's withdrawal takes its session out of the checkout", `${emptyTie}; INSERT INTO audit_claimants (audit_id, session_id)
+      VALUES ('empty', 'sibling')`, "DELETE FROM audit_claimants WHERE audit_id = 'empty'"],
+    ["a receipt comes in its session's interval", "", `INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
       VALUES ('root', 'second', 'steering-delivered', 11, '{"ruleIds":["a"]}')`],
-    ["a receipt is scrubbed", `UPDATE events SET payload_json = '{"ruleIds":["a","b"]}' WHERE session_id = 'root' AND kind = 'steering-delivered'`],
-    ["a receipt is dated before its audit finished", "UPDATE events SET observed_at = 5 WHERE session_id = 'owner' AND kind = 'steering-delivered'"],
-    ["a receipt is removed", "DELETE FROM events WHERE session_id = 'root' AND kind = 'steering-delivered'"],
-    ["a session moves to another repository", "UPDATE sessions SET repository_id = 'other' WHERE session_id = 'claimant'"],
-    ["a session leaves the checkout", "UPDATE sessions SET checkout_path = '/w' WHERE session_id = 'root'"],
-  ])("keeps the all-time rule activity until %s, then reads it as a fresh reader does", async (_, write) => {
+    ["a receipt is scrubbed", "", `UPDATE events SET payload_json = '{"ruleIds":["a","b"]}' WHERE session_id = 'root' AND kind = 'steering-delivered'`],
+    ["a receipt is dated before its audit finished", "", "UPDATE events SET observed_at = 5 WHERE session_id = 'owner' AND kind = 'steering-delivered'"],
+    ["a receipt is removed", "", "DELETE FROM events WHERE session_id = 'root' AND kind = 'steering-delivered'"],
+    ["a session moves to another repository", "", "UPDATE sessions SET repository_id = 'other' WHERE session_id = 'claimant'"],
+    ["a session leaves the checkout", "", "UPDATE sessions SET checkout_path = '/w' WHERE session_id = 'root'"],
+  ])("keeps the all-time rule activity until %s, then reads it as a fresh reader does", async (_, setup, write) => {
     const { reader, writer, path } = await activityFixture();
+    writer.exec(setup);
     const audits = closeAfterTest(new SqliteAuditReader(path));
     const before = allTimeActivity(reader, audits);
     writer.exec(write);
@@ -1212,20 +1225,19 @@ describe("one database for every repository", () => {
     expect(allTimeActivity(reader, audits)).toEqual(fresh);
   });
 
-  // An audit can be recorded before its session and outlive it; only a session of the repository puts it there.
-  it.each([
-    ["its session opens after it", `${auditColumns} VALUES ('late', 'late', '/w/sub', 'repository', 'steer', 1, '[]', '[]', '[]',
-        7, 8, 'completed', '[{"ruleId":"a","path":"d.ts","code":"x"}]', '[]');
-      INSERT INTO sessions (session_id, host, repository_id, started_at, cwd, checkout_path) VALUES ('late', 'omp', 'repo', 7, '/w/sub', '/w/sub')`,
-    { violations: 3, sessions: 3 }],
-    ["its session is deleted", "DELETE FROM events WHERE session_id = 'owner'; DELETE FROM sessions WHERE session_id = 'owner'",
-      { violations: 1, sessions: 1 }],
-  ] as const)("counts an audit in its repository's all-time activity by its session when %s", async (_, write, rule) => {
+  // An audit can be recorded before its session and outlive it: it counts in its repository while its session is there.
+  it("counts an audit in its repository's all-time activity while its session is there", async () => {
     const { writer, path } = await activityFixture();
     const audits = closeAfterTest(new SqliteAuditReader(path));
-    expect(audits.ruleActivity(0, ["repo"]).get("a")).toMatchObject({ violations: 2, sessions: 2 });
-    writer.exec(write);
-    expect(audits.ruleActivity(0, ["repo"]).get("a")).toMatchObject(rule);
+    const rule = () => audits.ruleActivity(0, ["repo"]).get("a");
+    expect(rule()).toMatchObject({ violations: 2, sessions: 2 });
+    writer.exec(`${auditColumns} VALUES ('late', 'late', '/w/sub', 'repository', 'steer', 1, '[]', '[]', '[]', 7, 8, 'completed',
+      '[{"ruleId":"a","path":"d.ts","code":"x"}]', '[]')`);
+    expect(rule()).toMatchObject({ violations: 2, sessions: 2 });
+    writer.exec("INSERT INTO sessions (session_id, host, repository_id, started_at, cwd, checkout_path) VALUES ('late', 'omp', 'repo', 7, '/w/sub', '/w/sub')");
+    expect(rule()).toMatchObject({ violations: 3, sessions: 3 });
+    writer.exec("DELETE FROM sessions WHERE session_id = 'late'");
+    expect(rule()).toMatchObject({ violations: 2, sessions: 2 });
   });
 
   async function pageFixture() {
