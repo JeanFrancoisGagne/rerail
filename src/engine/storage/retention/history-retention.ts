@@ -469,14 +469,22 @@ const REBUILT_LOG_TRIES = 3;
 /** Copies the log into the database file and empties it (`wal_checkpoint(TRUNCATE)`): whether no read or writer stopped it. */
 const logEmptied = (client: Database.Database): boolean => (client.pragma("wal_checkpoint(TRUNCATE)") as Array<{ busy: number }>)[0]?.busy === 0;
 
-/** `step`, with `client` waiting up to `waitMs` inside SQLite for another connection's lock, then as it waited before. */
-function waitingInSqlite<T>(client: Database.Database, waitMs: number, step: () => T): T {
-  const before = Number(client.pragma("busy_timeout", { simple: true }));
+/**
+ * `step` on `client` as a rebuild needs it, then `client` as it was: a wait of up to `waitMs` inside SQLite for another
+ * connection's lock, and no automatic checkpoint after a commit (`wal_autocheckpoint`). After `VACUUM` that checkpoint
+ * would copy the whole rebuilt file with the write lock free, and the daemon's thread waited for it (2 s with 2 GB kept,
+ * measured); the copy that follows instead holds the write lock, as the rebuild did.
+ */
+function asRebuilding<T>(client: Database.Database, waitMs: number, step: () => T): T {
+  const busy = Number(client.pragma("busy_timeout", { simple: true }));
+  const every = Number(client.pragma("wal_autocheckpoint", { simple: true }));
   client.pragma(`busy_timeout = ${waitMs}`);
+  client.pragma("wal_autocheckpoint = 0");
   try {
     return step();
   } finally {
-    client.pragma(`busy_timeout = ${before}`);
+    client.pragma(`busy_timeout = ${busy}`);
+    client.pragma(`wal_autocheckpoint = ${every}`);
   }
 }
 
@@ -493,7 +501,7 @@ async function rebuild(database: RerailDatabase, options: HistoryUpkeepOptions):
     const short = roomShort(client.name, pagesOf(client), options.disk ?? readDisk);
     if (short !== undefined) return short;
     client.pragma("auto_vacuum = INCREMENTAL");
-    return waitingInSqlite(client, waitMs, () => eraseFreedPages(database));
+    return asRebuilding(client, waitMs, () => eraseFreedPages(database));
   });
   if (rebuilt === false) await copyRebuiltLog(client, batches, waitMs);
   return typeof rebuilt === "object" ? rebuilt : undefined;
@@ -502,7 +510,7 @@ async function rebuild(database: RerailDatabase, options: HistoryUpkeepOptions):
 /** The copy of a rebuilt file's log, tried again after a pause while a read of the file before it outlasted the wait. */
 async function copyRebuiltLog(client: Database.Database, batches: Batches, waitMs: number): Promise<void> {
   for (let tries = 1; tries < REBUILT_LOG_TRIES; tries += 1) {
-    if (await batches.once(() => waitingInSqlite(client, waitMs, () => logEmptied(client))) !== false) return;
+    if (await batches.once(() => asRebuilding(client, waitMs, () => logEmptied(client))) !== false) return;
   }
 }
 
