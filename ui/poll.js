@@ -328,11 +328,21 @@ async function loadPacks() {
       data.packsSkipped = body.skipped;
       data.packsAnswered = true;
     }
-    if (data.packsAnswered) recordMissingPacks();
-    return body !== undefined;
+    return data.packsAnswered && packsShownMoved(body);
   } finally {
     if (started === generation) data.packsPending = false;
   }
+}
+
+/**
+ * Records the packs the rules name that are still absent (`recordMissingPacks`): whether what the page shows moved, by
+ * a new packs body (`body`) or, on a 304, by those absent packs, through which alone the read's end (`packsPending`)
+ * shows.
+ */
+function packsShownMoved(body) {
+  const before = data.missingPacks;
+  recordMissingPacks();
+  return body !== undefined || before.size !== data.missingPacks.size || [...before].some(id => !data.missingPacks.has(id));
 }
 
 /** The daemon's health. Its experiment list gates reads and resets that gate when the daemon restarts. */
@@ -916,15 +926,25 @@ export function setNeeds(needs) {
   pageNeeds = needs;
 }
 
-/** Each need of the poll `asked` as one read (`landing`), which lands once all its reads answer: whether one brought a change. */
+/**
+ * Each need of the poll `asked`: each of its reads is drawn as it lands (`landing`), whatever became of the need's
+ * other reads, and the need is in once all of them answered (`needLanded`). Whether one brought a change.
+ */
 function neededJobs(since, health, asked) {
   const jobs = [];
   for (const name of new Set(asked.needs)) {
     const load = NEEDS[name];
     if (load === undefined) throw new Error(`No poll need is called "${name}"`);
-    jobs.push(landing(asked, Promise.all([load(since, health)].flat()).then(changed => changed.some(Boolean)), [name]));
+    const reads = [load(since, health)].flat().map(read => landing(asked, Promise.resolve(read), null));
+    jobs.push(needLanded(asked, Promise.all(reads).then(changed => changed.some(Boolean)), name));
   }
   return jobs;
+}
+
+/** The need `name` of the poll `asked` is in once all its reads (`reads`) answered; each drew what it brought itself. */
+function needLanded(asked, reads, name) {
+  void reads.then(() => { if (asked.generation === generation) answered([name], asked.range); }, () => undefined);
+  return reads;
 }
 
 /** The scoped repository's context (first, when its key is not known yet), then what the poll `asked` needs. */

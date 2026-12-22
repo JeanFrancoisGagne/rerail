@@ -1,10 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { changeScope, refreshNow, setNeeds, startPolling } from "../../../ui/poll.js";
-import { data, packById, setScope, ui } from "../../../ui/state.js";
+import { data, hasPendingPackDefinitions, packById, setScope, ui } from "../../../ui/state.js";
+import * as shell from "../../../ui/shell.js";
 import { editedIn } from "../../../ui/render/rule-changes.js";
 import { currentNeeds } from "../../../ui/views/index.js";
 import type { MergeAssistStatus } from "../../../src/engine/index.js";
 import { sampleStatus } from "../../support/merge-assist/status.js";
+
+/** The shell's own close of the sheet, which the dashboard modules' declarations (test/support/ui-modules.d.ts) leave out. */
+const { closePanel } = shell as unknown as { closePanel: () => void };
 
 /**
  * The daemon's change stream as the test writes it: `send` one message, `end` it as a stopping daemon does; `cancelled`
@@ -106,10 +110,13 @@ const after = async (ms: number): Promise<void> => {
 };
 const readsOf = (path: string): number => reads.filter(p => p === path).length;
 
-/** Answers each read from `read` first, by path: what it gives or throws, or the daemon's own answer for `undefined`. */
-function readsThrough(read: (path: string) => Promise<Response | undefined>): void {
+/**
+ * Answers each read from `read` first, by path (and by its whole address, `url`): what it gives or throws, or the
+ * daemon's own answer for `undefined`.
+ */
+function readsThrough(read: (path: string, url: URL) => Promise<Response | undefined>): void {
   const daemon = globalThis.fetch;
-  vi.stubGlobal("fetch", async (input: URL, init?: RequestInit) => (await read(new URL(input).pathname)) ?? daemon(input, init));
+  vi.stubGlobal("fetch", async (input: URL, init?: RequestInit) => (await read(new URL(input).pathname, new URL(input))) ?? daemon(input, init));
 }
 
 /** Runs `seen` at each draw of the page. */
@@ -427,6 +434,78 @@ describe("the dashboard following the daemon's change stream", () => {
     }
   });
 
+  // Two needs hold two reads each: the one that lands is drawn whatever became of the other.
+  const sinceInstall = (url: URL): boolean => url.pathname === "/api/rules/activity" && url.searchParams.get("since") === "0";
+  it.each([
+    { other: "the since-install activity read failed", view: "pack" as View, session: null, fails: true },
+    { other: "the since-install activity read is held", view: "pack" as View, session: null, fails: false },
+    { other: "the selected session's violations read is held", view: "sessions" as View, session: "s1", fails: false },
+  ])("draws a need's read a short wait after it lands, though $other", async ({ view, session, fails }) => {
+    const other = Promise.withResolvers<void>();
+    const lands = Promise.withResolvers<void>();
+    const answers: Record<string, unknown> = {
+      "/api/rules/activity": { rules: {}, sessions: 3 },
+      "/api/sessions/s1": { session: { sessionId: "s1", eventCount: 1, endedAt: null }, gaps: null, declined: { violations: 0 } },
+      "/api/sessions/s1/events": { events: [], nextAfter: 0 },
+      "/api/violations": { violations: [], total: 0, nextCursor: null },
+    };
+    readsThrough(async (path, url) => {
+      if (sinceInstall(url) || path === "/api/violations") {
+        if (fails) throw new TypeError("fetch failed");
+        await other.promise;
+      } else if (path === "/api/rules/activity" || path === "/api/sessions/s1") await lands.promise;
+      return path in answers ? json(answers[path]) : undefined;
+    });
+    const drawn: unknown[] = [];
+    atEachDraw(() => drawn.push(session === null ? data.activitySessions : data.sessionDetail.get(session)?.loaded));
+    ui.view = view;
+    ui.selectedSession = session;
+
+    try {
+      void refreshNow();
+      await after(100);
+      const before = drawn.length;
+      lands.resolve();
+      await after(100);
+
+      expect(drawn.slice(before)).toEqual([session === null ? 3 : true]);
+    } finally {
+      other.resolve();
+      lands.resolve();
+      await settle();
+      ui.selectedSession = null;
+    }
+  });
+
+  it("draws a pack the rules name as absent a short wait after the packs read answers 304, while the poll is held", async () => {
+    const repositories = Promise.withResolvers<void>();
+    const packs = Promise.withResolvers<void>();
+    readsThrough(async path => {
+      if (path === "/api/repositories") await repositories.promise;
+      if (path === "/api/repository/rules") {
+        return json({ rules: [{ rule: { id: "no-any" }, folder: "", on: true, source: { kind: "pack", id: "typescript" } }], unavailable: [] });
+      }
+      if (path !== "/api/rule-packs") return undefined;
+      await packs.promise;
+      return new Response(null, { status: 304 });
+    });
+    const pending: boolean[] = [];
+    atEachDraw(() => pending.push(hasPendingPackDefinitions()));
+
+    try {
+      void refreshNow();
+      await after(100);
+      packs.resolve();
+      await after(100);
+
+      expect(pending).toEqual([true, false]);
+    } finally {
+      repositories.resolve();
+      packs.resolve();
+      await settle();
+    }
+  });
+
   it("warns of a draw listener that throws as a read lands after its poll failed", async () => {
     const rules = Promise.withResolvers<void>();
     readsThrough(async path => {
@@ -620,13 +699,14 @@ describe("the dashboard following the daemon's change stream", () => {
     }
   });
 
-  it("keeps a new scope's page loaded when the previous scope's reads answer after its own", async () => {
+  it("shows a new scope's page as loading while its own rules read is out, though the previous scope's answered", async () => {
     const oldRules = Promise.withResolvers<void>();
+    const newRules = Promise.withResolvers<void>();
     let repositoriesReads = 0;
     let rulesReads = 0;
     readsThrough(async path => {
       if (path === "/api/repositories" && (repositoriesReads += 1) === 1) throw new TypeError("fetch failed");
-      if (path === "/api/repository/rules" && (rulesReads += 1) === 1) await oldRules.promise;
+      if (path === "/api/repository/rules") await ((rulesReads += 1) === 1 ? oldRules : newRules).promise;
       return undefined;
     });
 
@@ -635,13 +715,16 @@ describe("the dashboard following the daemon's change stream", () => {
       await settle();
       changeScope({ repository: "A", checkout: "/work/b" });
       await settle();
-      expect(data.loaded).toBe(true);
       oldRules.resolve();
       await settle();
+      expect(enter(ui.view)).toBe(false);
 
+      newRules.resolve();
+      await settle();
       expect(data.loaded).toBe(true);
     } finally {
       oldRules.resolve();
+      newRules.resolve();
       await settle();
     }
   });
@@ -716,8 +799,12 @@ describe("the dashboard following the daemon's change stream", () => {
 
     expect(pick(30)).toBe(false);
     await settle();
-    ui.panel = null;
-    expect(data.loaded).toBe(false);
+    const loadedAtDraw: boolean[] = [];
+    atEachDraw(() => loadedAtDraw.push(data.loaded));
+    closePanel();
+    void refreshNow();
+    await settle();
+    expect(loadedAtDraw).toEqual([false]);
   });
 
   it("shows the Overview as loading when another range is picked while the daemon does not answer, until that range's reads answer", async () => {
