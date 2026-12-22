@@ -56,7 +56,7 @@ function earliest(...moments) {
 
 /** Before the first answer, or a browser without the dashboard's capability. */
 function linkStatus() {
-  if (!data.loaded && !data.disconnected && !data.accessRequired) return { cls: "", text: "Connecting…", title: `Waiting for the local daemon at ${location.origin}.` };
+  if (!(data.repository ?? data.loaded) && !data.disconnected && !data.accessRequired) return { cls: "", text: "Connecting…", title: `Waiting for the local daemon at ${location.origin}.` };
   if (!data.accessRequired) return null;
   return { cls: "down", text: "Needs the dashboard link",
     title: `${location.origin} answers only a browser that has opened its dashboard link once. Run rerail manage, or rerail daemon start --open, on this computer.` };

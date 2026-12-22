@@ -63,3 +63,22 @@ test("the Overview entered from Sessions while the daemon does not answer waits 
   await expect(page.getByRole("heading", { name: "No sessions yet." })).toBeHidden();
   await expect(page.getByText(/^Hi! Rerail is on in /u)).toBeHidden();
 });
+
+test("the top bar says Live, not Connecting…, while the Overview entered from Sessions waits for its own reads", async ({ page, rerail }) => {
+  await page.goto(await rerail.dashboard("mature", { hash: "sessions" }));
+  await expect(page.locator("#statusText")).toHaveText("Live");
+  // Of the two views, only the Overview reads the pending migrations: its first poll stays out while that read waits.
+  const migrations = Promise.withResolvers<void>();
+  await page.route(url => url.pathname === "/api/migrations", async route => {
+    await migrations.promise;
+    return route.abort();
+  });
+
+  try {
+    await page.locator('#sidenav [data-i="overview"]').click();
+    await expect(page.locator('#content [data-tile="sessions"]')).toBeVisible();
+    await expect(page.locator("#statusText")).toHaveText("Live");
+  } finally {
+    migrations.resolve();
+  }
+});
