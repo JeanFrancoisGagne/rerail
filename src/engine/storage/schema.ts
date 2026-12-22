@@ -990,9 +990,6 @@ export const keptViolations = sqliteTable(
   table => [uniqueIndex("kept_violations_place").on(table.part, table.place, table.claimed, table.attributed, table.logged, table.delivered, table.declined)],
 );
 
-/** The tables of what the history upkeep kept; `rerail reset` removes a repository's rows by repository (`forgetKeptHistory`). */
-export const KEPT_HISTORY_TABLES = [keptSessions, keptRuleCounts, keptViolations] as const;
-
 /** The `migrations.ts` steps a file has run, by id. */
 export const schemaMigrations = sqliteTable("schema_migrations", {
   id: text("id").primaryKey(),
