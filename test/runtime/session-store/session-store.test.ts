@@ -1099,6 +1099,11 @@ describe("one database for every repository", () => {
       SELECT 'second-' || v, 'sibling', '/w', 'repository', 'steer', 1, '[]', '[]', 7 + v, 8 + v, 'completed',
         '[{"ruleId":"a","path":"d.ts","code":"x"}]', '[]' FROM n`);
     expect(read()).toEqual(before);
+    // An audit moved into the checkout counts there, and once removed it is neither counted nor read.
+    writer.exec("UPDATE audits SET workspace_root = '/w/sub' WHERE audit_id = 'second-1'");
+    expect(read().activity).not.toEqual(before.activity);
+    writer.exec("DELETE FROM audits WHERE audit_id = 'second-1'");
+    expect(read()).toEqual(before);
   });
 
   async function pageFixture() {
