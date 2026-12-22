@@ -470,6 +470,8 @@ export const sessions = sqliteTable(
 export const sessionTotals = sqliteTable("session_totals", {
   id: integer("id").primaryKey(),
   total: integer("total").notNull(),
+  /** At or before every session's start, so a cutoff at or before it counts every session. */
+  firstStart: integer("first_start"),
 });
 
 /** One total per repository for the Sessions view and one per occupied ten-minute interval for the Overview. */
@@ -523,6 +525,12 @@ export const auditScopes = sqliteTable("audit_scopes", {
   index("activity_repository").on(table.repositoryId, table.startedAt, table.auditId),
   index("activity_checkout_repository").on(table.checkoutPath, table.repositoryId, table.startedAt, table.auditId),
 ]);
+
+/** A random stamp per scope that a write changing its rule activity moves: '' for the machine, ':' and a repository key. */
+export const activityStamps = sqliteTable("activity_stamps", {
+  scope: text("scope").primaryKey(),
+  stamp: text("stamp").notNull(),
+});
 
 export const events = sqliteTable(
   "events",

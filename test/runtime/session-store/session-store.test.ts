@@ -853,11 +853,26 @@ function randomHistory(path: string, random: () => number) {
 
 const RECEIPT_SIZE = "CASE WHEN json_valid(payload_json) THEN max(1, coalesce(json_array_length(payload_json, '$.ruleIds'), 0)) ELSE 0 END";
 
-/** The rows of `sessions` and its derived columns in `scope` and `checkout`, as SQL over the stored rows. */
+/** Main's read-time checkout filter (`sessionInCheckout` at the base), independent of the triggers and the stored rows:
+ * a recorded root, an unrooted path under `root` and no deeper registered checkout, an own ongoing audit, a claim. */
+function checkoutMembersByMain(root: string): string {
+  const at = `'${root}'`;
+  return `SELECT session_id FROM (SELECT *, coalesce(canonical_cwd, cwd) AS path FROM sessions) s WHERE checkout_path = ${at}
+    OR (checkout_path IS NULL AND (path = ${at} OR substr(path, 1, length(${at})+1) IN (${at}||'/', ${at}||'\\'))
+      AND NOT EXISTS (SELECT 1 FROM checkouts nested WHERE length(nested.checkout_path) > length(${at})
+        AND substr(nested.checkout_path, 1, length(${at})+1) IN (${at}||'/', ${at}||'\\')
+        AND (path = nested.checkout_path OR substr(path, 1, length(nested.checkout_path)+1)
+          IN (nested.checkout_path||'/', nested.checkout_path||'\\'))))
+    OR EXISTS (SELECT 1 FROM audits a WHERE a.session_id = s.session_id AND origin = 'ongoing' AND workspace_root = ${at})
+    OR EXISTS (SELECT 1 FROM audit_claimants c JOIN audits a USING (audit_id) WHERE c.session_id = s.session_id
+      AND a.session_id IS NULL AND origin = 'ongoing' AND workspace_root = ${at})`;
+}
+
+/** The rows of `sessions` in `scope` and `checkout`, the checkout's members taken by main's rule. */
 function scopeFilter(scope: readonly string[] | undefined, checkout: string | undefined): { where: string; params: string[] } {
   const repositories = scope === undefined ? "1" : `repository_id IN (${scope.map(() => "?").join(", ")})`;
-  const members = checkout === undefined ? "1" : "session_id IN (SELECT session_id FROM session_checkouts WHERE checkout_path = ?)";
-  return { where: `${repositories} AND ${members}`, params: [...(scope ?? []), ...(checkout === undefined ? [] : [checkout])] };
+  const members = checkout === undefined ? "1" : `session_id IN (${checkoutMembersByMain(checkout)})`;
+  return { where: `${repositories} AND ${members}`, params: [...(scope ?? [])] };
 }
 
 /** Main's answer for a session page, recounted from the events: newest event by sequence, else end, else start. */
@@ -918,6 +933,31 @@ function expectRecounted(reader: SqliteSessionReader, raw: Database.Database, re
   expect(reader.steerCount(at, scope, checkout), read).toBe(recountedSteers(raw, scope, checkout, at));
 }
 
+/** A visit count without the events, which a kept all-time read walks once for those written since it was kept. */
+function withoutEvents({ events: _events, ...visits }: Record<string, number>): Record<string, number> {
+  return visits;
+}
+
+/** The repository, its checkout `/w/sub` and the whole machine, as the dashboard's all-time request scopes them. */
+const ACTIVITY_SCOPES = [[["repo"], undefined], [["repo"], "/w/sub"], [undefined, undefined]] as const;
+
+/** Every all-time figure of the dashboard's activity request for each scope. */
+function allTimeActivity(reader: SqliteSessionReader, audits: SqliteAuditReader) {
+  return ACTIVITY_SCOPES.map(([scope, checkout]) => ({
+    started: reader.sessionCount(0, scope, checkout),
+    active: reader.activeSessionCount(0, scope, checkout),
+    steers: reader.steerCount(0, scope, checkout),
+    byRule: Object.fromEntries(reader.steersByRule(0, scope, checkout)),
+    delivered: Object.fromEntries(reader.deliveredByRule(0, scope, checkout)),
+    declined: Object.fromEntries(reader.declinedByRule(0, scope, checkout)),
+    rules: Object.fromEntries(audits.ruleActivity(0, scope, checkout)),
+    withViolations: audits.sessionsWithViolations(0, scope, checkout),
+  }));
+}
+
+const auditColumns = `INSERT INTO audits (audit_id, session_id, workspace_root, scope, mode, revision, rule_revisions_json,
+  rule_provenance_json, paths_json, started_at, finished_at, status, violations_json, failures_json)`;
+
 async function activityFixture() {
   await temporaryDirectory();
   const path = defaultRerailDatabasePath();
@@ -968,19 +1008,9 @@ describe("one database for every repository", () => {
 
   it("keeps recorded roots, nested fallbacks, own audits and claims consistent with the original checkout filter", async () => {
     const { writer } = await activityFixture();
-    // The read-time sessionInCheckout predicate, independent of the triggers and the stored rows.
-    const original = writer.prepare(`WITH paths AS (SELECT *, coalesce(canonical_cwd, cwd) AS path FROM sessions)
-      SELECT session_id FROM paths s WHERE checkout_path = @root
-      OR (checkout_path IS NULL AND (path = @root OR substr(path, 1, length(@root)+1) IN (@root||'/', @root||'\\'))
-        AND NOT EXISTS (SELECT 1 FROM checkouts nested WHERE length(nested.checkout_path) > length(@root)
-          AND substr(nested.checkout_path, 1, length(@root)+1) IN (@root||'/', @root||'\\')
-          AND (path = nested.checkout_path OR substr(path, 1, length(nested.checkout_path)+1)
-            IN (nested.checkout_path||'/', nested.checkout_path||'\\'))))
-      OR EXISTS (SELECT 1 FROM audits a WHERE a.session_id = s.session_id AND origin = 'ongoing' AND workspace_root = @root)
-      OR EXISTS (SELECT 1 FROM audit_claimants c JOIN audits a USING (audit_id) WHERE c.session_id = s.session_id
-        AND a.session_id IS NULL AND origin = 'ongoing' AND workspace_root = @root) ORDER BY session_id`).pluck();
+    const original = (root: string) => writer.prepare(`${checkoutMembersByMain(root)} ORDER BY session_id`).pluck().all();
     const stored = writer.prepare("SELECT session_id FROM session_checkouts WHERE checkout_path = ? ORDER BY session_id").pluck();
-    const differ = () => ["/w", "/w/sub", "/w/sub/src", "/else"].map(root => [root, stored.all(root), original.all({ root })])
+    const differ = () => ["/w", "/w/sub", "/w/sub/src", "/else"].map(root => [root, stored.all(root), original(root)])
       .filter(([, mine, theirs]) => JSON.stringify(mine) !== JSON.stringify(theirs));
     expect(differ()).toEqual([]);
     // An audit moved to another checkout, a claim handed to another session and then withdrawn take back the
@@ -1007,8 +1037,8 @@ describe("one database for every repository", () => {
           VALUES (?, 'extra', 'steering-delivered', ?, '{"ruleIds":["a"]}')`).run(id, at);
       });
       history("root", 4);
-      const tables = ["sessions", "session_checkouts", "steer_sessions", "events", "steer_feedback",
-        "audit_scopes", "audit_violations", "rule_violation_rollup", "audit_rule_set_uses"];
+      const tables = ["sessions", "session_checkouts", "steer_sessions", "events", "steer_feedback", "audit_scopes",
+        "audit_violations", "rule_violation_rollup", "audit_rule_set_uses", "repository_session_totals", "checkout_session_totals"];
       let visits: Record<string, number> = {};
       for (const db of [readerConnection(() => reader.session("root")), readerConnection(() => audits.ruleActivity(0))]) {
         for (const table of tables) {
@@ -1032,21 +1062,25 @@ describe("one database for every repository", () => {
         expect(audits.sessionsWithViolations(...scope)).toBe(2 + earlier);
         return visits;
       };
-      const before = refresh(0);
-      expect(before.events).toBeGreaterThan(0);
-      expect(before.audit_violations).toBeGreaterThan(0);
+      const first = refresh(0);
+      expect(first.events).toBeGreaterThan(0);
+      expect(first.audit_violations).toBeGreaterThan(0);
+      const [before, recent] = [refresh(0), refresh(7)];
+      // Quiet sessions on three later days: each starts and ends in an interval of its own.
       writer.exec(`INSERT INTO sessions (session_id, host, repository_id, started_at, cwd, checkout_path)
-        SELECT 'quiet-' || session_id, host, 'repo', 1, '/w/sub', '/w/sub' FROM sessions;
+        SELECT 'quiet-' || session_id, host, 'repo', 86400000 * (1 + rowid % 3), '/w/sub', '/w/sub' FROM sessions;
         INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
-        SELECT session_id, 'turn', 'turn-end', 10, '{}' FROM sessions WHERE session_id LIKE 'quiet-%'`);
-      expect(refresh(0, 6)).toEqual(before);
-      const recent = refresh(7);
+        SELECT session_id, 'turn', 'turn-end', started_at + 900000, '{}' FROM sessions WHERE session_id LIKE 'quiet-%'`);
+      // The first all-time refresh after a write walks the events written since and nothing else; the next reads none.
+      expect(withoutEvents(refresh(0, 6))).toEqual(withoutEvents(before));
+      expect([refresh(0, 6), refresh(7)]).toEqual([before, recent]);
       // Another repository's new session at the same path, with a steer, a finding and a note.
       writer.exec(`INSERT INTO sessions (session_id, host, repository_id, started_at, cwd, checkout_path)
           VALUES ('elsewhere', 'omp', 'other', 11, '/w/sub', '/w/sub');
         INSERT INTO steer_feedback (id, rule_id, session_id, repository_id, reason, rerail_version, recorded_at)
           VALUES ('elsewhere', 'a', 'elsewhere', 'other', 'wrong', '1', 12)`);
       history("elsewhere", 11);
+      expect(withoutEvents(refresh(0, 6))).toEqual(withoutEvents(before));
       expect([refresh(0, 6), refresh(7)]).toEqual([before, recent]);
       // Steers in an interval before the cutoff's, in the repository's sessions, quiet ones included: a session is read
       // for the receipts of its newest receipt's interval. The note's own session reads its earlier steers to place the
@@ -1101,9 +1135,97 @@ describe("one database for every repository", () => {
     expect(read()).toEqual(before);
     // An audit moved into the checkout counts there, and once removed it is neither counted nor read.
     writer.exec("UPDATE audits SET workspace_root = '/w/sub' WHERE audit_id = 'second-1'");
-    expect(read().activity).not.toEqual(before.activity);
+    expect(new Map(read().activity).get("a")).toMatchObject({ violations: 3, sessions: 3 });
     writer.exec("DELETE FROM audits WHERE audit_id = 'second-1'");
     expect(read()).toEqual(before);
+  });
+
+  // The dashboard asks for all-time activity at each refresh. With nothing written since, the second read costs the
+  // same however much history the scope holds.
+  it.each([["a repository", 0], ["a checkout", 1], ["the whole machine", 2]] as const)(
+    "reads %s's all-time rule activity again without reading its history", async (_, index) => {
+      const [scope, checkout] = ACTIVITY_SCOPES[index];
+      const secondRead = async (older: number) => {
+        const { reader, writer, path } = await activityFixture();
+        const audits = closeAfterTest(new SqliteAuditReader(path));
+        // Audited and steered sessions of the checkout, each in an interval of its own.
+        const each = `WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < ${older})`;
+        writer.exec(`${each} INSERT INTO sessions (session_id, host, repository_id, started_at, cwd, checkout_path)
+            SELECT 'older-' || v, 'omp', 'repo', v * 600000, '/w/sub', '/w/sub' FROM n WHERE v <= ${older};
+          ${each} ${auditColumns} SELECT 'older-' || v, 'older-' || v, '/w/sub', 'repository', 'steer', 1, '[]', '[]', '[]',
+            v * 600000 + 1, v * 600000 + 2, 'completed', json_array(json_object('ruleId', 'a', 'path', v || '.ts', 'code', 'x')), '[]'
+            FROM n WHERE v <= ${older};
+          ${each} INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
+            SELECT 'older-' || v, 'receipt', 'steering-delivered', v * 600000 + 3, '{"ruleIds":["a"]}' FROM n WHERE v <= ${older}`);
+        // A view cannot take the INDEXED BY the machine's read names on audit_violations; its rollup rows lead it.
+        const tables = ["sessions", "session_checkouts", "steer_sessions", "events", "steer_feedback", "audit_scopes", "audits",
+          "audit_claimants", "rule_violation_rollup", "audit_rule_set_uses", "repository_session_totals", "checkout_session_totals",
+          "session_totals", ...(index === 2 ? [] : ["audit_violations"])];
+        let visits: Record<string, number> = {};
+        for (const db of [readerConnection(() => reader.session("root")), readerConnection(() => audits.workspaceRoots(["own"]))]) {
+          for (const table of tables) {
+            db.function(`visit_${table}`, () => visits[table] = (visits[table] ?? 0) + 1);
+            db.exec(`CREATE TEMP VIEW ${table} AS SELECT rowid AS rowid, * FROM main.${table} WHERE visit_${table}()`);
+          }
+        }
+        const read = () => allTimeActivity(reader, audits)[index];
+        const first = read();
+        visits = {};
+        expect(read()).toEqual(first);
+        return visits;
+      };
+      expect(await secondRead(300)).toEqual(await secondRead(0));
+    },
+  );
+
+  // Each write that changes what the dashboard's all-time request reports, made on another connection to a reader that
+  // kept its answer.
+  it.each([
+    ["an audit moves to another checkout", "UPDATE audits SET workspace_root = '/w' WHERE audit_id = 'own'"],
+    ["an audit finishes after its steer", "UPDATE audits SET finished_at = 20 WHERE audit_id = 'tie'"],
+    ["a finding is added", `UPDATE audits SET violations_json = '[{"ruleId":"a","path":"a.ts","code":"x"},{"ruleId":"a","path":"c.ts","code":"x"}]'
+      WHERE audit_id = 'own'`],
+    ["a finding is removed", "UPDATE audits SET violations_json = '[]' WHERE audit_id = 'own'"],
+    ["an audit with no finding comes", `${auditColumns} VALUES ('plain', 'root', '/w/sub', 'repository', 'steer', 1,
+      '[{"ruleId":"a","revision":1}]', '[]', '[]', 11, 12, 'completed', '[]', '[]')`],
+    ["a note is added", `INSERT INTO steer_feedback (id, rule_id, session_id, repository_id, reason, rerail_version, recorded_at)
+      VALUES ('second', 'a', 'owner', 'repo', 'wrong', '1', 11)`],
+    ["a note moves to another session", "UPDATE steer_feedback SET session_id = 'sibling' WHERE id = 'note'"],
+    ["a note is removed", "DELETE FROM steer_feedback WHERE id = 'note'"],
+    ["a claim is added", "INSERT INTO audit_claimants (audit_id, session_id) VALUES ('tie', 'sibling')"],
+    ["a claim moves to another repository's session", "UPDATE audit_claimants SET session_id = 'other' WHERE audit_id = 'tie'"],
+    ["a claim is withdrawn", "DELETE FROM audit_claimants WHERE audit_id = 'tie'"],
+    ["a receipt comes in its session's interval", `INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
+      VALUES ('root', 'second', 'steering-delivered', 11, '{"ruleIds":["a"]}')`],
+    ["a receipt is scrubbed", `UPDATE events SET payload_json = '{"ruleIds":["a","b"]}' WHERE session_id = 'root' AND kind = 'steering-delivered'`],
+    ["a receipt is dated before its audit finished", "UPDATE events SET observed_at = 5 WHERE session_id = 'owner' AND kind = 'steering-delivered'"],
+    ["a receipt is removed", "DELETE FROM events WHERE session_id = 'root' AND kind = 'steering-delivered'"],
+    ["a session moves to another repository", "UPDATE sessions SET repository_id = 'other' WHERE session_id = 'claimant'"],
+    ["a session leaves the checkout", "UPDATE sessions SET checkout_path = '/w' WHERE session_id = 'root'"],
+  ])("keeps the all-time rule activity until %s, then reads it as a fresh reader does", async (_, write) => {
+    const { reader, writer, path } = await activityFixture();
+    const audits = closeAfterTest(new SqliteAuditReader(path));
+    const before = allTimeActivity(reader, audits);
+    writer.exec(write);
+    const fresh = allTimeActivity(closeAfterTest(new SqliteSessionReader(path)), closeAfterTest(new SqliteAuditReader(path)));
+    expect(fresh).not.toEqual(before);
+    expect(allTimeActivity(reader, audits)).toEqual(fresh);
+  });
+
+  // An audit can be recorded before its session and outlive it; only a session of the repository puts it there.
+  it.each([
+    ["its session opens after it", `${auditColumns} VALUES ('late', 'late', '/w/sub', 'repository', 'steer', 1, '[]', '[]', '[]',
+        7, 8, 'completed', '[{"ruleId":"a","path":"d.ts","code":"x"}]', '[]');
+      INSERT INTO sessions (session_id, host, repository_id, started_at, cwd, checkout_path) VALUES ('late', 'omp', 'repo', 7, '/w/sub', '/w/sub')`,
+    { violations: 3, sessions: 3 }],
+    ["its session is deleted", "DELETE FROM events WHERE session_id = 'owner'; DELETE FROM sessions WHERE session_id = 'owner'",
+      { violations: 1, sessions: 1 }],
+  ] as const)("counts an audit in its repository's all-time activity by its session when %s", async (_, write, rule) => {
+    const { writer, path } = await activityFixture();
+    const audits = closeAfterTest(new SqliteAuditReader(path));
+    expect(audits.ruleActivity(0, ["repo"]).get("a")).toMatchObject({ violations: 2, sessions: 2 });
+    writer.exec(write);
+    expect(audits.ruleActivity(0, ["repo"]).get("a")).toMatchObject(rule);
   });
 
   async function pageFixture() {
@@ -1383,6 +1505,17 @@ describe("one database for every repository", () => {
     expect(before[0]).toMatchObject({ first: "s199", last: "s150" });
     add(200, 300, 600_000);
     expect([page(), page(["repo"])]).toEqual(before);
+  });
+
+  // SQLite takes at most 500 terms in a compound select, and the page seeks each key of the repository apart.
+  it("pages a repository known by more keys than one compound select holds", async () => {
+    await temporaryDirectory();
+    const path = defaultRerailDatabasePath();
+    closeAfterTest(openRerailDatabase(path).$client).exec(`INSERT INTO sessions (session_id, host, repository_id, started_at, cwd)
+      VALUES ('s1', 'omp', 'repo', 1, '/w'), ('s2', 'omp', 'key-599', 2, '/w'), ('s3', 'omp', 'repo', 3, '/w'), ('s4', 'omp', 'else', 4, '/w')`);
+    const keys = ["repo", ...Array.from({ length: 600 }, (_, n) => `key-${n}`)];
+    const page = closeAfterTest(new SqliteSessionReader(path)).sessionPage({ limit: 2 }, keys);
+    expect([page.sessions.map(row => row.sessionId), page.total]).toEqual([["s3", "s2"], 3]);
   });
 
   it("records the agent that started a session, keeps it when a later open does not tell it, and pages it", async () => {

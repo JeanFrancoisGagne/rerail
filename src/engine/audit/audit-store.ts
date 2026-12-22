@@ -6,6 +6,7 @@ import { LazyReadonlyRerailDatabase, openRerailDatabase, type OpenReader, type R
 import { decodeCursor, encodeCursor } from "../storage/page-cursor.js";
 import { flushRecordWrites, openRecordWriter, type RecordWriter } from "../storage/record-writes.js";
 import { holdsTable } from "../storage/table-probe.js";
+import { KeptActivity } from "../storage/session-history.js";
 import { violationIdentity } from "../storage/audit-history.js";
 import { isStoredItem, ITEMS, nameOnce, storedList, type StoredItem, type StoredListLog } from "../storage/stored-list.js";
 import type { CodeRuleViolation } from "../code-rule/code-rule.js";
@@ -442,10 +443,9 @@ export interface AuditReader {
 type Repository = string | readonly string[] | undefined;
 
 /** A repository can own an audit directly. Only rows owned by a session need its membership. */
-function scopedOwner(session: SQLiteColumn | SQL, repository: SQLiteColumn | SQL, repositoryId: Repository, checkout?: string): SQL {
-  if (repositoryId === undefined && checkout === undefined) return sql`1 = 1`;
-  const direct = repositoryId === undefined ? sql`${session} IS NULL` : ownedByRepository(session, repository, repositoryId);
-  return sql`(${sessionInScope(session, repositoryId, checkout)} OR ${direct})`;
+function scopedOwner(session: SQLiteColumn | SQL, repository: SQLiteColumn | SQL, repositoryId: Repository): SQL {
+  if (repositoryId === undefined) return sql`1 = 1`;
+  return sql`(${sessionInScope(session, repositoryId)} OR ${ownedByRepository(session, repository, repositoryId)})`;
 }
 
 /** The column each `AuditQuery` filter matches exactly. */
@@ -1544,6 +1544,9 @@ export class SqliteAuditReader implements AuditReader {
   readonly #database: LazyReadonlyRerailDatabase;
   readonly #repositoryId: Repository;
   readonly #log: AuditSource["log"];
+  // The all-time figures of a few scopes, each kept until a write under its scope (`KeptActivity`).
+  readonly #activity = new KeptActivity({ receipts: false });
+  readonly #withViolations = new KeptActivity({ receipts: false });
 
   /** `log`: where the line that names an audit whose stored lists do not read goes (`sayUnreadable`). */
   constructor(path: string, { repositoryId, log = process.stderr, opener }: {
@@ -1583,7 +1586,9 @@ export class SqliteAuditReader implements AuditReader {
   }
   ruleActivity(since: number, repositoryIds?: readonly string[], checkout?: string): Map<string, RuleActivityTotals> {
     const database = this.#database.open();
-    return database === undefined ? new Map() : ruleActivity(database, since, repositoryIds ?? this.#repositoryId, checkout);
+    if (database === undefined) return new Map();
+    const scope = repositoryIds ?? this.#repositoryId;
+    return this.#activity.read(database, since, { repositoryIds: scope, checkout }, () => ruleActivity(database, since, scope, checkout));
   }
   listViolationHistory(query: ViolationHistoryQuery, repositoryIds?: readonly string[]): ViolationHistoryPage {
     // A malformed cursor is refused whether or not any history exists yet.
@@ -1603,7 +1608,9 @@ export class SqliteAuditReader implements AuditReader {
   }
   sessionsWithViolations(since: number, repositoryIds?: readonly string[], checkout?: string): number {
     const database = this.#database.open();
-    return database === undefined ? 0 : sessionsWithViolations(database, since, repositoryIds ?? this.#repositoryId, checkout);
+    if (database === undefined) return 0;
+    const scope = repositoryIds ?? this.#repositoryId;
+    return this.#withViolations.read(database, since, { repositoryIds: scope, checkout }, () => sessionsWithViolations(database, since, scope, checkout));
   }
 
   latestSummary(sessionId: string): AuditSummary | undefined {
@@ -1631,6 +1638,8 @@ export class SqliteAuditReader implements AuditReader {
   }
 
   close(): void {
+    this.#activity.clear();
+    this.#withViolations.clear();
     this.#database.close();
   }
 }

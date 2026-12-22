@@ -23,6 +23,7 @@ import type { RuleCatalog } from "../engine/catalog/repository-model.js";
 import { auditClaimants, audits, auditViolations, checkouts, events, inRepositories, ownedByRepository, ruleViolationRollup, sessionInScope, sessions, steerFeedback, workLinks, type WorkLinkRow } from "../engine/storage/schema.js";
 import { violationIdentity } from "../engine/storage/audit-history.js";
 import { activityKey, receiptSize, SESSION_INTERVAL } from "../engine/storage/session-history.js";
+import { KeptActivity } from "../engine/storage/session-history.js";
 import { stableJsonText } from "../engine/stable-json.js";
 import { scrubSecrets } from "../engine/secret-scrub.js";
 import type { DroppedEvents, LostEvent, LostEvents } from "./session-state.js";
@@ -731,19 +732,37 @@ function withPageCounts(database: RerailDatabase, rows: PagedSessionRow[], cache
   });
 }
 
-/** Both dashboard ranges have stored totals. A cutoff inside an interval needs an exact count. */
-function repositoryTotalRange(since?: number): SQL | undefined {
-  if (since === undefined) return sql`interval_start = -1`;
-  if (since % SESSION_INTERVAL === 0) return sql`interval_start >= ${since} AND interval_start <> -1`;
-  return undefined;
+type TotalColumn = "total" | "starts";
+type TotalTable = "repository_session_totals" | "checkout_session_totals";
+type StoredTotals = { range: SQL; column: TotalColumn };
+
+/** The all-time row counts each session of its scope once, which is both counts from a cutoff no interval lies under. */
+const ALL_TIME: StoredTotals = { range: sql`interval_start = -1`, column: "total" };
+const fromInterval = (start: number, column: TotalColumn): StoredTotals => ({ range: sql`interval_start >= ${start} AND interval_start <> -1`, column });
+
+/**
+ * Whether the scope (`where` over `table`) holds an interval that starts before `since`. With none, every session of
+ * the scope started and was last active at or after it, so the all-time row answers: one row read per key, however
+ * long the history, where the interval rows from `since` grow with it.
+ */
+function holdsOlder(database: RerailDatabase, table: TotalTable, where: SQL, since: number | undefined): since is number {
+  if (since === undefined) return false;
+  return database.get<{ older: number }>(sql`SELECT EXISTS (SELECT 1 FROM ${sql.raw(table)} WHERE ${where}
+    AND interval_start < ${since} AND interval_start <> -1) AS older`).older === 1;
 }
 
-function checkoutTotal(database: RerailDatabase, scope: Scope, checkout: string, since?: number, column: "total" | "starts" = "total"): number {
+function sumTotals(database: RerailDatabase, table: TotalTable, where: SQL, { range, column }: StoredTotals): number {
+  return database.get<{ total: number }>(sql`SELECT coalesce(sum(${sql.raw(column)}), 0) AS total FROM ${sql.raw(table)}
+    WHERE ${where} AND ${range}`).total;
+}
+
+function checkoutTotal(database: RerailDatabase, scope: Scope, checkout: string, since?: number, column: TotalColumn = "total"): number {
   const keys = typeof scope === "string" ? [scope] : scope;
-  const repository = keys === undefined ? undefined : inRepositories(sql`repository_key`, keys.map(key => `:${key}`));
-  const boundary = since === undefined ? undefined : Math.ceil(since / SESSION_INTERVAL) * SESSION_INTERVAL;
-  const complete = and(sql`checkout_path = ${checkout}`, repository, repositoryTotalRange(boundary));
-  const total = database.get<{ total: number }>(sql`SELECT coalesce(sum(${sql.raw(column)}), 0) AS total FROM checkout_session_totals WHERE ${complete}`).total;
+  const repository = keys === undefined ? sql`1 = 1` : inRepositories(sql`repository_key`, keys.map(key => `:${key}`));
+  const where = sql`checkout_path = ${checkout} AND ${repository}`;
+  if (!holdsOlder(database, "checkout_session_totals", where, since)) return sumTotals(database, "checkout_session_totals", where, ALL_TIME);
+  const boundary = Math.ceil(since / SESSION_INTERVAL) * SESSION_INTERVAL;
+  const total = sumTotals(database, "checkout_session_totals", where, fromInterval(boundary, column));
   return since === boundary ? total : total + cutTotal(database, scope, checkout, column, since);
 }
 
@@ -768,22 +787,37 @@ function activeSince(since: number): SQL {
     ELSE coalesce(${newestEventAt(sql`${sessions.sessionId}`)}, ${ACTIVITY_KEY}) >= ${since} END`;
 }
 
-function sessionPageTotal(database: RerailDatabase, scope: Scope, since?: number, checkout?: string, column: "total" | "starts" = "total"): number {
+/** Both dashboard ranges have stored totals. A cutoff inside an interval with an older one needs an exact count. */
+function sessionPageTotal(database: RerailDatabase, scope: Scope, since?: number, checkout?: string, column: TotalColumn = "total"): number {
   if (checkout !== undefined) return checkoutTotal(database, scope, checkout, since, column);
-  const range = repositoryTotalRange(since);
-  if (scope !== undefined && range !== undefined) {
-    return database.get<{ total: number }>(sql`SELECT coalesce(sum(${sql.raw(column)}), 0) AS total FROM repository_session_totals
-      WHERE ${inRepositories(sql`repository_id`, scope)} AND ${range}`).total;
-  }
-  return exactSessionTotal(database, scope, since, column);
+  if (scope === undefined) return machineTotal(database, since, column);
+  const where = inRepositories(sql`repository_id`, scope);
+  if (!holdsOlder(database, "repository_session_totals", where, since)) return sumTotals(database, "repository_session_totals", where, ALL_TIME);
+  if (since % SESSION_INTERVAL !== 0) return exactSessionTotal(database, scope, since, column);
+  return sumTotals(database, "repository_session_totals", where, fromInterval(since, column));
 }
 
-function startedOrActiveSince(column: "total" | "starts", since: number | undefined): SQL | undefined {
+/** Every session of the machine, counted by `session_totals`, when `since` is at or before all of them; else an exact count. */
+function machineTotal(database: RerailDatabase, since: number | undefined, column: TotalColumn): number {
+  const totals = database.get<{ total: number; firstStart: number | null } | undefined>(sql`SELECT total, first_start AS firstStart
+    FROM session_totals WHERE id = 1`) ?? { total: 0, firstStart: null };
+  if (since === undefined || everySessionSince(database, since, column, totals.firstStart)) return totals.total;
+  return exactSessionTotal(database, undefined, since, column);
+}
+
+/** Starts: at or before the first start, a lower bound of every start. Activity: no session's key under `since`, one
+ * seek of `sessions_activity`, as the key is at or before the session's last activity. */
+function everySessionSince(database: RerailDatabase, since: number, column: TotalColumn, firstStart: number | null): boolean {
+  if (column === "starts") return firstStart !== null && since <= firstStart;
+  return database.get<{ older: number }>(sql`SELECT EXISTS (SELECT 1 FROM ${sessions} WHERE ${ACTIVITY_KEY} < ${since}) AS older`).older === 0;
+}
+
+function startedOrActiveSince(column: TotalColumn, since: number | undefined): SQL | undefined {
   if (since === undefined) return undefined;
   return column === "starts" ? sql`${sessions.startedAt} >= ${since}` : activeSince(since);
 }
 
-function exactSessionTotal(database: RerailDatabase, scope: Scope, since: number | undefined, column: "total" | "starts"): number {
+function exactSessionTotal(database: RerailDatabase, scope: Scope, since: number | undefined, column: TotalColumn): number {
   const matching = and(startedOrActiveSince(column, since), repositoryFilter(scope));
   if (matching === undefined) return database.get<{ total: number }>(sql`SELECT total FROM session_totals WHERE id = 1`)?.total ?? 0;
   return database.select({ total: count() }).from(sessions).where(matching).get()?.total ?? 0;
@@ -1548,6 +1582,11 @@ export class SqliteSessionReader {
   readonly #log: StoredListLog;
   // not checkout-keyed: counts by session id, replaced on each page read.
   readonly #pageCounts: PageCounts = { filter: "", rows: new Map() };
+  // The all-time figures of a few scopes, each kept until a write under its scope (`KeptActivity`).
+  readonly #steers = new KeptActivity({ receipts: true });
+  readonly #steersByRule = new KeptActivity({ receipts: true });
+  readonly #delivered = new KeptActivity({ receipts: true });
+  readonly #declined = new KeptActivity({ receipts: true });
 
   /** `log`: where the line that names an event whose stored text does not read goes (`sayLeftOut`). */
   constructor(path: string, { repositoryId, log = process.stderr, opener }: RepositoryScope & { log?: StoredListLog; opener?: OpenReader } = {}) {
@@ -1705,20 +1744,22 @@ export class SqliteSessionReader {
     const database = this.#database.open();
     if (database === undefined) return new Map();
     const scope = repositoryIds ?? this.#repositoryIds;
-    const receipts = receiptsSince(since, scope, checkout);
-    const { prefix, notes, ties } = steerActivity(scope, checkout, since);
-    const rows = readPastDamage({ database, log: this.#log }, receipts, valid => database.all<DeliveredViolations & { ruleId: string }>(sql`
-      WITH ${prefix} delivered_steers AS (${deliveredAudits(receipts, valid, ties)}),
-      ${declinedSteers(notes, ties)},
-      declined_violations AS MATERIALIZED (
-        SELECT DISTINCT ${violationIdentity("violation")} AS violation FROM ${violationsOfSteers("declined_steers", since, scope, checkout)}
-      )
-      SELECT ruleId, count(*) AS delivered, sum(violation IN (SELECT violation FROM declined_violations)) AS alsoDeclined FROM (
-        SELECT DISTINCT violation.rule_id AS ruleId, ${violationIdentity("violation")} AS violation
-        FROM ${violationsOfSteers("delivered_steers", since, scope, checkout)}
-      ) GROUP BY ruleId
-    `));
-    return new Map(rows.map(({ ruleId, delivered, alsoDeclined }) => [ruleId, { delivered, alsoDeclined }]));
+    return this.#delivered.read(database, since, { repositoryIds: scope, checkout }, () => {
+      const receipts = receiptsSince(since, scope, checkout);
+      const { prefix, notes, ties } = steerActivity(scope, checkout, since);
+      const rows = readPastDamage({ database, log: this.#log }, receipts, valid => database.all<DeliveredViolations & { ruleId: string }>(sql`
+        WITH ${prefix} delivered_steers AS (${deliveredAudits(receipts, valid, ties)}),
+        ${declinedSteers(notes, ties)},
+        declined_violations AS MATERIALIZED (
+          SELECT DISTINCT ${violationIdentity("violation")} AS violation FROM ${violationsOfSteers("declined_steers", since, scope, checkout)}
+        )
+        SELECT ruleId, count(*) AS delivered, sum(violation IN (SELECT violation FROM declined_violations)) AS alsoDeclined FROM (
+          SELECT DISTINCT violation.rule_id AS ruleId, ${violationIdentity("violation")} AS violation
+          FROM ${violationsOfSteers("delivered_steers", since, scope, checkout)}
+        ) GROUP BY ruleId
+      `));
+      return new Map(rows.map(({ ruleId, delivered, alsoDeclined }) => [ruleId, { delivered, alsoDeclined }]));
+    });
   }
 
   /**
@@ -1730,14 +1771,16 @@ export class SqliteSessionReader {
     const database = this.#database.open();
     if (database === undefined) return new Map();
     const scope = repositoryIds ?? this.#repositoryIds;
-    const { prefix, notes, ties } = steerActivity(scope, checkout);
-    const rows = database.all<{ ruleId: string; declined: number }>(sql`
-      WITH ${prefix} ${declinedSteers(notes, ties)}
-      SELECT violation.rule_id AS ruleId, count(DISTINCT ${violationIdentity("violation")}) AS declined
-      FROM ${violationsOfSteers("declined_steers", since, scope, checkout)}
-      GROUP BY violation.rule_id
-    `);
-    return new Map(rows.map(({ ruleId, declined }) => [ruleId, declined]));
+    return this.#declined.read(database, since, { repositoryIds: scope, checkout }, () => {
+      const { prefix, notes, ties } = steerActivity(scope, checkout);
+      const rows = database.all<{ ruleId: string; declined: number }>(sql`
+        WITH ${prefix} ${declinedSteers(notes, ties)}
+        SELECT violation.rule_id AS ruleId, count(DISTINCT ${violationIdentity("violation")}) AS declined
+        FROM ${violationsOfSteers("declined_steers", since, scope, checkout)}
+        GROUP BY violation.rule_id
+      `);
+      return new Map(rows.map(({ ruleId, declined }) => [ruleId, declined]));
+    });
   }
 
   events(sessionId: string, query: SessionEventQuery = {}): readonly SessionEventRecord[] {
@@ -1814,8 +1857,9 @@ export class SqliteSessionReader {
   steerCount(since: number, repositoryIds: readonly string[] | undefined = undefined, checkout?: string): number {
     const database = this.#database.open();
     if (database === undefined) return 0;
-    const receipts = receiptsSince(since, repositoryIds ?? this.#repositoryIds, checkout);
-    return database.get<{ steers: number }>(sql`SELECT ${steerTotal(receipts)} AS steers`).steers;
+    const scope = repositoryIds ?? this.#repositoryIds;
+    return this.#steers.read(database, since, { repositoryIds: scope, checkout }, () =>
+      database.get<{ steers: number }>(sql`SELECT ${steerTotal(receiptsSince(since, scope, checkout))} AS steers`).steers);
   }
 
   /**
@@ -1826,18 +1870,22 @@ export class SqliteSessionReader {
   steersByRule(since: number, repositoryIds: readonly string[] | undefined = undefined, checkout?: string): Map<string, number> {
     const database = this.#database.open();
     if (database === undefined) return new Map();
-    const receipts = receiptsSince(since, repositoryIds ?? this.#repositoryIds, checkout);
-    const rows = readPastDamage({ database, log: this.#log }, receipts, valid => database.all<{ ruleId: string; deliveries: number }>(sql`
-      SELECT rule.value AS ruleId, count(DISTINCT ${events.sequence}) AS deliveries
-      FROM ${events}, ${receiptRules(valid)}
-      WHERE ${receipts} AND ${RULE_NAMED}
-      GROUP BY rule.value
-    `));
-    return new Map(rows.map(row => [row.ruleId, row.deliveries]));
+    const scope = repositoryIds ?? this.#repositoryIds;
+    return this.#steersByRule.read(database, since, { repositoryIds: scope, checkout }, () => {
+      const receipts = receiptsSince(since, scope, checkout);
+      const rows = readPastDamage({ database, log: this.#log }, receipts, valid => database.all<{ ruleId: string; deliveries: number }>(sql`
+        SELECT rule.value AS ruleId, count(DISTINCT ${events.sequence}) AS deliveries
+        FROM ${events}, ${receiptRules(valid)}
+        WHERE ${receipts} AND ${RULE_NAMED}
+        GROUP BY rule.value
+      `));
+      return new Map(rows.map(row => [row.ruleId, row.deliveries]));
+    });
   }
 
   close(): void {
     this.#pageCounts.rows.clear();
+    for (const kept of [this.#steers, this.#steersByRule, this.#delivered, this.#declined]) kept.clear();
     this.#database.close();
   }
 }

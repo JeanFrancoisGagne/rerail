@@ -494,6 +494,27 @@ describe("the migration path", () => {
     expect(stampOf(baseline)).toEqual(stampOf(fresh));
   });
 
+  // A session belongs to a checkout by its location and by each audit it ran there; the upgrade counts each source, so
+  // the membership outlives the audit only where the location holds it too.
+  it("takes a session into the checkout of each audit it ran at the upgrade, once for each source", async () => {
+    const baseline = await baselineFile(`
+      INSERT INTO sessions (session_id, host, cwd, repository_id, started_at) VALUES
+        ('located', 'codex', '/w', 'repo', 1), ('audited', 'omp', '/else', 'repo', 1);
+      INSERT INTO audits (audit_id, session_id, workspace_root, scope, mode, revision, rule_revisions_json, rule_provenance_json,
+        paths_json, started_at, finished_at, status, violations_json, failures_json)
+        SELECT session_id, session_id, '/w', 'repository', 'steer', 1, '[]', '[]', '[]', 2, 3, 'completed', '[]', '[]' FROM sessions;`);
+    const writer = openRerailDatabase(baseline).$client;
+    const reader = new SqliteSessionReader(baseline);
+    try {
+      expect(reader.sessionCount(0, ["repo"], "/w")).toBe(2);
+      writer.exec("DELETE FROM audits");
+      expect(reader.sessionPage({ limit: 2, checkout: "/w" }, ["repo"]).sessions.map(row => row.sessionId)).toEqual(["located"]);
+    } finally {
+      reader.close();
+      writer.close();
+    }
+  });
+
   // `audits-repository-owner` drops `audits.session_id`'s NOT NULL in place: rebuilding `audits` would cascade its
   // children away, and copying its rows held the open's write lock for 18 s on a 1.5 GB history.
   it("keeps a baseline file's audits and their result pages, and takes an audit with no session after it", async () => {

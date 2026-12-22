@@ -495,8 +495,8 @@ export const RERAIL_MIGRATIONS: readonly Migration[] = [
       addColumn(database, "sessions", "steer_count", "integer DEFAULT 0 NOT NULL");
       addColumn(database, "sessions", "violation_stamp", "text DEFAULT '' NOT NULL");
       if (!database.get(sql`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions'`)) return;
-      database.run(sql`CREATE TABLE IF NOT EXISTS session_totals (id integer PRIMARY KEY NOT NULL, total integer NOT NULL)`);
-      database.run(sql`INSERT OR REPLACE INTO session_totals SELECT 1, count(*) FROM sessions`);
+      database.run(sql`CREATE TABLE IF NOT EXISTS session_totals (id integer PRIMARY KEY NOT NULL, total integer NOT NULL, first_start integer)`);
+      database.run(sql`INSERT OR REPLACE INTO session_totals SELECT 1, count(*), min(started_at) FROM sessions`);
       if (!database.get(sql`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'`)) return;
       database.run(sql`UPDATE sessions SET
         last_event_interval = (SELECT ${sql.raw(interval("observed_at"))} FROM events WHERE session_id = sessions.session_id

@@ -265,6 +265,7 @@ export {
   steerSessions,
   auditScopes,
   checkoutSessionTotals,
+  activityStamps,
   steerFeedback,
   workLinks,
 } from "./storage/schema.js";
