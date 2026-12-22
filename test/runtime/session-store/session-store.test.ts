@@ -984,9 +984,10 @@ describe("one database for every repository", () => {
       .filter(([, mine, theirs]) => JSON.stringify(mine) !== JSON.stringify(theirs));
     expect(differ()).toEqual([]);
     // An audit moved to another checkout, a claim handed to another session and then withdrawn take back the
-    // memberships they gave.
+    // memberships they gave; a checkout moved deeper and then forgotten moves the unrooted session under it.
     for (const write of [`UPDATE audits SET workspace_root = '/w' WHERE audit_id = 'own';
-      UPDATE audit_claimants SET session_id = 'sibling' WHERE audit_id = 'tie'`, "DELETE FROM audit_claimants WHERE audit_id = 'tie'"]) {
+      UPDATE audit_claimants SET session_id = 'sibling' WHERE audit_id = 'tie'`, "DELETE FROM audit_claimants WHERE audit_id = 'tie'",
+    "UPDATE checkouts SET checkout_path = '/w/sub/src' WHERE checkout_path = '/w/sub'", "DELETE FROM checkouts WHERE checkout_path = '/w/sub/src'"]) {
       writer.exec(write);
       expect(differ(), write).toEqual([]);
     }
