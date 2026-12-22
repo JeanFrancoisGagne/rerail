@@ -32,11 +32,15 @@ async function databaseFile(): Promise<string> {
   return join(folder, "rerail.sqlite");
 }
 
-/** A session started at `startedAt`, ended at `endedAt` (open when null), with `count` events of about 4 KB. */
+/**
+ * A session started at `startedAt`, ended at `endedAt` (open when null), with `count` events of about 4 KB. An ended
+ * one's last event is the end its agent sent.
+ */
 function session(database: RerailDatabase, sessionId: string, startedAt: number, endedAt: number | null, count: number): void {
   database.insert(sessions).values({ sessionId, host: "claude-code", cwd: "/work", startedAt, endedAt }).run();
   for (let index = 0; index < count; index += 1) {
-    database.insert(events).values({ sessionId, eventId: `e${index}`, kind: "tool-call", observedAt: startedAt, payloadJson: JSON.stringify(PAYLOAD) }).run();
+    const kind = endedAt !== null && index === count - 1 ? "session-end" : "tool-call";
+    database.insert(events).values({ sessionId, eventId: `e${index}`, kind, observedAt: startedAt, payloadJson: JSON.stringify(PAYLOAD) }).run();
   }
 }
 

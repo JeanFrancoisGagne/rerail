@@ -5,9 +5,10 @@
  * Settings changes both limits. Upkeep removes ended sessions oldest first, with their events, audits, feedback,
  * work links, audit requests, provenance claims and runtime ownership. Audit triggers remove derived violations.
  * Each checkout keeps its first audit and its entries. An audit waiting for its session row keeps the full window
- * after it finishes. Size pressure can remove other finished repository audits and unowned feedback early.
- * Open sessions keep their history. A session that a new event opens again keeps what is left of it. When the
- * remaining rows exceed the limit, the daemon and status say how to free space.
+ * after it finishes. Size pressure can remove sessions their agent ended, other finished repository audits and unowned
+ * feedback early. Open sessions keep their history, and so do sessions the daemon ended until their day limit (a stop
+ * ends those still open, suspended ones included). A session that a new event opens again keeps what is left of it.
+ * When the remaining rows exceed the limit, the daemon and status say how to free space.
  *
  * Each batch is one write transaction on the upkeep's own connection, sized to hold the write lock about `BATCH_MS`,
  * after a pause, so other writers commit between batches; the daemon runs it on a thread of its own
@@ -24,6 +25,7 @@ import { existsSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import type Database from "better-sqlite3";
 import { getTableName, sql } from "drizzle-orm";
+import type { AdapterEvent } from "../../adapter-contract.js";
 import { deleteEndedSessions, eraseFreedPages, openRerailDatabase, type RerailDatabase } from "../database.js";
 import { historyLimits, PRUNED_SESSION_HISTORY_TABLES } from "../schema.js";
 import { isBusy } from "../sqlite-wal.js";
@@ -206,11 +208,24 @@ const SESSION_TABLES = PRUNED_SESSION_HISTORY_TABLES.map(table => getTableName(t
 /** The checkout record keeps its entries through both the session pass and later passes without a session. */
 const UNREFERENCED = "audit_id NOT IN (SELECT audit_id FROM repository_audits WHERE audit_id IS NOT NULL)";
 
-/** The oldest ended session that is due: ended before `cutoff`, or any while the pages are over the cap. */
+/**
+ * The kind of the event an agent sends as its session ends. The daemon records none when it ends a session itself: at
+ * its stop, for the sessions it held and those it had suspended; at the next start, for those a daemon that died left
+ * open; and when the idle sweep ends a quiet one. Their agents may still be at work.
+ */
+const AGENT_END: AdapterEvent["kind"] = "session-end";
+
+/**
+ * Whether the size limit may take the session: its last event is its agent's end. A session the daemon ended keeps
+ * its history until its day limit, and so does one whose removal a stop cut after its events went.
+ */
+const AGENT_ENDED = "(SELECT kind FROM events WHERE events.session_id = sessions.session_id ORDER BY sequence DESC LIMIT 1) = @end";
+
+/** The oldest ended session that is due: ended before `cutoff`, or one its agent ended while the pages are over the cap. */
 function nextSession(client: Database.Database, cutoff: number, limits: HistoryLimits): string | undefined {
   const over = overCap(pagesOf(client), limits) ? 1 : 0;
-  return client.prepare("SELECT session_id FROM sessions WHERE ended_at IS NOT NULL AND (ended_at < @cutoff OR @over) "
-    + "ORDER BY ended_at LIMIT 1").pluck().get({ cutoff, over }) as string | undefined;
+  return client.prepare(`SELECT session_id FROM sessions WHERE ended_at IS NOT NULL AND (ended_at < @cutoff OR (@over AND ${AGENT_ENDED})) `
+    + "ORDER BY ended_at LIMIT 1").pluck().get({ cutoff, over, end: AGENT_END }) as string | undefined;
 }
 
 /** A pass's database, its keeper and its batches. */

@@ -726,6 +726,41 @@ describe("the engine service's idle close", () => {
     expect(live("a")).toBe(false);
   });
 
+  // The stop ends the session in use at its close and the suspended one as of its suspension, though neither agent
+  // ended it: the next daemon's pass over the size limit took both, oldest first, with their whole history.
+  it("keeps the history of the sessions a stop ended under size pressure until their day limit passes, and removes one its agent ended", async () => {
+    const { clock, databasePath, service, session, send, start, prompt, nextService } = await idleService();
+    const end = (sessionId: string) => send({ kind: "session-end", eventId: `${sessionId}:end`, sessionId, session: session(sessionId) });
+    await start("quiet");
+    clock.now += 60_000;
+    const quietAt = clock.now;
+    await start("busy");
+    await start("done");
+    await service.closeIdleSessions();
+    // `busy` ended once, and its agent took it up again: it is at work when the daemon stops.
+    await end("busy");
+    await start("busy");
+    await prompt("busy", "again");
+    await end("done");
+    services.splice(services.indexOf(service), 1);
+    await service.close();
+    await nextService(() => clock.now);
+    const database = openRerailDatabase(databasePath);
+    try {
+      database.insert(historyLimits).values({ id: 1, keepDays: 1, keepMegabytes: 1, updatedAt: clock.now }).run();
+      database.insert(events).values({ sessionId: "busy", eventId: "large", kind: "call", observedAt: clock.now, payloadJson: JSON.stringify("x".repeat(1_048_576)) }).run();
+      const pass = () => keepHistoryWithin(database, { keeper: { keep: () => undefined }, now: () => clock.now, pause: async () => {} });
+      const kept = () => database.select({ id: sessions.sessionId }).from(sessions).orderBy(sessions.sessionId).all().map(({ id }) => id);
+      expect(await pass()).toMatchObject({ sessions: 1, overLimit: true });
+      expect(kept()).toEqual(["busy", "quiet"]);
+      clock.now = quietAt + 86_400_000 + 1;
+      expect(await pass()).toMatchObject({ sessions: 1, overLimit: true });
+      expect(kept()).toEqual(["busy"]);
+    } finally {
+      database.$client.close();
+    }
+  });
+
   // A daemon that ends without its stop (a machine restart, the heap limit, a kill) ends none of the sessions it had
   // suspended, and no daemon after it holds them: each record read as open for good. The idle close of a daemon still
   // running ends each at the first sweep past the idle limit after its last event.
