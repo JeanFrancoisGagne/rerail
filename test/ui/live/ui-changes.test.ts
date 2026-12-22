@@ -428,15 +428,15 @@ describe("the dashboard following the daemon's change stream", () => {
     }
   });
 
-  it("keeps a loaded page's lists and a pack's edited-copy notice through a failed poll", async () => {
+  it("keeps a loaded page's lists and a pack's edited-copy notice through a poll whose repositories read fails last", async () => {
+    const repositories = Promise.withResolvers<Response>();
     let repositoriesReads = 0;
     readsThrough(async path => {
       if (path === "/api/repository/rules") return json(editedRules);
       if (path === "/api/rule-packs") return json({ packs: [{ id: "typescript", name: "TypeScript", rules: [{ id: "no-any" }] }] });
       if (path !== "/api/repositories") return undefined;
       repositoriesReads += 1;
-      if (repositoriesReads > 1) throw new TypeError("fetch failed");
-      return undefined;
+      return repositoriesReads === 1 ? undefined : repositories.promise;
     });
     stream().send("t1");
     await settle();
@@ -445,6 +445,8 @@ describe("the dashboard following the daemon's change stream", () => {
     atEachDraw(() => shown.push([data.loaded, notice()]));
 
     void refreshNow();
+    await settle();
+    repositories.reject(new TypeError("fetch failed"));
     await settle();
 
     expect(data.disconnected).toBe(true);
@@ -479,6 +481,7 @@ describe("the dashboard following the daemon's change stream", () => {
       changeScope(null);
       await settle();
       expect(data.disconnected).toBe(true);
+      expect(shown).toEqual([[0, false]]);
       repositories.resolve();
       await settle();
 
