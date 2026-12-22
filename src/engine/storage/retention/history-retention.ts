@@ -17,11 +17,14 @@
  *
  * A file whose `auto_vacuum` is INCREMENTAL, as every file this build creates (`database.ts`), gives the pages the
  * deletes freed back to the file system, in batches (`incremental_vacuum`). A file an earlier build made cannot, until
- * it is rebuilt once: when its pages hold no more than the cap, upkeep turns INCREMENTAL on and rebuilds it with
- * `VACUUM` (`eraseFreedPages`), which needs free disk of about twice what the pages hold, never the file's size, and
- * holds the write lock while it runs.
+ * it is rebuilt once: when as many of its pages are free as in use, and its disks have room for the copy and the log
+ * the rebuild writes (`roomShort`), upkeep turns INCREMENTAL on and rebuilds it with `VACUUM` (`eraseFreedPages`),
+ * which holds the write lock while it runs. A pass that finds too little room changes nothing and says how much it
+ * needs; the next pass looks again.
  */
-import { existsSync } from "node:fs";
+import { accessSync, constants, existsSync, statfsSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, sep } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type Database from "better-sqlite3";
 import { getTableName, sql } from "drizzle-orm";
@@ -85,6 +88,21 @@ export interface HistoryUpkeepOptions {
   readonly signal?: AbortSignal;
   /** The most rows, or pages, one batch takes. */
   readonly most?: number;
+  /** Reads the disk that holds a path, before a rebuild; tests pass their own. */
+  readonly disk?: (path: string) => Disk;
+}
+
+/** The disk that holds a path: which one (its device), and the bytes free on it for this user. */
+export interface Disk {
+  readonly id: number;
+  readonly free: number;
+}
+
+/** A rebuild that did not start: the disk that holds `folder` has `free` bytes where the rebuild needs `needed`. */
+export interface RebuildRoom {
+  readonly folder: string;
+  readonly needed: number;
+  readonly free: number;
 }
 
 /** What one upkeep pass did. */
@@ -99,6 +117,8 @@ export interface HistoryUpkeep {
   /** Whether the data still in use exceeds the configured size. */
   readonly overLimit: boolean;
   readonly keepMegabytes: number;
+  /** Set when the file is due its one rebuild and a disk lacks the room for it. */
+  readonly roomShort?: RebuildRoom;
 }
 
 /** Ended sessions and sessions still suspended since before this time can expire. */
@@ -338,22 +358,74 @@ function vacuumed(client: Database.Database, limit: number): number {
   return free - pagesOf(client).free;
 }
 
+const readDisk = (path: string): Disk => {
+  const { bavail, bsize } = statfsSync(path);
+  return { id: statSync(path).dev, free: bavail * bsize };
+};
+
+function writableFolder(folder: string): boolean {
+  try {
+    accessSync(folder, constants.W_OK | constants.X_OK);
+    return statSync(folder).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Gives the freed pages back. An INCREMENTAL file does so in batches; a file an earlier build made is rebuilt once as
- * INCREMENTAL when its pages in use are within the cap. The copy and log can each need as much space as the data kept.
+ * The folder SQLite writes a rebuild's copy in, chosen as SQLite chooses it (`unixTempFileDir`, `winGetTempname` in
+ * sqlite3.c; this build sets no temporary folder of its own): on Windows the first of TMP, TEMP and USERPROFILE, as
+ * GetTempPathW reads them; elsewhere the first writable folder of SQLITE_TMPDIR, TMPDIR, /var/tmp, /usr/tmp and /tmp.
  */
-async function giveBackPages(database: RerailDatabase, limits: HistoryLimits, options: HistoryUpkeepOptions): Promise<void> {
+function copyFolder(): string {
+  const { SQLITE_TMPDIR, TMPDIR, TMP, TEMP, USERPROFILE } = process.env;
+  if (process.platform === "win32") return [TMP, TEMP, USERPROFILE].find(folder => folder !== undefined && folder !== "") ?? tmpdir();
+  return [SQLITE_TMPDIR, TMPDIR, "/var/tmp", "/usr/tmp", "/tmp"].find(folder => folder !== undefined && writableFolder(folder)) ?? process.cwd();
+}
+
+/**
+ * A rebuild writes a copy of the pages in use in SQLite's temporary folder, then the rebuilt file into the log beside
+ * the database, each about the size of the pages in use (1.92 times between them, measured on a 2 GB rebuild). It asks
+ * for a quarter more of each: room for other writers and the log's frame headers.
+ */
+const ROOM_MARGIN = 1.25;
+
+/**
+ * Whether a disk lacks the room a rebuild of the file at `path` needs, read now: the disk that is short, or undefined.
+ * The database's disk is read at the file, so a folder that links to another disk counts as that disk.
+ */
+function roomShort(path: string, pages: Pages, read: (path: string) => Disk): RebuildRoom | undefined {
+  const each = Math.ceil(pages.used * pages.size * ROOM_MARGIN);
+  const temporary = copyFolder();
+  const [home, copy] = [read(path), read(`${temporary}${sep}`)];
+  const needs = home.id === copy.id
+    ? [{ folder: dirname(path), disk: home, needed: 2 * each }]
+    : [{ folder: dirname(path), disk: home, needed: each }, { folder: temporary, disk: copy, needed: each }];
+  const short = needs.find(need => need.disk.free < need.needed);
+  return short && { folder: short.folder, needed: short.needed, free: short.disk.free };
+}
+
+/**
+ * Gives the freed pages back: in batches for an INCREMENTAL file; for a file an earlier build made, by one rebuild as
+ * INCREMENTAL once as many of its pages are free as in use and its disks have room. What a disk lacks, when one does.
+ */
+async function giveBackPages(database: RerailDatabase, options: HistoryUpkeepOptions): Promise<RebuildRoom | undefined> {
   const client = database.$client;
   const pages = pagesOf(client);
   if (pages.incremental) {
     await new Batches(options).drain(limit => vacuumed(client, limit));
-    return;
+    return undefined;
   }
-  if (overCap(pages, limits)) return;
-  await new Batches(options).once(() => {
+  // The rebuild's write lock lasts as long as it copies the pages in use; fewer free pages would not repay it.
+  if (pages.free < pages.used) return undefined;
+  const rebuilt = await new Batches(options).once(() => {
+    const short = roomShort(client.name, pagesOf(client), options.disk ?? readDisk);
+    if (short !== undefined) return short;
     client.pragma("auto_vacuum = INCREMENTAL");
-    return eraseFreedPages(database);
+    eraseFreedPages(database);
+    return undefined;
   });
+  return rebuilt === STOPPED ? undefined : rebuilt;
 }
 
 /**
@@ -368,15 +440,16 @@ export async function keepHistoryWithin(database: RerailDatabase, options: Histo
   const pass: Pass = { database, keeper: options.keeper, batches: new Batches(options) };
   const sessions = await removeEndedSessions(pass, cutoff, limits);
   const audits = sessions === STOPPED ? STOPPED : await removeUnowned(pass, cutoff, limits, "audits");
+  let roomShort: RebuildRoom | undefined;
   if (audits !== STOPPED) {
     await removeUnusedSets(pass);
     await removeUnowned(pass, cutoff, limits, "steer_feedback");
-    await giveBackPages(database, limits, options);
+    roomShort = await giveBackPages(database, options);
   }
   const pages = pagesOf(client);
   return {
     sessions: counted(sessions), audits: counted(audits), bytesBefore, bytesAfter: fileBytes(pages),
-    overLimit: overCap(pages, limits), keepMegabytes: limits.keepMegabytes,
+    overLimit: overCap(pages, limits), keepMegabytes: limits.keepMegabytes, ...(roomShort === undefined ? {} : { roomShort }),
   };
 }
 
@@ -415,17 +488,17 @@ async function emptyLog(client: Database.Database, options: HistoryUpkeepOptions
 
 /**
  * {@link keepHistoryWithin} on a connection of its own to the file at `path`, which waits for no other connection inside
- * SQLite, then empties the log the pass filled (`emptyLog`). Nothing for a file not there yet.
+ * SQLite, then empties the log the pass filled (`emptyLog`), also after a rebuild a full disk ended: SQLite undid it,
+ * and the log still held what it had written. Nothing for a file not there yet.
  */
 export async function keepHistoryWithinFile(path: string, options: HistoryUpkeepOptions): Promise<HistoryUpkeep | undefined> {
   if (!existsSync(path)) return undefined;
   const database = openRerailDatabase(path);
   try {
     database.$client.pragma("busy_timeout = 0");
-    const kept = await keepHistoryWithin(database, options);
-    await emptyLog(database.$client, options);
-    return kept;
+    return await keepHistoryWithin(database, options);
   } finally {
+    await emptyLog(database.$client, options);
     database.$client.close();
   }
 }

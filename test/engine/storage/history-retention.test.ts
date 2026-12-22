@@ -1,15 +1,15 @@
 import { statSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import Database from "better-sqlite3";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/better-sqlite3";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { openRerailDatabase, type RerailDatabase, resetRepositoryHistory } from "../../../src/engine/storage/database.js";
 import { keptRepositoryAudit, registerKeptSets } from "../../../src/engine/storage/retention/kept-history.js";
 import * as schema from "../../../src/engine/storage/schema.js";
-import { type HistoryKeeper, keepHistoryWithin, keepHistoryWithinFile, writeHistoryLimits } from "../../../src/engine/storage/retention/history-retention.js";
+import { type Disk, type HistoryKeeper, keepHistoryWithin, keepHistoryWithinFile, writeHistoryLimits } from "../../../src/engine/storage/retention/history-retention.js";
 import { audits, events, sessions, steerFeedback } from "../../../src/engine/storage/schema.js";
 import { removeFolder } from "../../support/platform/remove-folder.js";
 
@@ -30,6 +30,17 @@ async function databaseFile(): Promise<string> {
   const folder = await mkdtemp(join(tmpdir(), "rerail-history-"));
   folders.push(folder);
   return join(folder, "rerail.sqlite");
+}
+
+/** A file as an earlier build left it: its freed pages stay in it (`auto_vacuum` NONE). */
+async function earlierBuildFile(): Promise<string> {
+  const path = await databaseFile();
+  openRerailDatabase(path).$client.close();
+  const earlier = new Database(path);
+  earlier.pragma("auto_vacuum = NONE");
+  earlier.exec("VACUUM");
+  earlier.close();
+  return path;
 }
 
 /**
@@ -207,26 +218,51 @@ describe("keepHistoryWithinFile", () => {
     expect(before - statSync(path).size).toBeGreaterThan(500 * 4_000);
   });
 
-  it("rebuilds a file an earlier build made, which kept freed pages, so it gives them back", async () => {
-    const path = await databaseFile();
-    openRerailDatabase(path).$client.close();
-    const earlier = new Database(path);
-    earlier.pragma("auto_vacuum = NONE");
-    earlier.exec("VACUUM");
-    earlier.close();
+  it("rebuilds a file an earlier build made once as many of its pages are free as in use, though what it keeps exceeds the size limit", async () => {
+    const path = await earlierBuildFile();
     const database = openRerailDatabase(path);
     writeHistoryLimits(database, { keepDays: 30, keepMegabytes: 1 }, NOW);
-    session(database, "large", NOW - 41 * DAY, null, 500);
+    session(database, "open", NOW - DAY, null, 300);
+    session(database, "old", NOW - 41 * DAY, null, 600);
     expect((await keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause })).overLimit).toBe(true);
+    // No page is free yet: a rebuild would hold the write lock for nothing given back.
     expect(pragma(database, "auto_vacuum")).toBe(0);
-    database.update(sessions).set({ endedAt: NOW - 40 * DAY }).run();
+    database.update(sessions).set({ endedAt: NOW - 40 * DAY }).where(eq(sessions.sessionId, "old")).run();
     database.$client.pragma("wal_checkpoint(TRUNCATE)");
     database.$client.close();
     const before = statSync(path).size;
 
-    await keepHistoryWithinFile(path, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause });
+    expect(await keepHistoryWithinFile(path, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause })).toMatchObject({ sessions: 1, overLimit: true });
 
-    expect(before - statSync(path).size).toBeGreaterThan(500 * 4_000);
+    expect(before - statSync(path).size).toBeGreaterThan(600 * 4_000);
+  });
+
+  it("starts no rebuild while a disk lacks the room for its copy and its log, says what it needs, and rebuilds once there is room", async () => {
+    const path = await earlierBuildFile();
+    const copies = dirname(await databaseFile());
+    // SQLite writes the copy in TMP on Windows and in SQLITE_TMPDIR elsewhere.
+    vi.stubEnv("SQLITE_TMPDIR", copies);
+    vi.stubEnv("TMP", copies);
+    const database = openRerailDatabase(path);
+    try {
+      session(database, "open", NOW - DAY, null, 100);
+      session(database, "old", NOW - 41 * DAY, NOW - 40 * DAY, 600);
+      let disks = (_path: string): Disk[] => [{ id: 1, free: Number.MAX_SAFE_INTEGER }, { id: 2, free: 0 }];
+      const pass = () => keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause, disk: at => disks(at)[at === path ? 0 : 1]! });
+      const first = await pass();
+      const each = Math.ceil((pragma(database, "page_count") - pragma(database, "freelist_count")) * pragma(database, "page_size") * 1.25);
+      expect(first.roomShort).toEqual({ folder: copies, needed: each, free: 0 });
+      // On one disk, the copy and the log need room together.
+      disks = () => [{ id: 1, free: 2 * each - 1 }, { id: 1, free: 2 * each - 1 }];
+      expect((await pass()).roomShort).toEqual({ folder: dirname(path), needed: 2 * each, free: 2 * each - 1 });
+      expect([pragma(database, "auto_vacuum"), pragma(database, "freelist_count") > 0]).toEqual([0, true]);
+      disks = () => [{ id: 1, free: 2 * each }, { id: 1, free: 2 * each }];
+      expect((await pass()).roomShort).toBeUndefined();
+      expect([pragma(database, "auto_vacuum"), pragma(database, "freelist_count")]).toEqual([2, 0]);
+    } finally {
+      database.$client.close();
+      vi.unstubAllEnvs();
+    }
   });
 
   it("empties the log it filled once another connection's read lets go of it", async () => {

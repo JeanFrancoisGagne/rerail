@@ -6,7 +6,7 @@
 import { existsSync } from "node:fs";
 import { Worker } from "node:worker_threads";
 import { openRerailDatabase } from "../engine/storage/database.js";
-import { historyLimitWarning, historyUpkeepDue, type HistoryUpkeep } from "../engine/storage/retention/history-retention.js";
+import { historyLimitWarning, historyUpkeepDue, type HistoryUpkeep, type RebuildRoom } from "../engine/storage/retention/history-retention.js";
 
 /** What `keepHistoryInWorker` posts to stop the upkeep's thread (`history-upkeep-worker.ts`). */
 export const UPKEEP_STOP = "rerail-history-upkeep-stop";
@@ -57,18 +57,39 @@ function dueAt(path: string): boolean {
   }
 }
 
+const megabytes = (bytes: number): string => (bytes / 1_048_576).toFixed(1);
+
 /** What `kept` says in the daemon's log, when it removed or gave back anything. */
 function upkeepLine(kept: HistoryUpkeep | undefined): string | undefined {
   if (kept === undefined || (kept.sessions === 0 && kept.audits === 0 && kept.bytesAfter === kept.bytesBefore)) return undefined;
-  const megabytes = (bytes: number): string => (bytes / 1_048_576).toFixed(1);
   return `rerail daemon: history kept within its limits: ended sessions removed ${kept.sessions}, audits no session owned removed ${kept.audits}; `
     + `the database went from ${megabytes(kept.bytesBefore)} MB to ${megabytes(kept.bytesAfter)} MB\n`;
 }
 
-/** Warn once until the file fits again. A check with no work due also clears the warning. */
-function upkeepReporter(log: (line: string) => void): (kept: HistoryUpkeep | undefined) => void {
-  let warned = false;
+/** What the log says of a rebuild a disk had too little room for. */
+function roomLine({ folder, needed, free }: RebuildRoom): string {
+  return `rerail daemon: giving back the database's free pages needs a rebuild, which needs ${megabytes(needed)} MB free on the disk `
+    + `that holds ${folder}; it has ${megabytes(free)} MB. The daemon looks again at each hourly upkeep and when it starts\n`;
+}
+
+/** Says once that a disk lacks the room for the rebuild, until a pass finds it no longer short. */
+function roomReporter(log: (line: string) => void): (kept: HistoryUpkeep | undefined) => void {
+  let said = false;
   return kept => {
+    if (kept?.roomShort !== undefined && !said) log(roomLine(kept.roomShort));
+    said = kept?.roomShort !== undefined;
+  };
+}
+
+/**
+ * Warn once until the file fits again, and once while a disk lacks the room for the rebuild. A check with no work due
+ * also clears each warning.
+ */
+export function upkeepReporter(log: (line: string) => void): (kept: HistoryUpkeep | undefined) => void {
+  let warned = false;
+  const room = roomReporter(log);
+  return kept => {
+    room(kept);
     if (kept?.overLimit) {
       if (!warned) log(`rerail daemon: ${historyLimitWarning(kept.keepMegabytes)}\n`);
       warned = true;

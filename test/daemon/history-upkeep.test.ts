@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { Worker } from "node:worker_threads";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RerailDaemon } from "../../src/daemon/index.js";
+import { upkeepReporter } from "../../src/daemon/history-upkeep.js";
 import { events, historyLimits, openRerailDatabase, sessions } from "../../src/engine/index.js";
 import { removeFolder } from "../support/platform/remove-folder.js";
 
@@ -52,4 +53,17 @@ describe("the daemon's history upkeep", () => {
     await vi.waitFor(() => expect(reports).toHaveBeenCalledWith(expect.objectContaining({ sessions: 0, overLimit: true })), { timeout: 10_000 });
     expect(history()).toHaveLength(1);
   }, 30_000);
+
+  it("says once that a disk lacks the room for the rebuild, and again only after a pass that found room", () => {
+    const lines: string[] = [];
+    const report = upkeepReporter(line => lines.push(line));
+    const fits = { sessions: 0, audits: 0, bytesBefore: 1, bytesAfter: 1, overLimit: false, keepMegabytes: 1 };
+    const short = { ...fits, roomShort: { folder: "/home/me/.rerail", needed: 3 * 1_048_576, free: 1_048_576 } };
+
+    for (const kept of [short, short, fits, short]) report(kept);
+
+    const line = "rerail daemon: giving back the database's free pages needs a rebuild, which needs 3.0 MB free on the disk that holds "
+      + "/home/me/.rerail; it has 1.0 MB. The daemon looks again at each hourly upkeep and when it starts\n";
+    expect(lines).toEqual([line, line]);
+  });
 });
