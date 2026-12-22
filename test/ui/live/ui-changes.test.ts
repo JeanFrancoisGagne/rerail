@@ -68,6 +68,9 @@ function answer(url: URL): Response {
     "/api/repository/rules": () => ({ rules: [], unavailable: [] }),
     "/api/rule-packs": () => ({ packs: [] }),
     "/api/merge-assist": () => sampleStatus("/work/a", { scanning, readiness: { github: githubShown() } }),
+    "/api/migrations": () => ({ pending: [] }),
+    "/api/rules/activity": () => ({ rules: {}, sessions: 0 }),
+    "/api/sessions": () => ({ sessions: [], total: 0, nextCursor: null }),
   };
   const body = bodies[url.pathname];
   if (body === undefined) throw new Error(`unexpected ${url.pathname}`);
@@ -124,6 +127,20 @@ const editedRules = {
   unavailable: [],
 };
 const notice = (): string[] => editedIn(packById("typescript") ?? null).map(edit => edit.copy.rule.id);
+
+type View = typeof ui.view;
+/** A new scope's page, opened on `view` with its reads answered. */
+async function openOn(view: View): Promise<void> {
+  ui.view = view;
+  changeScope({ repository: "A", checkout: "/work/b" });
+  await settle();
+}
+/** Shows `view` as the shell's switch does: it asks for a read, and draws before any poll ends; what that draw reads. */
+function enter(view: View): boolean {
+  ui.view = view;
+  void refreshNow();
+  return data.loaded;
+}
 
 function setHidden(hidden: boolean): void {
   vi.stubGlobal("document", { hidden, addEventListener: (_: string, listener: () => void) => visibility.push(listener) });
@@ -370,7 +387,7 @@ describe("the dashboard following the daemon's change stream", () => {
     }
   });
 
-  it("warns of a render that throws as a read lands after its poll failed", async () => {
+  it("warns of a draw listener that throws as a read lands after its poll failed", async () => {
     const rules = Promise.withResolvers<void>();
     readsThrough(async path => {
       if (path === "/api/repositories") throw new TypeError("fetch failed");
@@ -481,7 +498,7 @@ describe("the dashboard following the daemon's change stream", () => {
       changeScope(null);
       await settle();
       expect(data.disconnected).toBe(true);
-      expect(shown).toEqual([[0, false]]);
+      expect(shown.filter(([, loaded]) => loaded)).toEqual([]);
       repositories.resolve();
       await settle();
 
@@ -490,6 +507,121 @@ describe("the dashboard following the daemon's change stream", () => {
       repositories.resolve();
       await settle();
     }
+  });
+
+  it.each([
+    { path: "/healthz", body: { version: "2", pid: 1 }, shown: () => data.health?.version, drawn: "2" },
+    { path: "/api/repositories", body: { repositories: [{ repositoryKey: "A", name: "app" }] }, shown: () => data.repositories.length, drawn: 1 },
+  ])("draws what $path brings as it lands after the poll's rules read failed", async ({ path, body, shown, drawn }) => {
+    const held = Promise.withResolvers<void>();
+    readsThrough(async read => {
+      if (read === "/api/repository/rules") throw new TypeError("fetch failed");
+      if (read !== path) return undefined;
+      await held.promise;
+      return json(body);
+    });
+    const seen: unknown[] = [];
+    atEachDraw(() => seen.push(shown()));
+
+    try {
+      void refreshNow();
+      await settle();
+      expect(data.disconnected).toBe(true);
+      held.resolve();
+      await settle();
+
+      expect(seen.at(-1)).toBe(drawn);
+    } finally {
+      held.resolve();
+      await settle();
+    }
+  });
+
+  it("keeps a new scope's page loaded when the previous scope's reads answer after its own", async () => {
+    const oldRules = Promise.withResolvers<void>();
+    let repositoriesReads = 0;
+    let rulesReads = 0;
+    readsThrough(async path => {
+      if (path === "/api/repositories" && (repositoriesReads += 1) === 1) throw new TypeError("fetch failed");
+      if (path === "/api/repository/rules" && (rulesReads += 1) === 1) await oldRules.promise;
+      return undefined;
+    });
+
+    try {
+      void refreshNow();
+      await settle();
+      changeScope({ repository: "A", checkout: "/work/b" });
+      await settle();
+      expect(data.loaded).toBe(true);
+      oldRules.resolve();
+      await settle();
+
+      expect(data.loaded).toBe(true);
+    } finally {
+      oldRules.resolve();
+      await settle();
+    }
+  });
+
+  it("reads the Overview entered from Sessions as loading at the switch's draw, until its own reads answer", async () => {
+    await openOn("sessions");
+
+    expect(enter("overview")).toBe(false);
+    await settle();
+    expect(data.loaded).toBe(true);
+  });
+
+  it.each<{ from: View; to: View }>([
+    { from: "settings", to: "overview" }, { from: "merge", to: "overview" }, { from: "sessions", to: "overview" },
+    { from: "pack", to: "overview" }, { from: "settings", to: "pack" }, { from: "merge", to: "pack" }, { from: "sessions", to: "pack" },
+  ])("shows $to entered from $from as loading while the daemon does not answer, until its own reads answer", async ({ from, to }) => {
+    await openOn(from);
+    up = false;
+    enter(to);
+    await settle();
+    expect([data.disconnected, data.loaded]).toEqual([true, false]);
+
+    up = true;
+    void refreshNow();
+    await settle();
+    expect(data.loaded).toBe(true);
+  });
+
+  it("keeps the Overview entered while the Sessions reads are out loading when those answer, until its own do", async () => {
+    await openOn("sessions");
+    const held = Promise.withResolvers<void>();
+    heldReads = held;
+    void refreshNow();
+    await settle();
+    enter("overview");
+    heldReads = undefined;
+    const loadedAtDraw: boolean[] = [];
+    atEachDraw(() => loadedAtDraw.push(data.loaded));
+
+    held.resolve();
+    await settle();
+    expect([loadedAtDraw[0], loadedAtDraw.at(-1)]).toEqual([false, true]);
+  });
+
+  it("keeps the lists of a view whose reads answered earlier in the scope when it is entered again while the daemon does not answer", async () => {
+    await openOn("overview");
+    enter("sessions");
+    await settle();
+    up = false;
+    enter("overview");
+    await settle();
+
+    expect([data.disconnected, data.loaded]).toEqual([true, true]);
+  });
+
+  it("keeps a loaded view's lists when a rule's sheet opens over it while the daemon does not answer", async () => {
+    await openOn("overview");
+    up = false;
+    ui.panel = { kind: "rule", id: "no-any" };
+    void refreshNow();
+    await settle();
+
+    expect([data.disconnected, data.loaded]).toEqual([true, true]);
   });
 
   it("opens the stream again after the pause once the daemon answers, and reads at its first message", async () => {

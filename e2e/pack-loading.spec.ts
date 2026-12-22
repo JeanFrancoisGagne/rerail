@@ -50,3 +50,16 @@ test("a pack page shows its rules when they answer after a failed read, while th
     finish.resolve();
   }
 });
+
+test("the Overview entered from Sessions while the daemon does not answer waits for its own reads, not No sessions yet.", async ({ page, rerail }) => {
+  await page.goto(await rerail.dashboard("mature", { hash: "sessions" }));
+  await expect(page.locator("#content .hhead p")).toContainText("sessions, most recently active first.");
+  // The daemon stops answering: every read from now on fails.
+  await page.route(url => url.pathname === "/healthz" || url.pathname.startsWith("/api/"), route => route.abort());
+
+  await page.locator('#sidenav [data-i="overview"]').click();
+
+  await expect(page.locator('#content [data-tile="sessions"]')).toBeVisible();
+  await expect(page.getByRole("heading", { name: "No sessions yet." })).toBeHidden();
+  await expect(page.getByText(/^Hi! Rerail is on in /u)).toBeHidden();
+});
