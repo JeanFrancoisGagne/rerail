@@ -6,7 +6,7 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { OpenAPIHono } from "@hono/zod-openapi";
-import { eq } from "drizzle-orm";
+import { eq, or } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createRerailApi } from "../../../src/api/http.js";
 import { operations } from "../../../src/api/operations.js";
@@ -163,7 +163,9 @@ describe("Since install after the history upkeep", () => {
       const repository = i % 2 === 0 ? "repo" : "other";
       const cwd = join(root, repository === "repo" ? "nested" : "other");
       sessionStore.openSession({ host: "codex", sessionId, cwd }, T0, repository);
-      seedAudit(sessionId, { at: T0, path: "src/a.ts", attribution: "writer" }, i === 0 ? root : cwd);
+      // One tie of the other repository that a session of `repo` also claimed: resetting `repo` forgets that claim.
+      const owner = i === 1 ? { attribution: "tie" as const, claimants: [{ sessionId }, { sessionId: "open-claimant" }] } : { attribution: "writer" as const };
+      seedAudit(sessionId, { at: T0, path: "src/a.ts", ...owner }, i === 0 ? root : cwd);
       sessionStore.append({ sessionId, kind: "steering-delivered", observedAt: T0 + 70, payload: { ruleIds: [RULE] } });
       sessionStore.closeSession(sessionId, T0 + 100);
     }
@@ -184,6 +186,8 @@ describe("Since install after the history upkeep", () => {
     resetRepositoryHistoryIn(database, ["repo"]);
 
     expect(database.select().from(keptRuleCounts).where(eq(keptRuleCounts.repositoryId, "repo")).all()).toEqual([]);
+    const ofRepo = or(eq(keptViolations.repositoryId, "repo"), eq(keptViolations.sessionRepositoryId, "repo"));
+    expect(database.select().from(keptViolations).where(ofRepo).all()).toEqual([]);
     expect(await getJson("/api/rules/activity?since=0&repository=other")).toEqual(other);
     const { rules, sessions: counts } = await getJson("/api/rules/activity?since=0&repository=repo") as { rules: Record<string, unknown>; sessions: unknown };
     expect([rules[RULE], counts]).toEqual([undefined, { started: 3, active: 3, withViolations: 0, steers: 0 }]);
