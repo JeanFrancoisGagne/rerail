@@ -1135,7 +1135,7 @@ describe("one database for every repository", () => {
       [[repositoryId, "alias"], { limit: 1 }, 9, 2], [[repositoryId, "alias"], { limit: 1, since: 0 }, 9, 2],
     ] as const;
     const refresh = () => queries.map(([scope, query]) => {
-      if (scope) reader.sessionPage(query, scope);
+      reader.sessionPage(query, scope);
       reads.sessions = reads.session_checkouts = reads.events = reads.audit_violations = 0;
       return { page: reader.sessionPage(query, scope), reads: { ...reads } };
     });
@@ -1317,7 +1317,8 @@ describe("one database for every repository", () => {
     await temporaryDirectory();
     const path = defaultRerailDatabasePath();
     closeAfterTest(openRerailDatabase(path).$client)
-      .exec("INSERT INTO checkouts (checkout_path, repository_key, clone_id, created_at, last_seen_at) VALUES ('/w/a', 'repo', 'c', 0, 0)");
+      .exec(`INSERT INTO repositories (repository_key, display_name, created_at, updated_at) VALUES ('repo', 'repo', 0, 0);
+        INSERT INTO checkouts (checkout_path, repository_key, clone_id, created_at, last_seen_at) VALUES ('/w/a', 'repo', 'c', 0, 0)`);
     const history = randomHistory(path, seeded(1816));
     const reader = closeAfterTest(new SqliteSessionReader(path));
     for (let round = 0; round < 6; round += 1) {
