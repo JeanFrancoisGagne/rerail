@@ -621,7 +621,7 @@ describe("the dashboard following the daemon's change stream", () => {
   ])("shows $to entered from $from as loading while the daemon does not answer, until its own reads answer", async ({ from, to }) => {
     await openOn(from);
     up = false;
-    enter(to);
+    expect(enter(to)).toBe(false);
     await settle();
     expect([data.disconnected, data.loaded]).toEqual([true, false]);
 

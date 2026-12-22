@@ -51,17 +51,28 @@ test("a pack page shows its rules when they answer after a failed read, while th
   }
 });
 
-test("the Overview entered from Sessions while the daemon does not answer waits for its own reads, not No sessions yet.", async ({ page, rerail }) => {
+test("the Overview entered from Sessions waits for its own reads, not No sessions yet., while the daemon holds them and once they fail", async ({ page, rerail }) => {
   await page.goto(await rerail.dashboard("mature", { hash: "sessions" }));
   await expect(page.locator("#content .hhead p")).toContainText("sessions, most recently active first.");
-  // The daemon stops answering: every read from now on fails.
-  await page.route(url => url.pathname === "/healthz" || url.pathname.startsWith("/api/"), route => route.abort());
+  // The daemon stops answering: every read from now on waits for the test, then fails.
+  const fail = Promise.withResolvers<void>();
+  await page.route(url => url.pathname === "/healthz" || url.pathname.startsWith("/api/"), async route => {
+    await fail.promise;
+    return route.abort();
+  });
 
-  await page.locator('#sidenav [data-i="overview"]').click();
+  try {
+    await page.locator('#sidenav [data-i="overview"]').click();
+    await expect(page.locator('#content [data-tile="sessions"]')).toBeVisible();
+    await expect(page.getByRole("heading", { name: "No sessions yet." })).toBeHidden();
 
-  await expect(page.locator('#content [data-tile="sessions"]')).toBeVisible();
-  await expect(page.getByRole("heading", { name: "No sessions yet." })).toBeHidden();
-  await expect(page.getByText(/^Hi! Rerail is on in /u)).toBeHidden();
+    fail.resolve();
+    await expect(page.locator("#statusText")).toHaveText("Reconnecting…");
+    await expect(page.getByRole("heading", { name: "No sessions yet." })).toBeHidden();
+    await expect(page.getByText(/^Hi! Rerail is on in /u)).toBeHidden();
+  } finally {
+    fail.resolve();
+  }
 });
 
 test("the top bar says Live, not Connecting…, while the Overview entered from Sessions waits for its own reads", async ({ page, rerail }) => {
