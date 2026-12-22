@@ -39,14 +39,14 @@ const countOne = (row: "NEW" | "OLD", sign: "+" | "-") => `UPDATE sessions SET e
     WHERE session_id = ${row}.session_id AND ${row}.sequence <= counted_sequence;`;
 const after = "FROM events WHERE session_id = sessions.session_id AND sequence > sessions.counted_sequence";
 // Fold the uncounted events in while the row is written anyway, so the reader's part stays within one interval.
+// AUTOINCREMENT gives a new event a sequence above every earlier one, so it is the newest and the last counted.
 const countForward = `UPDATE sessions SET event_count = event_count + (SELECT count(*) ${after}),
       steer_count = steer_count + (SELECT coalesce(sum(${receiptSize("payload_json")}), 0) ${after} AND kind = 'steering-delivered'),
-      counted_sequence = max(counted_sequence, coalesce((SELECT max(sequence) FROM events WHERE session_id = NEW.session_id), 0))
+      counted_sequence = NEW.sequence
     WHERE session_id = NEW.session_id;`;
 // An event, a receipt included, inside its session's interval writes no session row. The page reader tells a new
 // receipt by the session's newest receipt's sequence.
-const eventMoves = `(SELECT NEW.sequence <= counted_sequence OR last_event_interval IS NOT ${interval("NEW.observed_at")}
-    FROM sessions WHERE session_id = NEW.session_id)`;
+const eventMoves = `(SELECT last_event_interval IS NOT ${interval("NEW.observed_at")} FROM sessions WHERE session_id = NEW.session_id)`;
 
 // A session can start in one interval and last appear in another. Keep both counters even when the
 // intervals coincide. The all-time row counts each session once, regardless of its timestamps.
@@ -278,7 +278,6 @@ export const SESSION_HISTORY_STATEMENTS = [
     UPDATE session_totals SET total = total - 1 WHERE id = 1;
   END`,
   `CREATE TRIGGER IF NOT EXISTS \`events_page_insert\` AFTER INSERT ON events WHEN ${eventMoves} BEGIN
-    ${countOne("NEW", "+")}
     ${countForward}
     ${moveInterval("NEW.session_id")}
   END`,

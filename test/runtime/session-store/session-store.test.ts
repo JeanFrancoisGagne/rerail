@@ -1052,6 +1052,28 @@ describe("one database for every repository", () => {
     expect(recent()).toEqual(before);
   });
 
+  // A repository with many worktrees asks for one of them.
+  it("reads a checkout's rule activity without visiting the repository's audits in its other checkouts", async () => {
+    const { writer, path } = await activityFixture();
+    const audits = closeAfterTest(new SqliteAuditReader(path));
+    const db = readerConnection(() => audits.ruleActivity(0));
+    let visits = 0;
+    db.function("visit_audit_scopes", () => ++visits);
+    db.exec("CREATE TEMP VIEW audit_scopes AS SELECT rowid AS rowid, * FROM main.audit_scopes WHERE visit_audit_scopes()");
+    const read = () => {
+      visits = 0;
+      return { activity: [...audits.ruleActivity(0, ["repo"], "/w/sub")], visits };
+    };
+    const before = read();
+    expect(before.visits).toBeGreaterThan(0);
+    writer.exec(`WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 5)
+      INSERT INTO audits (audit_id, session_id, workspace_root, scope, mode, revision, rule_provenance_json, paths_json,
+        started_at, finished_at, status, violations_json, failures_json)
+      SELECT 'second-' || v, 'sibling', '/w', 'repository', 'steer', 1, '[]', '[]', 7 + v, 8 + v, 'completed',
+        '[{"ruleId":"a","path":"d.ts","code":"x"}]', '[]' FROM n`);
+    expect(read()).toEqual(before);
+  });
+
   async function pageFixture() {
     const { store, reader, session, path, repositoryId } = await hudFixture("recent");
     store.openSession(session, 1);
@@ -1196,6 +1218,10 @@ describe("one database for every repository", () => {
         VALUES ('note', 'a', 'mine', 'hud-repository', 'wrong', '1', 3)`, { declinedViolations: 1 }],
       ["DELETE FROM steer_feedback", { declinedViolations: 0 }],
       ["DELETE FROM audit_claimants WHERE session_id = 'other'", { sharedViolations: 0 }],
+      ["UPDATE audits SET finished_at = 4000000000000", { deliveredViolations: 0 }],
+      // A receipt writes no session row: the page tells it by the session's newest receipt.
+      [`INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
+        VALUES ('mine', 'later', 'steering-delivered', 4000000000001, '{"ruleIds":["a"]}')`, { steers: 2, deliveredViolations: 1 }],
       ["UPDATE audits SET violations_json = '[]'", { violationCount: 0 }],
     ] as const) {
       writer.exec(write);
