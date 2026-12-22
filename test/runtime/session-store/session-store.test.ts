@@ -100,6 +100,9 @@ describe("SQLite session persistence", () => {
       database.pragma("wal_checkpoint(TRUNCATE)");
       store.append({ sessionId: "session-1", eventId: "event-2", kind, observedAt: 120, payload: { ruleIds: ["a"] } });
       expect(walPageOwners(database, path).filter(owner => !/^(events|sqlite_)/u.test(owner))).toEqual([]);
+      // The session row counts the first event only; the page counts the second from the events after it.
+      expect(closeAfterTest(new SqliteSessionReader(path)).sessionPage({ limit: 1 }).sessions[0])
+        .toMatchObject({ eventCount: 2, steers: kind === "result" ? 0 : 2 });
     },
   );
 
@@ -1168,12 +1171,15 @@ describe("one database for every repository", () => {
   });
 
   it("moves the checkout total when a later event falls in an earlier interval", async () => {
-    const { reader, store, session, repositoryId } = await pageFixture();
+    const { reader, writer, store, session, repositoryId } = await pageFixture();
     const page = () => reader.sessionPage({ limit: 1, checkout: "/selected", since: 600_000 }, [repositoryId]);
     expect(page().total).toBe(1);
     expect(reader.sessionCount(600_000, [repositoryId], "/selected")).toBe(0);
     store.append({ sessionId: session.sessionId, eventId: "next", kind: "turn-end", observedAt: 10, payload: {} });
     expect(page().total).toBe(0);
+    // An update that dates the newest event later moves the session back.
+    writer.exec("UPDATE events SET observed_at = 600000 WHERE event_id = 'next'");
+    expect(page().total).toBe(1);
   });
 
   it("counts only the rest of the first checkout interval and all later intervals", async () => {

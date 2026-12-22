@@ -381,13 +381,16 @@ describe("rerail rules evidence", () => {
       } finally {
         store.close();
       }
-      return collectRuleEvidence(repo, { databasePath, now: NOW, days: 1 });
+      // The window starts five minutes into a ten-minute interval.
+      return collectRuleEvidence(repo, { databasePath, now: NOW + 5 * MINUTE, days: 1 });
     };
     // The clock was set back past the window's start before the session's last event, which then says the session
     // ended before the window: it is left out, as every session that started before the window was before sessions
     // counted by their last event. Reading every event's time instead would read each session's whole history.
     const setBack = await evidenceWith([NOW - 2 * DAY]);
     expect(setBack.window).toEqual({ days: 1, sessions: 0, hosts: {}, prompts: 0 });
+    // So is one whose last event falls in the interval the window starts in, before its start.
+    expect((await evidenceWith([NOW - DAY + 2 * MINUTE])).window).toEqual({ days: 1, sessions: 0, hosts: {}, prompts: 0 });
     // Once the clock is right again, the session's next event brings back what it did in the window.
     const putRight = await evidenceWith([NOW - 2 * DAY, NOW - MINUTE]);
     expect(putRight.window).toEqual({ days: 1, sessions: 1, hosts: { "claude-code": 1 }, prompts: 1 });
