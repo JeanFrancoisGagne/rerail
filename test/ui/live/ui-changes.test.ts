@@ -213,7 +213,7 @@ afterEach(() => {
 });
 
 describe("the dashboard following the daemon's change stream", () => {
-  it("reads at the stream's first message, drawing once as that read answers, then nothing for a minute of beats with nothing new", async () => {
+  it("reads at the stream's first message, drawing once as one read is left out and once as it answers, then nothing for a minute of beats with nothing new", async () => {
     expect(readsOf("/api/repositories")).toBe(0);
 
     stream().send("t1");
@@ -221,7 +221,7 @@ describe("the dashboard following the daemon's change stream", () => {
 
     expect(readsOf("/api/repositories")).toBe(1);
     expect(data.loaded).toBe(true);
-    expect(renders).toEqual([true]);
+    expect(renders).toEqual([true, true]);
     const readsBefore = reads.length;
     for (let beat = 0; beat < 12; beat += 1) {
       await after(5_000);
@@ -393,6 +393,27 @@ describe("the dashboard following the daemon's change stream", () => {
     }
   });
 
+  it("draws a pack page's rules and packs on its first load while its repositories read is held, with no read failed", async () => {
+    const repositories = Promise.withResolvers<void>();
+    readsThrough(async path => {
+      if (path === "/api/repositories") await repositories.promise;
+      if (path === "/api/rule-packs") return json({ packs: [{ id: "typescript", name: "TypeScript", rules: [{ id: "no-any" }] }] });
+      if (path !== "/api/repository/rules") return undefined;
+      return json({ rules: [{ rule: { id: "no-any" }, folder: "", on: true, source: { kind: "pack", id: "typescript" } }], unavailable: [] });
+    });
+    const drawn: Array<[number, number]> = [];
+    atEachDraw(() => drawn.push([data.rules.size, data.packs.length]));
+
+    try {
+      await openOn("pack");
+
+      expect([data.disconnected, drawn.at(-1)]).toEqual([false, [1, 1]]);
+    } finally {
+      repositories.resolve();
+      await settle();
+    }
+  });
+
   it("warns of a draw listener that throws as a read lands after its poll failed", async () => {
     const rules = Promise.withResolvers<void>();
     readsThrough(async path => {
@@ -515,6 +536,19 @@ describe("the dashboard following the daemon's change stream", () => {
     }
   });
 
+  it("shows a scope's lists once its own reads answer, though the health read failed", async () => {
+    readsThrough(async path => {
+      if (path === "/healthz") throw new TypeError("fetch failed");
+      return undefined;
+    });
+    const loadedAtDraw: boolean[] = [];
+    atEachDraw(() => loadedAtDraw.push(data.loaded));
+
+    await openOn("overview");
+
+    expect([data.disconnected, loadedAtDraw.at(-1)]).toEqual([true, true]);
+  });
+
   it.each([
     { path: "/healthz", body: { version: "2", pid: 1 }, shown: () => data.health?.version, drawn: "2" },
     { path: "/api/repositories", body: { repositories: [{ repositoryKey: "A", name: "app" }] }, shown: () => data.repositories.length, drawn: 1 },
@@ -632,6 +666,19 @@ describe("the dashboard following the daemon's change stream", () => {
     await settle();
 
     expect([data.disconnected, data.loaded]).toEqual([true, true]);
+  });
+
+  it("shows the Overview as loading when another range is picked under a rule's sheet while the daemon does not answer, and once the sheet closes", async () => {
+    await openOn("overview");
+    up = false;
+    ui.panel = { kind: "rule", id: "no-any" };
+    void refreshNow();
+    await settle();
+
+    expect(pick(30)).toBe(false);
+    await settle();
+    ui.panel = null;
+    expect(data.loaded).toBe(false);
   });
 
   it("shows the Overview as loading when another range is picked while the daemon does not answer, until that range's reads answer", async () => {

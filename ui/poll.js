@@ -873,8 +873,8 @@ function pumpTitles() {
 }
 
 /**
- * What a page can ask a poll for, by name; each loads with the range's `since`. A view declares the names it shows
- * (`needs` in its module) and the poll loads each name once, whoever else asked for it.
+ * What a page can ask a poll for, by name; each loads with the range's `since` and the poll's health read (`health`).
+ * A view declares the names it shows (`needs` in its module) and the poll loads each name once, whoever else asked for it.
  * - `rules`: the repository's rules (`data.rules`, `attachedPacks`).
  * - `packs`: every rule pack installed on this machine, and the scoped checkout's own rules (`data.packs`).
  * - `activity`: each rule's activity in the range and since install (`data.activity`, `activityAll`, their sessions).
@@ -884,10 +884,11 @@ function pumpTitles() {
  * - `ruleFindings`: the open rule sheet's violations in the range (`data.ruleFindings`); nothing without one.
  * - `sessions`: the first page of the sessions list (`data.sessions`).
  * - `selectedSession`: the selected session's head, new transcript events and violations; nothing without one.
- * - `mergeAssist`: Merge Assist for the scoped checkout (`data.mergeAssist`), every poll.
+ * - `mergeAssist`: Merge Assist for the scoped checkout (`data.mergeAssist`), every poll, once the health read says
+ *   whether the daemon runs it.
  * - `mergeAssistCount`: the same, the sidebar's count of open conflicts: read at a conflict event, a new stream or
- *   scope, else at most every 30 s. Not in a scope's first poll, which the page waits on to draw, so the count never
- *   holds the page up.
+ *   scope, else at most every 30 s. Not while the page shows Loading (a scope's first poll), which then waits for
+ *   neither the count nor the health read, so the count never holds the page up.
  */
 const NEEDS = {
   rules: () => loadRules(),
@@ -903,8 +904,8 @@ const NEEDS = {
   },
   sessions: () => loadFirstPage("sessions", "sessions", `/api/sessions?limit=${SESSIONS_PAGE}${historyFilter()}`),
   selectedSession: () => (ui.selectedSession ? [loadSession(ui.selectedSession), loadSessionFindings(ui.selectedSession)] : []),
-  mergeAssist: () => loadMergeAssist(),
-  mergeAssistCount: () => (data.loaded ? loadMergeAssistCount() : false),
+  mergeAssist: (since, health) => health.then(() => loadMergeAssist()),
+  mergeAssistCount: (since, health) => (data.loaded ? health.then(() => loadMergeAssistCount()) : false),
 };
 
 /** The names of what the page needs now, beyond the shared reads; set once by the page (`setNeeds`). */
@@ -915,76 +916,83 @@ export function setNeeds(needs) {
   pageNeeds = needs;
 }
 
-function neededJobs(since, health, needs) {
+/** Each need of the poll `asked` as one read (`landing`), which lands once all its reads answer: whether one brought a change. */
+function neededJobs(since, health, asked) {
   const jobs = [];
-  for (const name of new Set(needs)) {
+  for (const name of new Set(asked.needs)) {
     const load = NEEDS[name];
     if (load === undefined) throw new Error(`No poll need is called "${name}"`);
-    if (name === "mergeAssist" || name === "mergeAssistCount") jobs.push(health.then(() => load(since)));
-    else jobs.push(...[load(since)].flat());
+    jobs.push(landing(asked, Promise.all([load(since, health)].flat()).then(changed => changed.some(Boolean)), [name]));
   }
   return jobs;
 }
 
-/** The scoped repository's context (first, when its key is not known yet), then what the page needs (`needs`). */
-async function scopedJobs(since, health, needs) {
-  const context = data.repository === null ? [await loadContext()] : [loadContext()];
-  return [...context, ...neededJobs(since, health, needs)].map(drawnWhileDisconnected);
+/** The scoped repository's context (first, when its key is not known yet), then what the poll `asked` needs. */
+async function scopedJobs(since, health, asked) {
+  const context = data.repository === null ? [await landing(asked, loadContext(), null)] : [landing(asked, loadContext(), null)];
+  return [...context, ...neededJobs(since, health, asked)];
 }
 
 /**
- * One read of a poll, given back as it is. A poll draws once, as it ends, and a failed one ends at its first failed
- * read: what the reads still out then, or a later poll's, bring would wait for the next draw. So a read that brings a
- * change draws it as it lands, if the page then shows the daemon as not answering; its failure is the poll's to report.
+ * One read (`read`) of the poll `asked`, given back as it is. As it lands, the page needs it brings (`needs`, null for
+ * none) are in (`answered`) and the page is drawn (`drawLanded`); its failure is the poll's to report.
  */
-function drawnWhileDisconnected(read) {
-  void Promise.resolve(read).then(changed => { if (changed) drawLate(); }, () => {});
+function landing(asked, read, needs) {
+  asked.out += 1;
+  void read.then(changed => {
+    asked.out -= 1;
+    if (asked.generation === generation) landed(asked, changed, needs);
+  }, () => { asked.out -= 1; });
   return read;
 }
 
-/** Draws the page while it shows the daemon as not answering; a listener that throws is reported, as at the poll's draw. */
-function drawLate() {
-  if (!data.disconnected) return;
+/** A read of the poll `asked` answered: the needs it brings are in, and what it brought is drawn (`drawLanded`). */
+function landed(asked, changed, needs) {
+  if (needs !== null) answered(needs, asked.range);
+  asked.undrawn ||= changed;
+  drawLanded(asked);
+}
+
+/**
+ * Draws what the reads of the poll `asked` brought, once the others answered: when one read is still out, and as each
+ * lands after the poll failed. So a read held without failing holds the others' answers back only while another read is
+ * still out beside it, and a poll whose reads start together and all answer draws once before its own draw as it ends
+ * (`pollAnswered`). A listener that throws is reported, as at the poll's draw.
+ */
+function drawLanded(asked) {
+  if (!asked.undrawn || (!asked.ended && asked.out !== 1)) return;
+  asked.undrawn = false;
+  data.loaded = loadedNow();
   try { onChange(true); } catch (error) { console.warn("late draw failed", error); }
 }
 
 /**
- * The needs (`NEEDS`) of the scope generation `generation` whose reads all answered in one poll, whatever became of
- * that poll's other reads or of later polls, each with the range (`ui.range`) that poll asked for. A view whose needs
- * are all here shows its lists (`loadedNow`).
+ * The needs (`NEEDS`) of the scope generation `generation` whose reads answered, whatever became of their poll's other
+ * reads or of later polls, each with the range (`ui.range`) its poll asked for. A view whose needs are all here shows
+ * its lists (`loadedNow`).
  */
 let loadedIn = { generation: -1, needs: new Map() };
 
-/**
- * Once the reads of the poll's needs (`asked`) answer (the scoped repository's, or with none in scope the repositories
- * list), those needs are in for the range it asked for, though the poll's other reads failed or are still out.
- */
-function loadedOnceRead(started, asked, repositories, scoped) {
-  void (ui.scope === null ? repositories : scoped).then(() => {
-    if (started !== generation) return;
-    if (loadedIn.generation !== started) loadedIn = { generation: started, needs: new Map() };
-    for (const need of asked.needs) loadedIn.needs.set(need, asked.range);
-    data.loaded = loadedNow();
-    drawLate();
-  }, () => {});
+/** The needs `needs` answered for the range `range`; with no repository in scope, the repositories list holds none. */
+function answered(needs, range) {
+  if (loadedIn.generation !== generation) loadedIn = { generation, needs: new Map() };
+  for (const need of needs) loadedIn.needs.set(need, range);
 }
 
 async function poll() {
   const since = sinceFor();
-  const started = generation;
-  const asked = { needs: pageNeeds(), range: ui.range };
+  const asked = { generation, needs: pageNeeds(), range: ui.range, out: 0, undrawn: false, ended: false };
   try {
     // Every read is under the one `Promise.all` from the start: a context read that fails while the shared reads are
     // still out must not leave their failures unhandled.
-    const health = drawnWhileDisconnected(loadHealth());
-    const scoped = ui.scope === null ? [] : scopedJobs(since, health, asked.needs).then(jobs => Promise.all(jobs));
-    const repositories = drawnWhileDisconnected(loadRepositories());
-    loadedOnceRead(started, asked, repositories, scoped);
-    const results = (await Promise.all([repositories, health, scoped])).flat();
-    if (started !== generation) return;
+    const health = landing(asked, loadHealth(), null);
+    const scoped = ui.scope === null ? [] : scopedJobs(since, health, asked).then(jobs => Promise.all(jobs));
+    const results = (await Promise.all([landing(asked, loadRepositories(), []), health, scoped])).flat();
+    if (asked.generation !== generation) return;
     pollAnswered(results, since);
   } catch (error) {
-    if (started === generation) pollFailed(error);
+    asked.ended = true;
+    if (asked.generation === generation) pollFailed(error);
   }
 }
 
@@ -1022,10 +1030,14 @@ function pollFailed(error) {
  * Whether the page shows its lists (`data.loaded`): the daemon's answer that it does not know the repository is shown
  * as such; else every need of the page answered once in this scope (`loadedIn`), whatever became of the reads since,
  * the top bar saying how old they are. So a view entered while the daemon does not answer shows Loading until its own
- * reads answer, and one whose reads answered keeps its lists. A sheet opened over a view leaves the view as it was.
+ * reads answer, and one whose reads answered keeps its lists. A sheet opened over a view leaves the view as it was
+ * (`keptAnswered`), until a range picked under it while the daemon does not answer asks the view's reads again.
  */
-const loadedNow = () => data.missing || (ui.panel !== null && data.loaded)
-  || (loadedIn.generation === generation && pageNeeds().every(answeredNow));
+const loadedNow = () => data.missing
+  || (loadedIn.generation === generation && pageNeeds().every(ui.panel !== null && data.loaded ? keptAnswered : answeredNow));
+
+/** Under a sheet over a view that shows its lists: a need only the sheet reads and has not read yet, or one answered now. */
+const keptAnswered = need => !loadedIn.needs.has(need) || answeredNow(need);
 
 /**
  * Whether a need's reads answered in this scope (`loadedIn`). While the daemon does not answer, only for the range the
