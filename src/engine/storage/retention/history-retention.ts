@@ -392,12 +392,13 @@ const ROOM_MARGIN = 1.25;
 
 /**
  * Whether a disk lacks the room a rebuild of the file at `path` needs, read now: the disk that is short, or undefined.
- * The database's disk is read at the file, so a folder that links to another disk counts as that disk.
+ * Each disk is read at its folder with a separator after it, the form Windows takes for a folder (GetDiskFreeSpaceW),
+ * so a folder that links to another disk is read as that disk.
  */
 function roomShort(path: string, pages: Pages, read: (path: string) => Disk): RebuildRoom | undefined {
   const each = Math.ceil(pages.used * pages.size * ROOM_MARGIN);
   const temporary = copyFolder();
-  const [home, copy] = [read(path), read(`${temporary}${sep}`)];
+  const [home, copy] = [read(`${dirname(path)}${sep}`), read(`${temporary}${sep}`)];
   const needs = home.id === copy.id
     ? [{ folder: dirname(path), disk: home, needed: 2 * each }]
     : [{ folder: dirname(path), disk: home, needed: each }, { folder: temporary, disk: copy, needed: each }];

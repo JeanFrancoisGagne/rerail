@@ -1,7 +1,7 @@
 import { statSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import Database from "better-sqlite3";
 import { eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/better-sqlite3";
@@ -248,7 +248,7 @@ describe("keepHistoryWithinFile", () => {
       session(database, "open", NOW - DAY, null, 100);
       session(database, "old", NOW - 41 * DAY, NOW - 40 * DAY, 600);
       let disks = (_path: string): Disk[] => [{ id: 1, free: Number.MAX_SAFE_INTEGER }, { id: 2, free: 0 }];
-      const pass = () => keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause, disk: at => disks(at)[at === path ? 0 : 1]! });
+      const pass = () => keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause, disk: at => disks(at)[at === `${copies}${sep}` ? 1 : 0]! });
       const first = await pass();
       const each = Math.ceil((pragma(database, "page_count") - pragma(database, "freelist_count")) * pragma(database, "page_size") * 1.25);
       expect(first.roomShort).toEqual({ folder: copies, needed: each, free: 0 });
