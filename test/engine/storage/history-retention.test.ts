@@ -177,7 +177,8 @@ describe("keepHistoryWithinFile", () => {
       expect(plain.all(sql`SELECT audit_id FROM repository_audits WHERE ${keptRepositoryAudit(writer, "repo")}`)).toEqual([{ audit_id: "first" }]);
       // `rerail reset` opens a connection of its own, which never registered them.
       expect(resetRepositoryHistory(path, "repo")).toEqual({ sessions: 1, openSessions: 0 });
-      expect(client.prepare("SELECT audit_id FROM audits UNION ALL SELECT audit_id FROM audit_violations UNION ALL SELECT event_id FROM events").all()).toEqual([]);
+      expect(client.prepare(`SELECT audit_id FROM audits UNION ALL SELECT audit_id FROM audit_violations UNION ALL SELECT event_id FROM events
+        UNION ALL SELECT session_id FROM repository_audits`).all()).toEqual([]);
     } finally {
       client.close();
       writer.$client.close();
