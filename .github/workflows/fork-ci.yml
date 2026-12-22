@@ -27,9 +27,9 @@
 #   in each Windows shard.
 # - The engine's Windows-only Rust tests, ci.yml's rust-windows job, run the list each commit's ci.yml names, at both
 #   commits, when the commit's engine tree differs from main's.
-# - The Rust test legs add --no-fail-fast, so a failing test binary does not hide the binaries after it.
-# - A Rust leg builds its test binaries and runs them in one job, where ci.yml has a job for each (rust-tests-build,
-#   then rust): its time limit is the sum of theirs.
+# - The Linux Rust tests use each commit's native-test-legs.mjs to build once and run the checked partitions.
+#   The plan names the expected results up front so a missing report keeps the comparison incomplete.
+#   Windows adds --no-fail-fast so a failing test binary does not hide the binaries after it.
 # - Check steps after a failed check step of the same job still run, so each check reports.
 #
 # Main's results are kept: once every check at `base` has given a result, the keep job saves them in the Actions cache
@@ -126,8 +126,8 @@ env:
 
 jobs:
   # Resolves `ref` and `base` to commits, checks the narrow run's files, and plans every job below as matrices of
-  # sides: {name: head or base, sha, engine: the engine tree's id, unit, integration, e2e: a narrow run's files at that
-  # commit}. When the head is main's commit itself only the base side runs.
+  # sides: {name: head or base, sha, engine: the engine tree's id, unit, node_test, integration, e2e: a narrow run's
+  # files at that commit}. When the head is main's commit itself only the base side runs.
   plan:
     name: Plan
     if: inputs.proof_script == ''
@@ -147,6 +147,7 @@ jobs:
       audit: ${{ steps.jobs.outputs.audit }}
       tools: ${{ steps.jobs.outputs.tools }}
       rust: ${{ steps.jobs.outputs.rust }}
+      rust-legs: ${{ steps.commits.outputs.rust-legs }}
       rust-macos: ${{ steps.jobs.outputs.rust-macos }}
       rust-windows: ${{ steps.jobs.outputs.rust-windows }}
       unit: ${{ steps.jobs.outputs.unit }}
@@ -189,6 +190,9 @@ jobs:
           # What the release engine is built from (ci.yml's native cache key reads the same files).
           ENGINE_INPUTS = ("native", "languages", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml")
           HOOK_TEST = "integration/claude-hook-rules.test.ts"
+          # Test files the Windows unit job runs under node --test, as ci.yml does: vitest.config.ts excludes them, so
+          # they stay out of the unit files vitest is given, where a run naming only them would find no test file.
+          NODE_TESTS = ("test/scripts/candidate-fetch.test.mjs",)
           # Windows: ci.yml's sixteen shards.
           UNIT_SHARDS, WINDOWS_SHARDS = [1, 2], list(range(1, 17))
 
@@ -243,7 +247,8 @@ jobs:
           for name in names:
               at = [f for f in files if exists(commit[name], f)]
               sides.append({"name": name, "sha": commit[name], "engine": engine_id(commit[name]),
-                            "unit": " ".join(f for f in at if f.startswith("test/")),
+                            "unit": " ".join(f for f in at if f.startswith("test/") and f not in NODE_TESTS),
+                            "node_test": " ".join(f for f in at if f in NODE_TESTS),
                             "integration": " ".join(f for f in at if f.startswith("integration/")),
                             "e2e": " ".join(f for f in at if f.startswith("e2e/"))})
 
@@ -254,7 +259,7 @@ jobs:
 
 
           def windows_side(s):
-              return whole or bool(s["unit"]) or HOOK_TEST in s["integration"].split()
+              return whole or bool(s["unit"] or s["node_test"]) or HOOK_TEST in s["integration"].split()
 
 
           engines_differ = len({s["engine"] for s in sides}) > 1
@@ -281,8 +286,14 @@ jobs:
           for kind in ("lint", "licenses", "audit", "tools", "rust-macos", "rust-windows", "integration"):
               expect(kind, kind)
           expect("e2e", "ui-e2e")
-          expect("rust", "rust-clippy", "rust-test-a", "rust-test-logic", "rust-test-tools",
-                 "rust-test-waves-matches", "rust-test-waves", "rust-test-b")
+          # Keep the report IDs separate from the checkout's leg names. The build checks this map
+          # against the legs it actually found before it hands the binaries to the test jobs.
+          rust_legs = {"rust-test-a": "workspace", "rust-test-tools": "pack-splits", "rust-test-b": "rest"}
+          rust_legs.update({f"rust-test-{leg}": leg for leg in (
+              "waves-matches", "waves", "logic-rr", "rule-file-tests", "logic-convert-replay", "logic-convert",
+              "typing", "logic-plan", "logic", "sql", "pack-splits-python-1", "pack-splits-python-2",
+              "pack-splits-python-3", "parsers", "delta")})
+          expect("rust", "rust-clippy", "rust-tests-build", *rust_legs)
           expect("unit", *[f"unit-{k}" for k in unit_shards])
           expect("windows", "engine-windows", *[f"unit-windows-{k}" for k in windows_shards])
 
@@ -318,6 +329,7 @@ jobs:
           with open(os.path.join(out, "plan.json"), "w", encoding="utf-8") as handle:
               json.dump(plan, handle, indent=1)
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write(f"rust-legs={json.dumps(rust_legs)}\n")
               handle.write(f"head={head}\nbase={base}\nwhole={'true' if whole else 'false'}\nkept-key={plan['kept_key']}\n"
                            f"reused-base={reused or ''}\nbrowser-rounds={browser_rounds}\nbrowser-timeout={browser_timeout}\n")
           print(f"head {head}, base {base}, {'whole' if whole else 'narrow: ' + ' '.join(files)}; engines differ: {engines_differ}")
@@ -777,20 +789,13 @@ jobs:
           retention-days: 14
           overwrite: true
 
-  # Each test leg skips earlier groups because libtest matches substrings. The last takes every other test.
-  # Keep the same two wave groups as ci.yml. Their parallel checks need the runner's cores to themselves.
-  rust:
-    permissions: &read-packs
-      contents: read
-      actions: read
+  # Keep Cargo's build tree away from the tests' temporary stores. Only the test archive crosses runners.
+  rust-compile:
     name: Rust engine (${{ matrix.leg.name }}, ${{ matrix.side.name }})
     needs: plan
     if: needs.plan.outputs.rust != '[]'
     runs-on: ubuntu-24.04
-    # ci.yml builds the test binaries in one job (30 minutes) and runs each leg from them in another (20): a leg here
-    # does both, so it gets their sum. At 30 the longest leg ran 27 to 30 minutes and one side of it was cut off. A new
-    # toolchain or Cargo.lock starts the cargo cache cold, and on 17 December 2026 every leg building cold was cut at 50:
-    # a job cut off saves no cache, so the limit must fit a cold build.
+    # Allow a cold workspace build on a standard runner.
     timeout-minutes: 100
     strategy:
       fail-fast: false
@@ -801,54 +806,16 @@ jobs:
             task: clippy
             name: fmt, clippy
             run: npm run check:native
-          - id: rust-test-a
+          - id: rust-tests-build
             task: test
-            name: tests, workspace and anchors
-            run: "npm run test:native -- --no-fail-fast -- code_rule_dsl::workspace:: code_rule_dsl::matcher::anchors::"
-          - id: rust-test-logic
-            task: test
-            name: tests, logic
-            run: >-
-              npm run test:native -- --no-fail-fast -- code_rule_dsl::logic::
-              --skip code_rule_dsl::workspace:: --skip code_rule_dsl::matcher::anchors::
-          - id: rust-test-tools
-            task: test
-            name: tests, tools
-            run: >-
-              npm run test:native -- --no-fail-fast -- code_rule_dsl::tools::
-              --skip code_rule_dsl::workspace:: --skip code_rule_dsl::matcher::anchors::
-              --skip code_rule_dsl::logic::
-          - id: rust-test-waves-matches
-            task: test
-            name: tests, waves SQL fallback and chunks
-            run: >-
-              npm run test:native -- --no-fail-fast --
-              code_rule_dsl::waves::matches::tests::the_wave_finds_ws_matches_from_the_sql_fallback
-              code_rule_dsl::waves::matches::tests::the_wave_runs_chunk_by_chunk
-              --skip code_rule_dsl::workspace:: --skip code_rule_dsl::matcher::anchors::
-              --skip code_rule_dsl::logic:: --skip code_rule_dsl::tools:: --test-threads=1
-          - id: rust-test-waves
-            task: test
-            name: tests, waves
-            run: >-
-              npm run test:native -- --no-fail-fast -- code_rule_dsl::waves::
-              --skip code_rule_dsl::workspace:: --skip code_rule_dsl::matcher::anchors::
-              --skip code_rule_dsl::logic:: --skip code_rule_dsl::tools::
-              --skip code_rule_dsl::waves::matches::tests::the_wave_finds_ws_matches_from_the_sql_fallback
-              --skip code_rule_dsl::waves::matches::tests::the_wave_runs_chunk_by_chunk --test-threads=1
-          - id: rust-test-b
-            task: test
-            name: tests, the rest
-            run: >-
-              npm run test:native -- --no-fail-fast --
-              --skip code_rule_dsl::workspace:: --skip code_rule_dsl::matcher::anchors::
-              --skip code_rule_dsl::logic:: --skip code_rule_dsl::tools:: --skip code_rule_dsl::waves::
+            name: test build
+            run: node scripts/check/ci/native-test-legs.mjs build "$RUNNER_TEMP/native-tests"
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_INCREMENTAL: "0"
     steps:
-      # As ci.yml's rust job frees it, when the runner has less than 50 GB free.
-      - id: disk
+      - &rust-disk
+        id: disk
         name: Free runner disk space
         run: |
           if [ "$(df -BG --output=avail / | tail -1 | tr -dc '0-9')" -lt 50 ]; then
@@ -856,7 +823,8 @@ jobs:
           fi
           df -h /
 
-      - id: checkout
+      - &rust-checkout
+        id: checkout
         name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -880,6 +848,7 @@ jobs:
 
       - id: cargo-cache
         name: Cache cargo artifacts
+        if: matrix.leg.task == 'clippy'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -890,18 +859,140 @@ jobs:
           restore-keys: |
             rerail-${{ matrix.leg.task }}-${{ runner.os }}-${{ steps.rust-toolchain.outputs.channel }}-
 
-      - id: pack-node
+      # Never restore another build's target beside the new binaries and their archive.
+      - id: sources
+        if: matrix.leg.task == 'test'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: rerail-sources-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+
+      - id: node
         if: matrix.leg.task == 'test'
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with: &pack-node
           node-version: "24"
           package-manager-cache: false
 
+      - id: check
+        name: Run ${{ matrix.leg.name }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/fork-ci"
+          ${{ matrix.leg.run }} 2>&1 | tee "$RUNNER_TEMP/fork-ci/check.cargo.log"
+
+      - id: coverage
+        name: Check the planned legs against the build
+        if: matrix.leg.task == 'test'
+        env:
+          PLANNED: ${{ needs.plan.outputs.rust-legs }}
+          BUILT: ${{ steps.check.outputs.legs }}
+        run: |
+          python3 - <<'COVER'
+          import json
+          import os
+          planned = sorted(json.loads(os.environ['PLANNED']).values())
+          built = sorted(entry['leg'] for entry in json.loads(os.environ['BUILT']))
+          if planned != built:
+              raise SystemExit(f'Rust test legs differ: planned {planned}, built {built}')
+          COVER
+
+      - id: hand
+        name: Hand the test binaries to the legs
+        if: matrix.leg.task == 'test'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-tests-${{ matrix.side.sha }}
+          path: ${{ runner.temp }}/native-tests/native-tests.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+
+      - name: Record the result
+        if: always()
+        env:
+          LEG: ${{ matrix.leg.id }}
+          SIDES: ${{ matrix.side.name }}
+          SHA: ${{ matrix.side.sha }}
+          STEPS: ${{ toJSON(steps) }}
+        run: node -e "$FORK_CI_RECORD"
+
+      - name: Upload the result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fork-ci--${{ matrix.leg.id }}--${{ matrix.side.name }}
+          path: ${{ runner.temp }}/fork-ci/
+          retention-days: 14
+          overwrite: true
+
+  rust:
+    permissions: &read-packs
+      contents: read
+      actions: read
+    name: Rust engine (${{ matrix.leg.name }}, ${{ matrix.side.name }})
+    needs: [plan, rust-compile]
+    # A Clippy failure or a failed build on one side must not suppress the other side's tests.
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.rust != '[]' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        side: ${{ fromJSON(needs.plan.outputs.rust) }}
+        leg:
+          - id: rust-test-a
+            name: tests, workspace and anchors
+          - id: rust-test-logic
+            name: tests, logic
+          - id: rust-test-tools
+            name: tests, tools
+          - id: rust-test-waves-matches
+            name: tests, waves SQL fallback and chunks
+          - id: rust-test-waves
+            name: tests, waves
+          - id: rust-test-logic-rr
+            name: tests, logic rules
+          - id: rust-test-rule-file-tests
+            name: tests, rule files
+          - id: rust-test-logic-convert-replay
+            name: tests, converter replay
+          - id: rust-test-logic-convert
+            name: tests, converters
+          - id: rust-test-typing
+            name: tests, typing
+          - id: rust-test-logic-plan
+            name: tests, logic plan
+          - id: rust-test-sql
+            name: tests, SQL and slice
+          - id: rust-test-pack-splits-python-1
+            name: tests, Python pack splits 1
+          - id: rust-test-pack-splits-python-2
+            name: tests, Python pack splits 2
+          - id: rust-test-pack-splits-python-3
+            name: tests, Python pack splits 3
+          - id: rust-test-parsers
+            name: tests, parsers
+          - id: rust-test-delta
+            name: tests, delta
+          - id: rust-test-b
+            name: tests, the rest
+    steps:
+      - *rust-disk
+      - *rust-checkout
+      - id: lfs
+        uses: ./.github/actions/lfs
+
+      - id: pack-node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: *pack-node
+
       # The two Python sets that CI always uploads can be in a different run from the other five.
       # Select each by this checkout's locks. A missing archive fails setup, not a test on both sides.
       - id: pack-data
         name: Restore and verify the Rust test data
-        if: matrix.leg.task == 'test'
         shell: node {0}
         env:
           GH_TOKEN: ${{ github.token }}
@@ -929,23 +1020,33 @@ jobs:
       # The canonical Python AST facts (`value::python_ast`) run CPython 3.13 as `python3.13`; the runner has 3.12.
       - id: uv
         name: Set up uv
-        if: matrix.leg.task == 'test'
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           save-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - id: cpython
         name: Put CPython 3.13 on PATH
-        if: matrix.leg.task == 'test'
         run: |
           uv python install 3.13
           dirname "$(uv python find 3.13)" >> "$GITHUB_PATH"
 
+      - id: binaries
+        name: Take the test binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          node scripts/check/ci/download-artifact.mjs --run "$GITHUB_RUN_ID" --name native-tests-${{ matrix.side.sha }}
+          --dest "$RUNNER_TEMP/native-tests" --timeout 600 --attempt-timeout 120 --retries 4 --parallel 4
+
       - id: check
         name: Run ${{ matrix.leg.name }}
+        env:
+          NATIVE_LEG: ${{ fromJSON(needs.plan.outputs.rust-legs)[matrix.leg.id] }}
         run: |
           mkdir -p "$RUNNER_TEMP/fork-ci"
-          ${{ matrix.leg.run }} 2>&1 | tee "$RUNNER_TEMP/fork-ci/check.cargo.log"
+          # The wave tests parallelize their own work.
+          if [[ $NATIVE_LEG == waves* ]]; then export RUST_TEST_THREADS=1; fi
+          node scripts/check/ci/native-test-legs.mjs run "$NATIVE_LEG" "$RUNNER_TEMP/native-tests" 2>&1 | tee "$RUNNER_TEMP/fork-ci/check.cargo.log"
 
       - name: Record the result
         if: always()
@@ -1236,9 +1337,9 @@ jobs:
           retention-days: 14
           overwrite: true
 
-  # ci.yml's unit-windows job, its sixteen shards of three workers each (one shard in a narrow run), with the Claude
-  # Code hook integration test on the first. The Windows engine comes from the engine job of this run, as its artifact
-  # for this commit's engine tree.
+  # ci.yml's unit-windows job, its sixteen shards of three workers each (one shard in a narrow run), with the Node test
+  # of concurrent Git fetches and the Claude Code hook integration test on the first. The Windows engine comes from the
+  # engine job of this run, as its artifact for this commit's engine tree.
   unit-windows:
     permissions: *read-packs
     name: Unit tests (Windows, ${{ matrix.shard }}/${{ needs.plan.outputs.windows-total }}, ${{ matrix.side.name }})
@@ -1289,6 +1390,19 @@ jobs:
       - id: check-build
         name: Build the package
         run: npm run build:js
+
+      # ci.yml runs this Node test on shard 1 ahead of its unit tests; here it is a check, so its outcome reaches the
+      # record. It follows the build, which has no if: a failed check ahead of it would skip the build and the unit
+      # tests. It needs node_modules, not the build. A narrow run takes it when its files name the test; the module it
+      # tests (scripts/release/candidates/candidate-set.mjs) cannot be a narrow run's file, so a change there needs a
+      # whole run.
+      - id: check-candidate-fetch
+        name: Candidate Git fetch concurrency and retries
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' && matrix.shard == 1 && (needs.plan.outputs.whole == 'true' || contains(format(' {0} ', matrix.side.node_test), ' test/scripts/candidate-fetch.test.mjs ')) }}
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: node --test test/scripts/candidate-fetch.test.mjs
 
       # TEMP and TMP at runner.temp, a long path, as in ci.yml: the runner's own TEMP is an 8.3 short path. Three
       # workers a shard, as ci.yml caps them on this 4-core runner.
@@ -1647,7 +1761,7 @@ jobs:
   # at main only beside a head whose engine tree differs.
   keep:
     name: Keep main's results
-    needs: [plan, engine, build, lint, licenses, audit, rust, rust-macos, rust-windows, unit, unit-windows, ui-e2e, integration, tools]
+    needs: [plan, engine, build, lint, licenses, audit, rust-compile, rust, rust-macos, rust-windows, unit, unit-windows, ui-e2e, integration, tools]
     if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.kept != 'true' && needs.plan.outputs.reused-base == '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
