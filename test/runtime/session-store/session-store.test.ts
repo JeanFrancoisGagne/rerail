@@ -980,9 +980,12 @@ describe("one database for every repository", () => {
       OR EXISTS (SELECT 1 FROM audit_claimants c JOIN audits a USING (audit_id) WHERE c.session_id = s.session_id
         AND a.session_id IS NULL AND origin = 'ongoing' AND workspace_root = @root) ORDER BY session_id`).pluck();
     const stored = writer.prepare("SELECT session_id FROM session_checkouts WHERE checkout_path = ? ORDER BY session_id").pluck();
-    for (const root of ["/w", "/w/sub", "/w/sub/src", "/else"]) {
-      expect(stored.all(root), root).toEqual(original.all({ root }));
-    }
+    const agree = () => ["/w", "/w/sub", "/w/sub/src", "/else"].map(root => [root, stored.all(root), original.all({ root })]);
+    expect(agree().filter(([, mine, theirs]) => JSON.stringify(mine) !== JSON.stringify(theirs))).toEqual([]);
+    // An audit moved to another checkout and a claim withdrawn take back the memberships they gave.
+    writer.exec(`UPDATE audits SET workspace_root = '/w' WHERE audit_id = 'own';
+      DELETE FROM audit_claimants WHERE audit_id = 'tie' AND session_id = 'claimant'`);
+    expect(agree().filter(([, mine, theirs]) => JSON.stringify(mine) !== JSON.stringify(theirs))).toEqual([]);
   });
 
   it.each([["repository", undefined, 5], ["checkout", "/w/sub", 4]] as const)(
