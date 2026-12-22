@@ -945,8 +945,8 @@ function withoutWalk({ events: _events, steer_sessions: _owners, ...visits }: Re
 const ACTIVITY_SCOPES = [[["repo"], undefined], [["repo"], "/w/sub"], [undefined, undefined]] as const;
 
 /** Every all-time figure of the dashboard's activity request for each scope. */
-function allTimeActivity(reader: SqliteSessionReader, audits: SqliteAuditReader) {
-  return ACTIVITY_SCOPES.map(([scope, checkout]) => ({
+function allTimeActivity(reader: SqliteSessionReader, audits: SqliteAuditReader, scopes: readonly (typeof ACTIVITY_SCOPES)[number][] = ACTIVITY_SCOPES) {
+  return scopes.map(([scope, checkout]) => ({
     started: reader.sessionCount(0, scope, checkout),
     active: reader.activeSessionCount(0, scope, checkout),
     steers: reader.steerCount(0, scope, checkout),
@@ -1171,7 +1171,7 @@ describe("one database for every repository", () => {
             db.exec(`CREATE TEMP VIEW ${table} AS SELECT rowid AS rowid, * FROM main.${table} WHERE visit_${table}()`);
           }
         }
-        const read = () => allTimeActivity(reader, audits)[index];
+        const read = () => allTimeActivity(reader, audits, [ACTIVITY_SCOPES[index]])[0];
         const first = read();
         visits = {};
         expect(read()).toEqual(first);
