@@ -14,12 +14,14 @@ export interface ActivityScope {
 /**
  * What a scope holds above a reader's boundary: the event sequence the kept part ends at (its receipts are after it),
  * the audits of the scope that finished since (folded into the kept part), and those still running, whose rows are
- * read at each refresh and never kept, since their findings can still come.
+ * read at each refresh and never kept, since their findings can still come. `outside` names the audits outside the
+ * scope that finished since: a note of one of the scope's sessions can be placed against one.
  */
 export interface Above {
   readonly sequence: number;
   readonly finished: readonly string[];
   readonly running: readonly string[];
+  readonly outside: readonly string[];
 }
 
 /** One all-time figure's kept part (`K`) and its answer (`T`), as `KeptActivity` holds them. */
@@ -33,14 +35,16 @@ export interface KeptPart<K, T> {
 }
 
 /**
- * Where a kept part ends: the newest event and audit it read, and the scope's audits running then. An audit's rowid is
- * kept with its id: a VACUUM may number audits again, and a new audit is then known by a rowid above another's.
+ * Where a kept part ends: the newest event and audit it read, the scope's audits running then, and the machine's other
+ * audits running then (`outside`), each read again by its id until it finishes. An audit's rowid is kept with its id: a
+ * VACUUM may number audits again, and a new audit is then known by a rowid above another's.
  */
 interface Boundary {
   readonly sequence: number;
   readonly rowid: number;
   readonly auditId: string | null;
   readonly running: readonly string[];
+  readonly outside: readonly string[];
 }
 
 type Kept = { stamp: string; boundary: Boundary; value: unknown };
@@ -50,7 +54,8 @@ type Kept = { stamp: string; boundary: Boundary; value: unknown };
  * scope as the figures of its rows below a boundary: the events up to a sequence, and the audits up to a rowid that had
  * finished. A refresh reads only what is above it: the events written since (one row each, and the owner of each receipt
  * among them), the audits written since and those running at the last read, and the rows each figure joins to them.
- * Then the boundary moves up to what the refresh read, so the next one reads only what came after it.
+ * Then the boundary moves up to what the refresh read, so the next one reads only what came after it. The audits outside
+ * the scope written since and those running at the last read are read the same way, apart (`Above.outside`).
  *
  * Every write that changes a row below the boundary moves the scope's stamps (`activity_stamps`, which the session
  * history triggers write), and the kept part is read whole again: a finished audit's findings, finish or rule set
@@ -96,10 +101,10 @@ function folded<K, T>(database: RerailDatabase, scope: ActivityScope, part: Kept
   return { audits: { ...above.last, running: above.running }, value: kept.value as K };
 }
 
-/** The scope's whole history but its running audits, and the newest audit. */
+/** The scope's whole history but its running audits, the newest audit, and the machine's other running audits. */
 function whole<K, T>(database: RerailDatabase, scope: ActivityScope, part: KeptPart<K, T>): Next<K> {
-  const running = runningAudits(database, scope);
-  return { audits: { ...lastAudit(database), running }, value: part.whole(running) };
+  const { running, outside } = runningAudits(database, scope);
+  return { audits: { ...lastAudit(database), running, outside }, value: part.whole(running) };
 }
 
 function scopeKeys(repositoryIds: ActivityScope["repositoryIds"]): string[] {
@@ -144,35 +149,46 @@ export function ofScope({ repositoryIds, checkout }: ActivityScope, auditId: SQL
   return sql`${auditId} IN (SELECT own.audit_id FROM audit_scopes own WHERE ${and(repository, root, sql`own.started_at >= 0`)})`;
 }
 
-/** The scope's running audits, by the status index: a running audit's findings can still come, so none is kept. */
-function runningAudits(database: RerailDatabase, scope: ActivityScope): string[] {
-  return database.all<{ auditId: string }>(sql`SELECT a.audit_id AS auditId FROM audits a
-    WHERE a.status = 'running' AND a.started_at >= 0 AND ${inScope(scope)}`).map(row => row.auditId);
+/**
+ * The machine's running audits, by the status index, apart: the scope's (`running`), whose findings can still come, so
+ * none is kept, and the others (`outside`).
+ */
+function runningAudits(database: RerailDatabase, scope: ActivityScope): { running: string[]; outside: string[] } {
+  const rows = database.all<{ auditId: string; inside: number }>(sql`SELECT a.audit_id AS auditId,
+    a.started_at >= 0 AND ${inScope(scope)} AS inside FROM audits a WHERE a.status = 'running'`);
+  return { running: rows.filter(row => row.inside === 1).map(row => row.auditId), outside: rows.filter(row => row.inside !== 1).map(row => row.auditId) };
 }
 
 type AuditState = { rowid: number; auditId: string; inside: number; finished: number };
 
+/** The audits `ids` names, by id. */
+function auditsNamed(database: RerailDatabase, ids: readonly string[]): Omit<AuditState, "inside">[] {
+  return database.all<Omit<AuditState, "inside">>(sql`SELECT a.rowid AS rowid, a.audit_id AS auditId,
+    a.status <> 'running' AS finished FROM audits a WHERE a.audit_id IN (SELECT value FROM json_each(${JSON.stringify(ids)}))`);
+}
+
 /**
- * The scope's audits above `boundary`, and the newest audit then: the audits written after the boundary's newest, read
- * from it by rowid, each tested for the scope, and those running at the last read, by id; undefined when the boundary's
- * newest audit no longer has its rowid.
+ * The audits above `boundary`, and the newest audit then: the audits written after the boundary's newest, read from it
+ * by rowid, each tested for the scope, and those running at the last read, by id, the scope's apart from the others;
+ * undefined when the boundary's newest audit no longer has its rowid.
  */
-function auditsAbove(database: RerailDatabase, scope: ActivityScope, boundary: Boundary): (Above & { last: { rowid: number; auditId: string | null } }) | undefined {
+function auditsAbove(database: RerailDatabase, scope: ActivityScope, boundary: Boundary): (Above & { last: Omit<Boundary, "sequence" | "running"> }) | undefined {
   if (boundary.auditId !== null) {
     const same = database.get<{ auditId: string } | undefined>(sql`SELECT audit_id AS auditId FROM audits WHERE rowid = ${boundary.rowid}`);
     if (same?.auditId !== boundary.auditId) return undefined;
   }
   const written = database.all<AuditState>(sql`SELECT a.rowid AS rowid, a.audit_id AS auditId,
     a.started_at >= 0 AND ${inScope(scope)} AS inside, a.status <> 'running' AS finished FROM audits a WHERE a.rowid > ${boundary.rowid}`);
-  const kept = database.all<AuditState>(sql`SELECT a.rowid AS rowid, a.audit_id AS auditId, 1 AS inside,
-    a.status <> 'running' AS finished FROM audits a WHERE a.audit_id IN (SELECT value FROM json_each(${JSON.stringify(boundary.running)}))`);
-  const rows = [...written.filter(row => row.inside === 1), ...kept];
+  const rows = [...written.filter(row => row.inside === 1), ...auditsNamed(database, boundary.running)];
+  const away = [...written.filter(row => row.inside !== 1), ...auditsNamed(database, boundary.outside)];
   const newest = written.reduce<AuditState | undefined>((top, row) => (top === undefined || row.rowid > top.rowid ? row : top), undefined);
+  const last = newest === undefined ? { rowid: boundary.rowid, auditId: boundary.auditId } : { rowid: newest.rowid, auditId: newest.auditId };
   return {
     sequence: boundary.sequence,
     finished: rows.filter(row => row.finished === 1).map(row => row.auditId),
     running: rows.filter(row => row.finished !== 1).map(row => row.auditId),
-    last: newest === undefined ? { rowid: boundary.rowid, auditId: boundary.auditId } : { rowid: newest.rowid, auditId: newest.auditId },
+    outside: away.filter(row => row.finished === 1).map(row => row.auditId),
+    last: { ...last, outside: away.filter(row => row.finished !== 1).map(row => row.auditId) },
   };
 }
 

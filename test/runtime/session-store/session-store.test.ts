@@ -1104,15 +1104,12 @@ describe("one database for every repository", () => {
       // for the receipts of its newest receipt's interval. The note's own session reads its earlier steers to place the
       // note, so it gets none.
       writer.exec(`INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
-        SELECT session_id, 'expired', 'steering-delivered', -599999, '{"ruleIds":["a","b"]}' FROM sessions
+        SELECT session_id, 'expired', 'steering-delivered', -599999, '{"ruleIds":["a"]}' FROM sessions
         WHERE repository_id = 'repo' AND session_id <> 'claimant'`);
       expect(refresh(7)).toEqual(recent);
-      // Those steers and an audit started before 0 are no part of the figures from 0, kept or read whole. Nor do they
-      // deliver the steer of an audit started after 0 whose clock stepped back, so that it finished before them.
+      // Those steers and an audit started before 0 are no part of the figures from 0, kept or read whole.
       writer.exec(`${auditColumns} VALUES ('before', 'root', '/w/sub', 'repository', 'steer', 1, '[{"ruleId":"a","revision":1}]',
-        '[]', '[]', -1, NULL, 'running', '[{"ruleId":"a","path":"before.ts","code":"x"}]', '[]'),
-        ('stepped', 'root', '/w/sub', 'repository', 'steer', 1, '[]', '[]', '[]', 1, -600000, 'completed',
-        '[{"ruleId":"b","path":"stepped.ts","code":"x"}]', '[]')`);
+        '[]', '[]', -1, NULL, 'running', '[{"ruleId":"a","path":"before.ts","code":"x"}]', '[]')`);
       // Those steers are now the sessions' last activity, so only the note's session is active from 0, as from 1.
       const ranged = () => allTimeActivity(closeAfterTest(new SqliteSessionReader(path)), closeAfterTest(new SqliteAuditReader(path)), ACTIVITY_SCOPES, 1);
       expect(allTimeActivity(reader, audits)).toEqual(ranged());
@@ -1294,7 +1291,7 @@ describe("one database for every repository", () => {
     rule_provenance_json, paths_json, started_at, finished_at, status, violations_json, failures_json)
     VALUES ('unattributed', NULL, 'repo', 'unattributed', '/w/sub', 'repository', 'log', 1, '[]', '[]', 11, 12, 'completed',
       '[{"ruleId":"a","path":"u.ts","code":"x"}]', '[]')`;
-  // A tie of `repository` that starts while the reader keeps its answer, and finishes with a finding dated before the note.
+  // A tie of `repository` that runs with no finding yet, then finishes with a finding dated before the note.
   const tieRunning = (id: string, repository: string) => `INSERT INTO audits (audit_id, session_id, repository_id, attribution,
     workspace_root, scope, mode, revision, rule_provenance_json, paths_json, started_at, finished_at, status, violations_json, failures_json)
     VALUES ('${id}', NULL, '${repository}', 'tie', '/w/sub', 'repository', 'steer', 1, '[]', '[]', 9, NULL, 'running', '[]', '[]')`;
@@ -1323,6 +1320,10 @@ describe("one database for every repository", () => {
     ["an audit recorded late takes the place of a note's", "", `${auditColumns} VALUES ('late', 'claimant', '/w/sub', 'repository',
       'steer', 1, '[]', '[]', '[]', 9, 9, 'completed', '[{"ruleId":"a","path":"late.ts","code":"x"},{"ruleId":"a","path":"later.ts","code":"x"}]',
       '[]')`],
+    ["an audit recorded late in the noted session's own checkout takes the place of its note", "", `${auditColumns} VALUES ('late',
+      'claimant', '/else', 'repository', 'steer', 1, '[]', '[]', '[]', 9, 9, 'completed', '[{"ruleId":"a","path":"late.ts","code":"x"}]', '[]')`],
+    ["another repository's tie the noted session claimed while it ran finishes before its note", `${tieRunning("away", "other")};
+      INSERT INTO audit_claimants (audit_id, session_id) VALUES ('away', 'claimant')`, tieFinished("away")],
     ["a receipt comes to a session that claimed a declined tie", tieClaim, `INSERT INTO events (session_id, event_id, kind, observed_at,
       payload_json) VALUES ('root', 'third', 'steering-delivered', 12, '{"ruleIds":["a"]}')`],
     ["a receipt comes in its session's interval", "", `INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)

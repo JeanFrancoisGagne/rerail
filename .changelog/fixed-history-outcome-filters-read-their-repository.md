@@ -1,1 +1,0 @@
-History's Declined and Steered filters now read only the notes, steer receipts and shared findings of the selected repository's sessions, so they no longer slow down as other repositories' history grows.

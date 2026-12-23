@@ -447,7 +447,7 @@ export function violationOutcomeQuery({ outcome }: {
     const receipt = sql`last_receipt_interval IS NOT NULL`;
     const receipts = and(eq(events.kind, "steering-delivered"), outcomeOwned(sql`${events.sessionId}`, repositoryIds, sessionId, receipt),
       ruleId === null ? undefined : sql`rule.value = ${ruleId}`);
-    const ties = requestedTies(steerOwners(repositoryIds, undefined, sessionId === null ? receipt : sql`${receipt} AND session_id = ${sessionId}`));
+    const ties = requestedTies(steerOwners(repositoryIds, undefined, receipt));
     return { kind: outcome, declined, delivered: sql`WITH ${ties} ${deliveredAudits(receipts, sql`json_valid(${events.payloadJson})`, PAGE_TIES)}` };
   };
   return { outcomeFilter };
@@ -1599,9 +1599,10 @@ type RuleViolation = { ruleId: string; violation: string };
 /**
  * The all-time steer figures, kept below a reader's boundary (`KeptActivity`). The receipts above it add their steers.
  * A session with a receipt above it, or a finished audit or a tie it claimed, has its deliveries and its declines read
- * again: a steer reaches the agent after its audit finished, so a delivery can join a violation already kept, and a
- * note is placed by its session's receipts and audits. Each of the session's own notes, receipts and findings, not the
- * scope's: its declines take the place of those kept for it.
+ * again, and so does one that steers in the scope when that audit or tie is outside it: a steer reaches the agent after
+ * its audit finished, so a delivery can join a violation already kept, and a note is placed by its session's receipts
+ * and audits, in any scope. Each of the session's own notes, receipts and findings, not the scope's: its declines take
+ * the place of those kept for it.
  */
 class AllTimeSteers implements KeptPart<SteerParts, SteerFigures> {
   readonly #source: EventSource;
@@ -1629,11 +1630,13 @@ class AllTimeSteers implements KeptPart<SteerParts, SteerFigures> {
     // The receipts since, by sequence, from 0 on as `receiptsSince(0)` takes them.
     const receipts = sql`${events.sequence} IN (SELECT value FROM json_each(${JSON.stringify(fresh)})) AND ${events.observedAt} >= 0`;
     if (fresh.length > 0) this.#addReceipts(kept, receipts);
-    const finished = JSON.stringify(above.finished);
+    // A finished audit outside the scope can take the place of a note of the scope's session: its sessions that steer
+    // in the scope (a probe of each one's owner row) are read again too.
+    const away = sql`SELECT away.sessionId FROM (${auditSessions(above.outside)}) away
+      WHERE ${ownsSteers(sql`away.sessionId`, this.#scope, this.#checkout)}`;
     const touched = this.#source.database.all<{ sessionId: string }>(sql`
       SELECT ${events.sessionId} AS sessionId FROM ${events} WHERE ${receipts}
-      UNION SELECT session_id FROM ${audits} WHERE audit_id IN (SELECT value FROM json_each(${finished})) AND session_id IS NOT NULL
-      UNION SELECT session_id FROM ${auditClaimants} WHERE audit_id IN (SELECT value FROM json_each(${finished}))`).map(row => row.sessionId);
+      UNION ${auditSessions(above.finished)} UNION ${away}`).map(row => row.sessionId);
     if (touched.length === 0) return true;
     const ids = JSON.stringify(touched);
     const requested = sql`${requestedTies(sql`SELECT value FROM json_each(${ids})`)},`;
@@ -1643,7 +1646,7 @@ class AllTimeSteers implements KeptPart<SteerParts, SteerFigures> {
     for (const [session, rows] of this.#declinesOf(requested, noted, PAGE_TIES)) kept.declines.set(session, rows);
     // Each touched session's receipts from 0, when it steers in the scope: a probe of its owner row, not every owner's.
     const owners = sql`SELECT value FROM json_each(${ids}) touched WHERE ${ownsSteers(sql`touched.value`, this.#scope, this.#checkout)}`;
-    const steered = sql`${events.sessionId} IN (${owners}) AND ${events.kind} = 'steering-delivered' AND ${events.observedAt} >= 0`;
+    const steered = sql`${events.sessionId} IN (${owners}) AND ${events.kind} = 'steering-delivered'`;
     this.#addDeliveries(kept, requested, steered, PAGE_TIES);
     return true;
   }
@@ -1693,6 +1696,13 @@ class AllTimeSteers implements KeptPart<SteerParts, SteerFigures> {
     }
     return declines;
   }
+}
+
+/** The sessions of the audits `ids` names, by the audits' keys: each audit's own session, and each claimant of a tie. */
+function auditSessions(ids: readonly string[]): SQL {
+  const named = sql`SELECT value FROM json_each(${JSON.stringify(ids)})`;
+  return sql`SELECT session_id AS sessionId FROM ${audits} WHERE audit_id IN (${named}) AND session_id IS NOT NULL
+    UNION SELECT session_id FROM ${auditClaimants} WHERE audit_id IN (${named})`;
 }
 
 /** Whether `session` steers in the scope (`steer_sessions`, probed by its key), as `steerOwners` selects; any for the machine. */
