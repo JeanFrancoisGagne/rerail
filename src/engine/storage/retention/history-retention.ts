@@ -9,13 +9,14 @@
  * before the window goes whole, oldest end first, with its feedback, work links, audit requests, provenance claims and
  * runtime ownership; any other session keeps its row. Each checkout keeps its first audit and its entries, and an audit
  * stays while it runs or an open request names it. Size pressure removes, in this order, sessions their agent ended,
- * other finished repository audits and unowned feedback, then events older than `FLOOR_DAYS` of any session, oldest
- * first. When the remaining rows exceed the limit, the daemon and status say how to free space.
+ * other finished repository audits, events older than `FLOOR_DAYS` of any session, oldest first, then unowned
+ * feedback. When the remaining rows exceed the limit, the daemon and status say how to free space.
  *
- * Each batch is one write transaction on the upkeep's own connection, sized to hold the write lock about `BATCH_MS`,
- * after a pause, so other writers commit between batches; the daemon runs it on a thread of its own
- * (`keepHistoryInWorker` in `daemon/history-upkeep.ts`), so no hook waits for it. It waits inside SQLite for another
- * connection only to copy the log a rebuild filled (`rebuild`); elsewhere it pauses and tries again.
+ * Each batch is one write transaction on the upkeep's own connection, sized to hold the write lock about 100 ms as the
+ * provenance move's are (`nextBatchSize`), after a pause, so other writers commit between batches; the daemon runs it
+ * on a thread of its own (`keepHistoryInWorker` in `daemon/history-upkeep.ts`), so no hook waits for it. It waits
+ * inside SQLite for another connection only to copy the log a rebuild filled (`rebuild`); elsewhere it pauses and tries
+ * again.
  *
  * The pages the deletes free stay in the file, and new events take them. The file keeps SQLite's default of no
  * automatic vacuum: with one, every commit that takes a new page also writes the page that maps it, an event's commit
@@ -34,6 +35,7 @@ import type Database from "better-sqlite3";
 import { getTableName, sql } from "drizzle-orm";
 import type { AdapterEvent } from "../../adapter-contract.js";
 import { BUSY_TIMEOUT_MS, deleteEndedSessions, eraseFreedPages, openRerailDatabase, type RerailDatabase } from "../database.js";
+import { nextBatchSize } from "../rule-provenance-move.js";
 import { historyLimits, PRUNED_SESSION_HISTORY_TABLES } from "../schema.js";
 import { isBusy } from "../sqlite-wal.js";
 import { holdsTable } from "../table-probe.js";
@@ -146,8 +148,6 @@ export const FLOOR_DAYS = 7;
 
 const MEGABYTE = 1_048_576;
 
-/** How long one batch aims to hold the write lock, as the provenance move's do (`rule-provenance-move.ts`). */
-const BATCH_MS = 100;
 /** Longer than SQLite's longest busy sleep (100 ms), so another process waiting for the lock takes it between batches. */
 const PAUSE_MS = 150;
 const FIRST_BATCH = 50;
@@ -201,8 +201,7 @@ class Batches {
       const began = this.#timer();
       const done = tried(step);
       if (done === BUSY) continue;
-      const took = this.#timer() - began;
-      this.#size = Math.max(1, Math.min(this.#most, 2 * this.#size, Math.floor((this.#size * BATCH_MS) / Math.max(took, 1))));
+      this.#size = nextBatchSize(this.#size, this.#timer() - began, this.#most);
       return done;
     }
   }
@@ -563,7 +562,9 @@ interface Removed {
 
 /**
  * The removals of a pass at `now`, each after the one before, until one is stopped: ended sessions, then events and
- * audits by age, then, while the pages exceed the limit, events older than the floor.
+ * audits by age, then, while the pages exceed the limit, events older than the floor, then unused rule sets, then
+ * feedback no session owns, by its age or while the pages still exceed the limit. Feedback goes after those events: a
+ * note is one line, so removing it first frees about no page and loses what `rerail feedback list` prints for a person.
  */
 async function removeDue(pass: Pass, now: number, limits: HistoryLimits): Promise<Removed> {
   const cutoff = historyCutoff(limits, now);
