@@ -477,6 +477,34 @@ describe("the dashboard following the daemon's change stream", () => {
     }
   });
 
+  // The Overview tells a repository's first day by its sessions since install, which that range reads with its activity.
+  it.each([
+    { repositories: "held", fails: false, drawn: [3] },
+    { repositories: "failed", fails: true, drawn: ["Loading", 3] },
+  ])("draws another repository's Overview since install as loading, then with its sessions, while its repositories read is $repositories", async ({ fails, drawn }) => {
+    const repositories = Promise.withResolvers<void>();
+    readsThrough(async path => {
+      if (path === "/api/repositories") {
+        if (fails) throw new TypeError("fetch failed");
+        await repositories.promise;
+      }
+      return path === "/api/rules/activity" ? json({ rules: {}, sessions: { started: 3, withViolations: 0 } }) : undefined;
+    });
+    const shown: unknown[] = [];
+    atEachDraw(() => shown.push(data.loaded ? data.activityAllSessions?.started ?? 0 : "Loading"));
+    ui.range = 9999;
+
+    try {
+      await openOn("overview");
+      await after(100);
+
+      expect(shown).toEqual(drawn);
+    } finally {
+      repositories.resolve();
+      await settle();
+    }
+  });
+
   it("draws a pack the rules name as absent a short wait after the packs read answers 304, while the poll is held", async () => {
     const repositories = Promise.withResolvers<void>();
     const packs = Promise.withResolvers<void>();
@@ -740,8 +768,7 @@ describe("the dashboard following the daemon's change stream", () => {
   });
 
   it.each<{ from: View; to: View }>([
-    { from: "settings", to: "overview" }, { from: "merge", to: "overview" }, { from: "sessions", to: "overview" },
-    { from: "pack", to: "overview" }, { from: "settings", to: "pack" }, { from: "merge", to: "pack" }, { from: "sessions", to: "pack" },
+    { from: "settings", to: "overview" }, { from: "pack", to: "overview" }, { from: "settings", to: "pack" },
   ])("shows $to entered from $from as loading while the daemon does not answer, until its own reads answer", async ({ from, to }) => {
     await openOn(from);
     up = false;

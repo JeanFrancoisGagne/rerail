@@ -449,6 +449,17 @@ async function loadActivity(since, target) {
   return true;
 }
 
+/**
+ * The since-install range's one activity read, which brings the since-install activity too (`activityAll`, its
+ * sessions), written as it lands: a page drawn before its poll ends shows a repository's sessions, not a first day.
+ */
+async function loadSinceInstall() {
+  const started = generation;
+  const changed = await loadActivity(0, "activity");
+  if (started === generation) Object.assign(data, { activityAll: data.activity, activityAllSessions: data.activitySessions });
+  return changed;
+}
+
 /** Overview's Recent sessions: the range's most recently active few, and how many were active in it. */
 async function loadRecentSessions(since) {
   const body = await fetchFresh(`/api/sessions?since=${since}&limit=${RECENT_SESSIONS}${historyFilter()}`, "recentSessions");
@@ -914,7 +925,7 @@ const NEEDS = {
   rules: () => loadRules(),
   packs: () => loadPacksShown(),
   migrations: () => loadMigrations(),
-  activity: since => [loadActivity(since, "activity"), since === 0 ? false : loadActivity(0, "activityAll")],
+  activity: since => (since === 0 ? loadSinceInstall() : [loadActivity(since, "activity"), loadActivity(0, "activityAll")]),
   recentSessions: since => loadRecentSessions(since),
   findings: readHistoryRule,
   ruleFindings: since => {
@@ -1022,15 +1033,14 @@ async function poll() {
     const scoped = ui.scope === null ? [] : scopedJobs(since, health, asked).then(jobs => Promise.all(jobs));
     const results = (await Promise.all([landing(asked, loadRepositories(), []), health, scoped])).flat();
     if (asked.generation !== generation) return;
-    pollAnswered(results, since);
+    pollAnswered(results);
   } catch (error) {
     if (asked.generation === generation) pollFailed(error);
   }
 }
 
 /** A poll's reads all answered: the page holds what the daemon had, and the pause is the pace again. */
-function pollAnswered(results, since) {
-  if (since === 0) { data.activityAll = data.activity; data.activityAllSessions = data.activitySessions; }
+function pollAnswered(results) {
   data.updatedAt = Date.now();
   data.disconnected = false;
   data.accessRequired = false;
