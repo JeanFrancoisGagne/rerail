@@ -18,7 +18,7 @@
 #   tools job's conformance step) do not run.
 # - Jobs that need a secret do not run: installed-packs (an npm token), real-sessions and provider-smoke (model
 #   providers' keys), conformance-report (posts a comment).
-# - Every other job runs whole, as ci.yml runs on a push to main: the changes job's path filters are not applied. A job a
+# - Every job but the Rust ones (below) runs whole, as ci.yml runs on a push to main: the changes job's path filters are not applied. A job a
 #   pull request would skip still runs here, and its failures are read against main's the same way.
 # - The release engine is built once per engine tree and operating system (the plan job's id of native/, languages/,
 #   the Cargo files, the pinned toolchain and the napi CLI's version) and kept in the Actions cache under that id for
@@ -27,9 +27,9 @@
 #   in each Windows shard.
 # - The engine's Windows-only Rust tests, ci.yml's rust-windows job, run the list each commit's ci.yml names, at both
 #   commits, when the branch changes the engine's files and its engine tree differs from main's. The macOS tree watch
-#   job runs by the same rule: on a branch that changes none of them both could only repeat what main's own CI said of
-#   the commit it branched from, and a macOS runner can take hours to get. fork-ci.py reads that in its clone (the
-#   engine input), since the checkout here holds no history.
+#   job runs by the same rule. On a branch that changes nothing ci.yml runs its Rust jobs for, the Linux Rust jobs do
+#   not run either: all of them (about 40 of a run's 100 jobs) could only repeat what main's own CI said of the commit
+#   it branched from. fork-ci.py reads that in its clone (the engine input), since the checkout here holds no history.
 # - The Linux Rust tests use each commit's native-test-legs.mjs to build once and run the checked partitions.
 #   The plan names the expected results up front so a missing report keeps the comparison incomplete.
 #   Windows adds --no-fail-fast so a failing test binary does not hide the binaries after it.
@@ -84,7 +84,7 @@ on:
         default: ""
         type: string
       engine:
-        description: unchanged when the branch changes no engine file since it left main, else empty
+        description: unchanged when the branch changes nothing ci.yml runs its Rust jobs for, else empty
         required: false
         default: ""
         type: string
@@ -276,12 +276,13 @@ jobs:
 
 
           engines_differ = len({s["engine"] for s in sides}) > 1
-          engine_jobs = whole and engines_differ and os.environ.get("ENGINE") != "unchanged"
+          rust_reached = whole and os.environ.get("ENGINE") != "unchanged"
+          engine_jobs = rust_reached and engines_differ
           matrices = {
               "build": having("unit", "integration", "e2e") if linux else [],
               "lint": having() if whole else [], "licenses": having() if whole else [],
               "audit": having() if whole else [], "tools": having() if whole else [],
-              "rust": having() if whole else [],
+              "rust": having() if rust_reached else [],
               "rust-macos": list(sides) if engine_jobs else [],
               "rust-windows": list(sides) if engine_jobs else [],
               "unit": having("unit") if linux else [],
@@ -308,7 +309,7 @@ jobs:
               "waves-matches", "waves", "logic-rr", "rule-file-tests", "logic-convert-replay", "logic-convert",
               "typing", "logic-plan", "logic", "sql", "pack-splits-python-1", "pack-splits-python-2",
               "pack-splits-python-3", "parsers", "delta")})
-          expect("rust", "rust-clippy", "rust-tests-build", *rust_legs)
+          expect("rust", "rust-clippy", "rust-tests-build", *rust_legs)  # none where the plan has no Rust side
           expect("unit", *[f"unit-{k}" for k in unit_shards])
           expect("windows", "engine-windows", *[f"unit-windows-{k}" for k in windows_shards])
 
@@ -333,6 +334,8 @@ jobs:
           # Main's kept results must cover the same systems and number of rounds.
           if not (linux and windows) or browser_rounds > 1:
               scope += f"-{system}-{rounds}"
+          if whole and not rust_reached:
+              scope += "-no-rust"
           plan = {"head": head, "base": base, "whole": whole, "files": files, "scope": scope,
                   "base_engine": next(s["engine"] for s in sides if s["name"] == "base"),
                   "workflow_sha": os.environ["WORKFLOW_SHA"], "reused_base": reused,
