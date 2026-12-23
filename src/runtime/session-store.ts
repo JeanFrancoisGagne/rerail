@@ -465,8 +465,8 @@ export function violationOutcomeQuery({ outcome }: {
   if (outcome === undefined) return {};
   if (outcome === "logged") return { outcomeFilter: () => ({ kind: outcome }) };
   const outcomeFilter: NonNullable<ViolationHistoryQuery["outcomeFilter"]> = (repositoryIds, { ruleId, sessionId }) => {
-    const notes = and(outcomeOwned(sql`note.session_id`, repositoryIds, sessionId, sql`last_note_interval IS NOT NULL`),
-      ruleId === null ? undefined : sql`note.rule_id = ${ruleId}`) ?? sql`1 = 1`;
+    const owned = outcomeOwned(sql`note.session_id`, repositoryIds, sessionId, sql`last_note_interval IS NOT NULL`);
+    const notes = and(owned, noteOfRule(ruleId, owned)) ?? sql`1 = 1`;
     const declined = sql`WITH ${requestedTies(sql`SELECT note.session_id FROM ${steerFeedback} note WHERE ${notes}`)}
       SELECT ${PAGE_DECLINED_AUDIT} AS auditId, note.rule_id AS ruleId FROM ${steerFeedback} note WHERE ${notes}`;
     if (outcome === "declined") return { kind: outcome, declined };
@@ -488,6 +488,16 @@ function outcomeOwned(session: SQL, repositoryIds: Scope, sessionId: string | nu
     sessionId === null ? undefined : sql`${session} = ${sessionId}`,
     repositoryIds === undefined ? undefined : sql`${session} IN (${steerOwners(repositoryIds, undefined, evidence)})`,
   );
+}
+
+/**
+ * The test that a History read's note is of `ruleId`. Where the read names its sessions (`owned`), the `+` keeps
+ * SQLite off `steer_feedback_rule_recorded`, which holds the rule's notes in every repository: it seeks the named
+ * sessions' notes (`steer_feedback_session`) and tests each.
+ */
+function noteOfRule(ruleId: string | null, owned: SQL | undefined): SQL | undefined {
+  if (ruleId === null) return undefined;
+  return owned === undefined ? sql`note.rule_id = ${ruleId}` : sql`+note.rule_id = ${ruleId}`;
 }
 
 export interface SessionPageQuery {

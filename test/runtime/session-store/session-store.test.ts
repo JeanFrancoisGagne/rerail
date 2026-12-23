@@ -1132,6 +1132,9 @@ describe("one database for every repository", () => {
           SELECT session_id, 'a', session_id, 'repo', 'wrong', '1', started_at + 4 FROM sessions WHERE session_id LIKE 'noted-%'
           UNION ALL SELECT 'earlier-' || session_id, 'a', 'claimant', 'repo', 'wrong', '1', started_at + 4 FROM sessions WHERE session_id LIKE 'noted-%'`);
       expect(refresh(7)).toEqual(recent);
+      // A change to an older note places the session by its newest note again, which is after the cutoff.
+      writer.exec("UPDATE steer_feedback SET recorded_at = recorded_at - 1 WHERE id = 'earlier-noted-1'");
+      expect(refresh(7)).toEqual(recent);
       // Those steers and an audit started before 0 are no part of the figures from 0, kept or read whole.
       writer.exec(`${auditColumns} VALUES ('before', 'root', '/w/sub', 'repository', 'steer', 1, '[{"ruleId":"a","revision":1}]',
         '[]', '[]', -1, NULL, 'running', '[{"ruleId":"a","path":"before.ts","code":"x"}]', '[]')`);
@@ -1191,36 +1194,50 @@ describe("one database for every repository", () => {
     expect(counted()).toEqual(before);
   });
 
-  // History's outcome filter places the repository's notes and receipts against the ties their own sessions claimed.
-  it.each(["declined", "steered"] as const)("filters History by %s without visiting unrelated ties or another repository's receipts", async outcome => {
-    const { writer, path } = await activityFixture();
-    const audits = closeAfterTest(new SqliteAuditReader(path));
-    const db = readerConnection(() => audits.workspaceRoots(["own"]));
-    const visits: Record<string, number> = {};
-    for (const table of ["audit_claimants", "rule_violation_rollup", "events"]) {
-      db.function(`visit_${table}`, () => visits[table] = (visits[table] ?? 0) + 1);
-      db.exec(`CREATE TEMP VIEW ${table} AS SELECT rowid AS rowid, * FROM main.${table} WHERE visit_${table}()`);
-    }
-    const counted = () => {
-      for (const table of Object.keys(visits)) visits[table] = 0;
-      const page = audits.listViolationHistory({ since: 0, ...violationOutcomeQuery({ outcome }) }, ["repo"]);
-      return { shown: page.violations.map(entry => entry.auditId), total: page.total, visits: { ...visits } };
-    };
-    const before = counted();
-    expect(before.visits.audit_claimants).toBeGreaterThan(0);
-    // Ties a session with no note or receipt claimed, and receipts in another repository's session.
-    writer.exec(`WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 5)
-      INSERT INTO audits (audit_id, session_id, repository_id, attribution, workspace_root, scope, mode, revision,
-        rule_provenance_json, paths_json, started_at, finished_at, status, violations_json, failures_json)
-      SELECT 'unrelated-' || v, NULL, 'repo', 'tie', '/w/sub', 'repository', 'steer', 1, '[]', '[]', 7, 8, 'completed',
-        json_array(json_object('ruleId', 'a', 'path', v || '.ts', 'code', 'x')), '[]' FROM n;
-      INSERT INTO sessions (session_id, host, repository_id, started_at, cwd, checkout_path) VALUES ('idle', 'omp', 'repo', 6, '/w', '/w');
-      INSERT INTO audit_claimants (audit_id, session_id) SELECT audit_id, 'idle' FROM audits WHERE audit_id LIKE 'unrelated-%';
-      WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 5)
-      INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
-      SELECT 'other', 'more-' || v, 'steering-delivered', 9, '{"ruleIds":["a"]}' FROM n`);
-    expect(counted()).toEqual(before);
-  });
+  // History's outcome filter places the repository's notes and receipts against the ties their own sessions claimed,
+  // and reads a finding's session only for a violation a declined or delivered steer names.
+  it.each([["declined", "a repository"], ["declined", "a checkout"], ["steered", "a repository"], ["steered", "a checkout"]] as const)(
+    "filters History by %s for %s without visiting unrelated ties, another repository's receipts and notes, or findings no steer names",
+    async (outcome, scope) => {
+      const { writer, path } = await activityFixture();
+      const audits = closeAfterTest(new SqliteAuditReader(path));
+      const db = readerConnection(() => audits.workspaceRoots(["own"]));
+      const visits: Record<string, number> = {};
+      for (const table of ["audit_claimants", "rule_violation_rollup", "events", "sessions", "steer_feedback"]) {
+        db.function(`visit_${table}`, () => visits[table] = (visits[table] ?? 0) + 1);
+        db.exec(`CREATE TEMP VIEW ${table} AS SELECT rowid AS rowid, * FROM main.${table} WHERE visit_${table}()`);
+      }
+      const checkout = scope === "a checkout" ? { checkout: "/w/sub" } : {};
+      const counted = () => {
+        for (const table of Object.keys(visits)) visits[table] = 0;
+        const page = audits.listViolationHistory({ since: 0, ...checkout, ...violationOutcomeQuery({ outcome }) }, ["repo"]);
+        return { shown: page.violations.map(entry => entry.auditId), total: page.total, visits: { ...visits } };
+      };
+      const before = counted();
+      expect(before.visits.audit_claimants).toBeGreaterThan(0);
+      // Ties a session with no note or receipt claimed, receipts and a note in another repository's session, and 300
+      // findings of the rule in the checkout, each in a session of the repository that no steer reached.
+      writer.exec(`WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 5)
+        INSERT INTO audits (audit_id, session_id, repository_id, attribution, workspace_root, scope, mode, revision,
+          rule_provenance_json, paths_json, started_at, finished_at, status, violations_json, failures_json)
+        SELECT 'unrelated-' || v, NULL, 'repo', 'tie', '/w/sub', 'repository', 'steer', 1, '[]', '[]', 7, 8, 'completed',
+          json_array(json_object('ruleId', 'a', 'path', v || '.ts', 'code', 'x')), '[]' FROM n;
+        INSERT INTO sessions (session_id, host, repository_id, started_at, cwd, checkout_path) VALUES ('idle', 'omp', 'repo', 6, '/w', '/w');
+        INSERT INTO audit_claimants (audit_id, session_id) SELECT audit_id, 'idle' FROM audits WHERE audit_id LIKE 'unrelated-%';
+        WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 5)
+        INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
+        SELECT 'other', 'more-' || v, 'steering-delivered', 9, '{"ruleIds":["a"]}' FROM n;
+        INSERT INTO steer_feedback (id, rule_id, session_id, repository_id, reason, rerail_version, recorded_at)
+          VALUES ('elsewhere', 'a', 'other', 'other', 'wrong', '1', 10);
+        WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 300)
+        INSERT INTO sessions (session_id, host, repository_id, started_at, cwd, checkout_path)
+          SELECT 'quiet-' || v, 'omp', 'repo', 7, '/w/sub', '/w/sub' FROM n;
+        WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 300)
+        ${auditColumns} SELECT 'quiet-' || v, 'quiet-' || v, '/w/sub', 'repository', 'steer', 1, '[]', '[]', '[]', 7, 8,
+          'completed', json_array(json_object('ruleId', 'a', 'path', 'q' || v || '.ts', 'code', 'x')), '[]' FROM n`);
+      expect(counted()).toEqual(before);
+    },
+  );
 
   // A repository with many worktrees asks for one of them. Each read is a reader's first, which reads the whole history.
   it("reads a checkout's rule activity without visiting the repository's audits in its other checkouts", async () => {
