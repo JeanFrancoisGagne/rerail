@@ -67,7 +67,7 @@ const BATCH_MS = 100;
  * the longest sleep of SQLite's busy handler (100 ms), so a writer in another process that waits for the lock tries
  * again, and takes it, between two batches.
  */
-const PAUSE_MS = 150;
+export const PAUSE_MS = 150;
 
 /**
  * How many times the checkpoint after the last batch tries while another connection's read keeps it from emptying the
@@ -268,7 +268,7 @@ async function moveInBatches(
 }
 
 /** What `tried` gives back for a step another connection was in the way of. */
-const BUSY = Symbol("busy");
+export const BUSY = Symbol("busy");
 
 /** What one batch did (`moveBatch`). */
 type BatchDone = ReturnType<typeof moveBatch>;
@@ -292,14 +292,14 @@ function checkedBatch(
 }
 
 /**
- * What `step` returns, or `BUSY` when another connection held what it needed (`isBusy`), which a later try may find
- * free.
+ * What `step` returns, or `BUSY` when another connection held what it needed (`busy`, the move's `isBusy` unless the
+ * caller reads it its own way), which a later try may find free.
  */
-function tried<T>(step: () => T): T | typeof BUSY {
+export function tried<T>(step: () => T, busy: (error: unknown) => boolean = isBusy): T | typeof BUSY {
   try {
     return step();
   } catch (error) {
-    if (isBusy(error)) return BUSY;
+    if (busy(error)) return BUSY;
     throw error;
   }
 }
@@ -364,14 +364,8 @@ function waitsOrEnds(state: MoveState): MoveState {
 
 /** How many audits a move on a thread of its own moved, stopped before its next step once `signal` aborts. */
 async function movedInWorker(data: MoveWorkerData, signal: AbortSignal | undefined): Promise<number> {
-  const worker = moveWorker(data);
-  const stop = (): void => worker.postMessage(MOVE_STOP);
-  signal?.addEventListener("abort", stop, { once: true });
-  try {
-    return await movedBy(worker);
-  } finally {
-    signal?.removeEventListener("abort", stop);
-  }
+  const worker = startThread(ENTRY_POINTS.ruleProvenanceMoveWorker, new URL("./rule-provenance-move-worker.ts", import.meta.url), data);
+  return await lastPosted<number>(worker, MOVE_STOP, signal, "moving audit rule provenance") ?? 0;
 }
 
 /**
@@ -430,25 +424,31 @@ function sayLeftAsItIs(path: string, auditIds: readonly string[]): void {
   }
 }
 
-/** The compiled worker stays under dist/engine/storage even when this module runs inside the daemon bundle. */
-function moveWorker(data: MoveWorkerData): Worker {
-  if (!import.meta.url.endsWith(".ts")) return new Worker(join(PACKAGE_ROOT, ENTRY_POINTS.ruleProvenanceMoveWorker), { workerData: data });
-  return new Worker(new URL("./rule-provenance-move-worker.ts", import.meta.url), { workerData: data, execArgv: ["--import", "tsx"] });
+/**
+ * Starts the thread whose compiled file is `built`, under the package, with `data`, or its TypeScript `source` under
+ * tsx where this module runs from source: the compiled thread stays under dist/ even inside the daemon's bundle.
+ */
+export function startThread(built: string, source: URL, data: unknown): Worker {
+  if (!import.meta.url.endsWith(".ts")) return new Worker(join(PACKAGE_ROOT, built), { workerData: data });
+  return new Worker(source, { workerData: data, execArgv: ["--import", "tsx"] });
 }
 
-/** How many audits `worker` moved, once it ends; what it threw, when it fails. */
-function movedBy(worker: Worker): Promise<number> {
-  return new Promise((resolve, reject) => {
-    let moved = 0;
-    worker.on("message", (message: unknown) => {
-      if (typeof message === "number") moved = message;
-    });
+/**
+ * The last message `worker` posted, once it ends, posting it `stop` once `signal` aborts; rejects with what it threw,
+ * or, when it exits with another code than 0, says that the thread `doing` exited with that code.
+ */
+export function lastPosted<T>(worker: Worker, stop: string, signal: AbortSignal | undefined, doing: string): Promise<T | undefined> {
+  const stopIt = (): void => worker.postMessage(stop);
+  signal?.addEventListener("abort", stopIt, { once: true });
+  return new Promise<T | undefined>((resolve, reject) => {
+    let last: T | undefined;
+    worker.on("message", (message: T) => { last = message; });
     worker.once("error", reject);
     worker.once("exit", code => {
-      if (code === 0) resolve(moved);
-      else reject(new Error(`the thread moving audit rule provenance exited with code ${code}`));
+      if (code === 0) resolve(last);
+      else reject(new Error(`the thread ${doing} exited with code ${code}`));
     });
-  });
+  }).finally(() => signal?.removeEventListener("abort", stopIt));
 }
 
 /**

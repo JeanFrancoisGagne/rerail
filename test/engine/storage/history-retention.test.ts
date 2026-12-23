@@ -452,24 +452,24 @@ describe("keepHistoryWithinFile", () => {
     session(database, "ended-40-days-ago", NOW - 41 * DAY, NOW - 40 * DAY, 100);
     database.$client.close();
     const reader = new Database(path, { readonly: true });
-    const probe = new Database(path, { readonly: true });
+    // The pass's tries to empty the log. With no quiet spell no rebuild runs, so no other step of the pass tries.
+    const checkpoints = vi.spyOn(Database.prototype, "pragma");
+    const tries = (): number => checkpoints.mock.calls.filter(([source]) => source === "wal_checkpoint(TRUNCATE)").length;
     try {
       reader.exec("BEGIN");
       reader.prepare("SELECT count(*) FROM events").get();
-      // The read holds the log through the removal and the first try to empty it, and ends before the second: once the
-      // session is gone, the pass's five other removals pause once each, then each try to empty the log.
-      let pausesWithAllDone = 0;
+      // The read holds the log through the removal and the first try to empty it, and ends at the pause before the second.
       const pause = async (): Promise<void> => {
-        const done = probe.prepare("SELECT count(*) FROM sessions").pluck().get() === 0;
-        if (done && (pausesWithAllDone += 1) === 7) reader.exec("COMMIT");
+        if (tries() === 1 && reader.inTransaction) reader.exec("COMMIT");
         await noPause();
       };
+      const noQuietSpell = (): Promise<void> => Promise.reject(new Error("an agent is at work"));
 
-      await keepHistoryWithinFile(path, { keeper: KEEP_NOTHING, now: () => NOW, pause });
+      await keepHistoryWithinFile(path, { keeper: KEEP_NOTHING, now: () => NOW, pause, quietSpell: noQuietSpell });
 
-      expect(statSync(`${path}-wal`).size).toBe(0);
+      expect([tries(), statSync(`${path}-wal`).size]).toEqual([2, 0]);
     } finally {
-      probe.close();
+      checkpoints.mockRestore();
       reader.close();
     }
   });
@@ -490,10 +490,32 @@ describe("readDisk", () => {
 });
 
 describe("copyFolder", () => {
-  // Each variable names a folder of its own. On Windows SQLITE_TMPDIR and TMPDIR are unset and SQLite takes TMP;
-  // elsewhere it takes SQLITE_TMPDIR, then TMPDIR, and never TMP.
+  // On Windows, SQLite in this process: with TMP naming a folder that is missing and TEMP one that exists, a rebuild
+  // whose copy spills to a file fails, and it succeeds once the folder copyFolder names exists.
+  it.runIf(process.platform === "win32")("names the folder this process's SQLite writes a rebuild's copy in on Windows", async () => {
+    const root = await mkdtemp(join(tmpdir(), "rerail-copies-"));
+    folders.push(root);
+    const database = new Database(join(root, "rerail.sqlite"));
+    try {
+      // A cache of 10 pages makes the rebuild write its copy of about 200 pages to a file rather than keep it in memory.
+      database.pragma("cache_size = 10");
+      database.exec(`CREATE TABLE t (x BLOB);
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200) INSERT INTO t SELECT randomblob(4000) FROM n`);
+      vi.stubEnv("TMP", join(root, "missing"));
+      vi.stubEnv("TEMP", root);
+
+      expect(copyFolder()).toBe(join(root, "missing"));
+      expect(() => database.exec("VACUUM")).toThrow(Database.SqliteError);
+      await mkdir(join(root, "missing"));
+      expect(() => database.exec("VACUUM")).not.toThrow();
+    } finally {
+      database.close();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  // Each variable names a folder of its own. Off Windows SQLite takes SQLITE_TMPDIR, then TMPDIR, and never TMP.
   it.each([
-    { platform: "win32", set: ["TMP"], folder: "TMP" },
     { platform: "linux", set: ["SQLITE_TMPDIR", "TMPDIR", "TMP"], folder: "SQLITE_TMPDIR" },
     { platform: "linux", set: ["TMPDIR", "TMP"], folder: "TMPDIR" },
   ] as const)("takes the folder SQLite writes its copy in on $platform with $set set: $folder", async ({ platform, set, folder }) => {

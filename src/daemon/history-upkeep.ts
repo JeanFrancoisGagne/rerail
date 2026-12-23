@@ -6,11 +6,10 @@
  * starts none when not.
  */
 import { existsSync } from "node:fs";
-import { join } from "node:path";
-import { Worker } from "node:worker_threads";
-import { ENTRY_POINTS, PACKAGE_ROOT } from "../engine/package-root.js";
+import { ENTRY_POINTS } from "../engine/package-root.js";
 import { openRerailDatabase } from "../engine/storage/database.js";
 import { historyLimitWarning, historyUpkeepDue, type HistoryUpkeep, type RebuildRoom } from "../engine/storage/retention/history-retention.js";
+import { lastPosted, startThread } from "../engine/storage/rule-provenance-move.js";
 import type { LedgerFailure, LedgerUpkeep } from "./ledger-retention.js";
 
 /** What `keepHistoryInWorker` posts to stop the upkeep's thread (`history-upkeep-worker.ts`). */
@@ -19,12 +18,6 @@ export const UPKEEP_STOP = "rerail-history-upkeep-stop";
 /** What one pass did: to the database, and to the session ledgers of the places it records. */
 export type UpkeepPass = HistoryUpkeep & { readonly ledgers?: LedgerUpkeep };
 
-/** The compiled thread stays under dist/daemon even when this module runs inside the daemon's bundle. */
-function upkeepWorker(path: string): Worker {
-  if (!import.meta.url.endsWith(".ts")) return new Worker(join(PACKAGE_ROOT, ENTRY_POINTS.historyUpkeepWorker), { workerData: { path } });
-  return new Worker(new URL("./history-upkeep-worker.ts", import.meta.url), { workerData: { path }, execArgv: ["--import", "tsx"] });
-}
-
 /**
  * Runs one upkeep pass over the file at `path` on a worker thread (`history-upkeep-worker.ts`), so its batches, the
  * rebuild that gives free pages back included, never run on the calling thread, which in the daemon answers every
@@ -32,18 +25,8 @@ function upkeepWorker(path: string): Worker {
  * threw.
  */
 export function keepHistoryInWorker(path: string, signal?: AbortSignal): Promise<UpkeepPass | undefined> {
-  const worker = upkeepWorker(path);
-  const stop = (): void => worker.postMessage(UPKEEP_STOP);
-  signal?.addEventListener("abort", stop, { once: true });
-  return new Promise<UpkeepPass | undefined>((resolve, reject) => {
-    let kept: UpkeepPass | undefined;
-    worker.on("message", (message: UpkeepPass | undefined) => { kept = message; });
-    worker.once("error", reject);
-    worker.once("exit", code => {
-      if (code === 0) resolve(kept);
-      else reject(new Error(`the thread keeping history within its limits exited with code ${code}`));
-    });
-  }).finally(() => signal?.removeEventListener("abort", stop));
+  const worker = startThread(ENTRY_POINTS.historyUpkeepWorker, new URL("./history-upkeep-worker.ts", import.meta.url), { path });
+  return lastPosted<UpkeepPass>(worker, UPKEEP_STOP, signal, "keeping history within its limits");
 }
 
 /** How often a running daemon removes the history past its limits: history stays at most this long past them. */

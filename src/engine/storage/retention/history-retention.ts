@@ -35,7 +35,7 @@ import type Database from "better-sqlite3";
 import { getTableName, sql } from "drizzle-orm";
 import type { AdapterEvent } from "../../adapter-contract.js";
 import { BUSY_TIMEOUT_MS, deleteEndedSessions, eraseFreedPages, openRerailDatabase, type RerailDatabase } from "../database.js";
-import { nextBatchSize } from "../rule-provenance-move.js";
+import { BUSY, nextBatchSize, PAUSE_MS, tried } from "../rule-provenance-move.js";
 import { historyLimits, PRUNED_SESSION_HISTORY_TABLES } from "../schema.js";
 import { isBusy } from "../sqlite-wal.js";
 import { holdsTable } from "../table-probe.js";
@@ -148,25 +148,12 @@ export const FLOOR_DAYS = 7;
 
 const MEGABYTE = 1_048_576;
 
-/** Longer than SQLite's longest busy sleep (100 ms), so another process waiting for the lock takes it between batches. */
-const PAUSE_MS = 150;
 const FIRST_BATCH = 50;
 const MOST_PER_BATCH = 5_000;
 
 const STOPPED = Symbol("stopped");
-const BUSY = Symbol("busy");
 
-/** What `step` returns, or `BUSY` when another connection held what it needed. */
-function tried<T>(step: () => T): T | typeof BUSY {
-  try {
-    return step();
-  } catch (error) {
-    if (isBusy(error)) return BUSY;
-    throw error;
-  }
-}
-
-/** Runs batches of a step, each after a pause, sized from how long the one before held the write lock. */
+/** Runs batches of a step, each after a pause (`PAUSE_MS`), sized from how long the one before held the write lock. */
 class Batches {
   #size: number;
   readonly #pause: () => Promise<void>;
@@ -199,7 +186,8 @@ class Batches {
       await this.#pause();
       if (this.#signal?.aborted === true) return STOPPED;
       const began = this.#timer();
-      const done = tried(step);
+      // Busy as the repository reads it (`isBusy`): SQLITE_BUSY or SQLITE_LOCKED, or an error that wraps one.
+      const done = tried(step, isBusy);
       if (done === BUSY) continue;
       this.#size = nextBatchSize(this.#size, this.#timer() - began, this.#most);
       return done;
@@ -511,8 +499,8 @@ const logEmptied = (client: Database.Database): boolean => (client.pragma("wal_c
 /**
  * `step` on `client` as a rebuild needs it, then `client` as it was: a wait of up to `waitMs` inside SQLite for another
  * connection's lock, and no automatic checkpoint after a commit (`wal_autocheckpoint`). After `VACUUM` that checkpoint
- * would copy the whole rebuilt file with the write lock free, and the daemon's thread waited for it (2 s with 2 GB kept,
- * measured); the copy that follows instead holds the write lock, as the rebuild did.
+ * would copy the whole rebuilt file with the write lock free, and the daemon's thread waited for it (the times measured
+ * are at `REBUILT_LOG_WAIT_MS`); the copy that follows instead holds the write lock, as the rebuild did.
  */
 function asRebuilding<T>(client: Database.Database, waitMs: number, step: () => T): T {
   const busy = Number(client.pragma("busy_timeout", { simple: true }));
