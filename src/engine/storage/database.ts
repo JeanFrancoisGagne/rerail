@@ -443,18 +443,7 @@ function checkBeforeWriting(database: RerailDatabase, path: string, supported: n
   const refusal = schemaRefusal(path, schemaStamp(database), supported);
   if (refusal !== undefined) throw new Error(refusal);
   if (path !== ":memory:") keepRerailHomeFilesPrivate(dirname(path), [basename(path)]);
-  makeNewFileIncremental(database);
   prepareWriter(database, path);
-}
-
-/**
- * Makes a file that holds no table yet give the pages a delete frees back to the file system when asked
- * (`auto_vacuum = INCREMENTAL`, `history-retention.ts`). Only there: on a file with tables the setting writes the file's
- * header, which takes the write lock on every open, and SQLite changes an earlier build's file only by a `VACUUM`.
- */
-function makeNewFileIncremental(database: RerailDatabase): void {
-  const tables = database.$client.prepare("SELECT count(*) FROM sqlite_master WHERE type = 'table'").pluck().get();
-  if (tables === 0) database.$client.pragma("auto_vacuum = INCREMENTAL");
 }
 
 /**

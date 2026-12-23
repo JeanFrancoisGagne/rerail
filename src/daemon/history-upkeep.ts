@@ -21,7 +21,7 @@ function upkeepWorker(path: string): Worker {
 
 /**
  * Runs one upkeep pass over the file at `path` on a worker thread (`history-upkeep-worker.ts`), so its batches, the
- * rebuild of an earlier build's file included, never run on the calling thread, which in the daemon answers every
+ * rebuild that gives free pages back included, never run on the calling thread, which in the daemon answers every
  * session's hooks. `signal` stops it before its next batch. Resolves to what the pass did; rejects with what the thread
  * threw.
  */

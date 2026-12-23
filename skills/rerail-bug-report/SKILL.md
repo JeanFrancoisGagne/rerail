@@ -77,7 +77,7 @@ leaves their computer until they say so.
    - `repository.state` is not `started`: Rerail is not on here. `/rerail-start` starts it.
    - `rerail status` warns that the database exceeds the history limit. The last 7 days of events, audits within the days
      in Settings and Since install counts can exceed it. Check again after the next hourly cleanup. Do not reset
-     the person's history for them. A database an earlier version made shrinks only through one rebuild, once half its
+     the person's history for them. The database shrinks only through one rebuild, once half its
      pages are free and its disk has room; until then `~/.rerail/daemon.log` says how much space the rebuild needs.
    - `rerail status` says a coding agent's session recorded this checkout by its remote alone: no rule runs until the
      person runs `rerail start` here, in a terminal of their own.

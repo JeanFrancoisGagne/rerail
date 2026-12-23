@@ -17,14 +17,14 @@
  * (`keepHistoryInWorker` in `daemon/history-upkeep.ts`), so no hook waits for it. It waits inside SQLite for another
  * connection only to copy the log a rebuild filled (`rebuild`); elsewhere it pauses and tries again.
  *
- * A file whose `auto_vacuum` is INCREMENTAL, as every file this build creates (`database.ts`), gives the pages the
- * deletes freed back to the file system, in batches (`incremental_vacuum`). A file an earlier build made cannot, until
- * it is rebuilt once: when as many of its pages are free as in use, no hook event came for 5 minutes (`quietSpell`),
- * and its disks have room for the copy and the log the rebuild writes (`roomShort`), upkeep turns INCREMENTAL on and
- * rebuilds it with `VACUUM` (`eraseFreedPages`), which holds the write lock while it runs, then copies the rebuilt file
- * from the log into the database file on its own thread before giving the lock back. A pass that finds no quiet
- * spell within 55 minutes, or too little room, changes nothing, and says how much room it needs; the next pass looks
- * again.
+ * The pages the deletes free stay in the file, and new events take them. The file keeps SQLite's default of no
+ * automatic vacuum: with one, every commit that takes a new page also writes the page that maps it, an event's commit
+ * among them. When as many of the file's pages are free as in use (`rebuildDue`), no hook event came for 5 minutes
+ * (`quietSpell`), and its disks have room for the copy and the log the rebuild writes (`roomShort`), upkeep gives the
+ * free pages back by rebuilding it with `VACUUM` (`eraseFreedPages`), which holds the write lock while it runs, then
+ * copies the rebuilt file from the log into the database file on its own thread before giving the lock back. A pass
+ * that finds no quiet spell within 55 minutes, or too little room, changes nothing, and says how much room it needs;
+ * the next pass looks again.
  */
 import { accessSync, constants, existsSync, statfsSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -90,7 +90,7 @@ export interface HistoryUpkeepOptions {
   readonly timer?: () => number;
   /** Stops the upkeep before its next batch. */
   readonly signal?: AbortSignal;
-  /** The most rows, or pages, one batch takes. */
+  /** The most rows one batch takes. */
   readonly most?: number;
   /** Reads the disk that holds a path, before a rebuild; tests pass their own. */
   readonly disk?: (path: string) => Disk;
@@ -208,22 +208,23 @@ class Batches {
   }
 }
 
-/** What the file's pages hold: in use, free, their size, and whether it gives freed pages back. */
+/** What the file's pages hold: in use, free, and their size. */
 interface Pages {
   readonly used: number;
   readonly free: number;
   readonly size: number;
-  readonly incremental: boolean;
 }
 
 function pagesOf(client: Database.Database): Pages {
   const read = (pragma: string): number => Number(client.pragma(pragma, { simple: true }));
   const free = read("freelist_count");
-  return { used: read("page_count") - free, free, size: read("page_size"), incremental: read("auto_vacuum") === 2 };
+  return { used: read("page_count") - free, free, size: read("page_size") };
 }
 
 const fileBytes = (pages: Pages): number => (pages.used + pages.free) * pages.size;
 const overCap = (pages: Pages, limits: HistoryLimits): boolean => pages.used * pages.size > limits.keepMegabytes * MEGABYTE;
+/** The rebuild's write lock lasts as long as it copies the pages in use; fewer free pages would not repay it. */
+const rebuildDue = (pages: Pages): boolean => pages.free >= pages.used;
 
 /** The same remedy in the daemon log and in `rerail status`, including outside a checkout. */
 export function historyLimitWarning(keepMegabytes: number): string {
@@ -408,14 +409,6 @@ function removeUnusedSets(pass: Pass): Promise<number | typeof STOPPED> {
   return pass.batches.drain(limit => batch.immediate(limit));
 }
 
-/** Gives back up to `limit` free pages of an INCREMENTAL file: how many it gave. */
-function vacuumed(client: Database.Database, limit: number): number {
-  const free = pagesOf(client).free;
-  if (free === 0) return 0;
-  client.pragma(`incremental_vacuum(${limit})`);
-  return free - pagesOf(client).free;
-}
-
 /** The disk that holds `path`, as a rebuild reads it (`roomShort`) unless a test passes its own. */
 export const readDisk = (path: string): Disk => {
   const { bavail, bsize } = statfsSync(path);
@@ -491,19 +484,12 @@ async function quietSpell(client: Database.Database, options: HistoryUpkeepOptio
 }
 
 /**
- * Gives the freed pages back: in batches for an INCREMENTAL file; for a file an earlier build made, by one rebuild as
- * INCREMENTAL once as many of its pages are free as in use, a quiet spell has passed and its disks have room. What a
- * disk lacks, when one does.
+ * Gives the freed pages back by one rebuild once as many of the file's pages are free as in use, a quiet spell has
+ * passed and its disks have room. What a disk lacks, when one does.
  */
 async function giveBackPages(database: RerailDatabase, options: HistoryUpkeepOptions): Promise<RebuildRoom | undefined> {
   const client = database.$client;
-  const pages = pagesOf(client);
-  if (pages.incremental) {
-    await new Batches(options).drain(limit => vacuumed(client, limit));
-    return undefined;
-  }
-  // The rebuild's write lock lasts as long as it copies the pages in use; fewer free pages would not repay it.
-  if (pages.free < pages.used || !await quietSpell(client, options)) return undefined;
+  if (!rebuildDue(pagesOf(client)) || !await quietSpell(client, options)) return undefined;
   return await rebuild(database, options);
 }
 
@@ -541,9 +527,9 @@ function asRebuilding<T>(client: Database.Database, waitMs: number, step: () => 
 }
 
 /**
- * Turns INCREMENTAL on and rebuilds the file once its disks have room (`roomShort`), copying the log the rebuild filled
- * into the file on this connection before any other writer meets it (`REBUILT_LOG_WAIT_MS`), and again after a pause
- * while a read outlasts the wait. What a disk lacks, when one does.
+ * Rebuilds the file once its disks have room (`roomShort`), copying the log the rebuild filled into the file on this
+ * connection before any other writer meets it (`REBUILT_LOG_WAIT_MS`), and again after a pause while a read outlasts
+ * the wait. What a disk lacks, when one does.
  */
 async function rebuild(database: RerailDatabase, options: HistoryUpkeepOptions): Promise<RebuildRoom | undefined> {
   const client = database.$client;
@@ -552,7 +538,6 @@ async function rebuild(database: RerailDatabase, options: HistoryUpkeepOptions):
   const rebuilt = await batches.once(() => {
     const short = roomShort(client.name, pagesOf(client), options.disk ?? readDisk);
     if (short !== undefined) return short;
-    client.pragma("auto_vacuum = INCREMENTAL");
     return asRebuilding(client, waitMs, () => eraseFreedPages(database));
   });
   if (rebuilt === false) await copyRebuiltLog(client, batches, waitMs);
@@ -632,7 +617,7 @@ function historyDue(client: Database.Database, cutoff: number): boolean {
 export function historyUpkeepDue(database: RerailDatabase, now: number): boolean {
   const limits = readHistoryLimits(database);
   const pages = pagesOf(database.$client);
-  return !pages.incremental || pages.free > 0 || overCap(pages, limits) || historyDue(database.$client, historyCutoff(limits, now));
+  return rebuildDue(pages) || overCap(pages, limits) || historyDue(database.$client, historyCutoff(limits, now));
 }
 
 /** How many times a pass tries to empty the log while another connection's read holds it: about 30 s of pauses. */

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { type EncodingOption, mkdirSync, type PathLike, realpathSync, writeFileSync } from "node:fs";
+import { type EncodingOption, mkdirSync, type PathLike, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { chmod, mkdtemp, mkdir, readFile, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -64,6 +64,17 @@ function closeAfterTest<T extends { close(): void }>(connection: T): T {
   return connection;
 }
 
+/** The owner (`dbstat`) of each page `path`'s WAL holds, sorted: the pages the commits since its last reset wrote. */
+function walPageOwners(database: Database.Database, path: string): string[] {
+  const owners = new Map((database.prepare("SELECT pageno, name FROM dbstat").all() as Array<{ pageno: number; name: string }>).map(row => [row.pageno, row.name]));
+  const pageSize = database.pragma("page_size", { simple: true }) as number;
+  const wal = readFileSync(`${path}-wal`);
+  const pages: string[] = [];
+  // A 32-byte header, then each frame: 24 bytes whose first four name its page, then the page.
+  for (let at = 32; at < wal.length; at += 24 + pageSize) pages.push(owners.get(wal.readUInt32BE(at)) ?? `page ${wal.readUInt32BE(at)}`);
+  return pages.sort();
+}
+
 async function hudFixture(sessionId: string) {
   const root = await temporaryDirectory();
   const path = defaultRerailDatabasePath();
@@ -117,6 +128,22 @@ describe("SQLite session persistence", () => {
     expect(decoded.count).toBe(1n);
     expect(decoded.self).toBe(decoded);
     database.close();
+  });
+
+  // Each page a commit writes is a WAL frame. An event writes its row (its payload past one page here), its key, its
+  // place in the session and among its kind, the event numbers' counter and the file's first page. The history upkeep,
+  // which runs once an hour, finds old events in the order they were recorded and adds no page here.
+  it("writes a recorded event's row, its key, its place in the session and among its kind, and no page for the history upkeep", async () => {
+    const root = await temporaryDirectory();
+    const path = join(root, "rerail.sqlite");
+    const store = closeAfterTest(new SqliteSessionStore(path));
+    store.openSession({ host: "omp", sessionId: "session-1", cwd: "/workspace" }, 100);
+    store.append({ sessionId: "session-1", eventId: "event-1", kind: "call", observedAt: 110, payload: { tool: "read" } });
+    const database = closeAfterTest(new Database(path));
+    database.pragma("wal_checkpoint(TRUNCATE)");
+    store.append({ sessionId: "session-1", eventId: "event-2", kind: "result", observedAt: 120, payload: { output: "x".repeat(6000) } });
+    expect(walPageOwners(database, path).filter(owner => !["events", "sqlite_schema", "sqlite_sequence"].includes(owner)))
+      .toEqual(["events_session_event", "events_session_kind_sequence", "events_session_sequence"]);
   });
 
   it("creates a private session store directory without changing caller-owned parent permissions", async ({ skip }) => {

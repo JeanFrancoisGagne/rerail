@@ -32,17 +32,6 @@ async function databaseFile(): Promise<string> {
   return join(folder, "rerail.sqlite");
 }
 
-/** A file as an earlier build left it: its freed pages stay in it (`auto_vacuum` NONE). */
-async function earlierBuildFile(): Promise<string> {
-  const path = await databaseFile();
-  openRerailDatabase(path).$client.close();
-  const earlier = new Database(path);
-  earlier.pragma("auto_vacuum = NONE");
-  earlier.exec("VACUUM");
-  earlier.close();
-  return path;
-}
-
 /**
  * A session started at `startedAt`, ended at `endedAt` (open when null), with `count` events of about 4 KB. An ended
  * one's last event is the end its agent sent.
@@ -318,29 +307,16 @@ describe("keepHistoryWithinFile", () => {
     }
   });
 
-  it("gives the pages it freed back to the file system in a file this build made", async () => {
+  it("rebuilds the file once as many of its pages are free as in use, though what it keeps exceeds the size limit", async () => {
     const path = await databaseFile();
-    const database = openRerailDatabase(path);
-    session(database, "ended-40-days-ago", NOW - 41 * DAY, NOW - 40 * DAY, 500);
-    expect(pragma(database, "auto_vacuum")).toBe(2);
-    database.$client.pragma("wal_checkpoint(TRUNCATE)");
-    database.$client.close();
-    const before = statSync(path).size;
-
-    await keepHistoryWithinFile(path, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause });
-
-    expect(before - statSync(path).size).toBeGreaterThan(500 * 4_000);
-  });
-
-  it("rebuilds a file an earlier build made once as many of its pages are free as in use, though what it keeps exceeds the size limit", async () => {
-    const path = await earlierBuildFile();
     const database = openRerailDatabase(path);
     writeHistoryLimits(database, { keepDays: 30, keepMegabytes: 1 }, NOW);
     session(database, "open", NOW - DAY, null, 300);
     session(database, "old", NOW - 2 * DAY, null, 600); // recent: neither the day limit nor the floor frees a page of it
+    const version = pragma(database, "schema_version");
     expect((await keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause })).overLimit).toBe(true);
-    // No page is free yet: a rebuild would hold the write lock for nothing given back.
-    expect(pragma(database, "auto_vacuum")).toBe(0);
+    // No page is free yet: a rebuild, which adds one to the schema's version, would hold the write lock for nothing.
+    expect(pragma(database, "schema_version")).toBe(version);
     database.update(sessions).set({ endedAt: NOW - 40 * DAY }).where(eq(sessions.sessionId, "old")).run();
     database.$client.pragma("wal_checkpoint(TRUNCATE)");
     database.$client.close();
@@ -352,7 +328,7 @@ describe("keepHistoryWithinFile", () => {
   });
 
   it("starts no rebuild while a disk lacks the room for its copy and its log, says what it needs, and rebuilds once there is room", async () => {
-    const path = await earlierBuildFile();
+    const path = await databaseFile();
     const copies = dirname(await databaseFile());
     // SQLite writes the copy in TMP on Windows and in SQLITE_TMPDIR elsewhere.
     vi.stubEnv("SQLITE_TMPDIR", copies);
@@ -361,6 +337,7 @@ describe("keepHistoryWithinFile", () => {
     try {
       session(database, "open", NOW - DAY, null, 100);
       session(database, "old", NOW - 41 * DAY, NOW - 40 * DAY, 600);
+      const version = pragma(database, "schema_version");
       let disks = (_path: string): Disk[] => [{ id: 1, free: Number.MAX_SAFE_INTEGER }, { id: 2, free: 0 }];
       const pass = () => keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause, quietSpell: noPause, disk: at => disks(at)[at === `${copies}${sep}` ? 1 : 0]! });
       const first = await pass();
@@ -369,10 +346,10 @@ describe("keepHistoryWithinFile", () => {
       // On one disk, the copy and the log need room together.
       disks = () => [{ id: 1, free: 2 * each - 1 }, { id: 1, free: 2 * each - 1 }];
       expect((await pass()).roomShort).toEqual({ folder: dirname(path), needed: 2 * each, free: 2 * each - 1 });
-      expect([pragma(database, "auto_vacuum"), pragma(database, "freelist_count") > 0]).toEqual([0, true]);
+      expect([pragma(database, "schema_version") - version, pragma(database, "freelist_count") > 0]).toEqual([0, true]);
       disks = () => [{ id: 1, free: 2 * each }, { id: 1, free: 2 * each }];
       expect((await pass()).roomShort).toBeUndefined();
-      expect([pragma(database, "auto_vacuum"), pragma(database, "freelist_count")]).toEqual([2, 0]);
+      expect([pragma(database, "schema_version") - version, pragma(database, "freelist_count")]).toEqual([1, 0]);
     } finally {
       database.$client.close();
       vi.unstubAllEnvs();
@@ -380,15 +357,16 @@ describe("keepHistoryWithinFile", () => {
   });
 
   it.each([
-    { spells: "an event in the first two", event: (spell: number) => spell <= 2, stop: false, looked: 3, autoVacuum: 2 },
-    { spells: "an event in each", event: () => true, stop: false, looked: 11, autoVacuum: 0 },
-    { spells: "a stop in the first", event: () => false, stop: true, looked: 1, autoVacuum: 0 },
-  ])("rebuilds only after a 5-minute spell with no hook event, looking for 55 minutes: $spells", async ({ event, stop, looked, autoVacuum }) => {
-    const path = await earlierBuildFile();
+    { spells: "an event in the first two", event: (spell: number) => spell <= 2, stop: false, looked: 3, rebuilds: 1 },
+    { spells: "an event in each", event: () => true, stop: false, looked: 11, rebuilds: 0 },
+    { spells: "a stop in the first", event: () => false, stop: true, looked: 1, rebuilds: 0 },
+  ])("rebuilds only after a 5-minute spell with no hook event, looking for 55 minutes: $spells", async ({ event, stop, looked, rebuilds }) => {
+    const path = await databaseFile();
     const database = openRerailDatabase(path);
     try {
       session(database, "open", NOW - DAY, null, 100);
       session(database, "old", NOW - 41 * DAY, NOW - 40 * DAY, 600);
+      const version = pragma(database, "schema_version");
       let clock = NOW;
       let spell = 0;
       // Each spell moves the clock 5 minutes; an agent's hook event comes during the spells `event` names. A stop ends a
@@ -402,19 +380,20 @@ describe("keepHistoryWithinFile", () => {
 
       await keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => clock, pause: noPause, quietSpell });
 
-      expect([spell, pragma(database, "auto_vacuum")]).toEqual([looked, autoVacuum]);
+      expect([spell, pragma(database, "schema_version") - version]).toEqual([looked, rebuilds]);
     } finally {
       database.$client.close();
     }
   });
 
   it("copies the log its rebuild filled on its own connection, before the pass ends, once a read of the file as it was lets go", async () => {
-    const path = await earlierBuildFile();
+    const path = await databaseFile();
     const database = openRerailDatabase(path);
     const daemon = new Database(path, { readonly: true });
     try {
       session(database, "open", NOW - DAY, null, 100);
       session(database, "old", NOW - 41 * DAY, NOW - 40 * DAY, 600);
+      const version = pragma(database, "schema_version");
       // As keepHistoryWithinFile sets it: no wait inside SQLite but the one for the rebuilt file's log.
       database.$client.pragma("busy_timeout = 0");
       // The daemon reads the file as it was through the removal, the rebuild and the first copy, and lets go at the
@@ -423,7 +402,7 @@ describe("keepHistoryWithinFile", () => {
       daemon.exec("BEGIN");
       daemon.prepare("SELECT count(*) FROM events").get();
       const pause = async (): Promise<void> => {
-        if (daemon.inTransaction && pragma(database, "auto_vacuum") === 2) daemon.exec("COMMIT");
+        if (daemon.inTransaction && pragma(database, "schema_version") > version) daemon.exec("COMMIT");
         await noPause();
       };
 
