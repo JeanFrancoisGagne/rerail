@@ -136,7 +136,7 @@ describe("Since install after the history upkeep", () => {
     const abort = new AbortController();
     const ended = () => database.select({ id: sessions.sessionId }).from(sessions).all().filter(row => row.id.startsWith("ended")).length;
     const pause = async (): Promise<void> => { if (stop && ended() === 0) abort.abort(); };
-    return await keepHistoryWithin(database, { keeper: historyKeeper, now: () => PASS_AT, pause, signal: abort.signal, most: 1 });
+    return await keepHistoryWithin(database, { keeper: historyKeeper, now: () => PASS_AT, pause, quietSpell: async () => {}, signal: abort.signal, most: 1 });
   }
 
   it.each([
@@ -218,7 +218,7 @@ describe("Since install after the history upkeep", () => {
       sessionStore.closeSession(key(i), T0 + 100);
     }
     const before = await sinceInstall();
-    const result = await keepHistoryWithin(database, { keeper: historyKeeper, now: () => PASS_AT, pause: async () => {} });
+    const result = await keepHistoryWithin(database, { keeper: historyKeeper, now: () => PASS_AT, pause: async () => {}, quietSpell: async () => {} });
     expect(result.sessions).toBe(33);
     expect(result.bytesAfter).toBeLessThanOrEqual(1_048_576);
     expect(database.selectDistinct({ repository: keptSessions.repositoryId }).from(keptSessions).all()).toEqual([{ repository: "repo" }]);
@@ -244,7 +244,7 @@ describe("Since install after the history upkeep", () => {
       reopened = true;
     };
 
-    const removed = await keepHistoryWithin(database, { keeper: historyKeeper, now: () => PASS_AT, pause, most: 1 });
+    const removed = await keepHistoryWithin(database, { keeper: historyKeeper, now: () => PASS_AT, pause, quietSpell: async () => {}, most: 1 });
 
     expect([reopened, remaining(), removed.sessions]).toEqual([true, 0, 1]);
     expect(await sinceInstall()).toEqual(before);
@@ -287,7 +287,7 @@ describe("Since install after the history upkeep", () => {
         await compare();
       };
 
-      await keepHistoryWithin(database, { keeper: historyKeeper, now: () => PASS_AT, pause, most: 2 });
+      await keepHistoryWithin(database, { keeper: historyKeeper, now: () => PASS_AT, pause, quietSpell: async () => {}, most: 2 });
 
       await compare();
       expect(database.select({ kind: events.kind }).from(events).where(eq(events.sessionId, tie.sessionId)).all()).toEqual([{ kind: "steering-delivered" }]);

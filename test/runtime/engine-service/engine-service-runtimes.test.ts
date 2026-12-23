@@ -696,7 +696,7 @@ describe("the engine service's idle close", () => {
     try {
       database.insert(historyLimits).values({ id: 1, keepDays: 1, keepMegabytes, updatedAt: clock.now }).run();
       database.insert(events).values({ sessionId: "quiet", eventId: "large", kind: "call", observedAt: clock.now, payloadJson: JSON.stringify("x".repeat(1_048_576)) }).run();
-      const prune = () => keepHistoryWithin(database, { keeper: { keep: () => undefined }, now: () => clock.now, pause: async () => {} });
+      const prune = () => keepHistoryWithin(database, { keeper: { keep: () => undefined }, now: () => clock.now, pause: async () => {}, quietSpell: async () => {} });
       clock.now += 86_400_000 - 1;
       await service.closeIdleSessions();
       expect(await prune()).toMatchObject({ sessions: 0, overLimit: keepMegabytes === 1 });
@@ -753,7 +753,7 @@ describe("the engine service's idle close", () => {
     try {
       database.insert(historyLimits).values({ id: 1, keepDays: 1, keepMegabytes: 1, updatedAt: clock.now }).run();
       database.insert(events).values({ sessionId: "busy", eventId: "large", kind: "call", observedAt: clock.now, payloadJson: JSON.stringify("x".repeat(1_048_576)) }).run();
-      const pass = () => keepHistoryWithin(database, { keeper: { keep: () => undefined }, now: () => clock.now, pause: async () => {} });
+      const pass = () => keepHistoryWithin(database, { keeper: { keep: () => undefined }, now: () => clock.now, pause: async () => {}, quietSpell: async () => {} });
       const kept = () => database.select({ id: sessions.sessionId }).from(sessions).orderBy(sessions.sessionId).all().map(({ id }) => id);
       expect(await pass()).toMatchObject({ sessions: 1, overLimit: true });
       expect(kept()).toEqual(["busy", "quiet"]);

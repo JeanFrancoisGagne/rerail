@@ -151,7 +151,7 @@ describe("keepHistoryWithin", () => {
       })();
       // Left by a hook while the daemon was stopped, and recorded after the newer events above.
       database.insert(events).values({ sessionId: "old", eventId: "late", kind: "tool-call", observedAt: NOW - 35 * DAY, payloadJson: "{}" }).run();
-      const pass = (now: number): Promise<HistoryUpkeep> => keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => now, pause: noPause });
+      const pass = (now: number): Promise<HistoryUpkeep> => keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => now, pause: noPause, quietSpell: noPause });
 
       const reads = [
         await eventRowsRead(database.$client, async () => expect((await pass(NOW)).events).toBe(3)),
@@ -177,7 +177,7 @@ describe("keepHistoryWithin", () => {
       for (const day of [1, 2, 3, 4]) session(database, `ended-${day}-days-ago`, NOW - (10 - day) * DAY, NOW - day * DAY, 600);
       session(database, "open", NOW - DAY, null, 1);
 
-      await keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause });
+      await keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause, quietSpell: noPause });
 
       expect(sessionIds(database)).toEqual(["ended-1-days-ago", "open"]);
       expect((pragma(database, "page_count") - pragma(database, "freelist_count")) * pragma(database, "page_size")).toBeLessThanOrEqual(4 * 1_048_576);
@@ -199,7 +199,7 @@ describe("keepHistoryWithin", () => {
         }
       }
 
-      const kept = await keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause });
+      const kept = await keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause, quietSpell: noPause });
 
       const days = database.$client.prepare("SELECT DISTINCT (? - observed_at) / ? FROM events ORDER BY 1").pluck().all(NOW, DAY);
       expect(days).toEqual([1, 2, 3, 4, 5, 6, 7]);
@@ -430,11 +430,12 @@ describe("keepHistoryWithinFile", () => {
     try {
       reader.exec("BEGIN");
       reader.prepare("SELECT count(*) FROM events").get();
-      // The read holds the log through the removal and the first try to empty it, and ends before the second.
+      // The read holds the log through the removal and the first try to empty it, and ends before the second: once the
+      // session is gone, the pass's five other removals pause once each, then each try to empty the log.
       let pausesWithAllDone = 0;
       const pause = async (): Promise<void> => {
-        const done = probe.prepare("SELECT count(*) FROM sessions").pluck().get() === 0 && probe.pragma("freelist_count", { simple: true }) === 0;
-        if (done && (pausesWithAllDone += 1) === 3) reader.exec("COMMIT");
+        const done = probe.prepare("SELECT count(*) FROM sessions").pluck().get() === 0;
+        if (done && (pausesWithAllDone += 1) === 7) reader.exec("COMMIT");
         await noPause();
       };
 

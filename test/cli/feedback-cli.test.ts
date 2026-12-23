@@ -167,7 +167,7 @@ describe("rerail feedback", () => {
     try {
       database.run(sql`UPDATE audits SET started_at = ${steeredAt - 100}, finished_at = ${steeredAt - 50}`);
       database.run(sql`UPDATE events SET observed_at = ${steeredAt} WHERE kind = 'steering-delivered'`);
-      await keepHistoryWithin(database, { keeper: historyKeeper, pause: async () => {} });
+      await keepHistoryWithin(database, { keeper: historyKeeper, pause: async () => {}, quietSpell: async () => {} });
       expect(database.all(sql`SELECT 1 FROM events WHERE kind = 'steering-delivered'`)).toEqual([]);
     } finally {
       database.$client.close();
