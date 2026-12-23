@@ -27,7 +27,7 @@
 #   in each Windows shard.
 # - The engine's Windows-only Rust tests, ci.yml's rust-windows job, run the list each commit's ci.yml names, at both
 #   commits, when the branch changes the engine's files and its engine tree differs from main's. The macOS tree watch
-#   job runs by the same rule. On a branch that changes nothing ci.yml runs its Rust jobs for, the Linux Rust jobs do
+#   job runs by the same rule, where the branch also changes that job's one crate. On a branch that changes nothing ci.yml runs its Rust jobs for, the Linux Rust jobs do
 #   not run either: all of them (about 40 of a run's 100 jobs) could only repeat what main's own CI said of the commit
 #   it branched from. fork-ci.py reads that in its clone (the engine input), since the checkout here holds no history.
 # - The Linux Rust tests use each commit's native-test-legs.mjs to build once and run the checked partitions.
@@ -84,7 +84,7 @@ on:
         default: ""
         type: string
       engine:
-        description: unchanged when the branch changes nothing ci.yml runs its Rust jobs for, else empty
+        description: unchanged when the branch changes nothing ci.yml runs its Rust jobs for, no-tree-watch when none of it is the macOS job's crate, else empty
         required: false
         default: ""
         type: string
@@ -283,7 +283,7 @@ jobs:
               "lint": having() if whole else [], "licenses": having() if whole else [],
               "audit": having() if whole else [], "tools": having() if whole else [],
               "rust": having() if rust_reached else [],
-              "rust-macos": list(sides) if engine_jobs else [],
+              "rust-macos": list(sides) if engine_jobs and os.environ.get("ENGINE") != "no-tree-watch" else [],
               "rust-windows": list(sides) if engine_jobs else [],
               "unit": having("unit") if linux else [],
               "windows": [s for s in sides if windows_side(s)] if windows else [],
