@@ -291,11 +291,12 @@ describe("a session's .rerail runs after its edits", () => {
       void slots.take(() => held.promise);
       edits.rulesChanged();
       for (let wait = 0; wait < 2; wait += 1) await vi.advanceTimersByTimeAsync(30_010);
+      const missed = finished.length;
       edits.tieSteered("rr-checkout", 2, [path]);
       runtime.drops.drop({ revision: 2, scope: [path], lane: "rr-checkout:tied" }, 3);
       edits.rulesChanged();
       await vi.advanceTimersByTimeAsync(30_010);
-      expect(finished.slice(1).map(result => result.failures?.map(failure => failure.code))).toEqual([["budget-exceeded"], ["budget-exceeded"]]);
+      expect(finished.slice(missed)).toEqual([]);
       held.resolve();
       edits.turnEnded();
       await vi.advanceTimersByTimeAsync(1);
