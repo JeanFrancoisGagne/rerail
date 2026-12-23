@@ -263,10 +263,10 @@ describe("a session's .rerail runs after its edits", () => {
     }
   });
 
-  // The session's `assert x` steered at revision 1; a tie's `assert t` below it came at revision 2. Another program's
-  // `import os` at revision 3 drops the session's steer, and the check the next reading of the rules starts misses its
-  // turn. The tie's steer then drops too, at the same revision, before the next reading: that check takes its line and
-  // still runs only at the turn's end, where it says both lines once.
+  // The session's `assert x` steered at revision 1 and dropped before the agent heard it, as a tie's `assert t` below
+  // it came at revision 2 and another program's `import os` above at revision 3. The check the next reading of the
+  // rules starts misses its turn. The tie's steer then drops too, at the same revision, before the next reading: that
+  // check takes its line and still runs only at the turn's end, where it says both lines once.
   it("checks a tie's line that drops after the file's check missed its turn again only at the turn's end", async () => {
     vi.useFakeTimers();
     const assert = rule("rr-sample-assert", [{ folder: "", mode: "steer" }]);
@@ -281,10 +281,10 @@ describe("a session's .rerail runs after its edits", () => {
       runs[0]!.end(assertsIn(assert.id, path, before));
       await vi.advanceTimersByTimeAsync(0);
       const tied = `${before}assert t\n`;
-      edits.adopt([written(path, tied, before)], 2, "ai-output", "steer");
       const now = `import os\n${tied}`;
       onDisk(path, now);
       runtime.drops.drop(steers[0]!.metadata, 3);
+      edits.adopt([written(path, tied, before)], 2, "ai-output", "steer");
       void slots.take(() => held.promise);
       edits.rulesChanged();
       await vi.advanceTimersByTimeAsync(30_010);
