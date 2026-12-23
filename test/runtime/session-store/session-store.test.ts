@@ -130,10 +130,11 @@ describe("SQLite session persistence", () => {
     database.close();
   });
 
-  // Each page a commit writes is a WAL frame. An event writes its row (its payload past one page here), its key, its
-  // place in the session and among its kind, the event numbers' counter and the file's first page. The history upkeep,
-  // which runs once an hour, finds old events in the order they were recorded and adds no page here.
-  it("writes a recorded event's row, its key, its place in the session and among its kind, and no page for the history upkeep", async () => {
+  // Each page a commit writes is a WAL frame, and `dbstat` names the table or index that owns it. An event writes its row
+  // (its payload past one page here), its key, its places in the session, the event numbers' counter and the file's
+  // first page. The history upkeep, which runs once an hour, finds old events in the order they were recorded, with no
+  // index an event writes, and the file keeps no automatic vacuum, whose page map no table or index owns.
+  it("writes a recorded event's pages only to the events' own table and indexes, the counter and the first page", async () => {
     const root = await temporaryDirectory();
     const path = join(root, "rerail.sqlite");
     const store = closeAfterTest(new SqliteSessionStore(path));
@@ -142,8 +143,8 @@ describe("SQLite session persistence", () => {
     const database = closeAfterTest(new Database(path));
     database.pragma("wal_checkpoint(TRUNCATE)");
     store.append({ sessionId: "session-1", eventId: "event-2", kind: "result", observedAt: 120, payload: { output: "x".repeat(6000) } });
-    expect(walPageOwners(database, path).filter(owner => !["events", "sqlite_schema", "sqlite_sequence"].includes(owner)))
-      .toEqual(["events_session_event", "events_session_kind_sequence", "events_session_sequence"]);
+    const owners = ["events", "events_session_event", "events_session_kind_sequence", "events_session_sequence", "sqlite_schema", "sqlite_sequence"];
+    expect(walPageOwners(database, path).filter(owner => !owners.includes(owner))).toEqual([]);
   });
 
   it("creates a private session store directory without changing caller-owned parent permissions", async ({ skip }) => {
