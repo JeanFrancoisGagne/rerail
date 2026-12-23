@@ -429,10 +429,11 @@ function writableFolder(folder: string): boolean {
  * The folder SQLite writes a rebuild's copy in, chosen as SQLite chooses it (`unixTempFileDir`, `winGetTempname` in
  * sqlite3.c; this build sets no temporary folder of its own): on Windows the first of TMP, TEMP and USERPROFILE, as
  * GetTempPathW reads them; elsewhere the first writable folder of SQLITE_TMPDIR, TMPDIR, /var/tmp, /usr/tmp and /tmp.
+ * `system` is the machine's platform and environment; tests pass their own.
  */
-function copyFolder(): string {
-  const { SQLITE_TMPDIR, TMPDIR, TMP, TEMP, USERPROFILE } = process.env;
-  if (process.platform === "win32") return [TMP, TEMP, USERPROFILE].find(folder => folder !== undefined && folder !== "") ?? tmpdir();
+export function copyFolder(system: { platform: NodeJS.Platform; env: NodeJS.ProcessEnv } = { platform: process.platform, env: process.env }): string {
+  const { SQLITE_TMPDIR, TMPDIR, TMP, TEMP, USERPROFILE } = system.env;
+  if (system.platform === "win32") return [TMP, TEMP, USERPROFILE].find(folder => folder !== undefined && folder !== "") ?? tmpdir();
   return [SQLITE_TMPDIR, TMPDIR, "/var/tmp", "/usr/tmp", "/tmp"].find(folder => folder !== undefined && writableFolder(folder)) ?? process.cwd();
 }
 

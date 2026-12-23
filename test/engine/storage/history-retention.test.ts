@@ -1,5 +1,5 @@
 import { statfsSync, statSync } from "node:fs";
-import { mkdtemp } from "node:fs/promises";
+import { mkdir, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import Database from "better-sqlite3";
@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { openRerailDatabase, type RerailDatabase, resetRepositoryHistory } from "../../../src/engine/storage/database.js";
 import { keptRepositoryAudit, registerKeptSets } from "../../../src/engine/storage/retention/kept-history.js";
 import * as schema from "../../../src/engine/storage/schema.js";
-import { type Disk, type HistoryKeeper, type HistoryUpkeep, historyUpkeepDue, keepHistoryWithin, keepHistoryWithinFile, readDisk, writeHistoryLimits } from "../../../src/engine/storage/retention/history-retention.js";
+import { copyFolder, type Disk, type HistoryKeeper, type HistoryUpkeep, historyUpkeepDue, keepHistoryWithin, keepHistoryWithinFile, readDisk, writeHistoryLimits } from "../../../src/engine/storage/retention/history-retention.js";
 import { audits, events, sessions, steerFeedback } from "../../../src/engine/storage/schema.js";
 import { removeFolder } from "../../support/platform/remove-folder.js";
 
@@ -343,8 +343,11 @@ describe("keepHistoryWithinFile", () => {
       session(database, "open", NOW - DAY, null, 100);
       session(database, "old", NOW - 41 * DAY, NOW - 40 * DAY, 600);
       const version = pragma(database, "schema_version");
-      let disks = (_path: string): Disk[] => [{ id: 1, free: Number.MAX_SAFE_INTEGER }, { id: 2, free: 0 }];
-      const pass = () => keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause, quietSpell: noPause, disk: at => disks(at)[at === `${copies}${sep}` ? 1 : 0]! });
+      // The database's disk, then the copy's. Each is read at its folder with a separator after it, the form Windows reads
+      // a folder's own disk in, so a read in any other form finds no disk here and fails the pass.
+      let disks = (): Disk[] => [{ id: 1, free: Number.MAX_SAFE_INTEGER }, { id: 2, free: 0 }];
+      const disk = (at: string): Disk => disks()[[`${dirname(path)}${sep}`, `${copies}${sep}`].indexOf(at)]!;
+      const pass = () => keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause, quietSpell: noPause, disk });
       const first = await pass();
       const each = Math.ceil((pragma(database, "page_count") - pragma(database, "freelist_count")) * pragma(database, "page_size") * 1.25);
       expect(first.roomShort).toEqual({ folder: copies, needed: each, free: 0 });
@@ -460,5 +463,23 @@ describe("readDisk", () => {
     expect(direct.free).toBeGreaterThan(0);
     expect(Math.abs(bavail * bsize - direct.free)).toBeLessThanOrEqual(direct.free * 0.05);
     expect(direct.id).toBe(statSync(target).dev);
+  });
+});
+
+describe("copyFolder", () => {
+  // Each variable names a folder of its own. On Windows SQLITE_TMPDIR and TMPDIR are unset and SQLite takes TMP;
+  // elsewhere it takes SQLITE_TMPDIR, then TMPDIR, and never TMP.
+  it.each([
+    { platform: "win32", set: ["TMP"], folder: "TMP" },
+    { platform: "linux", set: ["SQLITE_TMPDIR", "TMPDIR", "TMP"], folder: "SQLITE_TMPDIR" },
+    { platform: "linux", set: ["TMPDIR", "TMP"], folder: "TMPDIR" },
+  ] as const)("takes the folder SQLite writes its copy in on $platform with $set set: $folder", async ({ platform, set, folder }) => {
+    const root = await mkdtemp(join(tmpdir(), "rerail-copies-"));
+    folders.push(root);
+    await Promise.all(set.map(async name => await mkdir(join(root, name))));
+
+    const chosen = copyFolder({ platform, env: Object.fromEntries(set.map(name => [name, join(root, name)])) });
+
+    expect(chosen).toBe(join(root, folder));
   });
 });
