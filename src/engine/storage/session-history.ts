@@ -14,8 +14,8 @@ const claimants = (row: string) => `session_id IN (SELECT session_id FROM audit_
 const affected = (row: string) => `${mark(`session_id = ${row}.session_id`)}
     ${mark(`${row}.session_id IS NULL AND ${claimants(row)}`)}`;
 
-// A reader keeps a scope's all-time rule activity until a write under the scope moves its stamp: the machine's (the
-// empty key) and each repository's (':' and its key) that `repositories`, a select of `id`, names. Only writes that
+// A reader keeps a scope's all-time rule activity until a write under the scope moves its stamp: the machine's (keyed
+// '') and each repository's (':' and its key) that `repositories`, a select of `id`, names. Only writes that
 // change activity stamp, so an ordinary event writes no row here; a receipt's insert neither, as the reader finds the
 // receipts written since it kept its figures by their sequence.
 const stamp = (repositories: string, when = "1") => `INSERT INTO activity_stamps (scope, stamp)
