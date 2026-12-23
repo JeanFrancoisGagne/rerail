@@ -5,12 +5,12 @@
  * not how large the file can get. Settings changes both limits. An event goes once it is older than the day limit,
  * and a finished audit once it finished that long ago, whatever the state of its session: ended, resumed, suspended
  * or open. Events go in the order they were recorded (`firstRecorded`), so one a hook left while the daemon was
- * stopped goes at most the day limit after it was recorded. Audit triggers remove derived violations. A session ended before the window goes whole, oldest end first,
- * with its feedback, work links, audit requests, provenance claims and runtime ownership; any other session keeps its
- * row. Each checkout keeps its first audit and its entries, and an audit stays while it runs or an open request names
- * it. Size pressure removes, in this order, sessions their agent ended, other finished repository audits and unowned
- * feedback, then events older than `FLOOR_DAYS` of any session, oldest first. When the remaining rows exceed the
- * limit, the daemon and status say how to free space.
+ * stopped goes at most the day limit after it was recorded. Audit triggers remove derived violations. A session ended
+ * before the window goes whole, oldest end first, with its feedback, work links, audit requests, provenance claims and
+ * runtime ownership; any other session keeps its row. Each checkout keeps its first audit and its entries, and an audit
+ * stays while it runs or an open request names it. Size pressure removes, in this order, sessions their agent ended,
+ * other finished repository audits and unowned feedback, then events older than `FLOOR_DAYS` of any session, oldest
+ * first. When the remaining rows exceed the limit, the daemon and status say how to free space.
  *
  * Each batch is one write transaction on the upkeep's own connection, sized to hold the write lock about `BATCH_MS`,
  * after a pause, so other writers commit between batches; the daemon runs it on a thread of its own
@@ -339,11 +339,12 @@ async function removeEndedSessions(pass: Pass, cutoff: number, limits: HistoryLi
 }
 
 /**
- * The rowids of the first events recorded (`sequence`, the order the daemon recorded them in), up to `limit`, while each
- * was observed before `before`. It stops reading at the first event observed at or after `before`, and reads none in
- * later calls: events are recorded in the order they happen, so it reads the events it picks and one more, however many
- * newer ones follow. An event a hook left while the daemon was stopped is recorded after newer ones with its own older
- * time: it is picked once the events recorded before it are past `before` too, at most the limit after it was recorded.
+ * The rowids of the first events recorded (`sequence`, the order the daemon recorded them in), up to `limit`, while
+ * each was observed before `before`. It stops reading at the first event observed at or after `before`, and reads none
+ * in later calls: events are recorded in the order they happen, so it reads the events it picks and one more, however
+ * many newer ones follow. An event a hook left while the daemon was stopped is recorded after newer ones with its own
+ * older time: it is picked once the events recorded before it are past `before` too, at most the limit after it was
+ * recorded.
  */
 function firstRecorded(client: Database.Database, before: number): (limit: number) => number[] {
   const first = client.prepare("SELECT sequence, observed_at FROM events ORDER BY sequence LIMIT ?").raw();
