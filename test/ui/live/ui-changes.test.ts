@@ -436,13 +436,13 @@ describe("the dashboard following the daemon's change stream", () => {
     }
   });
 
-  // Two needs hold two reads each: the one that lands is drawn whatever became of the other, and the need is not in.
+  // Two needs hold two reads each: the one that lands is drawn whatever became of the other.
   const sinceInstall = (url: URL): boolean => url.pathname === "/api/rules/activity" && url.searchParams.get("since") === "0";
   it.each([
     { other: "the since-install activity read failed", view: "pack" as View, session: null, fails: true },
     { other: "the since-install activity read is held", view: "pack" as View, session: null, fails: false },
     { other: "the selected session's violations read is held", view: "sessions" as View, session: "s1", fails: false },
-  ])("draws a need's read a short wait after it lands, still loading, though $other", async ({ view, session, fails }) => {
+  ])("draws a need's read a short wait after it lands, though $other", async ({ view, session, fails }) => {
     const other = Promise.withResolvers<void>();
     const lands = Promise.withResolvers<void>();
     const answers: Record<string, unknown> = {
@@ -459,7 +459,7 @@ describe("the dashboard following the daemon's change stream", () => {
       return path in answers ? json(answers[path]) : undefined;
     });
     const drawn: unknown[] = [];
-    atEachDraw(() => drawn.push([session === null ? data.activitySessions : data.sessionDetail.get(session)?.loaded, data.loaded]));
+    atEachDraw(() => drawn.push(session === null ? data.activitySessions : data.sessionDetail.get(session)?.loaded));
     ui.view = view;
     ui.selectedSession = session;
 
@@ -470,12 +470,32 @@ describe("the dashboard following the daemon's change stream", () => {
       lands.resolve();
       await after(100);
 
-      expect(drawn.slice(before)).toEqual([[session === null ? 3 : true, false]]);
+      expect(drawn.slice(before)).toEqual([session === null ? 3 : true]);
     } finally {
       other.resolve();
       lands.resolve();
       await settle();
       ui.selectedSession = null;
+    }
+  });
+
+  it("shows a new scope's pack page as loading while one read of its activity need is held, though the other was drawn", async () => {
+    const held = Promise.withResolvers<void>();
+    readsThrough(async (_path, url) => {
+      if (sinceInstall(url)) await held.promise;
+      return undefined;
+    });
+    const drawn: unknown[] = [];
+    atEachDraw(() => drawn.push([data.activitySessions, data.loaded]));
+
+    try {
+      await openOn("pack");
+      await after(100);
+
+      expect(drawn).toEqual([[0, false]]);
+    } finally {
+      held.resolve();
+      await settle();
     }
   });
 
@@ -545,13 +565,13 @@ describe("the dashboard following the daemon's change stream", () => {
   });
 
   it.each([
-    { selected: "s9", drawn: [[false, 0], [true, 0], [true, 1]] },
-    { selected: "s8", drawn: [[false, 0], [true, 0]] },
-  ])("draws a clicked session's transcript as it lands though its violations read is held, and those as they land while $selected is selected", async ({ selected, drawn }) => {
+    { id: "s6", selected: "s6", drawn: [[false, 0], [true, 0], [true, 1]] },
+    { id: "s7", selected: "s8", drawn: [[false, 0], [true, 0]] },
+  ])("draws clicked session $id's transcript as it lands though its violations read is held, and those as they land while $selected is selected", async ({ id, selected, drawn }) => {
     const violations = Promise.withResolvers<void>();
     const answers: Record<string, unknown> = {
-      "/api/sessions/s9": { session: { sessionId: "s9", eventCount: 1, endedAt: null }, gaps: null, declined: { violations: 0 } },
-      "/api/sessions/s9/events": { events: [], nextAfter: 0 },
+      [`/api/sessions/${id}`]: { session: { sessionId: id, eventCount: 1, endedAt: null }, gaps: null, declined: { violations: 0 } },
+      [`/api/sessions/${id}/events`]: { events: [], nextAfter: 0 },
       "/api/violations": { violations: [], total: 0, nextCursor: null },
     };
     readsThrough(async path => {
@@ -559,10 +579,10 @@ describe("the dashboard following the daemon's change stream", () => {
       return path in answers ? json(answers[path]) : undefined;
     });
     const seen: unknown[] = [];
-    shell.connectShell({ render: () => seen.push([data.sessionDetail.get("s9")?.loaded ?? false, data.sessionFindings.pages]) });
+    shell.connectShell({ render: () => seen.push([data.sessionDetail.get(id)?.loaded ?? false, data.sessionFindings.pages]) });
 
     try {
-      enterSessions({ view: "sessions", session: "s9" });
+      enterSessions({ view: "sessions", session: id });
       await settle();
       expect(seen).toEqual([[false, 0], [true, 0]]);
 
