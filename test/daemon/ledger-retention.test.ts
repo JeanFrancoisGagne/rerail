@@ -169,6 +169,24 @@ describe("how long a session's ledger stays", () => {
     expect(existsSync(old)).toBe(false);
   });
 
+  it("keeps the listed folder of a session that opens again as the pass removes its old ledger", async () => {
+    const { checkout, database } = await recording();
+    const old = ledger(recordsOf(checkout), "s");
+    database.insert(ledgerFolders).values({ folder: old }).run();
+    // The session's open makes its folder again just after the pass removed it, and lists it once it is there.
+    const reopened: LedgerFiles = {
+      ...NODE_LEDGER_FILES,
+      rmdir: path => {
+        NODE_LEDGER_FILES.rmdir(path);
+        mkdirSync(path);
+      },
+    };
+
+    expect(keepLedgersWithin(database, { now: NOW, env: {}, files: reopened })).toEqual(REMOVED_ONE);
+    expect(database.select().from(ledgerFolders).all()).toEqual([{ folder: old }]);
+    database.$client.close();
+  });
+
   it.each(["readdir", "unlink"] as const)("passes over a ledger another daemon's pass removed at this one's %s", async point => {
     const { folder, checkout, database } = await recording();
     const old = ledger(recordsOf(checkout), "s");

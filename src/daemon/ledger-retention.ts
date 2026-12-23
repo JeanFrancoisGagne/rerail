@@ -236,18 +236,23 @@ function sweepAll(known: Recorded, env: NodeJS.ProcessEnv, files: LedgerFiles, s
 }
 
 /**
- * Records each folder of `seen` still there, and forgets each recorded folder that is gone, under the write lock: a
- * session that opens meanwhile records its folder once the folder is there (`recordLedgerFolder`), so its row stays.
+ * Records each folder of `seen` still there that the database does not list, and forgets each listed folder of a
+ * session it keeps no longer that is gone. Whether a listed folder is gone is read under the write lock: a session that
+ * opens meanwhile records its folder once the folder is there (`recordLedgerFolder`), so its row stays. A kept
+ * session's folder is not read; nothing takes the lock when nothing can change.
  */
 function recordFolders(database: RerailDatabase, known: Recorded, seen: readonly string[], files: LedgerFiles): void {
-  const client = database.$client;
   const recordedFolders = new Set(known.folders);
+  const there = (folder: string): boolean => found(files, folder)?.isDirectory() === true;
+  const added = seen.filter(folder => !recordedFolders.has(folder) && there(folder));
+  const unkept = known.folders.filter(folder => !known.kept.has(basename(folder)));
+  if (added.length === 0 && unkept.length === 0) return;
+  const client = database.$client;
   const add = client.prepare("INSERT INTO ledger_folders (folder) VALUES (?) ON CONFLICT DO NOTHING");
   const forget = client.prepare("DELETE FROM ledger_folders WHERE folder = ?");
-  const there = (folder: string): boolean => found(files, folder)?.isDirectory() === true;
   client.transaction(() => {
-    for (const folder of seen.filter(folder => !recordedFolders.has(folder) && there(folder))) add.run(folder);
-    for (const folder of known.folders.filter(folder => !there(folder))) forget.run(folder);
+    for (const folder of added) add.run(folder);
+    for (const folder of unkept.filter(folder => !there(folder))) forget.run(folder);
   }).immediate();
 }
 
