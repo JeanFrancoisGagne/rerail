@@ -22,7 +22,7 @@ import { ruleConfigurationSignature } from "../engine/catalog/rule-configuration
 import type { RuleCatalog } from "../engine/catalog/repository-model.js";
 import { auditClaimants, audits, auditViolations, checkouts, events, inRepositories, ledgerFolders, ownedByRepository, ruleViolationRollup, sessionInCheckout, sessions, sessionsMatchingScope, steerFeedback, workLinks, type WorkLinkRow } from "../engine/storage/schema.js";
 import { violationIdentity } from "../engine/storage/audit-history.js";
-import { keptAt, keptSessionTotals, keptSteered, keptSteersByRule, plusKept } from "../engine/storage/retention/kept-history.js";
+import { keptAt, keptSessionTotals, keptSteered, keptSteersByRule, plusKept, registerKeptSets } from "../engine/storage/retention/kept-history.js";
 import { stableJsonText } from "../engine/stable-json.js";
 import { scrubSecrets } from "../engine/secret-scrub.js";
 import type { DroppedEvents, LostEvent, LostEvents } from "./session-state.js";
@@ -958,6 +958,17 @@ export class SqliteSessionStore {
     this.#records.write(database => {
       database.insert(ledgerFolders).values({ folder }).onConflictDoNothing().run();
     });
+  }
+
+  /**
+   * Whether the history upkeep removed session `sessionId`'s record, which leaves its id in what Since install keeps
+   * (`kept_sessions`): a session that opens again with no record and no ledger is then no new one, and its earlier
+   * steers are gone.
+   */
+  removedByUpkeep(sessionId: string): boolean {
+    registerKeptSets(this.#database.$client);
+    return this.#database.$client.prepare("SELECT 1 FROM kept_sessions WHERE part = kept_part(?) AND ? IN (SELECT value FROM json_each(kept_members(session_ids)))")
+      .get(sessionId, sessionId) !== undefined;
   }
 
   /** A stable identity makes reopen idempotent; missing history can never become complete later. */

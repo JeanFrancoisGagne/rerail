@@ -9,7 +9,8 @@ import { mkdir, mkdtemp, open, readFile, stat, writeFile } from "node:fs/promise
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ledgerFolders, openRerailDatabase } from "../../../src/engine/index.js";
+import { historyKeeper } from "../../../src/daemon/index.js";
+import { keepHistoryWithin, ledgerFolders, openRerailDatabase, sessions as sessionRows } from "../../../src/engine/index.js";
 import { readSessionLedger, RerailRuntime } from "../../../src/runtime/runtime.js";
 import { SqliteSessionReader } from "../../../src/runtime/session-store.js";
 import { withExperiments } from "../../support/environment/experiments.js";
@@ -203,6 +204,28 @@ describe("a session record of any size", () => {
       expect(sessions.hud(SESSION.sessionId).steeringCount).toBeNull();
     } finally {
       sessions.close();
+    }
+  });
+
+  // The day limit took the session's record and then its ledger: the id the upkeep keeps for Since install still tells
+  // its resume from a new session's start.
+  it("never takes a session the history upkeep removed for a new one when it resumes with no ledger, so the HUD gives no steered count", async () => {
+    const at = await world();
+    const databasePath = join(at.root, "rerail.sqlite");
+    const database = openRerailDatabase(databasePath);
+    try {
+      const ended = Date.now() - 40 * 86_400_000;
+      database.insert(sessionRows).values({ sessionId: SESSION.sessionId, host: SESSION.host, cwd: at.root, startedAt: ended - 1, endedAt: ended }).run();
+      await keepHistoryWithin(database, { keeper: historyKeeper, pause: async () => {}, quietSpell: async () => {} });
+    } finally {
+      database.$client.close();
+    }
+    await openedRules(at);
+    const reader = new SqliteSessionReader(databasePath);
+    try {
+      expect(reader.hud(SESSION.sessionId).steeringCount).toBeNull();
+    } finally {
+      reader.close();
     }
   });
 

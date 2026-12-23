@@ -3222,7 +3222,9 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     if (suspension !== undefined) await ledgerWrites.get(suspension.ledgerPath);
     // What the checkout's first events ask Git is learnt here without blocking the daemon (`placeCheckout`), so the
     // steps below find it kept: every other session's events are answered meanwhile, and this session's wait in order.
-    const ledger = await this.#ledgerWhilePlaced(session, recordedStart === undefined);
+    // A record the history upkeep removed leaves the session's id behind, so a resume after its ledger went too is told
+    // from a new session.
+    const ledger = await this.#ledgerWhilePlaced(session, recordedStart === undefined && !this.#sessionStore.removedByUpkeep(session.sessionId));
     // A session whose row is gone (a power cut took it with its first commits, or `rerail reset` took an ended one's)
     // started when its ledger's first dated event came, not now.
     const startedAt = recordedStart ?? firstDatedEvent(ledger.entries) ?? startTime;
