@@ -216,8 +216,9 @@ export interface KeptBase {
  * changed the file after, measure from that text less each line one of them wrote that it still holds unchanged
  * (`withoutClaimedLines`): a line a later claim's change replaced is that claim's. Then, where another program changed
  * the file since that text, which the preimage tells whichever way the session heard of the change, or if it heard of
- * none, the base is projected onto the text that program left (`projectedBase`). A preimage that could not be read
- * tells nothing, so the base stays; a claim whose own preimage could not be read reports the whole file.
+ * none, the base is projected onto the text that program left (`projectedBase`). A preimage of the write that could not
+ * be read tells nothing, so the base stays. One claim whose own preimage could not be read reports the whole file;
+ * among several, every line of its text counts as its own.
  */
 export function measuredBase(kept: readonly KeptBase[], edit: ReportBase, newest?: string): ReportBase {
   if (kept.length === 0) return edit;
