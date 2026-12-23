@@ -26,7 +26,9 @@ With eight agent sessions editing at once on an 8-core machine, seeded findings 
    runs after edits share the session's record; the file-local checks keep their own; a repository's change has its
    own; the native checks have theirs (§2). A check that waited or failed is tried again once without another write;
    one that waits or fails again at that revision waits for the agent's turn end, which tries every owed file again,
-   so no check runs in a loop while its cause stays (a pool that stays full, a rule that keeps failing). A check one
+   so no check runs in a loop while its cause stays (a pool that stays full, a rule that keeps failing). A steer of
+   the file that drops after that retry, a tie's that reached the session late among them, gives its lines to the
+   check that waits, which still runs only at the turn's end (`OwedEdits.#joined`). A check one
    of whose rules had a file changed since the catalog read it runs no rule: it waits
    for the catalog's next reading of the rules (each event reads them; `rulesChanged`), whether or not that reading's
    version moved (a rule file changed and changed back leaves it as it was), and then runs every rule
@@ -121,7 +123,8 @@ session across lanes with timed backoff, which ended waits and kills `failed`, a
   that reading left it changed; an edit whose only rule a reading left changed waits for the next version, not for
   the same one again nor the turn end.
 - `rr-edit-checks.test.ts`: a cross-file check whose turn did not come steers its oldest lines without another write,
-  and at a newer write; a dropped steer's line is reported at the next check; an edit one of whose rules changed
+  and at a newer write, from the text another program's change left, without that program's lines; a dropped steer's
+  line is reported at the next check; an edit one of whose rules changed
   before its check runs no rule, then all of them at the catalog's next reading; a change no session made whose run
   failed is checked again in the session.
 - `rr-edit-runs.test.ts`: a run killed past its deadline is a gap and runs no more after the turn end; a run that waited
@@ -134,7 +137,9 @@ session across lanes with timed backoff, which ended waits and kills `failed`, a
   the turn's end, with the session's own line the tie dropped, and at the session's next write; a heard tie's line
   that replaced the session's is not said again.
 - `rr-edit-runs.test.ts`, the retry bound: a run that keeps missing its turn while the slot stays held is tried once
-  more at once, then only at each turn's end, and steers once when it runs; a waited edit whose file became a link out
+  more at once, then only at each turn's end, and steers once when it runs; a tie's line that drops after the file's
+  check missed its turn again adds no run before the turn's end, which says it with the session's; a waited edit whose
+  file became a link out
   of the checkout or a FIFO runs nothing; an error a check throws after recording its outcome is logged once.
 - `rr-local-pool.test.ts`: an expired edit's retry runs at the turn it kept, before a check queued after it, and not
   at all once the pool closes. `rr-local-checks.test.ts`: a write's queued check and a log audit's of one file each
@@ -161,7 +166,9 @@ session across lanes with timed backoff, which ended waits and kills `failed`, a
   and again once when that steer drops too; the session's earlier steer the agent heard is not said again, nor the
   tie's when the session's retry at the tie's revision drops. A tie's line whose steer the writer's own change drops
   after the writer heard its earlier line is said once, and so is one the writer writes the file over before the
-  tie's check has steered it; each check kind's table has that row too.
+  tie's check has steered it; each check kind's table has that row too. A tie's line whose steer reaches the writer
+  after the writer heard its own line again at the tie's revision, and which the writer's next write drops, is said
+  once, and the writer's own line not again: the tie's drops are kept under the tied name.
 - `code-rule-enforcer-mechanical.test.ts`, `ecma/source-type.test.ts`: only the replacement rule steers a current
   edit, including a source whose package changed. A timeout followed by a package change gives the same findings
   as a fresh audit. A second timeout ends the check with its reason, not the other checks in the batch.
