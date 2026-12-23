@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { openRerailDatabase, type RerailDatabase, resetRepositoryHistory } from "../../../src/engine/storage/database.js";
 import { keptRepositoryAudit, registerKeptSets } from "../../../src/engine/storage/retention/kept-history.js";
 import * as schema from "../../../src/engine/storage/schema.js";
-import { type Disk, type HistoryKeeper, historyUpkeepDue, keepHistoryWithin, keepHistoryWithinFile, readDisk, writeHistoryLimits } from "../../../src/engine/storage/retention/history-retention.js";
+import { type Disk, type HistoryKeeper, type HistoryUpkeep, historyUpkeepDue, keepHistoryWithin, keepHistoryWithinFile, readDisk, writeHistoryLimits } from "../../../src/engine/storage/retention/history-retention.js";
 import { audits, events, sessions, steerFeedback } from "../../../src/engine/storage/schema.js";
 import { removeFolder } from "../../support/platform/remove-folder.js";
 
@@ -69,22 +69,57 @@ const eventSessions = (database: RerailDatabase): string[] =>
 const auditIds = (database: RerailDatabase): string[] => database.select({ id: audits.auditId }).from(audits).all().map(row => row.id).sort();
 const pragma = (database: RerailDatabase, name: string): number => Number(database.$client.pragma(name, { simple: true }));
 
+type Read = (this: Database.Statement, ...parameters: unknown[]) => unknown;
+
+/**
+ * The rows the statements of `client` that read `events` hand back while `work` runs. A pass picks events with no
+ * condition but their order (`firstRecorded`), so each event it reads is a row handed back.
+ */
+async function eventRowsRead(client: Database.Database, work: () => Promise<unknown>): Promise<number> {
+  // Every statement shares this prototype.
+  const prototype = Object.getPrototypeOf(client.prepare("SELECT 1")) as Record<"all" | "get" | "iterate", Read>;
+  const { all, get, iterate } = prototype;
+  const reads = (statement: Database.Statement): boolean => statement.database === client && /\bevents\b/.test(statement.source);
+  let rows = 0;
+  prototype.all = function (...parameters) {
+    const read = all.apply(this, parameters) as unknown[];
+    if (reads(this)) rows += read.length;
+    return read;
+  };
+  prototype.get = function (...parameters) {
+    const read = get.apply(this, parameters);
+    if (reads(this) && read !== undefined) rows += 1;
+    return read;
+  };
+  prototype.iterate = function* (...parameters) {
+    for (const row of iterate.apply(this, parameters) as Iterable<unknown>) {
+      if (reads(this)) rows += 1;
+      yield row;
+    }
+  };
+  try {
+    await work();
+  } finally {
+    Object.assign(prototype, { all, get, iterate });
+  }
+  return rows;
+}
+
 describe("keepHistoryWithin", () => {
   it("removes each event and finished audit older than the window whatever its session's state, and the sessions that ended before it", async () => {
     const database = openRerailDatabase(await databaseFile());
     try {
-      session(database, "ended-40-days-ago", NOW - 41 * DAY, NOW - 40 * DAY, 3);
-      session(database, "ended-yesterday", NOW - 2 * DAY, NOW - DAY, 3);
+      // Recorded in the order they happened.
       session(database, "open-for-60-days", NOW - 60 * DAY, null, 3);
+      session(database, "ended-40-days-ago", NOW - 41 * DAY, NOW - 40 * DAY, 3);
       // Resumed under its id each day since it began: its agent's last end was yesterday.
       session(database, "resumed", NOW - 41 * DAY, NOW - DAY, 3);
+      session(database, "ended-yesterday", NOW - 2 * DAY, NOW - DAY, 3);
       const recorded = (sessionId: string, eventId: string, observedAt: number): void => {
         database.insert(events).values({ sessionId, eventId, kind: "tool-call", observedAt, payloadJson: "{}" }).run();
       };
       recorded("resumed", "today", NOW);
       recorded("open-for-60-days", "today", NOW);
-      // Left by a hook while the daemon was stopped, and taken after the newer event above.
-      recorded("open-for-60-days", "late", NOW - 35 * DAY);
       audit(database, "of-the-open-session", "open-for-60-days", NOW - 40 * DAY);
       audit(database, "owed", "open-for-60-days", NOW - 40 * DAY);
       audit(database, "of-the-old-session", "ended-40-days-ago", NOW - 40 * DAY);
@@ -107,11 +142,39 @@ describe("keepHistoryWithin", () => {
       expect(database.$client.prepare("SELECT session_id || ':' || event_id FROM events ORDER BY 1").pluck().all())
         .toEqual(["ended-yesterday:e0", "ended-yesterday:e1", "ended-yesterday:e2", "open-for-60-days:today", "resumed:today"]);
       expect(auditIds(database)).toEqual(["awaiting-recorder", "owed", "repository-yesterday"]);
-      expect([kept.sessions, kept.events, kept.audits]).toEqual([1, 7, 3]);
+      expect([kept.sessions, kept.events, kept.audits]).toEqual([1, 6, 3]);
       expect(sessionIds(database)).toEqual(["ended-yesterday", "open-for-60-days", "resumed"]);
       expect(database.$client.prepare(`SELECT session_id FROM work_links UNION ALL SELECT session_id FROM audit_requests
         UNION ALL SELECT session_id FROM provenance_claims`).pluck().all()).toEqual(["ended-yesterday", "ended-yesterday", "open-for-60-days", "ended-yesterday"]);
     } finally {
+      database.$client.close();
+    }
+  });
+
+  it("reads the events it removes and the first one it keeps, and removes one recorded late once the pass reaches it", async () => {
+    const path = await databaseFile();
+    const database = openRerailDatabase(path);
+    const due = openRerailDatabase(path, { readonly: true });
+    try {
+      session(database, "old", NOW - 40 * DAY, null, 3);
+      database.$client.transaction(() => {
+        for (let index = 0; index < 300; index += 1) session(database, `recent-${index}`, NOW - DAY, null, 1);
+      })();
+      // Left by a hook while the daemon was stopped, and recorded after the newer events above.
+      database.insert(events).values({ sessionId: "old", eventId: "late", kind: "tool-call", observedAt: NOW - 35 * DAY, payloadJson: "{}" }).run();
+      const pass = (now: number): Promise<HistoryUpkeep> => keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => now, pause: noPause });
+
+      const reads = [
+        await eventRowsRead(database.$client, async () => expect((await pass(NOW)).events).toBe(3)),
+        await eventRowsRead(due.$client, async () => expect(historyUpkeepDue(due, NOW)).toBe(false)),
+        await eventRowsRead(database.$client, async () => expect((await pass(NOW)).events).toBe(0)),
+      ];
+
+      expect(reads).toEqual([4, 1, 1]);
+      expect((await pass(NOW + 30 * DAY)).events).toBe(301);
+      expect(eventSessions(database)).toEqual([]);
+    } finally {
+      due.$client.close();
       database.$client.close();
     }
   });

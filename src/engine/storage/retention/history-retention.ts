@@ -4,7 +4,8 @@
  * `keepDays` is an age for each event and each finished audit; `keepMegabytes` tells the daemon when to remove more,
  * not how large the file can get. Settings changes both limits. An event goes once it is older than the day limit,
  * and a finished audit once it finished that long ago, whatever the state of its session: ended, resumed, suspended
- * or open. Audit triggers remove derived violations. A session ended before the window goes whole, oldest end first,
+ * or open. Events go in the order they were recorded (`firstRecorded`), so one a hook left while the daemon was
+ * stopped goes at most the day limit after it was recorded. Audit triggers remove derived violations. A session ended before the window goes whole, oldest end first,
  * with its feedback, work links, audit requests, provenance claims and runtime ownership; any other session keeps its
  * row. Each checkout keeps its first audit and its entries, and an audit stays while it runs or an open request names
  * it. Size pressure removes, in this order, sessions their agent ended, other finished repository audits and unowned
@@ -273,26 +274,30 @@ interface Pass {
   readonly batches: Batches;
 }
 
-/** The rows of `table` a batch removes: `select` picks their rowids with `values` and the batch's `limit`. */
+/** The rows of `table` a batch removes: `rows` picks at most the batch's `limit` of their rowids. */
 interface Picked {
   readonly table: string;
-  readonly select: string;
-  readonly values: Record<string, unknown>;
+  readonly rows: (limit: number) => number[];
   /** Runs first in each batch's transaction. */
   readonly before?: () => void;
+}
+
+/** The rowids `select` picks with `values` and a batch's `limit`. */
+function selected(client: Database.Database, select: string, values: Record<string, unknown>): (limit: number) => number[] {
+  const pick = client.prepare(select).pluck();
+  return limit => pick.all({ ...values, limit }) as number[];
 }
 
 /**
  * In one write transaction: the rows `picked` names, kept by the pass's keeper (events and audits), then removed. How
  * many it removed.
  */
-function removeBatch(pass: Pass, { table, select, values, before }: Picked): (limit: number) => number {
+function removeBatch(pass: Pass, { table, rows, before }: Picked): (limit: number) => number {
   const client = pass.database.$client;
-  const pick = client.prepare(select).pluck();
   const remove = client.prepare(`DELETE FROM ${table} WHERE rowid IN (SELECT value FROM json_each(@rowids))`);
   return limit => client.transaction(() => {
     before?.();
-    const rowids = pick.all({ ...values, limit }) as number[];
+    const rowids = rows(limit);
     if (rowids.length === 0) return 0;
     if (table === "events" || table === "audits") pass.keeper.keep(pass.database, { kind: table, rowids });
     return remove.run({ rowids: JSON.stringify(rowids) }).changes;
@@ -314,7 +319,7 @@ async function removeSession(pass: Pass, session: string): Promise<number | type
   for (const table of SESSION_TABLES) {
     const eligible = table === "audits" ? `${ENDED} AND ${UNREFERENCED}` : ENDED;
     const select = `SELECT rowid FROM ${table} WHERE session_id = @session AND ${eligible} ORDER BY rowid LIMIT @limit`;
-    const batch = removeBatch(pass, { table, select, values: { session }, before });
+    const batch = removeBatch(pass, { table, rows: selected(pass.database.$client, select, { session }), before });
     if (await batches.drain(limit => { const removed = batch(limit); kept = true; return removed; }) === STOPPED) return STOPPED;
   }
   return await batches.once(() => finishSession(pass.database, session));
@@ -333,12 +338,33 @@ async function removeEndedSessions(pass: Pass, cutoff: number, limits: HistoryLi
 }
 
 /**
- * Removes events observed before `before`, oldest first, whatever their session's state, while `more` holds: how many,
- * or `STOPPED`. One that arrived late with an old time goes with the others of its time.
+ * The rowids of the first events recorded (`sequence`, the order the daemon recorded them in), up to `limit`, while each
+ * was observed before `before`. It stops reading at the first event observed at or after `before`, and reads none in
+ * later calls: events are recorded in the order they happen, so it reads the events it picks and one more, however many
+ * newer ones follow. An event a hook left while the daemon was stopped is recorded after newer ones with its own older
+ * time: it is picked once the events recorded before it are past `before` too, at most the limit after it was recorded.
+ */
+function firstRecorded(client: Database.Database, before: number): (limit: number) => number[] {
+  const first = client.prepare("SELECT sequence, observed_at FROM events ORDER BY sequence LIMIT ?").raw();
+  let reached = false;
+  return limit => {
+    const rowids: number[] = [];
+    if (reached) return rowids;
+    for (const [sequence, observedAt] of first.iterate(limit) as Iterable<[number, number]>) {
+      reached = observedAt >= before;
+      if (reached) break;
+      rowids.push(sequence);
+    }
+    return rowids;
+  };
+}
+
+/**
+ * Removes the first events recorded while they were observed before `before`, whatever their session's state, while
+ * `more` holds (`firstRecorded`): how many, or `STOPPED`.
  */
 async function removeOldEvents(pass: Pass, before: number, more: () => boolean = () => true): Promise<number | typeof STOPPED> {
-  const select = "SELECT rowid FROM events WHERE observed_at < @before ORDER BY observed_at, rowid LIMIT @limit";
-  const batch = removeBatch(pass, { table: "events", select, values: { before } });
+  const batch = removeBatch(pass, { table: "events", rows: firstRecorded(pass.database.$client, before) });
   return await pass.batches.drain(limit => (more() ? batch(limit) : 0));
 }
 
@@ -357,7 +383,7 @@ async function removeUnowned(pass: Pass, cutoff: number, limits: HistoryLimits, 
   const [where, time] = table === "audits" ? [FINISHED_AUDIT, "started_at"] : [UNOWNED_NOTE, "recorded_at"];
   const select = `SELECT rowid FROM ${table} WHERE ${where} AND (${time} < @cutoff OR @over) ORDER BY ${time} LIMIT @limit`;
   const values = { cutoff, over: 0 };
-  const batch = removeBatch(pass, { table, select, values });
+  const batch = removeBatch(pass, { table, rows: selected(pass.database.$client, select, values) });
   return await pass.batches.drain(limit => {
     values.over = overCap(pagesOf(pass.database.$client), limits) ? 1 : 0;
     return batch(limit);
@@ -590,11 +616,14 @@ export async function keepHistoryWithin(database: RerailDatabase, options: Histo
   };
 }
 
-/** Whether the file has any expired history. Avoid starting a thread when the file is already within its limits. */
+/**
+ * Whether the file has any expired history, reading one event: the first recorded, as a pass does (`firstRecorded`).
+ * Avoid starting a thread when the file is already within its limits.
+ */
 function historyDue(client: Database.Database, cutoff: number): boolean {
   const has = (query: string): boolean => client.prepare(`${query} LIMIT 1`).get({ cutoff }) !== undefined;
   return has("SELECT 1 FROM sessions WHERE ended_at < @cutoff")
-    || has("SELECT 1 FROM events WHERE observed_at < @cutoff")
+    || firstRecorded(client, cutoff)(1).length > 0
     || has(`SELECT 1 FROM audits WHERE ${FINISHED_AUDIT} AND started_at < @cutoff`)
     || has(`SELECT 1 FROM steer_feedback WHERE recorded_at < @cutoff AND ${UNOWNED_NOTE}`);
 }
