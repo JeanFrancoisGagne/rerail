@@ -52,8 +52,9 @@ const auditsNamed = (ids: readonly string[]): AuditsOf => auditId => sql`${audit
 
 /**
  * The rows of the audits `of` takes that the figures count, as `ruleActivity` and `sessionsWithViolations` read them:
- * every finding, each claim of a counted finding of no session by a session of the scope, and each rule's audits by
- * the audits' rule sets. The derived tables lead, so no audit's own row is read.
+ * every finding, each claim of a finding of no session by a session of the scope (an unattributed audit has none:
+ * `claimantRows` writes it no claimant), and each rule's audits by the audits' rule sets. The derived tables lead, so
+ * no audit's own row is read.
  */
 function auditRows(database: RerailDatabase, of: AuditsOf, { repositoryIds, checkout }: ActivityScope) {
   const found = of(sql`f.audit_id`, sql`f.started_at`);
@@ -64,8 +65,7 @@ function auditRows(database: RerailDatabase, of: AuditsOf, { repositoryIds, chec
   const claims = database.all<ClaimRow>(sql`
     SELECT f.rule_id AS ruleId, claim.session_id AS sessionId
     FROM ${auditViolations} f CROSS JOIN ${auditClaimants} claim ON claim.audit_id = f.audit_id
-    WHERE ${found} AND f.session_id IS NULL AND f.attribution IS NOT 'unattributed'
-      AND ${sessionInScope(sql`claim.session_id`, repositoryIds, checkout)}`);
+    WHERE ${found} AND f.session_id IS NULL AND ${sessionInScope(sql`claim.session_id`, repositoryIds, checkout)}`);
   const uses = database.all<{ ruleId: string; audits: number }>(sql`
     SELECT rules.rule_id AS ruleId, count(*) AS audits
     FROM ${auditRuleSetUses} used CROSS JOIN ${auditRuleSetRules} rules ON rules.rule_set_id = used.rule_set_id
@@ -81,35 +81,50 @@ function ruleOf(parts: AuditParts, ruleId: string): RuleParts {
   return made;
 }
 
-/** A finding of a rule: a violation when counted (Log only while every finding of it was), and a place either way. */
-function addFinding(rule: RuleParts, row: FindingRow): void {
-  if (row.counted === 1) {
-    const logged = rule.violations.get(row.violation);
-    if (logged === undefined) rule.logged += row.logged;
-    else if (logged === 1 && row.logged === 0) rule.logged -= 1;
-    if (logged !== 0) rule.violations.set(row.violation, row.logged);
-    if (row.sessionId !== null) rule.sessions.add(row.sessionId);
-    rule.lastSeenAt = Math.max(rule.lastSeenAt ?? row.startedAt, row.startedAt);
-  }
+/** A counted finding's violation: Log only while every finding of it was. */
+function addViolation(rule: RuleParts, row: FindingRow): void {
+  const logged = rule.violations.get(row.violation);
+  if (logged === undefined) rule.logged += row.logged;
+  else if (logged === 1 && row.logged === 0) rule.logged -= 1;
+  if (logged !== 0) rule.violations.set(row.violation, row.logged);
+}
+
+/** A finding's place: unattributed while no agent's audit found it there. */
+function addPlace(rule: RuleParts, row: FindingRow): void {
   const counted = rule.places.get(row.violation);
   if (counted === undefined) rule.unattributed += 1 - row.counted;
   else if (counted === 0 && row.counted === 1) rule.unattributed -= 1;
   if (counted !== 1) rule.places.set(row.violation, row.counted);
 }
 
+/** A finding of a rule: when counted, a violation with its session and sighting; a place either way. */
+function addFinding(rule: RuleParts, row: FindingRow): void {
+  if (row.counted === 1) {
+    addViolation(rule, row);
+    if (row.sessionId !== null) rule.sessions.add(row.sessionId);
+    rule.lastSeenAt = Math.max(rule.lastSeenAt ?? row.startedAt, row.startedAt);
+  }
+  addPlace(rule, row);
+}
+
 /**
- * Joins the rows of audits not yet in `parts`. Outside a checkout a session claimed a tie with a violation only when
- * the finding names a rule, as the rollup holds only those.
+ * Each session that claimed a tie with a violation: the rule's when the finding names one, and the scope's. Outside a
+ * checkout the scope's only when the finding names a rule, as the rollup holds only those.
  */
+function addClaims(parts: AuditParts, claims: readonly ClaimRow[], checkout: string | undefined): void {
+  for (const row of claims) {
+    if (row.ruleId !== null) ruleOf(parts, row.ruleId).sessions.add(row.sessionId);
+    if (row.ruleId !== null || checkout !== undefined) parts.sessions.add(row.sessionId);
+  }
+}
+
+/** Joins the rows of audits not yet in `parts`: their findings, the claims of their ties, and each rule's audits. */
 function addRows(parts: AuditParts, rows: ReturnType<typeof auditRows>, checkout: string | undefined): void {
   for (const row of rows.findings) {
     if (row.sessionId !== null) parts.sessions.add(row.sessionId);
     if (row.ruleId !== null) addFinding(ruleOf(parts, row.ruleId), row);
   }
-  for (const row of rows.claims) {
-    if (row.ruleId !== null) ruleOf(parts, row.ruleId).sessions.add(row.sessionId);
-    if (row.ruleId !== null || checkout !== undefined) parts.sessions.add(row.sessionId);
-  }
+  addClaims(parts, rows.claims, checkout);
   for (const row of rows.uses) ruleOf(parts, row.ruleId).audits += row.audits;
 }
 
