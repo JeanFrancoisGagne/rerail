@@ -1108,9 +1108,10 @@ describe("one database for every repository", () => {
       // Those steers and an audit started before 0 are no part of the figures from 0, kept or read whole.
       writer.exec(`${auditColumns} VALUES ('before', 'root', '/w/sub', 'repository', 'steer', 1, '[{"ruleId":"a","revision":1}]',
         '[]', '[]', -1, NULL, 'running', '[{"ruleId":"a","path":"before.ts","code":"x"}]', '[]')`);
-      refresh(0, 6);
-      const whole = () => allTimeActivity(closeAfterTest(new SqliteSessionReader(path)), closeAfterTest(new SqliteAuditReader(path)));
-      expect(whole()).toEqual(allTimeActivity(closeAfterTest(new SqliteSessionReader(path)), closeAfterTest(new SqliteAuditReader(path)), ACTIVITY_SCOPES, 1));
+      // Those steers are now the sessions' last activity, so only the note's session is active from 0, as from 1.
+      const ranged = () => allTimeActivity(closeAfterTest(new SqliteSessionReader(path)), closeAfterTest(new SqliteAuditReader(path)), ACTIVITY_SCOPES, 1);
+      expect(allTimeActivity(reader, audits)).toEqual(ranged());
+      expect(allTimeActivity(closeAfterTest(new SqliteSessionReader(path)), closeAfterTest(new SqliteAuditReader(path)))).toEqual(ranged());
     },
   );
 
