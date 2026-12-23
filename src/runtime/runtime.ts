@@ -114,7 +114,7 @@ function keepsSamples(host: RerailHost): boolean {
 /**
  * A sample as the session's ledger keeps it: with its text only where an open reads that text back (`keepsSamples`), so
  * a hook host's ledger counts its samples and holds none of the conversation, as its open makes them (`KeptLedger`). A
- * result stored without its output leaves its text out too; matching still reads it.
+ * withheld result's text stays out too, as before; matching still reads it.
  */
 function ledgerSample(state: RuntimeSessionState, eventId: string, item: ContentItem): ContentItem {
   return keepsSamples(state.descriptor.host) && !state.withheldResults.has(eventId) ? item : { ...item, text: "" };
