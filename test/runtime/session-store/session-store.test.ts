@@ -1099,7 +1099,8 @@ describe("one database for every repository", () => {
         INSERT INTO steer_feedback (id, rule_id, session_id, repository_id, reason, rerail_version, recorded_at)
           VALUES ('elsewhere', 'a', 'elsewhere', 'other', 'wrong', '1', 12)`);
       history("elsewhere", 11);
-      expect(withoutWalk(refresh(0, 6))).toEqual(withoutWalk(before));
+      // The first refresh reads the note written since, its one row, as it reads the events written since.
+      expect(withoutWalk(refresh(0, 6))).toEqual(withoutWalk({ ...before, steer_feedback: (before.steer_feedback ?? 0) + 1 }));
       expect([refresh(0, 6), refresh(7)]).toEqual([before, recent]);
       // Steers in an interval before the cutoff's, in the repository's sessions, quiet ones included: a session is read
       // for the receipts of its newest receipt's interval. The note's own session reads its earlier steers to place the

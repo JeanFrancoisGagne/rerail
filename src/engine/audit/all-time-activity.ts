@@ -56,16 +56,18 @@ const auditsNamed = (ids: readonly string[]): AuditsOf => auditId => sql`${audit
  * `claimantRows` writes it no claimant), and each rule's audits by the audits' rule sets. The derived tables lead, so
  * no audit's own row is read.
  */
-function auditRows(database: RerailDatabase, of: AuditsOf, { repositoryIds, checkout }: ActivityScope) {
+function auditRows(database: RerailDatabase, of: AuditsOf, { repositoryIds, checkout }: ActivityScope, byKey = false) {
   const found = of(sql`f.audit_id`, sql`f.started_at`);
   const findings = database.all<FindingRow>(sql`
     SELECT f.rule_id AS ruleId, ${violationIdentity("f")} AS violation, f.logged AS logged, f.session_id AS sessionId,
       f.started_at AS startedAt, f.attribution IS NOT 'unattributed' AS counted
     FROM ${auditViolations} f WHERE ${found}`);
+  // Audits named by key are probed by key: the session index's range of no session holds every tie on the machine.
+  const tied = byKey ? sql`+f.session_id IS NULL` : sql`f.session_id IS NULL`;
   const claims = database.all<ClaimRow>(sql`
     SELECT f.rule_id AS ruleId, claim.session_id AS sessionId
     FROM ${auditViolations} f CROSS JOIN ${auditClaimants} claim ON claim.audit_id = f.audit_id
-    WHERE ${found} AND f.session_id IS NULL AND ${sessionInScope(sql`claim.session_id`, repositoryIds, checkout)}`);
+    WHERE ${found} AND ${tied} AND ${sessionInScope(sql`claim.session_id`, repositoryIds, checkout)}`);
   const uses = database.all<{ ruleId: string; audits: number }>(sql`
     SELECT rules.rule_id AS ruleId, count(*) AS audits
     FROM ${auditRuleSetUses} used CROSS JOIN ${auditRuleSetRules} rules ON rules.rule_set_id = used.rule_set_id
@@ -180,13 +182,13 @@ export class AllTimeAudits implements KeptPart<AuditParts, AuditAnswer> {
   }
 
   fold(kept: AuditParts, above: Above): boolean {
-    if (above.finished.length > 0) addRows(kept, auditRows(this.#database, auditsNamed(above.finished), this.#scope), this.#scope.checkout);
+    if (above.finished.length > 0) addRows(kept, auditRows(this.#database, auditsNamed(above.finished), this.#scope, true), this.#scope.checkout);
     return true;
   }
 
   answer(kept: AuditParts, running: readonly string[]): AuditAnswer {
     const extra: AuditParts = { rules: new Map(), sessions: new Set() };
-    if (running.length > 0) addRows(extra, auditRows(this.#database, auditsNamed(running), this.#scope), this.#scope.checkout);
+    if (running.length > 0) addRows(extra, auditRows(this.#database, auditsNamed(running), this.#scope, true), this.#scope.checkout);
     return { ...kept, extra };
   }
 }

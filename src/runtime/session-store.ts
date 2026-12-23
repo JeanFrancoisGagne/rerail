@@ -1614,29 +1614,34 @@ function noteStays(database: RerailDatabase, mark: NoteMark): boolean {
   return database.get<{ id: string } | undefined>(sql`SELECT id FROM ${steerFeedback} WHERE rowid = ${mark.rowid}`)?.id === mark.id;
 }
 
-/** The sessions of the notes written after `mark`, by rowid, and the newest note then; undefined when `mark` moved. */
-function notesAbove(database: RerailDatabase, mark: NoteMark): { last: NoteMark; sessions: string[] } | undefined {
+/**
+ * The sessions that `owns` of the notes written after `mark`, by rowid (one row each), and the newest note then;
+ * undefined when `mark` moved.
+ */
+function notesAbove(database: RerailDatabase, mark: NoteMark, owns: (session: SQL) => SQL): { last: NoteMark; sessions: string[] } | undefined {
   if (!noteStays(database, mark)) return undefined;
-  const rows = database.all<NoteMark & { sessionId: string | null }>(sql`SELECT rowid, id, session_id AS sessionId
-    FROM ${steerFeedback} WHERE rowid > ${mark.rowid} ORDER BY rowid`);
+  const rows = database.all<NoteMark & { sessionId: string | null }>(sql`SELECT note.rowid AS rowid, note.id AS id,
+    CASE WHEN ${owns(sql`note.session_id`)} THEN note.session_id END AS sessionId
+    FROM ${steerFeedback} note WHERE note.rowid > ${mark.rowid} ORDER BY note.rowid`);
   const newest = rows.at(-1);
   return { last: newest === undefined ? mark : { rowid: newest.rowid, id: newest.id }, sessions: rows.flatMap(row => row.sessionId ?? []) };
 }
 
 /**
- * The sessions whose notes a change since the boundary can place again (`declinedAudit`): each with a note recorded at or
- * after a receipt it received since (`receipts`), or after the start of an audit finished since (`auditIds`), its own or
- * a tie it claimed. A note is placed by its session's receipts up to it and its audits started by then, so a later
- * receipt or audit cannot move it.
+ * The sessions that `owns` whose notes a change since the boundary can place again (`declinedAudit`): each with a note
+ * recorded at or after a receipt it received since (`receipts`), or after the start of an audit finished since
+ * (`auditIds`), its own or a tie it claimed. A note is placed by its session's receipts up to it and its audits started
+ * by then, so a later receipt or audit cannot move it. The owner is probed first, so another scope's notes are not read.
  */
-function placedAgain(database: RerailDatabase, receipts: SQL, auditIds: readonly string[]): string[] {
+function placedAgain(database: RerailDatabase, receipts: SQL, auditIds: readonly string[], owns: (session: SQL) => SQL): string[] {
   const named = sql`json_each(${JSON.stringify(auditIds)}) named CROSS JOIN ${audits} audit ON audit.audit_id = named.value`;
   return database.all<{ sessionId: string }>(sql`SELECT DISTINCT changed.sessionId AS sessionId FROM (
       SELECT ${events.sessionId} AS sessionId, ${events.observedAt} AS at FROM ${events} WHERE ${receipts}
       UNION ALL SELECT audit.session_id, audit.started_at FROM ${named} WHERE audit.session_id IS NOT NULL
       UNION ALL SELECT claim.session_id, audit.started_at FROM ${named} CROSS JOIN ${auditClaimants} claim ON claim.audit_id = audit.audit_id
     ) changed
-    WHERE EXISTS (SELECT 1 FROM ${steerFeedback} note WHERE note.session_id = changed.sessionId AND note.recorded_at >= changed.at)`)
+    WHERE CASE WHEN ${owns(sql`changed.sessionId`)}
+      THEN EXISTS (SELECT 1 FROM ${steerFeedback} note WHERE note.session_id = changed.sessionId AND note.recorded_at >= changed.at) ELSE 0 END`)
     .map(row => row.sessionId);
 }
 
@@ -1700,16 +1705,19 @@ class AllTimeSteers implements KeptPart<SteerParts, SteerFigures> {
 
   fold(kept: SteerParts, above: Above): boolean {
     const { database } = this.#source;
-    const notes = notesAbove(database, kept.note);
+    const notes = notesAbove(database, kept.note, this.#owns);
     if (notes === undefined) return false;
     kept.note = notes.last;
     const fresh = receiptsAbove(database, { repositoryIds: this.#scope, checkout: this.#checkout }, above.sequence);
     const since = sql`${events.sequence} IN (SELECT value FROM json_each(${JSON.stringify(fresh)}))`;
     if (fresh.length > 0) this.#addSince(kept, sql`${since} AND ${events.observedAt} >= 0`);
     if (above.finished.length > 0) this.#addFinished(kept, above.finished);
-    this.#placeAgain(kept, [...notes.sessions, ...placedAgain(database, since, [...above.finished, ...above.outside])]);
+    this.#placeAgain(kept, [...notes.sessions, ...placedAgain(database, since, [...above.finished, ...above.outside], this.#owns)]);
     return true;
   }
+
+  /** Whether `session` steers or notes in the scope (`ownsSteers`). */
+  readonly #owns = (session: SQL): SQL => ownsSteers(session, this.#scope, this.#checkout);
 
   /**
    * The receipts `receipts` selects, from 0 on as `receiptsSince(0)` takes them: their steers, and the violations they
@@ -1723,9 +1731,8 @@ class AllTimeSteers implements KeptPart<SteerParts, SteerFigures> {
 
   /** The violations the finished audits `ids` names delivered a steer of to a session that steers in the scope (`deliveredOf`). */
   #addFinished(kept: SteerParts, ids: readonly string[]): void {
-    const owns = (session: SQL) => ownsSteers(session, this.#scope, this.#checkout);
     const receipts = sql`${events.sessionId} IN (${auditSessions(ids)}) AND ${events.kind} = 'steering-delivered'`;
-    this.#addDeliveries(kept, sql`${auditTies(ids)},`, receipts, valid => deliveredOf(ids, valid, owns));
+    this.#addDeliveries(kept, sql`${auditTies(ids)},`, receipts, valid => deliveredOf(ids, valid, this.#owns));
   }
 
   /** The declines of each of `sessions`, read again from its own notes, receipts and findings in place of those kept. */
