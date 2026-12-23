@@ -12,7 +12,7 @@ import { type AuditFailure, type AuditMode, type AuditOwner, type AuditRecorder,
 import type { CodeRuleEdit, CodeRuleViolation } from "../code-rule/code-rule.js";
 import type { RerailRuleEntry } from "../code-rule/code-rule-dsl-catalog.js";
 import { editViolations } from "../code-rule/edit-findings/generated-lines.js";
-import { steerByRevision, steerDropped, steerSourceOf, type SteerTarget } from "../code-rule/edit-findings/steer-publication.js";
+import { laneDrops, steerByRevision, steerSourceOf, type SteerTarget } from "../code-rule/edit-findings/steer-publication.js";
 import { asWritten, type OwedAttempt, OwedEdits, reportScope, steeringFiles, type Gathered } from "./rr-edit-runs.js";
 import type { RrLocalEdit, RrLocalOutcome, RrLocalPool } from "./rr-local-pool.js";
 import { checkoutRemoved, removedCheckoutResult } from "./rr-removed-checkout.js";
@@ -90,7 +90,7 @@ export class RerailLocalChecks {
 
   constructor(host: RerailLocalChecksHost) {
     this.#host = host;
-    const dropped = (path: string, revision: number) => steerDropped(host.steerTarget, path, revision, LOCAL_LANE);
+    const dropped = laneDrops(host.steerTarget, LOCAL_LANE);
     this.#owed = { session: new OwedEdits(host.workspaceRoot, dropped, true), repository: new OwedEdits(host.workspaceRoot) };
   }
 

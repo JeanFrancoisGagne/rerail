@@ -73,6 +73,20 @@ export function steerDropped(target: SteerTarget, path: string, revision: number
   return Math.max(revision, target.delivery.sourceRevision?.(target.sessionId, presented) ?? revision);
 }
 
+/**
+ * The lane a tie's steer is kept under in a session that took the tie (`CodeRuleBridge.steerTied`): another session's
+ * check of `lane` found it, and its drop is asked apart from the steers the session's own `lane` sends of the file at
+ * the same revision, so the one heard is not said again when the other drops.
+ */
+export function tiedLane(lane: string): string {
+  return `${lane}:tied`;
+}
+
+/** What answers `lane`'s question of a file at a revision (`OwedEdits`): its own steers' drops, or, `tied`, a tie's. */
+export function laneDrops(target: SteerTarget, lane: string): (path: string, revision: number, tied: boolean) => number | undefined {
+  return (path, revision, tied) => steerDropped(target, path, revision, tied ? tiedLane(lane) : lane);
+}
+
 /** One outcome per path. A discarded steer has a newer revision to check; a failed send does not. */
 type Delivery = "queued" | "discarded" | "failed";
 export type SteerDeliveryReport = ReadonlyMap<string, Delivery>;

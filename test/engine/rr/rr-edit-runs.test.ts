@@ -9,7 +9,7 @@ import { rulePackFileSchema } from "../../../src/engine/catalog/rule-packs.js";
 import type { CodeRuleEdit, RuleSteerDelivery, SteerMetadata } from "../../../src/engine/code-rule/code-rule.js";
 import type { RerailRuleEntry, RerailRunDocument } from "../../../src/engine/code-rule/code-rule-dsl-catalog.js";
 import { RrAuditRun } from "../../../src/engine/rr/rr-audit-run.js";
-import { CHECKOUT_LANE, editRunTiming, OwedEdits, RerailEditRuns } from "../../../src/engine/rr/rr-edit-runs.js";
+import { editRunTiming, OwedEdits, RerailEditRuns } from "../../../src/engine/rr/rr-edit-runs.js";
 import { RrRunQueue } from "../../../src/engine/rr/rr-run-queue.js";
 import { RrRunSlots } from "../../../src/engine/rr/rr-run-slots.js";
 import type { RrBudgets, RrFinding, RrRun, RrRunOutcome } from "../../../src/engine/rr/rr-runner.js";
@@ -55,6 +55,16 @@ function finding(policy: string, path: string, line: number, startByte: number, 
 }
 
 const completed = (findings: RrFinding[]): RrRunOutcome => ({ status: "completed", findings, failures: [], files: 2, wallMs: 1, peakRssBytes: 1 });
+
+/** A completed run of `policy` that finds each line of `text`, the file `path`, that starts with `assert`. */
+function assertsIn(policy: string, path: string, text: string): RrRunOutcome {
+  let at = 0;
+  return completed(text.split(/(?<=\n)/u).flatMap((line, index) => {
+    const start = at;
+    at += Buffer.byteLength(line);
+    return line.startsWith("assert") ? [finding(policy, path, index, start, start + line.trimEnd().length)] : [];
+  }));
+}
 const BUDGETS: RrBudgets = { deadlineMs: 30_000, threads: 2, memoryBytes: 1024 ** 3, store: false };
 
 /**
@@ -419,23 +429,45 @@ describe("a session's .rerail runs after its edits", () => {
     }
   });
 
-  // Another session's evaluator checked a tie this session took as its own at revision 2, `assert t` below `x = 1`, and
-  // its steer reached this session. Another program puts `import os` above them before the agent hears it.
-  it("checks at the turn's end a tie's line whose steer another program's change dropped", async () => {
+  // The session's own `assert x` and `w = 1` below `x = 1` steered at revision 1, unless it wrote neither. Another
+  // session's evaluator then checked a tie this session took as its own at revision 2, `assert t` in place of `w = 1`,
+  // and its steer reached this session, its drops kept under "rr-checkout:tied"; the tie's revision dropped the session's
+  // own steer before the agent heard it. At revision 3 the agent has heard the tie's steer, or it drops too: the
+  // session's next write, or another program's `import os` above, found at the turn's end. Each run finds every line of
+  // the file that starts with `assert`.
+  it.each([
+    { earlier: false, tie: "dropped", end: "turn end", steered: [[3, [2]]] },
+    { earlier: true, tie: "dropped", end: "turn end", steered: [[1, [1]], [3, [2, 3]]] },
+    { earlier: true, tie: "dropped", end: "write", steered: [[1, [1]], [3, [1, 2, 3]]] },
+    { earlier: true, tie: "heard", end: "write", steered: [[1, [1]], [3, [1, 3]]] },
+  ] as const)("says the session's dropped lines once at the $end after a tie, its own steer dropped: $earlier, the tie's $tie", async ({ earlier, tie, end, steered }) => {
     vi.useFakeTimers();
     const assert = rule("rr-sample-assert", [{ folder: "", mode: "steer" }]);
-    const { runs, steers, edits, runtime } = session([assert], "ai-output");
+    const { runs, steers, edits, write, runtime } = session([assert], "ai-output");
+    const path = "shop/tied.py";
+    const ran = async (text: string) => {
+      await vi.advanceTimersByTimeAsync(1);
+      runs.at(-1)!.end(assertsIn(assert.id, path, text));
+      await vi.advanceTimersByTimeAsync(0);
+    };
     try {
-      onDisk("shop/tied.py", "x = 1\nassert t\n");
-      edits.adopt([written("shop/tied.py", "x = 1\nassert t\n", "x = 1\n")], 2, "ai-output", "steer");
-      onDisk("shop/tied.py", "import os\nx = 1\nassert t\n");
-      runtime.drops.drop({ revision: 2, scope: ["shop/tied.py"], lane: CHECKOUT_LANE }, 3);
-      edits.turnEnded();
-      await vi.advanceTimersByTimeAsync(0);
-      expect(runs).toHaveLength(1);
-      runs[0]!.end(completed([finding(assert.id, "shop/tied.py", 2, 16, 24)]));
-      await vi.advanceTimersByTimeAsync(0);
-      expect(steers.map(s => [s.metadata?.revision, s.metadata?.generatedEdit?.violations.map(violation => violation.span?.startLine)])).toEqual([[3, [2]]]);
+      const before = earlier ? "x = 1\nassert x\nw = 1\n" : "x = 1\nw = 1\n";
+      onDisk(path, before);
+      if (earlier) {
+        write(1, written(path, before, "x = 1\n"));
+        await ran(before);
+        runtime.drops.drop(steers[0]!.metadata, 2);
+      }
+      const tied = before.replace("w = 1\n", "assert t\n");
+      onDisk(path, tied);
+      edits.adopt([written(path, tied, before)], 2, "ai-output", "steer");
+      if (tie === "dropped") runtime.drops.drop({ revision: 2, scope: [path], lane: "rr-checkout:tied" }, 3);
+      const next = end === "write" ? `${tied}assert y\n` : `import os\n${tied}`;
+      onDisk(path, next);
+      if (end === "write") write(3, written(path, next, tied));
+      else edits.turnEnded();
+      await ran(next);
+      expect(steers.map(s => [s.metadata?.revision, s.metadata?.generatedEdit?.violations.map(violation => violation.span?.startLine)])).toEqual(steered);
     } finally {
       edits.close();
       vi.useRealTimers();

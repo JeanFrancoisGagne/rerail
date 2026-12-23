@@ -196,25 +196,29 @@ it.each(["queued", "evaluating", "failing its check", "waiting for the batch", "
   },
 );
 
-// The tie moves x and replaces y. The other evaluator reports e and t. This one owes only x, even if the writer's
-// retry has already queued, unless a steer at the tie's revision drops.
+// The tie moves x and replaces y. The other evaluator reports e and t, and its steer reaches this one, its drops kept
+// under "native:tied". This one owes x, which the tie's revision dropped, said again at the turn's end of revision 2
+// where `retry` says; the writer's next write drops each steer still waiting up to `own` among its own and up to `tie`
+// among the tie's, and says each line of those once.
 it.each([
-  { next: "turn end before a write", retry: true, through: 1, expected: [[2, [2]], [3, [4]]] },
-  { next: "a write after hearing the tie", retry: false, through: 1, expected: [[3, [2, 4]]] },
-  { next: "a write after both drops", retry: false, through: 2, expected: [[3, [0, 2, 3, 4]]] },
-  { next: "a write after dropping the retry and the tie", retry: true, through: 2, expected: [[2, [2]], [3, [0, 2, 3, 4]]] },
-])("keeps a writer's dropped steer across adoption at $next", async ({ retry, through, expected }) => {
+  { next: "turn end before a write", retry: true, own: 1, tie: 0, expected: [[2, [2]], [3, [4]]] },
+  { next: "a write after hearing the tie", retry: false, own: 1, tie: 0, expected: [[3, [2, 4]]] },
+  { next: "a write after both drops", retry: false, own: 1, tie: 2, expected: [[3, [0, 2, 3, 4]]] },
+  { next: "a write after dropping the retry and the tie", retry: true, own: 2, tie: 2, expected: [[2, [2]], [3, [0, 2, 3, 4]]] },
+  { next: "a write after dropping the retry, the tie heard", retry: true, own: 2, tie: 0, expected: [[2, [2]], [3, [2, 4]]] },
+  { next: "a write after hearing the retry, the tie dropped", retry: true, own: 1, tie: 2, expected: [[2, [2]], [3, [0, 3, 4]]] },
+])("keeps a writer's dropped steer across adoption at $next", async ({ retry, own, tie, expected }) => {
   const root = await realpath(await temporaryDirectory());
   const edit = { path: "a.py", language: "python", previousText: "a = 1\n", generatedText: "a = 1\nx = NEEDLE\ny = NEEDLE\n" } as const;
   const tied = { ...edit, previousText: edit.generatedText, generatedText: "e = NEEDLE\na = 1\nx = NEEDLE\nt = NEEDLE\n" };
   const queued: SteerMetadata[] = [];
   let revision = 1;
-  let dropped = 0;
+  let dropped = { own: 0, tie: 0 };
   const enforcer = new NativeCodeRuleEnforcer(needleCatalog(), {
     workspaceRoot: root, scope: "ai-output", mode: "steer",
     steerDelivery: {
       sourceRevision: () => revision,
-      wasUndelivered: (_session, _path, sent) => sent <= dropped,
+      wasUndelivered: (_session, _path, sent, lane) => sent <= (lane === "native:tied" ? dropped.tie : dropped.own),
       requestSteer: async (_session, _delivery, _content, metadata) => { queued.push(metadata!); },
     },
   });
@@ -222,7 +226,7 @@ it.each([
     await enforcer.openWorkspace("writer");
     await enforcer.auditGeneratedEdits("writer", { revision, checkpoints: ["edit"], edits: [edit] });
     await enforcer.settleGeneratedEdits();
-    dropped = 1;
+    dropped = { own: 1, tie: 0 };
     revision = 2;
     await writeFile(join(root, edit.path), tied.generatedText);
     await enforcer.adoptEdits("writer", { revision, edits: [tied] });
@@ -231,7 +235,7 @@ it.each([
       enforcer.turnEnded();
       await enforcer.settleGeneratedEdits();
     }
-    dropped = through;
+    dropped = { own, tie };
     revision = 3;
     const appended = { ...edit, previousText: tied.generatedText, generatedText: `${tied.generatedText}z = NEEDLE\n` };
     await enforcer.auditGeneratedEdits("writer", { revision, checkpoints: ["edit"], edits: [appended] });
@@ -243,14 +247,20 @@ it.each([
 });
 
 // Another session's evaluator checked a tie, `t = NEEDLE` below the session's text, that this session took as its own at
-// revision 2; that check's steer reached this session in the native lane. Another program's `e = 1` above drops it
-// before the agent hears it, or the agent hears it. An earlier steer of the session's, of `x = NEEDLE`, may have reached
-// the agent before the tie. The session's own next write after such a drop is the case above.
+// revision 2; that check's steer reached this session in the native lane, its drops kept under "native:tied". Another
+// program's `e = 1` above drops it before the agent hears it, or the agent hears it. An earlier steer of the session's,
+// of `x = NEEDLE`, may have reached the agent before the tie, or the tie's revision dropped it, and an event at revision
+// 2 said it again (`again`). Where the tie's line was said again at revision 3, `f = 1` above drops that steer too at
+// revision 4 (`twice`). The session's own next write after such a drop is the case above.
 it.each([
-  { dropped: true, heard: false, steered: [[3, [2]]] },
-  { dropped: false, heard: false, steered: [] },
-  { dropped: true, heard: true, steered: [[1, [1]], [3, [3]]] },
-])("says a tie's native line once at the next event, its steer dropped: $dropped, an earlier steer heard: $heard", async ({ dropped, heard, steered }) => {
+  { dropped: true, earlier: "none", then: "none", steered: [[3, [2]]] },
+  { dropped: false, earlier: "none", then: "none", steered: [] },
+  { dropped: true, earlier: "heard", then: "none", steered: [[1, [1]], [3, [3]]] },
+  { dropped: true, earlier: "dropped", then: "none", steered: [[1, [1]], [3, [2, 3]]] },
+  { dropped: false, earlier: "dropped", then: "none", steered: [[1, [1]], [2, [1]]] },
+  { dropped: true, earlier: "dropped", then: "again", steered: [[1, [1]], [2, [1]], [3, [3]]] },
+  { dropped: true, earlier: "heard", then: "twice", steered: [[1, [1]], [3, [3]], [4, [4]]] },
+] as const)("says a tie's native line once at the next event, its steer dropped: $dropped, an earlier steer $earlier, $then", async ({ dropped, earlier, then, steered }) => {
   const root = await realpath(await temporaryDirectory());
   const drops = droppedSteers();
   const queued: SteerMetadata[] = [];
@@ -258,29 +268,46 @@ it.each([
     workspaceRoot: root, scope: "ai-output", mode: "steer",
     steerDelivery: { ...drops, requestSteer: async (_session, _delivery, _content, metadata) => { queued.push(metadata!); } },
   });
+  const event = async () => {
+    enforcer.refreshCodeRules();
+    enforcer.turnEnded();
+    await enforcer.settleGeneratedEdits();
+  };
   try {
     await enforcer.openWorkspace("tied");
-    const before = heard ? "a = 1\nx = NEEDLE\n" : "a = 1\n";
-    await writeFile(join(root, "a.py"), before);
-    if (heard) await enforcer.auditGeneratedEdits("tied", { revision: 1, checkpoints: ["edit"], edits: [{ path: "a.py", language: "python", previousText: "a = 1\n", generatedText: before }] });
-    await enforcer.settleGeneratedEdits();
+    const before = await writeEarlierNeedle(enforcer, root, earlier);
+    // The tie's revision drops the session's own steer where the agent had not heard it.
+    if (earlier === "dropped") drops.drop(queued[0], 2);
     const tied = `${before}t = NEEDLE\n`;
     await writeFile(join(root, "a.py"), tied);
     await enforcer.adoptEdits("tied", { revision: 2, edits: [{ path: "a.py", language: "python", previousText: before, generatedText: tied }] });
     await enforcer.settleGeneratedEdits();
+    if (then === "again") await event();
     if (dropped) {
       await writeFile(join(root, "a.py"), `e = 1\n${tied}`);
       // The tie's steer as this session's runtime holds it, dropped as the file's revision 3 comes.
-      drops.drop({ revision: 2, scope: ["a.py"], lane: "native" }, 3);
+      drops.drop({ revision: 2, scope: ["a.py"], lane: "native:tied" }, 3);
     }
-    enforcer.refreshCodeRules();
-    enforcer.turnEnded();
-    await enforcer.settleGeneratedEdits();
+    await event();
+    if (then === "twice") {
+      await writeFile(join(root, "a.py"), `f = 1\ne = 1\n${tied}`);
+      drops.drop(queued.at(-1), 4);
+      await event();
+    }
     expect(queued.map(steer => [steer.revision, steer.generatedEdit?.violations.map(item => item.span?.startLine)])).toEqual(steered);
   } finally {
     await enforcer.close();
   }
 });
+
+/** The text before the tie: the session's own `x = NEEDLE` below `a = 1`, checked at revision 1, unless `earlier` is none. */
+async function writeEarlierNeedle(enforcer: NativeCodeRuleEnforcer, root: string, earlier: "none" | "heard" | "dropped"): Promise<string> {
+  const before = earlier === "none" ? "a = 1\n" : "a = 1\nx = NEEDLE\n";
+  await writeFile(join(root, "a.py"), before);
+  if (earlier !== "none") await enforcer.auditGeneratedEdits("tied", { revision: 1, checkpoints: ["edit"], edits: [{ path: "a.py", language: "python", previousText: "a = 1\n", generatedText: before }] });
+  await enforcer.settleGeneratedEdits();
+  return before;
+}
 
 // A second writer inserts `e = NEEDLE` above the agent's lines. The first reading of the rules after the drop
 // owes the agent its surviving line, even when the reading comes from a log audit rather than the next write.

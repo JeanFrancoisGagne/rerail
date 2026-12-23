@@ -55,20 +55,22 @@ function projectHunk(ranges: readonly ByteRange[], projected: ByteRange[], hunk:
   }
 }
 
-/** Leave the tie's additions and replacements in the preimage: its evaluator already reported them.
- * Only unchanged lines the earlier writer added still need to count as generated on the next write. */
-export function afterReportedTie(base: ReportBase, tie: CodeRuleEdit): ReportBase {
-  const { previousText, generatedText } = tie;
-  if (previousText === undefined || generatedText === undefined) return tie;
-  const ranges = projectedGeneratedRanges(base.previousText ?? "", previousText, generatedText);
-  const text = Buffer.from(generatedText);
+/**
+ * `text` less each line one of `claims` wrote since its own base that `text` still holds unchanged: the text a check
+ * measures those lines from. A line another claim's change replaced is that claim's, and stays.
+ */
+export function withoutClaimedLines(claims: readonly { readonly base: ReportBase; readonly written: string | undefined | null }[], text: string): string {
+  const ranges = claims
+    .flatMap(({ base, written }) => typeof written === "string" ? projectedGeneratedRanges(base.previousText ?? "", written, text) : [])
+    .sort((a, b) => a.start - b.start);
+  const bytes = Buffer.from(text);
   let kept = "";
   let at = 0;
   for (const { start, end } of ranges) {
-    kept += text.toString("utf8", at, start);
-    at = end;
+    if (start > at) kept += bytes.toString("utf8", at, start);
+    at = Math.max(at, end);
   }
-  return { previousText: kept + text.toString("utf8", at) };
+  return kept + bytes.toString("utf8", at);
 }
 
 /** Whether any generated lines of `edit` since `base` still survive unchanged in `diskText`. */

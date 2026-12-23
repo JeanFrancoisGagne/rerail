@@ -18,8 +18,8 @@ import { type Change, diffLines } from "diff";
 import { type AuditFailure, type AuditMode, type AuditOwner, type AuditRecorder, type AuditResult, type AuditScope, isCoverageGap, isSourceGap } from "../audit/audit.js";
 import type { CodeRuleEdit, CodeRuleViolation } from "../code-rule/code-rule.js";
 import type { RerailRuleEntry } from "../code-rule/code-rule-dsl-catalog.js";
-import { editViolations, hasSurvivingGeneratedLines, reportsWholeFile, type ReportBase } from "../code-rule/edit-findings/generated-lines.js";
-import { deliverEditSteer, steerByRevision, type SteerDeliveryReport, steerDropped, steerSourceOf, type SteerTarget } from "../code-rule/edit-findings/steer-publication.js";
+import { editViolations, hasSurvivingGeneratedLines, reportsWholeFile, type ReportBase, withoutClaimedLines } from "../code-rule/edit-findings/generated-lines.js";
+import { deliverEditSteer, laneDrops, steerByRevision, type SteerDeliveryReport, steerSourceOf, type SteerTarget } from "../code-rule/edit-findings/steer-publication.js";
 import { steers } from "../catalog/rule-mode.js";
 import type { RrClaim, RrRunOwner, RrRunQueue, RrRunTiming } from "./rr-run-queue.js";
 import { rrRunOptions, rrRunPolicies, type RrRunOutcome } from "./rr-runner.js";
@@ -210,12 +210,31 @@ export interface KeptBase {
 }
 
 /**
- * What a session write whose preimage is `edit` measures its lines from, where `kept` holds lines an earlier write left
- * unreported: `kept.base`, unless another program changed the file since that write, which the preimage tells whichever
- * way the session heard of the change, or if it heard of none; then `kept.base` projected onto the text that program
- * left (`projectedBase`). A preimage that could not be read tells nothing, so `kept.base` stays.
+ * What a session write whose preimage is `edit` measures its lines from, where each of `kept` (the oldest first) holds
+ * lines no steer brought the agent, and `newest` is the text the file's newest claim left, heard or not (the last of
+ * `kept`'s where not given). One claim that left the newest text measures from its base. Several, or one a later claim
+ * changed the file after, measure from that text less each line one of them wrote that it still holds unchanged
+ * (`withoutClaimedLines`): a line a later claim's change replaced is that claim's. Then, where another program changed
+ * the file since that text, which the preimage tells whichever way the session heard of the change, or if it heard of
+ * none, the base is projected onto the text that program left (`projectedBase`). A preimage that could not be read
+ * tells nothing, so the base stays; a claim whose own preimage could not be read reports the whole file.
  */
-export function measuredBase(kept: KeptBase, edit: ReportBase): ReportBase {
+export function measuredBase(kept: readonly KeptBase[], edit: ReportBase, newest?: string): ReportBase {
+  if (kept.length === 0) return edit;
+  return measuredFrom(claimOf(kept, newest ?? kept.at(-1)!.written), edit);
+}
+
+/**
+ * One claim that stands for `kept`, whose newest text is `text`: the one claim, where it left that text, or the first
+ * where that text is unknown; else that text less each line one of them wrote that it still holds unchanged.
+ */
+function claimOf(kept: readonly KeptBase[], text: string | undefined | null): KeptBase {
+  if (typeof text !== "string" || kept.length === 1 && text === kept[0]!.written) return kept[0]!;
+  return { base: { previousText: withoutClaimedLines(kept, text) }, written: text };
+}
+
+/** `kept.base`, or, where `edit`'s preimage shows another program changed the file since `kept.written`, that base projected onto it. */
+function measuredFrom(kept: KeptBase, edit: ReportBase): ReportBase {
   if (kept.written === null || edit.previousReadError !== undefined || edit.previousText === kept.written) return kept.base;
   return projectedBase(kept.base, kept.written, edit.previousText);
 }
@@ -431,12 +450,40 @@ interface OwedReport {
   elsewhere?: KeptElsewhere;
 }
 
-/** A file's last steer handed to the runtime: the file as checked, the base of the lines it reported, what checks it again. */
+/**
+ * The findings in other files `reports` keep, as one report's `elsewhere`: the first that keeps any, which the other
+ * sources of its steer share (`#keepSources`); a tie's report keeps none.
+ */
+function elsewhereOf(reports: readonly OwedReport[]): Pick<OwedReport, "elsewhere"> {
+  const elsewhere = reports.find(report => report.elsewhere !== undefined)?.elsewhere;
+  return elsewhere === undefined ? {} : { elsewhere };
+}
+
+/**
+ * `reports` (the oldest first) as one, measured to `text`, the text the file's newest claim left (the last report's
+ * where not given): the lines of each that text still holds (`measuredBase`).
+ */
+function mergedReport(reports: readonly OwedReport[], text = reports.at(-1)!.written): OwedReport {
+  const last = reports.at(-1)!;
+  if (text === undefined || reports.length === 1 && text === last.written) return last;
+  return { ...elsewhereOf(reports), base: measuredBase(reports, { previousText: text }, text), written: text };
+}
+
+/** The text `sent`'s lines are measured to: the file on disk its check read, else the text its edit wrote. */
+function sentText(sent: SentSteer): string | undefined {
+  return sent.file.diskText ?? sent.report.written;
+}
+
+/**
+ * A steer of a file handed to the runtime and not yet known heard: the file as checked, the base of the lines it
+ * reported, what checks it again, and whether it is a tie's, which another session's check sent (`adopt`).
+ */
 interface SentSteer {
   readonly file: Gathered;
   readonly report: OwedReport;
   readonly run: Retry;
   readonly discarded: boolean;
+  readonly tied: boolean;
 }
 
 interface CheckoutReport {
@@ -468,23 +515,24 @@ export class OwedEdits {
   // not checkout-keyed: files of this record's one checkout, as in #latest.
   readonly #pending = new Map<string, Pending>();
   /**
-   * Per file, its last steer handed to the runtime: the file as checked, the base of the lines it reported, and what
-   * checks it again, until a write of the file or an event finds whether the runtime dropped or discarded it (`note`,
-   * `#recoverDropped`).
+   * Per file, each steer handed to the runtime that is not yet known heard, the oldest first: the session's own, and a
+   * tie's (`adopt`). Each stays until a write of the file, a tie, a newer steer or an event finds whether the runtime
+   * dropped or discarded it (`note`, `#send`, `#recoverDropped`), so a second claim to be heard keeps its own owner.
    */
   // not checkout-keyed: files of this record's one checkout, as in #latest.
-  readonly #sent = new Map<string, SentSteer>();
+  readonly #sent = new Map<string, SentSteer[]>();
   readonly #root: string;
-  readonly #dropped: (path: string, revision: number) => number | undefined;
+  readonly #dropped: (path: string, revision: number, tied: boolean) => number | undefined;
   readonly #allowDiskProjection: boolean;
 
   /**
    * `dropped` says where this record's steer of a file at a revision or later was dropped before reaching the agent: the
-   * revision the session holds the file at now (`steerDropped`); undefined where it was not.
+   * revision the session holds the file at now (`steerDropped`); undefined where it was not. `tied` asks of a tie's
+   * steer, which the runtime keeps apart from the lane's own (`tiedLane`).
    */
   constructor(
     root: string,
-    dropped: (path: string, revision: number) => number | undefined = () => undefined,
+    dropped: (path: string, revision: number, tied: boolean) => number | undefined = () => undefined,
     allowDiskProjection = false,
   ) {
     this.#root = root;
@@ -505,16 +553,20 @@ export class OwedEdits {
     }
   }
 
-  /** A program change replaces only its own check. The native evaluator replaces the stored file itself. */
-  supersede(path: string, mode?: AuditMode): void {
-    if (mode !== "log") this.#clear(path);
-    if (mode !== "steer") this.#clear(checkKey(path, "log"));
+  /**
+   * A program change replaces only its own check. The native evaluator replaces the stored file itself. A retry the
+   * native evaluator takes into its queue (`keepSent`) checks only the lines this record had owed it: the steers still
+   * waiting to be heard, a tie's among them, stay.
+   */
+  supersede(path: string, mode?: AuditMode, keepSent = false): void {
+    if (mode !== "log") this.#clear(path, keepSent);
+    if (mode !== "steer") this.#clear(checkKey(path, "log"), keepSent);
   }
 
-  #clear(key: string): void {
+  #clear(key: string, keepSent: boolean): void {
     this.#pending.get(key)?.cancel?.();
     this.#pending.delete(key);
-    this.#sent.delete(key);
+    if (!keepSent) this.#sent.delete(key);
     this.#latest.delete(key);
     this.#bases.delete(key);
   }
@@ -533,58 +585,77 @@ export class OwedEdits {
   }
 
   /**
-   * A write of `file` takes the file over. A session's write measures its lines from the oldest preimage whose lines no
-   * steer brought the agent (`measuredBase`): the file's unreported one, else that of its last steer where the runtime
-   * dropped or discarded it, else its own.
+   * A write of `file` takes the file over. A session's write measures its lines from each preimage whose lines no steer
+   * brought the agent (`measuredBase`): the file's unreported one, and that of each steer sent before the write that the
+   * runtime dropped or discarded; with none, its own. A steer sent before it that the runtime did not drop was heard.
    */
   note(file: Gathered, owner: AuditOwner = "session"): Gathered {
     const path = fileKey(file);
     this.#latest.set(path, file.revision);
     this.#pending.delete(path);
     if (owner !== "session" || file.mode === "log") return file;
-    const sent = this.#sent.get(path);
-    this.#sent.delete(path);
-    const kept = this.#bases.get(path) ?? (sent !== undefined && this.#undelivered(path, sent) ? sent.report : undefined);
-    const report: OwedReport = kept === undefined ? { base: file.base, written: undefined } : { ...kept, base: measuredBase(kept, file.edit) };
-    report.written = file.edit.generatedText;
-    this.#bases.set(path, report);
-    return { ...file, base: report.base };
+    const { kept, newest } = this.#owedBefore(path, file.revision);
+    const base = kept.length === 0 ? file.base : measuredBase(kept, file.edit, newest);
+    this.#bases.set(path, { ...elsewhereOf(kept), base, written: file.edit.generatedText });
+    return { ...file, base };
   }
 
   /**
-   * The session wrote `path`, and that write's check notes it next (`note`): where the runtime dropped or discarded the
-   * file's last steer, its preimage is kept for the write, which reports its lines, so reading the rules at the write's
-   * own event checks none of the file's older text, which the write then supersedes (`#recoverDropped`).
+   * The session wrote `path`, and that write's check notes it next (`note`): each steer of the file the runtime dropped
+   * or discarded is kept, with the file's unreported lines, for the write, which reports their lines, so reading the
+   * rules at the write's own event checks none of the file's older text, which the write then supersedes
+   * (`#recoverDropped`).
    */
   claim(path: string): void {
-    const sent = this.#sent.get(path);
-    if (sent === undefined || !this.#undelivered(path, sent)) return;
-    this.#sent.delete(path);
-    if (!this.#bases.has(path)) this.#bases.set(path, sent.report);
+    const { kept, newest } = this.#owedBefore(path, Number.POSITIVE_INFINITY);
+    if (kept.length > 0) this.#bases.set(path, mergedReport(kept, newest));
+  }
+
+  /**
+   * The reports of `path` still owed once the file has moved to `revision`, the oldest first: its unreported one, and
+   * each of its steers sent below that revision that the runtime dropped or discarded; and the text the newest tie of
+   * them left, heard or not, whose change made its lines the tie's (`measuredBase`). Those steers leave the record; any
+   * other of them was heard.
+   */
+  #owedBefore(path: string, revision: number): { kept: OwedReport[]; newest: string | undefined } {
+    const sent = this.#sent.get(path) ?? [];
+    const settled = sent.filter(steer => steer.file.revision < revision);
+    this.#keepSent(path, sent.filter(steer => !settled.includes(steer)));
+    const unreported = this.#bases.get(path);
+    const owed = settled.filter(steer => this.#undelivered(path, steer)).map(steer => steer.report);
+    const tie = settled.findLast(steer => steer.tied);
+    return { kept: unreported === undefined ? owed : [unreported, ...owed], newest: tie === undefined ? undefined : sentText(tie) };
+  }
+
+  #keepSent(path: string, sent: readonly SentSteer[]): void {
+    if (sent.length === 0) this.#sent.delete(path);
+    else this.#sent.set(path, [...sent]);
   }
 
   /** Whether the runtime dropped or discarded `sent` before it reached the agent. */
   #undelivered(path: string, sent: SentSteer): boolean {
-    return sent.discarded || this.#dropped(path, sent.file.revision) !== undefined;
+    return sent.discarded || this.#dropped(path, sent.file.revision, sent.tied) !== undefined;
+  }
+
+  /**
+   * Holds `sent` beside the file's other steers. One sent below its revision that the runtime did not drop or discard
+   * was heard, as the file has moved past it, and leaves the record now: a later drop at a newer revision would answer
+   * for it too (`steerDropped` asks for a revision or later).
+   */
+  #send(path: string, sent: SentSteer): void {
+    const kept = (this.#sent.get(path) ?? []).filter(steer => steer.file.revision >= sent.file.revision || this.#undelivered(path, steer));
+    this.#sent.set(path, [...kept, sent]);
   }
 
   /**
    * The session took `file`, a tie's change another claimant's evaluator checked, as its own at `file.revision`: that
-   * check's steer reaches the session at that revision (`steerTied`), so the record holds it as the steer it sent of
-   * the file, and a newer revision that drops it before the agent hears it checks the tie's lines again (`note`,
-   * `#recoverDropped`). A file whose earlier lines the record still owes keeps that claim, whose base comes before
-   * the tie's lines.
+   * check's steer reaches the session at that revision (`steerTied`), so the record holds it beside the file's own
+   * steers, and a newer revision that drops it before the agent hears it checks the tie's lines again (`note`,
+   * `#recoverDropped`), whether or not the record still owes the file's earlier lines.
    */
   adopt(file: Gathered, run: Retry): void {
-    const path = fileKey(file);
-    if (file.mode === "log" || this.#owes(path)) return;
-    this.#sent.set(path, { file, report: { base: file.base, written: file.edit.generatedText }, run, discarded: false });
-  }
-
-  /** Whether the record owes lines of `path`: unreported (a check of them waits or runs), or in a steer the runtime did not deliver. */
-  #owes(path: string): boolean {
-    const sent = this.#sent.get(path);
-    return this.#bases.has(path) || (sent !== undefined && this.#undelivered(path, sent));
+    if (file.mode === "log") return;
+    this.#send(fileKey(file), { file, report: { base: file.base, written: file.edit.generatedText }, run, discarded: false, tied: true });
   }
 
   /**
@@ -603,7 +674,7 @@ export class OwedEdits {
       if (delivery === "failed") {
         this.deferUnwritten([file], run);
       } else {
-        this.#sent.set(path, { file, report: owed, run, discarded: delivery === "discarded" });
+        this.#send(path, { file, report: owed, run, discarded: delivery === "discarded", tied: false });
         this.#bases.delete(path);
       }
     }
@@ -777,22 +848,43 @@ export class OwedEdits {
   }
 
   /**
-   * Each file whose steer the runtime dropped or discarded before the agent had it, as a change this session did not
-   * write moved the file to a newer revision, is checked again from that steer's base at the file's revision now: its
-   * lines steer at the next event that can carry them, not at a write of the file that may never come. One that no
-   * longer holds the text the session wrote waits for it (`missed`). A write of the file asks for itself (`note`).
+   * Each file a steer of which the runtime dropped or discarded before the agent had it, as a change this session did
+   * not write moved the file to a newer revision, is checked again at the file's revision now, once for all such steers
+   * and its unreported lines, each measured from its own base (`mergedReport`): their lines steer at the next event that
+   * can carry them, not at a write of the file that may never come. One that no longer holds the text the session wrote
+   * waits for it (`missed`). A write of the file asks for itself (`note`).
    */
   #recoverDropped(): Promise<void> | undefined {
     const due: Pending[] = [];
     for (const [path, sent] of [...this.#sent]) {
-      const now = this.#dropped(path, sent.file.revision);
-      if (now === undefined || now <= sent.file.revision) continue;
-      this.#sent.delete(path);
-      this.#bases.set(path, sent.report);
-      this.#latest.set(path, now);
-      due.push({ file: { ...sent.file, revision: now }, run: sent.run, rulesRead: undefined });
+      const dropped = sent.flatMap(steer => this.#droppedNow(path, steer));
+      if (dropped.length > 0) due.push(this.#owedAgain(path, sent, dropped));
     }
     return this.#checkAgain(due);
+  }
+
+  /** `steer` with the revision the session holds its file at now, where the runtime dropped it as the file moved past it. */
+  #droppedNow(path: string, steer: SentSteer): { steer: SentSteer; now: number }[] {
+    const now = this.#dropped(path, steer.file.revision, steer.tied);
+    return now === undefined || now <= steer.file.revision ? [] : [{ steer, now }];
+  }
+
+  /**
+   * The check `path` owes at its revision now for its steers `dropped` of `sent`, with its unreported lines: one check,
+   * from one base that holds the lines of each (`mergedReport`), measured to the text the newest dropped steer's check
+   * read.
+   */
+  #owedAgain(path: string, sent: readonly SentSteer[], dropped: readonly { steer: SentSteer; now: number }[]): Pending {
+    this.#keepSent(path, sent.filter(steer => !dropped.some(item => item.steer === steer)));
+    const unreported = this.#bases.get(path);
+    const reports = [...unreported === undefined ? [] : [unreported], ...dropped.map(item => item.steer.report)];
+    const { file, run } = dropped.at(-1)!.steer;
+    const report = reports.length === 1 ? reports[0]! : mergedReport(reports, sentText(dropped.at(-1)!.steer));
+    this.#bases.set(path, report);
+    const now = Math.max(...dropped.map(item => item.now));
+    this.#latest.set(path, now);
+    const edit = report.written === undefined ? file.edit : { ...file.edit, generatedText: report.written };
+    return { file: { ...file, edit, base: report.base, revision: now }, run, rulesRead: undefined };
   }
 
   #checkAgain(due: readonly Pending[]): Promise<void> | undefined {
@@ -820,7 +912,7 @@ export class OwedEdits {
  * holds, as the file-local checks do.
  */
 export function checkoutOwedEdits(root: string, target: SteerTarget): OwedEdits {
-  return new OwedEdits(root, (path, revision) => steerDropped(target, path, revision, CHECKOUT_LANE), true);
+  return new OwedEdits(root, laneDrops(target, CHECKOUT_LANE), true);
 }
 
 export class RerailEditRuns implements RrRunOwner {

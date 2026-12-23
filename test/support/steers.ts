@@ -22,6 +22,10 @@ export function droppedSteers() {
         revisions.set(path, Math.max(revisions.get(path) ?? 0, now ?? metadata.revision + 1));
       }
     },
+    /** The file's revision `now` came with no steer of it waiting: one the agent heard, or none. */
+    move(path: string, now: number): void {
+      revisions.set(path, Math.max(revisions.get(path) ?? 0, now));
+    },
     wasUndelivered: (_sessionId: string, path: string, revision: number, lane?: string): boolean => (drops.get(key(lane, path)) ?? -1) >= revision,
     sourceRevision: (_sessionId: string, path: string): number | undefined => revisions.get(path),
   };

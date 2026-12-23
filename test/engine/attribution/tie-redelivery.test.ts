@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { expect, it } from "vitest";
 import { BREAKS, RULE, scene } from "./support/attribution-scene.js";
 
-it("delivers a writer's earlier finding once after a tie", { timeout: 60_000 }, async () => {
+it("delivers a writer's earlier finding and a tie's own once after the tie", { timeout: 60_000 }, async () => {
   const s = await scene();
   try {
     const a = await s.session("a", s.main);
@@ -14,17 +14,17 @@ it("delivers a writer's earlier finding once after a tie", { timeout: 60_000 }, 
     await s.settle();
     expect(s.auditsOf(file)).toMatchObject([{ sessionId: "b", mode: "steer", ruleIds: [RULE] }]);
 
-    // B has had no answer yet. A's command and B's claim tie on a clean addition.
+    // B has had no answer yet. A's command and B's claim tie on an addition that breaks the rule too.
     const make = await a.shell("make");
-    const tied = `${BREAKS}x = 2\n`;
+    const tied = `${BREAKS}print(2)\n`;
     await s.writes(file, tied);
     await make.end();
     await s.settle();
-    expect(s.auditsOf(file)).toMatchObject([{ sessionId: "b" }, { attribution: "tie", ruleIds: [] }]);
+    expect(s.auditsOf(file)).toMatchObject([{ sessionId: "b" }, { attribution: "tie", ruleIds: [RULE] }]);
 
     const replies = [await b.write(file, `${tied}print(3)\n`), await b.next()];
     const lines = replies.flatMap(reply => reply.steers);
-    expect(lines.sort()).toEqual(["- `src/app.py:1:1` — No print [test:print]", "- `src/app.py:3:1` — No print [test:print]"]);
+    expect(lines.sort()).toEqual(["- `src/app.py:1:1` — No print [test:print]", "- `src/app.py:2:1` — No print [test:print]", "- `src/app.py:3:1` — No print [test:print]"]);
   } finally {
     await s.close();
   }

@@ -5,8 +5,8 @@ import { lstat, mkdtemp, opendir, readFile, realpath, rm, writeFile } from "node
 import { tmpdir } from "node:os";
 import { dirname, join, posix, relative, resolve, sep } from "node:path";
 import { setImmediate as yieldToHost, setTimeout as pause } from "node:timers/promises";
-import { afterReportedTie, editViolations, hasSurvivingGeneratedLines, type ReportBase } from "./edit-findings/generated-lines.js";
-import { deliverSteer, steerDropped, steerSourceOf, type SteerTarget } from "./edit-findings/steer-publication.js";
+import { editViolations, hasSurvivingGeneratedLines, type ReportBase } from "./edit-findings/generated-lines.js";
+import { deliverSteer, laneDrops, steerSourceOf, type SteerTarget, tiedLane } from "./edit-findings/steer-publication.js";
 import { type Gathered, type KeptBase, measuredBase, OwedEdits } from "../rr/rr-edit-runs.js";
 import { CheckoutRerailRuns, type StreamedAuditResults } from "../rr/rr-checkout-runs.js";
 import { z } from "zod";
@@ -240,6 +240,9 @@ type StoredEdit = {
   auditId: string | undefined;
 };
 
+/** The lane the runtime keeps this evaluator's steers' drops under (`SteerMetadata.lane`). */
+const NATIVE_LANE = "native";
+
 /** A log audit measures its own change. Only a write that can steer carries unreported lines forward. */
 function keepsReportBase(edit: StoredEdit): boolean {
   return edit.scope === "ai-output" && edit.mode === "steer";
@@ -303,12 +306,14 @@ class PendingEdits extends Map<string, StoredEdit> {
  * A source's preimage whose lines no steer carried (`#unreported`): an edit a later one superseded or left unreported,
  * or one whose steer was skipped or discarded before queueing.
  */
-type UnpublishedBase = KeptBase & { readonly published: false; readonly revision?: undefined; ifDelivered?: undefined };
+type UnpublishedBase = KeptBase & { readonly published: false; readonly revision?: undefined; readonly tied?: undefined };
 /**
- * A source's preimage whose findings went out as a steer at `revision`, which a later revision may drop before delivery.
- * Where it is delivered, an earlier write before a tie or a later failed edit can still need reporting (`ifDelivered`).
+ * A source's preimage whose findings went out as a steer at `revision`, which a later revision may drop before delivery:
+ * the session's own, or a tie's (`tied`), which another session's check sent and whose drop is asked apart (`tiedLane`).
  */
-type PublishedBase = KeptBase & { readonly published: true; readonly revision: number; ifDelivered?: KeptBase };
+type PublishedBase = KeptBase & { readonly published: true; readonly revision: number; readonly tied: boolean };
+/** A claim a source's lines have to be heard: each is kept until it is heard, checked again, or its lines are gone. */
+type OwedClaim = UnpublishedBase | PublishedBase;
 /** What `#repackagedSources` reads an edit's rechecked sources with. */
 type RecheckContext = { packages: ReadonlyMap<string, string>; cache: SourceFactsCache; serverGraph: boolean; overlay: SourceOverlay | undefined };
 /** One apply of several edits (`#applyTogether`): its evaluation, and the sources each edit repackaged. */
@@ -797,12 +802,13 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
    */
   readonly #auditFindings = new Map<string, { revision: number; mode: AuditMode; violations: CodeRuleViolation[] }>();
   /**
-   * Per source, in ai-output scope, the preimage of its oldest edit whose generated lines may not have reached the agent:
-   * unpublished, or published as a steer the runtime may say a later revision dropped before delivery. The source's
-   * next edit reports what it generated since then (`#reportBase`). Each keeps the text that edit left (`written`),
-   * which tells whether another program changed the file before the next edit.
+   * Per source, in ai-output scope, each claim whose generated lines may not have reached the agent, the oldest first:
+   * unpublished, or published as a steer the runtime may say a later revision dropped before delivery, the session's own
+   * or a tie's. The source's next edit reports what each claim not heard generated since its preimage (`#reportBase`).
+   * Each keeps the text its edit left (`written`), which tells whether another program changed the file before the next
+   * edit.
    */
-  readonly #unreported = new Map<string, UnpublishedBase | PublishedBase>();
+  readonly #unreported = new Map<string, OwedClaim[]>();
   /**
    * Applied sources whose repackaged findings were left unpublished (by a superseded manifest edit or a tie's
    * adoption): carried across workspace replacements so replaying them with the new facts on disk never hides them
@@ -885,10 +891,10 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
     this.#catalog = catalog;
     this.#workspaceRoot = resolve(options.workspaceRoot);
     this.#steerDelivery = options.steerDelivery;
-    this.#owed = new OwedEdits(this.#workspaceRoot, (path, revision) => {
+    this.#owed = new OwedEdits(this.#workspaceRoot, (path, revision, tied) => {
       // A legacy drop answer is consumed on read and has no current revision. Leave it to the next write.
       if (this.#sessionId === undefined || this.#steerDelivery.sourceRevision === undefined) return undefined;
-      return steerDropped(this.#steerTarget(this.#sessionId), path, revision, "native");
+      return laneDrops(this.#steerTarget(this.#sessionId), NATIVE_LANE)(path, revision, tied);
     });
     this.#scope = options.scope ?? DEFAULT_AUDIT_SETTINGS.scope;
     this.#mode = options.mode ?? DEFAULT_AUDIT_SETTINGS.mode;
@@ -1261,7 +1267,7 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
     try {
       if (keepsReportBase(previous)) {
         const { base, written } = await this.#preimageOf(previous);
-        this.#unreported.set(path, { base: previous.projected?.base ?? this.#reportBase(path, base), written, published: false });
+        this.#replaceClaims(path, previous.revision, { base: previous.projected?.base ?? this.#reportBase(path, base), written, published: false });
       }
       this.#deferEdit(path, previous);
     } finally {
@@ -1270,16 +1276,24 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
   }
 
   /**
-   * The runtime has already dropped any queued steer for the older write. If the tie's steer drops too, measure
-   * both edits together. Otherwise project only the writer's unheard lines onto the next edit's starting text.
+   * The runtime has already dropped any queued steer for the older write: the writer's claims it did not hear stay, and
+   * the tie's own steer, which another session's check sends, is held beside them as a claim of its own, heard or dropped
+   * apart from them (`#unheard`). The next edit, or check again, measures each claim's lines from its own preimage.
    */
   #measureFromTie(edit: CodeRuleEdit, revision: number): void {
-    const earlier = this.#unheard(edit.path);
-    const base = earlier === undefined ? edit : measuredBase(earlier, edit);
-    this.#unreported.set(edit.path, {
-      base, written: edit.generatedText, published: true, revision,
-      ...(earlier === undefined ? {} : { ifDelivered: { base: afterReportedTie(base, edit), written: edit.generatedText } }),
-    });
+    const tie: OwedClaim = { base: edit, written: edit.generatedText, published: true, revision, tied: true };
+    this.#unreported.set(edit.path, [...this.#unheard(edit.path), tie]);
+  }
+
+  /**
+   * `path`'s claims once a check at `revision` measured its lines from those it found not heard (`#reportBase`): `claim`
+   * in their place, before each tie's claim at `revision` or later, which that check did not measure from.
+   */
+  #replaceClaims(path: string, revision: number, claim?: OwedClaim): void {
+    const later = (this.#unreported.get(path) ?? []).filter(item => item.tied === true && item.revision >= revision);
+    const claims = claim === undefined ? later : [claim, ...later];
+    if (claims.length === 0) this.#unreported.delete(path);
+    else this.#unreported.set(path, claims);
   }
 
   /** Keeps a tie's change of a file for the pump to put into the workspace (`#applyAdoptions`); a later one replaces it. */
@@ -1863,16 +1877,13 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
   /** A failed publish still owes its base. An older steer that reached the agent owes nothing. */
   #failedBase(path: string, stored: StoredEdit, edit: CodeRuleEdit): ReportBase {
     this.#markUnreported(path, stored.revision);
-    // The runtime's drop query may itself have thrown. Leave it to the next check. If the earlier steer
-    // reached the agent, the first failed edit after it is still owed, even across a newer write.
-    const prior = this.#unreported.get(path);
-    if (prior !== undefined) {
-      if (prior.published && stored.edit !== undefined) prior.ifDelivered ??= { base: stored.edit, written: stored.edit.generatedText };
-      return prior.base;
-    }
-    // A spool owns its preimage until the pump loads it again.
-    if (stored.edit !== undefined) this.#unreported.set(path, { base: edit, written: edit.generatedText, published: false });
-    return edit;
+    // The runtime's drop query may itself have thrown. Leave it to the next check. The first failed edit after the
+    // steers sent of the file is a claim of its own, so it is still owed if they reached the agent, even across a newer
+    // write. A spool owns its preimage until the pump loads it again.
+    const prior = this.#unreported.get(path) ?? [];
+    if (stored.edit !== undefined && prior.every(claim => claim.published))
+      this.#unreported.set(path, [...prior, { base: edit, written: edit.generatedText, published: false }]);
+    return prior[0]?.base ?? edit;
   }
 
   /** Transfer one reference into the pump, with a fresh audit but the original attribution and reporting scope. */
@@ -1881,7 +1892,7 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
       this.#release(stored);
       return;
     }
-    this.#owed.supersede(path, stored.mode);
+    this.#owed.supersede(path, stored.mode, true);
     this.#versions.set(path, revision);
     stored.revision = revision;
     stored.auditId = undefined;
@@ -2024,7 +2035,7 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
     const kind = this.#isSuperseded(path, stored) ? "overtaken" : "checked";
     this.#finishEdit(path, stored, { kind, status: result.status, violations: [...own, ...[...reported.values()].flat()], failures });
     if (kind === "overtaken") {
-      if (keepsReportBase(stored)) this.#unreported.set(path, { base, written: written.generatedText, published: false });
+      if (keepsReportBase(stored)) this.#replaceClaims(path, stored.revision, { base, written: written.generatedText, published: false });
       this.#markRepackaged(repackaged);
       return;
     }
@@ -2105,16 +2116,13 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
     });
   }
 
+  /**
+   * The check at `stored.revision` reported the lines of the claims it measured from (`base`): a steer of them, where it
+   * warns, takes their place, and a tie's claim at that revision or later stays beside it, heard or dropped on its own.
+   */
   #rememberPublication(stored: StoredEdit, edit: CodeRuleEdit, base: ReportBase, warns: boolean): void {
-    const { path } = edit;
     const { revision } = stored;
-    const prior = this.#unreported.get(path);
-    // A retry at the tie's revision covers the earlier lines. If both steers drop, we still need the tie's lines too.
-    if (stored.projected && prior?.revision === revision) {
-      delete prior.ifDelivered;
-    } else if (warns) {
-      this.#unreported.set(path, { base, written: edit.generatedText, published: true, revision });
-    } else this.#unreported.delete(path);
+    this.#replaceClaims(edit.path, revision, warns ? { base, written: edit.generatedText, published: true, revision, tied: false } : undefined);
   }
 
   /** A different session can advance the source without sending this checkout a batch. */
@@ -2277,29 +2285,35 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
     }
   }
   /**
-   * Where the edit of `path` measures what it generated: from the preimage of the source's oldest edit whose lines may
-   * not have reached the agent (`#unreported`), else from its own preimage. A published edit counts only when the
-   * runtime says a newer revision dropped its steer before delivery. An earlier edit whose own preimage was unknown
+   * Where the edit of `path` measures what it generated: from the preimage of each claim of the source whose lines may
+   * not have reached the agent (`#unheard`), else from its own preimage. An earlier edit whose own preimage was unknown
    * carries that forward, so the edit reports its whole file (`#selectViolations`) as the earlier one would have. Where
    * the edit's own preimage shows another program changed the file since the earlier edit, that preimage is moved onto
    * the text that program left (`measuredBase`), so the edit reports none of that program's lines.
    */
   #reportBase(path: string, edit: ReportBase): ReportBase {
     const kept = this.#unheard(path);
-    return kept === undefined ? edit : measuredBase(kept, edit);
+    const tie = this.#unreported.get(path)?.findLast(claim => claim.tied === true);
+    return kept.length === 0 ? edit : measuredBase(kept, edit, tie?.written ?? undefined);
   }
 
-  #unheard(path: string): KeptBase | undefined {
-    const outstanding = this.#unreported.get(path);
-    const dropped = this.#steerDropped(path, outstanding?.revision);
-    return outstanding?.published && !dropped ? outstanding.ifDelivered : outstanding;
+  /**
+   * The claims of `path` not heard, the oldest first: each unpublished one, and each published one whose steer the
+   * runtime says a newer revision dropped before delivery. A runtime that keeps no revisions answers once for the
+   * file, consumed as it is read.
+   */
+  #unheard(path: string): OwedClaim[] {
+    const claims = this.#unreported.get(path) ?? [];
+    const once = this.#steerDelivery.wasUndelivered === undefined ? this.#steerDropped(path, 0, false) : undefined;
+    return claims.filter(claim => !claim.published || (once ?? this.#steerDropped(path, claim.revision, claim.tied)));
   }
-  /** Whether the runtime dropped this auditor's steer of `path`, at or after `revision` where it can say, before delivery. */
-  #steerDropped(path: string, revision: number | undefined): boolean {
+
+  /** Whether the runtime dropped this auditor's steer of `path`, or a tie's (`tied`), at or after `revision` where it can say, before delivery. */
+  #steerDropped(path: string, revision: number, tied: boolean): boolean {
     if (this.#sessionId === undefined) return false;
     const presented = this.#presentPath(path);
     if (this.#steerDelivery.wasUndelivered === undefined) return this.#steerDelivery.undelivered?.(this.#sessionId, presented) ?? false;
-    return revision !== undefined && this.#steerDelivery.wasUndelivered(this.#sessionId, presented, revision, "native");
+    return this.#steerDelivery.wasUndelivered(this.#sessionId, presented, revision, tied ? tiedLane(NATIVE_LANE) : NATIVE_LANE);
   }
 
   /** A superseded edit's preimage; one that cannot be read back is unknown, so it reports its whole file. */
@@ -3188,12 +3202,11 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
     );
   }
 
-  /** Marks a published preimage unreported when its steer was skipped or discarded before queueing. */
+  /** Marks a published preimage at `revision` unreported when its steer was skipped or discarded before queueing. */
   #markUnreported(path: string, revision: number): void {
-    const entry = this.#unreported.get(path);
-    if (entry !== undefined && entry.published && entry.revision === revision) {
-      this.#unreported.set(path, { base: entry.base, written: entry.written, published: false });
-    }
+    const claims = this.#unreported.get(path);
+    if (claims === undefined) return;
+    this.#unreported.set(path, claims.map(claim => claim.published && claim.revision === revision ? { base: claim.base, written: claim.written, published: false } : claim));
   }
 
   async #publish(
@@ -3210,7 +3223,7 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
       return;
     }
     const sourceOf = this.#steerSourceOf();
-    const outcome = await deliverSteer(this.#steerTarget(sessionId), { revision, sourceScope, violations, trigger, sourceOf, generatedEdit, lane: "native" });
+    const outcome = await deliverSteer(this.#steerTarget(sessionId), { revision, sourceScope, violations, trigger, sourceOf, generatedEdit, lane: NATIVE_LANE });
     if (outcome === "discarded") this.#markAllUnreported(sourceScope, revision);
   }
 
