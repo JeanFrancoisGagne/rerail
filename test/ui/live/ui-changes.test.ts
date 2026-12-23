@@ -133,8 +133,8 @@ function atEachDraw(seen: () => void): void {
 /** TypeScript's no-any, turned off where its edited copy runs in its place, and what the pack page's notice names. */
 const editedRules = {
   rules: [
-    { rule: { id: "no-any" }, folder: "", on: false, source: { kind: "pack", id: "typescript" } },
-    { rule: { id: "no-any-copy" }, folder: "", on: true, source: { kind: "library_rule", id: "no-any-copy" }, copiedFromRuleId: "no-any" },
+    { rule: { id: "no-any" }, folder: "", languages: ["typescript"], on: false, source: { kind: "pack", id: "typescript" } },
+    { rule: { id: "no-any-copy" }, folder: "", languages: ["typescript"], on: true, source: { kind: "library_rule", id: "no-any-copy" }, copiedFromRuleId: "no-any" },
   ],
   unavailable: [],
 };
