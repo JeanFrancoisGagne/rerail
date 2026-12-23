@@ -917,6 +917,9 @@ Uninstalling and keeping your data leaves:
   repository's history; the rest is Rerail's settings, logs and records, such as `consent.json`, `coding-agents.json`,
   `daemon.log`, `access-token`, `locks`, `profiles` and `device-secrets`. The output names each.
 - **Session ledgers:** `<checkout>/.rerail/sessions` in every checkout, and ledgers under a custom `RERAIL_STORAGE_ROOT`.
+  While Rerail runs, its daemon removes a session's ledger once nothing has written it for the day limit in Settings
+  (30 days unless you change it) and the session is neither open nor ended within that limit. After an uninstall
+  nothing removes them.
 - **Backups** an uninstall by Rerail 0.2.6 or earlier made: `~/.rerail-clean-*`. The output names each.
 - **Agent config copies:** a `<file>.<timestamp>.bak` beside each agent config file Rerail changed.
 - **Device secrets** of `rerail activate` profiles, in the system credential store.

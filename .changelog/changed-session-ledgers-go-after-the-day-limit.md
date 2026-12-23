@@ -1,0 +1,1 @@
+A session's ledger in its checkout (`.rerail/sessions`) now goes once nothing has written it for the day limit in Settings and its session is neither open nor ended within that limit, so the folder no longer grows with every hook event.
