@@ -1,1 +1,1 @@
-A session's ledger in its checkout (`.rerail/sessions`) now goes once nothing has written it for the day limit in Settings and its session is neither open nor ended within that limit, so the folder no longer grows with every hook event.
+A session's ledger (`.rerail/sessions`) now goes once nothing has written it for the day limit in Settings and its session is neither open nor ended within that limit, wherever the session ran. A Claude Code, Codex or Cursor session's ledger no longer keeps the text of prompts, replies and tool calls, which nothing read back.

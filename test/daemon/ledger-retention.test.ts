@@ -68,8 +68,11 @@ describe("how long a session's ledger stays", () => {
     }
     const folder = ledger(recordsOf(checkout), "s", files);
 
-    expect(sweptOnce(database)).toEqual(swept);
+    expect(keepLedgersWithin(database, { now: NOW, env: {} })).toEqual(swept);
     expect(existsSync(folder)).toBe(swept.removed === 0);
+    // The pass records the folder it leaves, so it finds it after the session's row is gone, and none it removed.
+    expect(database.select().from(ledgerFolders).all()).toEqual(swept.removed === 0 ? [{ folder }] : []);
+    database.$client.close();
   });
 
   /** Removes the session's row whole, as the size limit's pass does (`deleteEndedSessions`). */
@@ -97,6 +100,7 @@ describe("how long a session's ledger stays", () => {
     }
     forget(database);
 
+    expect(keepLedgersWithin(database, { now: NOW - 21 * DAY, env: {} })).toEqual({ ...NONE, dueAt: NOW - DAY });
     expect(keepLedgersWithin(database, { now: NOW, env: {} })).toEqual(REMOVED_ONE);
     expect(existsSync(old)).toBe(false);
     expect(database.select().from(ledgerFolders).all()).toEqual([]);
@@ -115,6 +119,8 @@ describe("how long a session's ledger stays", () => {
     const old = ledger(join(elsewhere, "sessions"), "s");
     mkdirSync(join(at(checkout), ".."), { recursive: true });
     linkFolder(target(elsewhere), at(checkout));
+    // As the session's open recorded its folder before the link came.
+    database.insert(ledgerFolders).values({ folder: sessionDirectory(recordsOf(checkout), "s") }).run();
 
     expect(sweptOnce(database)).toEqual(NONE);
     expect(readdirSync(old)).toEqual(["events.jsonl"]);

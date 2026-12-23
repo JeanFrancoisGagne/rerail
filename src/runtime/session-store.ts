@@ -952,12 +952,10 @@ export class SqliteSessionStore {
 
   /**
    * Records a session's ledger folder, once it is there, so the history upkeep finds the ledger after the session's row
-   * is gone (`ledger-retention.ts`), which removes the folder's row once the folder is gone. A reopen finds it recorded
-   * and takes no write lock.
+   * is gone (`ledger-retention.ts`), which removes the folder's row once the folder is gone.
    */
   recordLedgerFolder(folder: string): void {
-    const recorded = (): boolean => this.#database.select().from(ledgerFolders).where(eq(ledgerFolders.folder, folder)).get() !== undefined;
-    this.#records.writeUnless(recorded, database => {
+    this.#records.write(database => {
       database.insert(ledgerFolders).values({ folder }).onConflictDoNothing().run();
     });
   }

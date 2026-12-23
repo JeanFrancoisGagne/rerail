@@ -124,20 +124,20 @@ function realBelowRerail(root: string, files: LedgerFiles): boolean {
   return true;
 }
 
-/** The session folders in `root`; none when `root` cannot be read. */
-function sessionFolders(root: string, files: LedgerFiles): string[] {
-  if (!realBelowRerail(root, files)) return [];
-  let names: string[];
+/** The names in folder `path`; none when it cannot be read. */
+function listed(files: LedgerFiles, path: string): string[] {
   try {
-    names = files.readdir(root);
+    return files.readdir(path);
   } catch {
     return [];
   }
-  return names.filter(name => SESSION_FOLDER.test(name)).map(name => join(root, name));
 }
 
-/** A recorded folder named as a session's, in a root no link below `.rerail` leads to. */
-const sessionFolder = (folder: string, files: LedgerFiles): boolean => SESSION_FOLDER.test(basename(folder)) && realBelowRerail(dirname(folder), files);
+/** The session folders in `root`; none when `root` cannot be read. */
+function sessionFolders(root: string, files: LedgerFiles): string[] {
+  if (!realBelowRerail(root, files)) return [];
+  return listed(files, root).filter(name => SESSION_FOLDER.test(name)).map(name => join(root, name));
+}
 
 /** A session's own file in its folder. */
 interface LedgerFile {
@@ -169,15 +169,6 @@ function failure(call: () => void): string | undefined {
   }
 }
 
-/** Whether `folder` still lists a file of the session's own; false when it cannot be read. */
-function listsOwn(folder: string, files: LedgerFiles): boolean {
-  try {
-    return files.readdir(folder).some(name => SESSION_FILES.includes(name));
-  } catch {
-    return false;
-  }
-}
-
 /**
  * Removes `folder` once the session's files are gone: the code of a removal that failed, none when another pass took
  * the folder first or a person's file keeps it. Windows lists a removed file until every program holding it open lets
@@ -186,7 +177,7 @@ function listsOwn(folder: string, files: LedgerFiles): boolean {
 function folderLeft(folder: string, files: LedgerFiles): string | undefined {
   const code = failure(() => files.rmdir(folder));
   if (code !== "ENOTEMPTY") return code === "ENOENT" ? undefined : code;
-  return listsOwn(folder, files) ? code : undefined;
+  return listed(files, folder).some(name => SESSION_FILES.includes(name)) ? code : undefined;
 }
 
 /**
@@ -237,7 +228,7 @@ function sweepFolder(folder: string, known: Recorded, files: LedgerFiles, sweep:
  */
 function sweepAll(known: Recorded, env: NodeJS.ProcessEnv, files: LedgerFiles, sweep: Sweep): string[] {
   const seen = recordsFolders(known.places, env).flatMap(root => sessionFolders(root, files));
-  const folders = new Set([...seen, ...known.folders.filter(folder => sessionFolder(folder, files))]);
+  const folders = new Set([...seen, ...known.folders.filter(folder => realBelowRerail(dirname(folder), files))]);
   for (const folder of folders) {
     if (!known.kept.has(basename(folder))) sweepFolder(folder, known, files, sweep);
   }
