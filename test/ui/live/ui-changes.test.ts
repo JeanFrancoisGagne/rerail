@@ -718,6 +718,8 @@ describe("the dashboard following the daemon's change stream", () => {
       void refreshNow();
       await settle();
       expect(data.disconnected).toBe(true);
+      // The reads that answered are drawn first, so only the held read's own report of a change draws it.
+      await after(100);
       held.resolve();
       await after(100);
 
