@@ -26,7 +26,8 @@ With eight agent sessions editing at once on an 8-core machine, seeded findings 
    runs after edits share the session's record; the file-local checks keep their own; a repository's change has its
    own; the native checks have theirs (§2). A check that waited or failed is tried again once without another write;
    one that waits or fails again at that revision waits for the agent's turn end, which tries every owed file again,
-   so no check runs in a loop while its cause stays (a pool that stays full, a rule that keeps failing). A steer of
+   so no check runs in a loop while its cause stays (a pool that stays full, a rule that keeps failing). A reading of
+   the rules that releases a held check, or a dropped steer's recovery, does not spend that one retry. A steer of
    the file that drops after that retry, a tie's that reached the session late among them, gives its lines to the
    check that waits, which still runs only at the turn's end (`OwedEdits.#joined`). A check one
    of whose rules had a file changed since the catalog read it runs no rule: it waits
@@ -47,10 +48,11 @@ With eight agent sessions editing at once on an 8-core machine, seeded findings 
    a log audit's, since the record keeps the two apart. `OwedAttempt` guards rule selection and the result of each
    `.rerail` check. An unexpected exit records a failure and retries the current files; an error thrown after the
    outcome was recorded goes to the daemon's log. A rejected retry waits for turn end. Every check that reads a file
-   on disk for what it owes reads it through one reader (`edit-findings/checkout-file.ts`): the regular file within
-   the byte cap that the path names inside the checkout, opened without following a link at its name and without
-   waiting (a FIFO is refused), and where the opened file lies is asked of its handle on Linux and checked elsewhere
-   by resolving the path again after the read.
+   on disk for what it owes, each retry's look included, reads it through one reader
+   (`edit-findings/checkout-file.ts`): the regular file within the walk's byte cap that the path names inside the
+   checkout, opened without following a link at its name and without waiting (a FIFO is refused), and where the
+   opened file lies is asked of its handle on Linux and checked elsewhere by resolving the path again after the read;
+   only the first look at a write reads the file as that write left it, through a link at its name (`asWritten`).
 
    What is owed lives in the daemon's memory: a check still owed when its session or the daemon ends is not run, and
    a retry checks only the lines the file still holds.
@@ -59,7 +61,8 @@ With eight agent sessions editing at once on an 8-core machine, seeded findings 
    waits for the turn's end, as in §1. The retry starts a new audit, reads the file through the reader of §1 and the
    source's current package facts. In `ai-output`, a file that is gone, holds none of the agent's lines or cannot be
    read is not checked again; one that cannot be read is first recorded with the failure the edit's own check
-   records. A failure to look for what is owed (the runtime's drop query throwing) is listed under its own name until
+   records. A newer write that took the file while the retry waited owes the file itself, so the retry records and
+   forgets nothing of it. A failure to look for what is owed (the runtime's drop query throwing) is listed under its own name until
    a look succeeds. When rules change during evaluation, the replacement workspace replays applied edits but
    publishes no findings for them, and the current edit goes back in the queue so the new rules check and report it.
    Each workspace records the package facts it received, replay included; the sources whose facts changed during
@@ -78,7 +81,7 @@ With eight agent sessions editing at once on an 8-core machine, seeded findings 
    turn's end checks the file again from that base at the file's revision now (`sourceRevision`), so its lines steer
    without a write that may never come. Native `touched-files` checks read the file on disk, not the session's
    old text at the new revision. In `ai-output`, native and `.rerail` checks match the session's surviving lines
-   against the disk text. A log audit records the other writer's lines separately. It cannot take the warning.
+   against the disk text. A log audit records the other writer's lines separately. It cannot take the steer.
    A multi-file steer one of whose files a newer revision overtook keeps the other files' findings and its own first
    line (an edit's, or a re-check's). Each file's own findings go at its revision, even after a retry. A steer
    discarded on arrival keeps its base just like a queued steer dropped later. A delivery error leaves the file
@@ -99,7 +102,7 @@ With eight agent sessions editing at once on an 8-core machine, seeded findings 
    is not said again.
 
    A checkout rule can find a problem in a file the edit did not write. Keep those finding IDs with the edits
-   that sent the warning. On a retry, the resident check or the queued check reports only IDs it still finds,
+   that sent the steer. On a retry, the resident check or the queued check reports only IDs it still finds,
    even if the resident check has seen them before. If the edits now have different revisions, the newest group
    carries those findings once. A native manifest edit can change a source's findings too. Retry the source at
    the revision that reported it. If storing its current text fails, read it again at the next event.
@@ -137,17 +140,19 @@ session across lanes with timed backoff, which ended waits and kills `failed`, a
   the turn's end, with the session's own line the tie dropped, and at the session's next write; a heard tie's line
   that replaced the session's is not said again.
 - `rr-edit-runs.test.ts`, the retry bound: a run that keeps missing its turn while the slot stays held is tried once
-  more at once, then only at each turn's end, and steers once when it runs; a tie's line that drops after the file's
-  check missed its turn again adds no run before the turn's end, which says it with the session's; a waited edit whose
-  file became a link out
-  of the checkout or a FIFO runs nothing; an error a check throws after recording its outcome is logged once.
+  more at once, then only at each turn's end, and steers once when it runs; an edit a reading of its rules released is
+  tried once more at once when its run misses its turn; a tie's line that drops after the file's check missed its turn
+  again adds no run before the turn's end, which says it with the session's; an edit whose run waited or failed and
+  whose file became a link out of the checkout or a FIFO runs nothing more; an error a check throws after recording
+  its outcome is logged once.
 - `rr-local-pool.test.ts`: an expired edit's retry runs at the turn it kept, before a check queued after it, and not
   at all once the pool closes. `rr-local-checks.test.ts`: a write's queued check and a log audit's of one file each
   run once, neither interrupted.
 - `from-disk/retry-read.test.ts`: the native check from disk reads nothing through a folder that became a link out of
   the checkout, one that is such a link but at the first look at it, or a file another took the name of after it was
   opened; a file gone, rewritten by another program or unreadable is opened once and owed no more, the unreadable one
-  recorded.
+  recorded; a newer write that lands while that check waits has its own failed check tried again; where the system
+  cannot say where an open file lies, one whose path leads out of the checkout once read gives nothing.
 - `rr-checkout-runs.test.ts`: each read of the rules asks every lane to check what waits for it; a change no session
   made whose resident run failed twice is checked again at the turn's end.
 - `rerail-expired-local-check.test.ts`: through the code-rule enforcer and the checkout's runs, an edit whose

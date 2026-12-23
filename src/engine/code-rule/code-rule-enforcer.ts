@@ -1,6 +1,6 @@
 import type { DirectoryAnalysisRegistration } from "../native/analysis-scope.js";
 import { type Dirent, type Stats } from "node:fs";
-import { MAX_SOURCE_BYTES, readInCheckout } from "./edit-findings/checkout-file.js";
+import { readInCheckoutAsync } from "./edit-findings/checkout-file.js";
 import { lstat, mkdtemp, opendir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, posix, relative, resolve, sep } from "node:path";
@@ -76,8 +76,11 @@ import { EngineCallTimeout, withinEngineDeadline } from "../native/engine-call-d
 import { IGNORED_DIRECTORIES } from "./ignored-directories.js";
 import { SENSITIVE_FILE_NAMES, SENSITIVE_FOLDER_NAMES, sensitiveByName } from "../path-boundary.js";
 
-export { SOURCE_LANGUAGES, MAX_SOURCE_BYTES };
+export { SOURCE_LANGUAGES };
 
+
+/** The largest source file the repository walk reads. */
+export const MAX_SOURCE_BYTES = 32_000_000;
 /** The most bytes of edit text the enforcer keeps in memory for its checks; an edit past it is kept in a spool file. */
 export const MAX_PENDING_BYTES = 8 * 1024 * 1024;
 const AUDIT_BATCH_FILES = 32;
@@ -2161,7 +2164,7 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
     // Let a log batch finish its own audit before taking its queue slot.
     if (version >= file.revision) await this.#pump;
     const revision = this.#retryRevision(file, version);
-    const edit = this.#currentEdit(path, language);
+    const edit = await this.#currentEdit(path, language);
     if (!this.#owesFromDisk(file, edit, attributed)) return;
     const stored = await this.#retryFromDisk(file, edit, version, attributed);
     // A new write takes the record. A log batch or another session's change only makes this read stale: it waits for
@@ -2185,10 +2188,12 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
    * Whether `edit`, the file on disk now, still holds lines the check from disk owes `file`. In ai-output scope one that
    * is gone or holds none of the agent's lines owes nothing more, and one that cannot be read is recorded with the
    * failure the edit's own check records (`#readFailureForEdit`): each is forgotten, so no later event reads it again.
+   * Nothing is recorded or forgotten for a file a newer write took while this retry waited: that write's check owes it.
    */
   #owesFromDisk(file: Gathered, edit: CodeRuleEdit, attributed: AuditAttributed): boolean {
     const { scope, mode, revision } = file;
     if (scope !== "ai-output" || (edit.generatedText !== undefined && hasSurvivingGeneratedLines(scope, file.edit, file.base, edit.generatedText))) return true;
+    if (this.#owed.current([file]).length === 0) return false;
     const unread = this.#readFailureForEdit(edit.path, edit);
     if (unread !== undefined) this.#recordImmediate(scope, mode, revision, [edit.path], [unread], attributed);
     this.#owed.forget([file]);
@@ -2208,9 +2213,9 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
     }
   }
 
-  #currentEdit(path: string, language: CodeRuleSourceLanguage): CodeRuleEdit {
+  async #currentEdit(path: string, language: CodeRuleSourceLanguage): Promise<CodeRuleEdit> {
     try {
-      const generatedText = this.#currentText(path);
+      const generatedText = await this.#currentText(path);
       return { path, language, generatedText };
     } catch (error) {
       if (error instanceof Error && "code" in error && error.code === "ENOENT") return { path, language, deleted: true };
@@ -2219,9 +2224,9 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
   }
 
   /** The text of the regular file this path names in its checkout now, read as every check from disk reads it. */
-  #currentText(path: string): string {
+  async #currentText(path: string): Promise<string> {
     if (!this.#ownsEdit(path)) throw new Error("Source no longer belongs to this checkout");
-    const bytes = readInCheckout(this.#workspaceRoot, path);
+    const bytes = await readInCheckoutAsync(this.#workspaceRoot, path, MAX_SOURCE_BYTES);
     if (bytes.includes(0)) throw new Error(BINARY_SOURCE_MESSAGE);
     return bytes.toString("utf8");
   }

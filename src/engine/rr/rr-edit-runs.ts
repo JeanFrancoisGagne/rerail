@@ -16,6 +16,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { type Change, diffLines } from "diff";
 import { readInCheckout } from "../code-rule/edit-findings/checkout-file.js";
+import { MAX_SOURCE_BYTES } from "../code-rule/code-rule-enforcer.js";
 import { type AuditFailure, type AuditMode, type AuditOwner, type AuditRecorder, type AuditResult, type AuditScope, isCoverageGap, isSourceGap } from "../audit/audit.js";
 import type { CodeRuleEdit, CodeRuleViolation } from "../code-rule/code-rule.js";
 import type { RerailRuleEntry } from "../code-rule/code-rule-dsl-catalog.js";
@@ -123,24 +124,30 @@ export function reportScope(file: Gathered): AuditScope {
 /**
  * Whether the file of `file` in the checkout at `root` holds the text its edit wrote, where its findings are kept by
  * the lines it wrote: their positions are read in the file on disk. One whose findings are all kept needs no check.
+ * The first look at a write reads the file as that write left it (`followed`); a retry reads it with `textAt`.
  */
-export function asWritten(root: string, file: Gathered): boolean {
+export function asWritten(root: string, file: Gathered, read: (root: string, path: string) => string | undefined = followed): boolean {
   if (reportsWholeFile(reportScope(file), file.edit, file.base)) return true;
+  const text = read(root, file.edit.path);
+  return text !== undefined && text === (file.diskText ?? file.edit.generatedText);
+}
+
+/** The text of `path` in the checkout at `root`, following a link at its name as the agent's own write did; none where it cannot be read. */
+function followed(root: string, path: string): string | undefined {
   try {
-    return readFileSync(resolve(root, file.edit.path), "utf8") === (file.diskText ?? file.edit.generatedText);
+    return readFileSync(resolve(root, path), "utf8");
   } catch {
-    return false;
+    return undefined;
   }
 }
 
 /**
  * The text of `path` in the checkout at `root`, read as every check from disk for what is owed reads it
- * (`readInCheckout`); none where it cannot be. The first look at a write (`asWritten`) follows a link at the name, as
- * the agent's own write did.
+ * (`readInCheckout`, at most the walk's `MAX_SOURCE_BYTES`); none where it cannot be.
  */
 function textAt(root: string, path: string): string | undefined {
   try {
-    return readInCheckout(root, path).toString("utf8");
+    return readInCheckout(root, path, MAX_SOURCE_BYTES).toString("utf8");
   } catch {
     return undefined;
   }
@@ -821,25 +828,30 @@ export class OwedEdits {
 
   /** Starts `run` for each of `files` that may run now (with `once`, one not tried again at its revision); parks the rest. */
   #tryAgain(files: readonly Gathered[], reason: "waited" | "failed", run: Retry, once: boolean): Promise<void> | undefined {
-    const ready: Gathered[] = [];
-    for (const file of this.current(files)) {
-      const key = fileKey(file);
-      const candidate = once && this.#recovering.get(key) === file.revision ? undefined : this.#retryFile(file, reason);
-      if (candidate === undefined) {
-        this.#pending.set(key, { ...this.#pending.get(key), file, run, rulesRead: undefined });
-      } else {
-        this.#recovering.set(key, file.revision);
-        this.#pending.delete(key);
-        ready.push(candidate);
-      }
-    }
+    const ready = this.current(files).flatMap(file => this.#readyNow(file, reason, run, once));
     return ready.length === 0 ? undefined : this.#retry(ready, run);
+  }
+
+  /**
+   * `file` as it runs now, else none, parked for a later boundary. Only the retry at once after a wait or a failure
+   * (`once`) marks its revision tried: a reading of the rules, a recovered steer and the turn's end do not spend it.
+   */
+  #readyNow(file: Gathered, reason: "waited" | "failed", run: Retry, once: boolean): Gathered[] {
+    const key = fileKey(file);
+    const candidate = once && this.#recovering.get(key) === file.revision ? undefined : this.#retryFile(file, reason);
+    if (candidate === undefined) {
+      this.#pending.set(key, { ...this.#pending.get(key), file, run, rulesRead: undefined });
+      return [];
+    }
+    if (once) this.#recovering.set(key, file.revision);
+    this.#pending.delete(key);
+    return [candidate];
   }
 
   #retryFile(file: Gathered, reason: "waited" | "failed"): Gathered | undefined {
     if (file.projectOnRead) return file;
     if (reason === "waited" && this.#allowDiskProjection) return survivingDisk(this.#root, file);
-    return asWritten(this.#root, file) ? file : undefined;
+    return asWritten(this.#root, file, textAt) ? file : undefined;
   }
 
   /**
