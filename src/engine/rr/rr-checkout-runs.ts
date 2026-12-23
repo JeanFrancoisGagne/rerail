@@ -215,6 +215,11 @@ export class CheckoutRerailRuns {
     for (const lane of [this.#local, this.#edits]) lane.adopt(edits, revision, scope, mode);
   }
 
+  /** The runtime holds the steer of `lane` a tie's check found for `paths`, taken at `revision`: that lane's record hears it. */
+  tieSteered(lane: string, revision: number, paths: readonly string[]): void {
+    for (const runs of [this.#local, this.#edits]) runs.tieSteered(lane, revision, paths);
+  }
+
   /** `check`, which no boundary waits for, left to end; one a turn's end waits for (`settled`) is kept until it does. */
   #leaveUnwaited(check: Promise<void>, settled: boolean): void {
     const ended = check.catch((error: unknown) => {

@@ -145,6 +145,11 @@ export class RerailLocalChecks {
       this.#owed.session.adopt({ edit, base: edit, revision, scope, mode }, files => this.#runWritten(files, "session"));
   }
 
+  /** The runtime holds the steer of `lane` a tie's check found for `paths`, taken at `revision` (`OwedEdits.tieSteered`). */
+  tieSteered(lane: string, revision: number, paths: readonly string[]): void {
+    if (lane === LOCAL_LANE) for (const path of paths) this.#owed.session.tieSteered(path, revision);
+  }
+
   /** The session wrote `paths`: its record keeps a dropped steer's preimage of them for that write (`OwedEdits.claim`). */
   writing(paths: readonly string[]): void {
     for (const path of paths) this.#owed.session.claim(path);

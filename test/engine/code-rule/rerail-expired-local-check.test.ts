@@ -176,7 +176,7 @@ async function writeEarlier(scene: TieScene, earlier: Fate): Promise<string> {
 }
 
 /** The steers revision 3 drops before the agent hears them: the one said again at revision 2, and the tie's as this session's runtime holds it. */
-function droppedAt3(scene: TieScene, again: Fate, tie: Fate): (SteerMetadata | undefined)[] {
+function droppedAt3(scene: TieScene, again: Fate, tie: Fate | "not steered"): (SteerMetadata | undefined)[] {
   const tied = { revision: 2, scope: ["a.py"], lane: "rr-local:tied" };
   return [...again === "dropped" ? [scene.steers[1]] : [], ...tie === "dropped" ? [tied] : []];
 }
@@ -192,10 +192,11 @@ const REVISION_3 = {
 // tie, `assert t` below it, that this session took as its own at revision 2: that check's steer reached this session in
 // the file-local lane, its drops kept under a name of their own, "rr-local:tied". The tie's revision drops the session's
 // own steer if the agent had not heard it, and the adoption's own reading of the rules says `assert x` again at
-// revision 2 (`again`). Revision 3 then drops each steer still waiting, or the agent heard it. Each line the agent has
-// not heard is said once, and none it heard is said again.
+// revision 2 (`again`). Revision 3 then drops each steer still waiting, or the agent heard it, or the tie's check has not
+// steered it yet. Each line the agent has not heard is said once, and none it heard is said again.
 it.each([
   { earlier: "none", again: "none", tie: "dropped", end: "write", steered: [[3, [1, 2]]] },
+  { earlier: "none", again: "none", tie: "not steered", end: "write", steered: [[3, [1, 2]]] },
   { earlier: "none", again: "none", tie: "dropped", end: "event", steered: [[3, [2]]] },
   { earlier: "none", again: "none", tie: "heard", end: "turn end", steered: [] },
   { earlier: "heard", again: "none", tie: "dropped", end: "turn end", steered: [[1, [1]], [3, [3]]] },
@@ -215,6 +216,7 @@ it.each([
     const tied = `${before}assert t\n`;
     await writeFile(join(scene.root, "a.py"), tied);
     await scene.enforcer.adoptEdits("tied", { revision: 2, edits: [{ path: "a.py", language: "python", previousText: before, generatedText: tied }] });
+    if (tie !== "not steered") scene.enforcer.tieSteered("rr-local", 2, ["a.py"]);
     await settled(scene);
     if (REVISION_3[end].other) await writeFile(join(scene.root, "a.py"), `import os\n${tied}`);
     drops.move("a.py", 3);

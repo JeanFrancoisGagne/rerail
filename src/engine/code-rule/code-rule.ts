@@ -1701,6 +1701,13 @@ export interface CodeRuleAuditor {
    */
   adoptEdits?(sessionId: string, batch: Pick<CodeRuleEditBatch, "revision" | "edits">): Promise<void>;
   /**
+   * The session's runtime now holds the steer of the check kind `lane` (`SteerMetadata.lane`) that another claimant's
+   * audit of a tie found for `paths`, which the session took at `revision` (`adoptEdits`). Until then the tie's lines
+   * count as not yet heard, so a write of the file, or a newer tie, before that steer comes reports them, and the late
+   * steer, then at an older revision, drops. Absent: an evaluator that keeps nothing of a file between its edits.
+   */
+  tieSteered?(lane: string, revision: number, paths: readonly string[]): void;
+  /**
    * Wait until every accepted generated edit has completed, without waiting for unrelated audits. With `steering`, only
    * the edits that may steer the session (a mode other than `log`).
    */

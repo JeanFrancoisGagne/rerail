@@ -197,17 +197,18 @@ it.each(["queued", "evaluating", "failing its check", "waiting for the batch", "
 );
 
 // The tie moves x and replaces y. The other evaluator reports e and t, and its steer reaches this one, its drops kept
-// under "native:tied". This one owes x, which the tie's revision dropped, said again at the turn's end of revision 2
-// where `retry` says; the writer's next write drops each steer still waiting up to `own` among its own and up to `tie`
-// among the tie's, and says each line of those once.
+// under "native:tied", unless the writer writes before that check steers (`unsteered`). This one owes x, which the tie's
+// revision dropped, said again at the turn's end of revision 2 where `retry` says; the writer's next write drops each
+// steer still waiting up to `own` among its own and up to `tie` among the tie's, and says each line of those once.
 it.each([
   { next: "turn end before a write", retry: true, own: 1, tie: 0, expected: [[2, [2]], [3, [4]]] },
   { next: "a write after hearing the tie", retry: false, own: 1, tie: 0, expected: [[3, [2, 4]]] },
+  { next: "a write before the tie's check steers", retry: false, own: 1, tie: 0, unsteered: true, expected: [[3, [0, 2, 3, 4]]] },
   { next: "a write after both drops", retry: false, own: 1, tie: 2, expected: [[3, [0, 2, 3, 4]]] },
   { next: "a write after dropping the retry and the tie", retry: true, own: 2, tie: 2, expected: [[2, [2]], [3, [0, 2, 3, 4]]] },
   { next: "a write after dropping the retry, the tie heard", retry: true, own: 2, tie: 0, expected: [[2, [2]], [3, [2, 4]]] },
   { next: "a write after hearing the retry, the tie dropped", retry: true, own: 1, tie: 2, expected: [[2, [2]], [3, [0, 3, 4]]] },
-])("keeps a writer's dropped steer across adoption at $next", async ({ retry, own, tie, expected }) => {
+])("keeps a writer's dropped steer across adoption at $next", async ({ retry, own, tie, unsteered, expected }) => {
   const root = await realpath(await temporaryDirectory());
   const edit = { path: "a.py", language: "python", previousText: "a = 1\n", generatedText: "a = 1\nx = NEEDLE\ny = NEEDLE\n" } as const;
   const tied = { ...edit, previousText: edit.generatedText, generatedText: "e = NEEDLE\na = 1\nx = NEEDLE\nt = NEEDLE\n" };
@@ -230,6 +231,7 @@ it.each([
     revision = 2;
     await writeFile(join(root, edit.path), tied.generatedText);
     await enforcer.adoptEdits("writer", { revision, edits: [tied] });
+    if (unsteered !== true) enforcer.tieSteered("native", revision, [tied.path]);
     await enforcer.settleGeneratedEdits();
     if (retry) {
       enforcer.turnEnded();
@@ -281,6 +283,7 @@ it.each([
     const tied = `${before}t = NEEDLE\n`;
     await writeFile(join(root, "a.py"), tied);
     await enforcer.adoptEdits("tied", { revision: 2, edits: [{ path: "a.py", language: "python", previousText: before, generatedText: tied }] });
+    enforcer.tieSteered("native", 2, ["a.py"]);
     await enforcer.settleGeneratedEdits();
     if (then === "again") await event();
     if (dropped) {

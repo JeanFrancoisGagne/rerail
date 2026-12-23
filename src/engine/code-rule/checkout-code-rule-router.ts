@@ -690,6 +690,16 @@ export class CheckoutCodeRuleRouter implements CodeRuleAuditor {
     }
   }
 
+  /** Each lane that may run hears of a tie's steer of its checkout's files (`CodeRuleAuditor.tieSteered`). */
+  tieSteered(lane: string, revision: number, paths: readonly string[]): void {
+    const partitioned = new Map<Lane, string[]>();
+    for (const path of paths) {
+      const routed = this.#route(path);
+      if (routed !== undefined) appendToGroup(partitioned, routed.lane, routed.path);
+    }
+    for (const [checkout, owned] of partitioned) if (this.#mayRun(checkout.root)) checkout.enforcer.tieSteered(lane, revision, owned);
+  }
+
   /** Each edit, its path relative to the checkout that owns it, under that checkout's lane; an edit no lane owns is left out. */
   #editsByLane(edits: readonly CodeRuleEdit[]): Map<Lane, CodeRuleEdit[]> {
     const partitioned = new Map<Lane, CodeRuleEdit[]>();

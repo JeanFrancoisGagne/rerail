@@ -477,7 +477,8 @@ function sentText(sent: SentSteer): string | undefined {
 
 /**
  * A steer of a file handed to the runtime and not yet known heard: the file as checked, the base of the lines it
- * reported, what checks it again, and whether it is a tie's, which another session's check sent (`adopt`).
+ * reported, what checks it again, and whether it is a tie's, which another session's check sent (`adopt`). A tie's is
+ * held from the adoption, and `steered` once the runtime holds it (`tieSteered`).
  */
 interface SentSteer {
   readonly file: Gathered;
@@ -485,6 +486,7 @@ interface SentSteer {
   readonly run: Retry;
   readonly discarded: boolean;
   readonly tied: boolean;
+  readonly steered: boolean;
 }
 
 interface CheckoutReport {
@@ -633,9 +635,12 @@ export class OwedEdits {
     else this.#sent.set(path, [...sent]);
   }
 
-  /** Whether the runtime dropped or discarded `sent` before it reached the agent. */
+  /**
+   * Whether `sent` has not reached the agent: the runtime dropped or discarded it, or it is a tie's the runtime does not
+   * hold yet, whose lines a write, a tie or a newer steer of the file takes as owed, as the late steer then drops.
+   */
   #undelivered(path: string, sent: SentSteer): boolean {
-    return sent.discarded || this.#dropped(path, sent.file.revision, sent.tied) !== undefined;
+    return !sent.steered || sent.discarded || this.#dropped(path, sent.file.revision, sent.tied) !== undefined;
   }
 
   /**
@@ -652,11 +657,19 @@ export class OwedEdits {
    * The session took `file`, a tie's change another claimant's evaluator checked, as its own at `file.revision`: that
    * check's steer reaches the session at that revision (`steerTied`), so the record holds it beside the file's own
    * steers, and a newer revision that drops it before the agent hears it checks the tie's lines again (`note`,
-   * `#recoverDropped`), whether or not the record still owes the file's earlier lines.
+   * `#recoverDropped`), whether or not the record still owes the file's earlier lines. Until the runtime holds that
+   * steer (`tieSteered`), a newer revision owes its lines.
    */
   adopt(file: Gathered, run: Retry): void {
     if (file.mode === "log") return;
-    this.#send(fileKey(file), { file, report: { base: file.base, written: file.edit.generatedText }, run, discarded: false, tied: true });
+    const report = { base: file.base, written: file.edit.generatedText };
+    this.#send(fileKey(file), { file, report, run, discarded: false, tied: true, steered: false });
+  }
+
+  /** The runtime holds the steer of the tie the session took `path` from at `revision` (`adopt`): heard unless dropped. */
+  tieSteered(path: string, revision: number): void {
+    const sent = this.#sent.get(path);
+    if (sent !== undefined) this.#sent.set(path, sent.map(steer => (steer.tied && steer.file.revision === revision ? { ...steer, steered: true } : steer)));
   }
 
   /**
@@ -675,7 +688,7 @@ export class OwedEdits {
       if (delivery === "failed") {
         this.deferUnwritten([file], run);
       } else {
-        this.#send(path, { file, report: owed, run, discarded: delivery === "discarded", tied: false });
+        this.#send(path, { file, report: owed, run, discarded: delivery === "discarded", tied: false, steered: true });
         this.#bases.delete(path);
       }
     }
@@ -964,6 +977,11 @@ export class RerailEditRuns implements RrRunOwner {
   /** The session took `edits`, a tie's change, as its own at `revision`: its record holds that check's steer (`OwedEdits.adopt`). */
   adopt(edits: readonly CodeRuleEdit[], revision: number, scope: AuditScope, mode: AuditMode): void {
     for (const edit of edits.filter(edit => this.takes(edit.path))) this.owed.adopt({ edit, base: edit, revision, scope, mode }, this.#retry);
+  }
+
+  /** The runtime holds the steer of `lane` a tie's check found for `paths`, taken at `revision` (`OwedEdits.tieSteered`). */
+  tieSteered(lane: string, revision: number, paths: readonly string[]): void {
+    if (lane === CHECKOUT_LANE) for (const path of paths) this.owed.tieSteered(path, revision);
   }
 
   /**

@@ -433,13 +433,15 @@ describe("a session's .rerail runs after its edits", () => {
   // wrote none. Another session's evaluator then checked a tie this session took as its own at revision 2, `assert t`
   // below them (in place of `w = 1`, in the last row), and its steer reached this session, its drops kept under
   // "rr-checkout:tied"; the tie's revision dropped the session's own steer before the agent heard it. At revision 3 the
-  // agent has heard the tie's steer, or it drops too: the session's next write, or another program's `import os` above,
-  // found at the turn's end. Each run finds every line of the file that starts with `assert`.
+  // agent has heard the tie's steer, or it drops too, or the tie's check has not steered it yet: the session's next
+  // write, or another program's `import os` above, found at the turn's end. Each run finds every line of the file that
+  // starts with `assert`.
   it.each([
     { earlier: false, tie: "dropped", end: "turn end", before: "x = 1\n", tied: "x = 1\nassert t\n", steered: [[3, [2]]] },
     { earlier: true, tie: "dropped", end: "turn end", before: "x = 1\nassert x\n", tied: "x = 1\nassert x\nassert t\n", steered: [[1, [1]], [3, [2, 3]]] },
     { earlier: true, tie: "dropped", end: "write", before: "x = 1\nassert x\n", tied: "x = 1\nassert x\nassert t\n", steered: [[1, [1]], [3, [1, 2, 3]]] },
     { earlier: true, tie: "heard", end: "write", before: "x = 1\nassert x\nw = 1\n", tied: "x = 1\nassert x\nassert t\n", steered: [[1, [1]], [3, [1, 3]]] },
+    { earlier: true, tie: "not steered", end: "write", before: "x = 1\nassert x\nw = 1\n", tied: "x = 1\nassert x\nassert t\n", steered: [[1, [1]], [3, [1, 2, 3]]] },
   ] as const)("says the session's dropped lines once at the $end after a tie, its own steer dropped: $earlier, the tie's $tie", async ({ earlier, tie, end, before, tied, steered }) => {
     vi.useFakeTimers();
     const assert = rule("rr-sample-assert", [{ folder: "", mode: "steer" }]);
@@ -459,6 +461,7 @@ describe("a session's .rerail runs after its edits", () => {
       }
       onDisk(path, tied);
       edits.adopt([written(path, tied, before)], 2, "ai-output", "steer");
+      if (tie !== "not steered") edits.tieSteered("rr-checkout", 2, [path]);
       if (tie === "dropped") runtime.drops.drop({ revision: 2, scope: [path], lane: "rr-checkout:tied" }, 3);
       const next = end === "write" ? `${tied}assert y\n` : `import os\n${tied}`;
       onDisk(path, next);
@@ -494,6 +497,7 @@ describe("a session's .rerail runs after its edits", () => {
       const tied = `${before}assert t\n`;
       onDisk(path, tied);
       edits.adopt([written(path, tied, before)], 2, "ai-output", "steer");
+      edits.tieSteered("rr-checkout", 2, [path]);
       runtime.drops.drop({ revision: 2, scope: [path], lane: "rr-checkout:tied" }, 3);
       await ran(`import os\n${tied}`);
       runtime.drops.drop(steers.at(-1)!.metadata, 4);
