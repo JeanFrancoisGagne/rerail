@@ -91,12 +91,13 @@ With eight agent sessions editing at once on an 8-core machine, seeded findings 
    record. When a tie between two sessions drops the writer's queued steer (#1820), the writer's claim stays. The
    tie's own steer, which the check in another claimant's evaluator found, reaches each session that took the change
    at that session's revision and joins the claims of each of its lanes, whether or not they still owe the file's
-   earlier lines. Until the bridge hands the session's runtime that steer, and tells each lane so
-   (`CodeRuleAuditor.tieSteered`), the tie's claim counts as not heard: a write of the file, or a newer tie, reports
-   its lines, and the late steer, then older than the file, drops. A check at the tie's own revision leaves them to
-   that steer, which can still reach the agent there. A check that runs again, at a write, an event or the turn's end,
-   takes every claim still owed into one check, measures each claim's lines from its own preimage, and reports each
-   line once. A line another claim's change replaced is that claim's (`withoutClaimedLines`), so a tie's
+   earlier lines; the runtime keeps its drop under the lane's tied name (`tiedLane`), apart from the session's own
+   steers of the file at the same revision. Until the bridge hands the session's runtime that steer, and tells each
+   lane so (`CodeRuleAuditor.tieSteered`), the tie's claim counts as not heard: a write of the file, or a newer tie,
+   reports its lines, and the late steer, then older than the file, drops. A check at the tie's own revision leaves
+   them to that steer, which can still reach the agent there. A check that runs again, at a write, an event or the
+   turn's end, takes every claim still owed into one check, measures each claim's lines from its own preimage, and
+   reports each line once. A line another claim's change replaced is that claim's (`withoutClaimedLines`), so a tie's
    line the agent heard is not said again as the writer's, and an earlier steer of the session's that the agent heard
    is not said again.
 

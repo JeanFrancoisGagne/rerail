@@ -48,6 +48,7 @@ import { openNoFollow } from "../no-follow.js";
 import { sourceLanguageOfPath, UNLISTED_TEXT_LANGUAGE } from "./code-rule-languages.js";
 import { IGNORED_DIRECTORIES } from "./ignored-directories.js";
 import { binaryPrefix } from "./binary-prefix.js";
+import { tiedLane } from "./edit-findings/steer-publication.js";
 import { sensitiveByName } from "../path-boundary.js";
 import { ledgerPreimage, type Preimage } from "./tool-result/ledger-preimage.js";
 export { ledgerPreimage, type Preimage };
@@ -3431,8 +3432,10 @@ export class CodeRuleBridge {
   /**
    * A steer the evaluator of `from` found for a tie this session took as its own (`#adoptHanded`): steered at the revision
    * the session took each of `scope` (absolute) at, with its paths as the session names them, while every one is still
-   * the change that audit checked. The evaluator hears of it just before the runtime takes it
-   * (`CodeRuleAuditor.tieSteered`), with nothing awaited between, so no write of the session comes between the two.
+   * the change that audit checked, under its lane's tied name (`tiedLane`), so its drop is told apart from that of a
+   * steer this session's own lane sends of the file at the same revision. The evaluator hears of it just before the
+   * runtime takes it (`CodeRuleAuditor.tieSteered`), with nothing awaited between, so no write of the session comes
+   * between the two.
    */
   async #takeTiedSteer(from: string, scope: readonly string[], content: string, metadata: SteerMetadata): Promise<void> {
     const root = this.#discovery?.root;
@@ -3441,8 +3444,9 @@ export class CodeRuleBridge {
     const taken = paths.map(path => this.#adopted.get(path));
     if (taken.some(adopted => adopted === undefined || adopted.session !== from || adopted.revision !== metadata.revision)) return;
     const revision = Math.max(...taken.map(adopted => adopted!.own));
+    const lane = metadata.lane === undefined ? {} : { lane: tiedLane(metadata.lane) };
     if (metadata.lane !== undefined) this.#auditor.tieSteered?.(metadata.lane, revision, paths);
-    await this.#onTiedSteer(content, { ...metadata, revision, scope: paths.map(path => this.#folderPaths.toSession(path)) });
+    await this.#onTiedSteer(content, { ...metadata, ...lane, revision, scope: paths.map(path => this.#folderPaths.toSession(path)) });
   }
 
   /**
