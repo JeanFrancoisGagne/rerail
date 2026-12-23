@@ -1,16 +1,16 @@
 // An edit whose native check threw is checked again from the file on disk: the read takes the file only while the
 // session's path still names it inside the checkout. node:fs is spied on so a case can answer `realpath` as a disk
 // that ignores case does, or change the file while the check looks at it; node:fs/promises too, where a case stands in
-// for a realpath whichever form the reader calls.
-import { lstatSync, openSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+// for a realpath whichever form the reader calls, or counts the file's opens whichever form opens it.
+import { lstatSync, openSync, readFile, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import type * as Fs from "node:fs";
-import { mkdir, mkdtemp, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, realpath, rename, rm, writeFile } from "node:fs/promises";
 import type * as FsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { MAX_SOURCE_BYTES, NativeCodeRuleEnforcer } from "../../../../src/engine/code-rule/code-rule-enforcer.js";
-import { readInCheckout } from "../../../../src/engine/code-rule/edit-findings/checkout-file.js";
+import { readInCheckout, readInCheckoutAsync } from "../../../../src/engine/code-rule/edit-findings/checkout-file.js";
 import { codeRuleSchema } from "../../../../src/engine/code-rule/code-rule-schema.js";
 import type { AuditResult } from "../../../../src/engine/audit/audit.js";
 import type { SteerMetadata } from "../../../../src/engine/code-rule/code-rule.js";
@@ -35,7 +35,10 @@ const NEEDLE = testCodeRuleCatalog([codeRuleSchema.parse({
   }],
 })]);
 
-/** What the check from disk did: the steers it queued, the audits recorded after the edit's own, how often it opened `src/a.py`. */
+/**
+ * What the check from disk did: the steers it queued, the audits recorded after the edit's own, how often it opened
+ * `src/a.py`, on the caller's thread or off it.
+ */
 interface Retried {
   readonly queued: SteerMetadata[];
   readonly ended: AuditResult[];
@@ -68,6 +71,7 @@ async function retriedFromDisk(root: string, meanwhile: (enforcer: NativeCodeRul
     await enforcer.settleGeneratedEdits();
     await meanwhile(enforcer);
     vi.mocked(openSync).mockClear();
+    vi.mocked(open).mockClear();
     enforcer.turnEnded();
     await enforcer.settleGeneratedEdits();
     for (let event = 0; event < events; event += 1) {
@@ -76,7 +80,8 @@ async function retriedFromDisk(root: string, meanwhile: (enforcer: NativeCodeRul
     }
     if (events > 0) enforcer.turnEnded();
     await enforcer.settleGeneratedEdits();
-    return { queued, ended: ended.slice(1), opened: vi.mocked(openSync).mock.calls.filter(([asked]) => String(asked) === file).length };
+    const opens = [...vi.mocked(openSync).mock.calls, ...vi.mocked(open).mock.calls];
+    return { queued, ended: ended.slice(1), opened: opens.filter(([asked]) => String(asked) === file).length };
   } finally {
     vi.restoreAllMocks();
     for (const spied of [realpathSync, openSync, lstatSync, realpath]) vi.mocked(spied).mockReset();
@@ -121,13 +126,18 @@ async function refuseOpen(path: string): Promise<void> {
 }
 
 // Where names ignore case (Windows, and macOS by default) the realpath spells each name as the disk stores it, not as
-// the session wrote it: stood in by a disk that stores the session's `src/a.py` as `Src/A.py`.
+// the session wrote it: stood in by a disk that stores the session's `src/a.py` as `Src/A.py`. Asked for Windows, as
+// the native check from disk reads there, so every system reads the stand-in: Linux asks the open file's handle.
 it("reads a file whose name the disk stores in another case than the session wrote it", async () => {
   const root = await realpath(await temporaryDirectory());
-  const { queued } = await retriedFromDisk(root, () => realpathOf(join(root, "src", "a.py"), join(root, "Src", "A.py")));
-  expect(queued).toMatchObject([{ revision: 1, generatedEdit: { violations: [
-    { ruleId: "test:needle", path: "src/a.py", span: { startLine: 0, startColumn: 4 } },
-  ] } }]);
+  await mkdir(join(root, "src"));
+  await writeFile(join(root, "src", "a.py"), "a = NEEDLE\n");
+  await realpathOf(join(root, "src", "a.py"), join(root, "Src", "A.py"));
+  try {
+    expect((await readInCheckoutAsync(root, "src/a.py", MAX_SOURCE_BYTES, "win32")).toString("utf8")).toBe("a = NEEDLE\n");
+  } finally {
+    for (const spied of [realpathSync, realpath]) vi.mocked(spied).mockReset();
+  }
 });
 
 // A folder of the path swapped twice: a link out of the checkout when the file is opened, the checkout's own folder
@@ -199,20 +209,31 @@ it("tries a newer write's failed check again when it lands while the check from 
 
 // Where the system cannot say where an open file lies (Windows, macOS), the reader resolves its path again after the
 // read: asked for Windows here, with a realpath that answers a place outside the checkout once the file was read, as a
-// folder of its path swapped for a link out of the checkout while it was read would.
-it("reads nothing where the system cannot say where the open file lies and its path leads out of the checkout once read", async () => {
+// folder of its path swapped for a link out of the checkout while it was read would. Each form of the reader: the
+// native check from disk reads off the caller's thread.
+it.each([
+  { form: "on the caller's thread", read: async (root: string) => readInCheckout(root, "src/a.py", MAX_SOURCE_BYTES, "win32") },
+  { form: "off the caller's thread", read: (root: string) => readInCheckoutAsync(root, "src/a.py", MAX_SOURCE_BYTES, "win32") },
+])("reads nothing $form where the system cannot say where the open file lies and its path leads out of the checkout once read", async ({ read }) => {
   const root = await realpath(await temporaryDirectory());
   const file = join(root, "src", "a.py");
   await mkdir(join(root, "src"));
   await writeFile(file, "a = NEEDLE\n");
   const actual = await vi.importActual<typeof Fs>("node:fs");
-  vi.mocked(readFileSync).mockImplementationOnce(((fd: number) => {
+  const leadOut = (): void => {
     vi.mocked(realpathSync).mockImplementation((asked, options) => String(asked) === file ? join(tmpdir(), "a.py") : actual.realpathSync(asked, options));
+  };
+  vi.mocked(readFileSync).mockImplementationOnce(((fd: number) => {
+    leadOut();
     return actual.readFileSync(fd);
   }) as typeof readFileSync);
+  vi.mocked(readFile).mockImplementationOnce((path, done) => {
+    leadOut();
+    actual.readFile(path, done);
+  });
   try {
-    expect(() => readInCheckout(root, "src/a.py", MAX_SOURCE_BYTES, "win32")).toThrow(new Error("Source changed location before it could be checked"));
+    await expect(read(root)).rejects.toThrow(new Error("Source changed location before it could be checked"));
   } finally {
-    for (const spied of [readFileSync, realpathSync]) vi.mocked(spied).mockReset();
+    for (const spied of [readFileSync, readFile, realpathSync]) vi.mocked(spied).mockReset();
   }
 });

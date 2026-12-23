@@ -311,14 +311,17 @@ describe("a session's .rerail runs after its edits", () => {
   });
 
   // In ai-output scope a retry reads the file, as the native check from disk does: a link at its name or a FIFO is no
-  // file it can check, whether the edit's run waited for its turn or failed.
+  // file it can check, whether the edit's run waited for its turn or failed, and whether the file changed before the
+  // retry was taken or while the retry, taken back into the queue, waited behind the held slot for its turn.
   it.for([
-    { outcome: "waited", became: "a link to a file outside the checkout that holds the text it wrote" },
-    { outcome: "waited", became: "a FIFO" },
-    { outcome: "failed", became: "a link to a file outside the checkout that holds the text it wrote" },
-    { outcome: "failed", became: "a FIFO" },
+    { outcome: "waited", became: "a link to a file outside the checkout that holds the text it wrote", when: "before its retry" },
+    { outcome: "waited", became: "a FIFO", when: "before its retry" },
+    { outcome: "failed", became: "a link to a file outside the checkout that holds the text it wrote", when: "before its retry" },
+    { outcome: "failed", became: "a FIFO", when: "before its retry" },
+    { outcome: "waited", became: "a link to a file outside the checkout that holds the text it wrote", when: "while its retry waited" },
+    { outcome: "waited", became: "a FIFO", when: "while its retry waited" },
   ] as const)(
-    "runs nothing more for an edit whose run $outcome once its file became $became", async ({ outcome, became }, context) => {
+    "runs nothing more for an edit whose run $outcome once its file became $became $when", async ({ outcome, became, when }, context) => {
       if (became === "a FIFO" && process.platform === "win32") context.skip("Windows has no FIFO");
       vi.useFakeTimers();
       const assert = rule("rr-sample-assert", [{ folder: "", mode: "steer" }]);
@@ -331,6 +334,8 @@ describe("a session's .rerail runs after its edits", () => {
         onDisk("replaced.py", "x = 1\n");
         write(1, written("replaced.py"));
         await vi.advanceTimersByTimeAsync(1);
+        // The run misses its turn, and its retry, taken at once, waits behind the held slot for another.
+        if (when === "while its retry waited") await vi.advanceTimersByTimeAsync(30_010);
         rmSync(file);
         if (became === "a FIFO") execFileSync("mkfifo", [file]);
         else {
@@ -338,7 +343,7 @@ describe("a session's .rerail runs after its edits", () => {
           symlinkOrSkip(context, join(outside, "replaced.py"), file);
         }
         if (outcome === "failed") runs[0]!.end({ status: "failed", message: "worker stopped" });
-        else await vi.advanceTimersByTimeAsync(30_010);
+        else if (when === "before its retry") await vi.advanceTimersByTimeAsync(30_010);
         held.resolve();
         edits.turnEnded();
         await vi.advanceTimersByTimeAsync(10);
@@ -534,7 +539,9 @@ describe("a session's .rerail runs after its edits", () => {
     expect(runs).toHaveLength(1);
     // Its audit, started as its turn came, carries both rules.
     expect(started[0]!.ruleProvenance?.map(entry => entry.ruleId)).toEqual(["rr-edited-while-waiting", "rr-sample-assert"]);
-    expect(finished[0]).toMatchObject({ status: "failed", failures: [{ ruleId: "rr-edited-while-waiting", message: expect.stringContaining(`${library} changed since Rerail read it`) }] });
+    expect(finished[0]).toMatchObject({ status: "failed", failures: [{
+      ruleId: "rr-edited-while-waiting", message: `The .rerail rule was not run: ${library} changed since Rerail read it. It runs again once Rerail reads the rule again.`,
+    }] });
   });
 
   // The session writes `assert y` below `x = 1`; another program puts `import os` and `assert os` above them before the
@@ -823,9 +830,13 @@ describe("a session's .rerail runs when the session or its rules change", () => 
     const retry = vi.fn(async () => { checked.push(edit.path); }).mockRejectedValueOnce(new Error("cannot start"));
     await owed.missed([file], "failed", retry);
     expect(checked).toEqual([]);
-    await owed.turnEnded();
-    await owed.turnEnded();
-    expect(checked).toEqual(["a.py"]);
+    // What has been checked after each of two turn ends: once, at the first.
+    const after: string[][] = [];
+    for (let turn = 0; turn < 2; turn += 1) {
+      await owed.turnEnded();
+      after.push([...checked]);
+    }
+    expect(after).toEqual([["a.py"], ["a.py"]]);
   });
 
   it("retries an unexpected leftRun when the session is still open and the flight was not requeued", async () => {

@@ -1124,7 +1124,8 @@ The audit's failures say which run passed its budget:
 - `… over <checkout>, another checkout of this repository, passed …`: another worktree's did.
 - `Not checked: the .rerail run waited … s for its turn behind … other .rerail runs and did not start`: the daemon runs
   one `.rerail` process at a time, and other checkouts' runs held it for the whole wait, which is the run's own
-  deadline. This turns nothing off: the next check runs them.
+  deadline. This turns nothing off: the next check runs them, and an edit's check runs again without another write of
+  the file, once right away and then at each of the agent's turn ends while it keeps waiting.
 
 What brings them back is your choice:
 

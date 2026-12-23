@@ -1,6 +1,7 @@
 import type { DirectoryAnalysisRegistration } from "../native/analysis-scope.js";
 import { type Dirent, type Stats } from "node:fs";
 import { readInCheckoutAsync } from "./edit-findings/checkout-file.js";
+import { MAX_SOURCE_BYTES } from "./edit-findings/source-bytes.js";
 import { lstat, mkdtemp, opendir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, posix, relative, resolve, sep } from "node:path";
@@ -76,11 +77,8 @@ import { EngineCallTimeout, withinEngineDeadline } from "../native/engine-call-d
 import { IGNORED_DIRECTORIES } from "./ignored-directories.js";
 import { SENSITIVE_FILE_NAMES, SENSITIVE_FOLDER_NAMES, sensitiveByName } from "../path-boundary.js";
 
-export { SOURCE_LANGUAGES };
+export { MAX_SOURCE_BYTES, SOURCE_LANGUAGES };
 
-
-/** The largest source file the repository walk reads. */
-export const MAX_SOURCE_BYTES = 32_000_000;
 /** The most bytes of edit text the enforcer keeps in memory for its checks; an edit past it is kept in a spool file. */
 export const MAX_PENDING_BYTES = 8 * 1024 * 1024;
 const AUDIT_BATCH_FILES = 32;
