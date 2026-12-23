@@ -499,8 +499,8 @@ const logEmptied = (client: Database.Database): boolean => (client.pragma("wal_c
 /**
  * `step` on `client` as a rebuild needs it, then `client` as it was: a wait of up to `waitMs` inside SQLite for another
  * connection's lock, and no automatic checkpoint after a commit (`wal_autocheckpoint`). After `VACUUM` that checkpoint
- * would copy the whole rebuilt file with the write lock free, and the daemon's thread waited for it (2 s with 2 GB kept,
- * measured); the copy that follows instead holds the write lock, as the rebuild did.
+ * would copy the whole rebuilt file with the write lock free, and the daemon's thread waited for it (the times measured
+ * are at `REBUILT_LOG_WAIT_MS`); the copy that follows instead holds the write lock, as the rebuild did.
  */
 function asRebuilding<T>(client: Database.Database, waitMs: number, step: () => T): T {
   const busy = Number(client.pragma("busy_timeout", { simple: true }));
