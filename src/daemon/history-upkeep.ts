@@ -1,7 +1,9 @@
 /**
  * The daemon's upkeep of the history it records: when it starts and every hour after, it keeps the database within the
- * person's limits (`history-retention.ts`), one pass at a time, each on a thread of its own, so no hook waits for it.
- * Its own thread only reads whether a pass has anything to do (`historyUpkeepDue`), and starts none when not.
+ * person's limits (`history-retention.ts`), and the session ledgers in the places it records within the day limit
+ * (`ledger-retention.ts`), one pass at a time, each on a thread of its own, so no hook waits for it. Its own thread only
+ * reads whether a pass has anything to do (`historyUpkeepDue`, or a ledger the last pass kept that is due now), and
+ * starts none when not.
  */
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -9,9 +11,13 @@ import { Worker } from "node:worker_threads";
 import { ENTRY_POINTS, PACKAGE_ROOT } from "../engine/package-root.js";
 import { openRerailDatabase } from "../engine/storage/database.js";
 import { historyLimitWarning, historyUpkeepDue, type HistoryUpkeep, type RebuildRoom } from "../engine/storage/retention/history-retention.js";
+import type { LedgerFailure, LedgerUpkeep } from "./ledger-retention.js";
 
 /** What `keepHistoryInWorker` posts to stop the upkeep's thread (`history-upkeep-worker.ts`). */
 export const UPKEEP_STOP = "rerail-history-upkeep-stop";
+
+/** What one pass did: to the database, and to the session ledgers of the places it records. */
+export type UpkeepPass = HistoryUpkeep & { readonly ledgers?: LedgerUpkeep };
 
 /** The compiled thread stays under dist/daemon even when this module runs inside the daemon's bundle. */
 function upkeepWorker(path: string): Worker {
@@ -25,13 +31,13 @@ function upkeepWorker(path: string): Worker {
  * session's hooks. `signal` stops it before its next batch. Resolves to what the pass did; rejects with what the thread
  * threw.
  */
-export function keepHistoryInWorker(path: string, signal?: AbortSignal): Promise<HistoryUpkeep | undefined> {
+export function keepHistoryInWorker(path: string, signal?: AbortSignal): Promise<UpkeepPass | undefined> {
   const worker = upkeepWorker(path);
   const stop = (): void => worker.postMessage(UPKEEP_STOP);
   signal?.addEventListener("abort", stop, { once: true });
-  return new Promise<HistoryUpkeep | undefined>((resolve, reject) => {
-    let kept: HistoryUpkeep | undefined;
-    worker.on("message", (message: HistoryUpkeep | undefined) => { kept = message; });
+  return new Promise<UpkeepPass | undefined>((resolve, reject) => {
+    let kept: UpkeepPass | undefined;
+    worker.on("message", (message: UpkeepPass | undefined) => { kept = message; });
     worker.once("error", reject);
     worker.once("exit", code => {
       if (code === 0) resolve(kept);
@@ -51,6 +57,8 @@ export interface HistoryUpkeepRun {
 export interface HistoryUpkeepRunOptions {
   readonly intervalMs?: number;
   readonly log?: (line: string) => void;
+  /** Runs one pass ({@link keepHistoryInWorker}); tests pass their own. */
+  readonly pass?: (path: string, signal: AbortSignal) => Promise<UpkeepPass | undefined>;
 }
 
 /** Whether the file at `path` has history past its limits or pages to give back, read on a read-only connection. */
@@ -88,15 +96,36 @@ function roomReporter(log: (line: string) => void): (kept: HistoryUpkeep | undef
   };
 }
 
+/** What the log says of a session folder a pass could not remove. */
+function ledgerFailureLine({ folder, code }: LedgerFailure): string {
+  return `rerail daemon: could not remove the session ledger in ${folder} (${code}); the daemon tries again at its next hourly upkeep\n`;
+}
+
+/** A pass that read no ledger: no database file yet, or no pass at all. */
+const NO_LEDGERS: LedgerUpkeep = { removed: 0, bytes: 0, failed: [] };
+
+/** Says how many ledgers a pass removed, and once each folder it could not remove until a pass no longer lists it. */
+function ledgerReporter(log: (line: string) => void): (kept: UpkeepPass | undefined) => void {
+  let said: ReadonlySet<string> = new Set();
+  return kept => {
+    const { removed, bytes, failed } = kept?.ledgers ?? NO_LEDGERS;
+    for (const failure of failed.filter(({ folder }) => !said.has(folder))) log(ledgerFailureLine(failure));
+    said = new Set(failed.map(({ folder }) => folder));
+    if (removed > 0) log(`rerail daemon: session ledgers past the day limit removed ${removed}, ${megabytes(bytes)} MB\n`);
+  };
+}
+
 /**
- * Warn once until the file fits again, and once while a disk lacks the room for the rebuild. A check with no work due
- * also clears each warning.
+ * Warn once until the file fits again, and once while a disk lacks the room for the rebuild or a session folder cannot
+ * be removed. A check with no work due also clears each warning.
  */
-export function upkeepReporter(log: (line: string) => void): (kept: HistoryUpkeep | undefined) => void {
+export function upkeepReporter(log: (line: string) => void): (kept: UpkeepPass | undefined) => void {
   let warned = false;
   const room = roomReporter(log);
+  const ledgers = ledgerReporter(log);
   return kept => {
     room(kept);
+    ledgers(kept);
     if (kept?.overLimit) {
       if (!warned) log(`rerail daemon: ${historyLimitWarning(kept.keepMegabytes)}\n`);
       warned = true;
@@ -108,10 +137,26 @@ export function upkeepReporter(log: (line: string) => void): (kept: HistoryUpkee
   };
 }
 
+/** What the passes of one upkeep share. */
+interface Upkeep {
+  readonly report: (kept: UpkeepPass | undefined) => void;
+  readonly pass: NonNullable<HistoryUpkeepRunOptions["pass"]>;
+  /**
+   * When the first ledger the last pass kept is due (`LedgerUpkeep.dueAt`), epoch ms: a pass starts then though the
+   * database has nothing due, as after a ledger it could not remove.
+   */
+  ledgersDue: number;
+}
+
+/** Whether a pass has anything to do: the database's history, or a ledger the last pass kept. */
+const passDue = (path: string, upkeep: Upkeep): boolean => dueAt(path) || Date.now() >= upkeep.ledgersDue;
+
 /** One pass when one is due, on a thread of its own. A stopped pass has no final size to report. */
-async function upkeepPass(path: string, signal: AbortSignal, report: (kept: HistoryUpkeep | undefined) => void): Promise<void> {
-  const kept = dueAt(path) ? await keepHistoryInWorker(path, signal) : undefined;
-  if (!signal.aborted) report(kept);
+async function upkeepPass(path: string, signal: AbortSignal, upkeep: Upkeep): Promise<void> {
+  const kept = passDue(path, upkeep) ? await upkeep.pass(path, signal) : undefined;
+  if (signal.aborted) return;
+  if (kept !== undefined) upkeep.ledgersDue = kept.ledgers?.dueAt ?? Number.POSITIVE_INFINITY;
+  upkeep.report(kept);
 }
 
 /**
@@ -121,13 +166,14 @@ async function upkeepPass(path: string, signal: AbortSignal, report: (kept: Hist
  */
 export function startHistoryUpkeep(databasePath: string, options: HistoryUpkeepRunOptions = {}): HistoryUpkeepRun {
   const log = options.log ?? (line => process.stderr.write(line));
-  const report = upkeepReporter(log);
+  // A start with nothing due in the database starts no thread: its first pass finds the ledgers then.
+  const upkeep: Upkeep = { report: upkeepReporter(log), pass: options.pass ?? keepHistoryInWorker, ledgersDue: Number.POSITIVE_INFINITY };
   let stopped = false;
   let running: { readonly done: Promise<void>; readonly abort: AbortController } | undefined;
   const run = (): void => {
     if (stopped || running !== undefined || !existsSync(databasePath)) return;
     const abort = new AbortController();
-    const done = upkeepPass(databasePath, abort.signal, report)
+    const done = upkeepPass(databasePath, abort.signal, upkeep)
       .catch((error: unknown) => log(`rerail daemon: keeping history within its limits failed: ${error instanceof Error ? error.message : String(error)}\n`))
       .finally(() => { running = undefined; });
     running = { done, abort };

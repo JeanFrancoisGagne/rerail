@@ -1,11 +1,12 @@
-import { mkdtemp } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { Worker } from "node:worker_threads";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RerailDaemon } from "../../src/daemon/index.js";
-import { upkeepReporter } from "../../src/daemon/history-upkeep.js";
+import { startHistoryUpkeep, upkeepReporter, type UpkeepPass } from "../../src/daemon/history-upkeep.js";
 import { events, historyLimits, openRerailDatabase, sessions } from "../../src/engine/index.js";
+import { sessionDirectory } from "../../src/runtime/index.js";
 import { removeFolder } from "../support/platform/remove-folder.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -30,6 +31,13 @@ describe("the daemon's history upkeep", () => {
     database.insert(sessions).values({ sessionId: "open", host: "claude-code", cwd: home, startedAt: ended }).run();
     // The open session's own event is recent: one older than the day limit would go by its age.
     database.insert(events).values({ sessionId: "open", eventId: "e", kind: "tool-call", observedAt: Date.now(), payloadJson: JSON.stringify("x".repeat(1_048_576)) }).run();
+    // Each session's ledger in the folder it ran in, last written when the old one ended.
+    const records = join(home, ".rerail", "sessions");
+    for (const session of ["old", "open"]) {
+      await mkdir(sessionDirectory(records, session), { recursive: true });
+      await writeFile(join(sessionDirectory(records, session), "events.jsonl"), "{\"type\":\"event\",\"eventId\":\"e\"}\n");
+      await utimes(join(sessionDirectory(records, session), "events.jsonl"), ended / 1000, ended / 1000);
+    }
 
     // Leave worker I/O and startup deadlines real. Advance only the hourly check.
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
@@ -49,12 +57,15 @@ describe("the daemon's history upkeep", () => {
 
     await vi.waitFor(() => expect(reports).toHaveBeenCalledWith(expect.objectContaining({ sessions: 1, audits: 0 })), { timeout: 20_000, interval: 50 });
     expect(database.select({ id: sessions.sessionId }).from(sessions).all()).toEqual([{ id: "open" }]);
-    const history = () => log.mock.calls.map(([line]) => String(line)).filter(line => line.includes("history limit") || line.includes("history kept"));
+    expect(await readdir(records)).toEqual([basename(sessionDirectory(records, "open"))]);
+    const history = () => log.mock.calls.map(([line]) => String(line))
+      .filter(line => line.includes("history limit") || line.includes("history kept") || line.includes("session ledger"));
+    const said = ["rerail daemon: session ledgers past the day limit removed 1, 0.0 MB\n", WARNING];
     await vi.waitFor(() => expect(history()).not.toEqual([]), { timeout: 5_000 });
-    expect(history()).toEqual([WARNING]);
+    expect(history()).toEqual(said);
     await vi.advanceTimersByTimeAsync(60_000);
     await vi.waitFor(() => expect(reports).toHaveBeenCalledWith(expect.objectContaining({ sessions: 0, overLimit: true })), { timeout: 10_000 });
-    expect(history()).toEqual([WARNING]);
+    expect(history()).toEqual(said);
   }, 30_000);
 
   const fits = { sessions: 0, events: 0, audits: 0, bytesBefore: 1, bytesAfter: 1, overLimit: false, keepMegabytes: 1 };
@@ -66,6 +77,11 @@ describe("the daemon's history upkeep", () => {
       line: "rerail daemon: giving back the database's free pages needs a rebuild, which needs 3.0 MB free on the disk that holds "
         + "/home/me/.rerail; it has 1.0 MB. The daemon looks again at each hourly upkeep and when it starts\n",
     },
+    {
+      what: "a session's ledger could not be removed",
+      over: { ...fits, ledgers: { removed: 0, bytes: 0, failed: [{ folder: "/home/me/w/.rerail/sessions/ab", code: "EBUSY" }], dueAt: 1 } },
+      line: "rerail daemon: could not remove the session ledger in /home/me/w/.rerail/sessions/ab (EBUSY); the daemon tries again at its next hourly upkeep\n",
+    },
   ])("says once that $what, and again only after a pass that found it no longer so", ({ over, line }) => {
     const lines: string[] = [];
     const report = upkeepReporter(text => lines.push(text));
@@ -73,6 +89,52 @@ describe("the daemon's history upkeep", () => {
     for (const kept of [over, over, fits, over]) report(kept);
 
     expect(lines).toEqual([line, line]);
+  });
+
+  it("says how many session ledgers a pass removed", () => {
+    const lines: string[] = [];
+
+    upkeepReporter(line => lines.push(line))({ ...fits, ledgers: { removed: 2, bytes: 2_097_152, failed: [] } });
+
+    expect(lines).toEqual(["rerail daemon: session ledgers past the day limit removed 2, 2.0 MB\n"]);
+  });
+
+  it("starts a pass at the next hour for a ledger the last pass could not remove, though the database has nothing due", async () => {
+    const home = await mkdtemp(join(tmpdir(), "rerail-upkeep-"));
+    cleanups.push(() => removeFolder(home));
+    const databasePath = join(home, "rerail.sqlite");
+    const database = openRerailDatabase(databasePath);
+    const ended = Date.now() - 40 * 86_400_000;
+    database.insert(sessions).values({ sessionId: "old", host: "claude-code", cwd: home, startedAt: ended - 1, endedAt: ended }).run();
+    database.$client.close();
+    const failed = { folder: join(home, ".rerail", "sessions", "ab"), code: "EBUSY" };
+    const answers: UpkeepPass[] = [
+      { ...fits, ledgers: { removed: 0, bytes: 0, failed: [failed], dueAt: Date.now() } },
+      { ...fits, ledgers: { removed: 1, bytes: 1, failed: [] } },
+    ];
+    const pass = vi.fn(async () => {
+      // The first pass removes the one session the database had due, as the thread's would.
+      const writer = openRerailDatabase(databasePath);
+      writer.delete(sessions).run();
+      writer.$client.close();
+      return answers.shift();
+    });
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    cleanups.push(() => { vi.useRealTimers(); });
+    const lines: string[] = [];
+
+    const upkeep = startHistoryUpkeep(databasePath, { intervalMs: 60_000, log: line => lines.push(line), pass });
+    await vi.waitFor(() => expect(lines).toHaveLength(1));
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(() => expect(lines).toHaveLength(2));
+    await vi.advanceTimersByTimeAsync(60_000);
+    await upkeep.stop();
+
+    expect(pass).toHaveBeenCalledTimes(2);
+    expect(lines).toEqual([
+      `rerail daemon: could not remove the session ledger in ${failed.folder} (EBUSY); the daemon tries again at its next hourly upkeep\n`,
+      "rerail daemon: session ledgers past the day limit removed 1, 0.0 MB\n",
+    ]);
   });
 
   it("says how many events a pass removed by their age, though the file kept its size", () => {

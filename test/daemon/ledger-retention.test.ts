@@ -1,0 +1,163 @@
+import { existsSync, mkdirSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { keepLedgersWithin, NODE_LEDGER_FILES, type LedgerFiles, type LedgerUpkeep } from "../../src/daemon/ledger-retention.js";
+import { checkouts, openRerailDatabase, repositories, sessions, type RerailDatabase } from "../../src/engine/index.js";
+import { sessionDirectory } from "../../src/runtime/index.js";
+import { temporaryDirectories } from "../support/hook-events.js";
+import { linkFolder } from "../support/platform/links.js";
+
+const temporaryDirectory = temporaryDirectories("rerail-ledger-retention-");
+const DAY = 86_400_000;
+const NOW = Date.UTC(2026, 11, 23, 12);
+const LINE = `${JSON.stringify({ type: "event", eventId: "e", kind: "tool-call", observedAt: NOW })}\n`;
+const NONE: LedgerUpkeep = { removed: 0, bytes: 0, failed: [] };
+const REMOVED_ONE: LedgerUpkeep = { removed: 1, bytes: Buffer.byteLength(LINE), failed: [] };
+
+/** A checkout's own records folder, where its sessions keep their ledgers. */
+const recordsOf = (checkout: string): string => join(checkout, ".rerail", "sessions");
+
+/** Writes the files of a session's ledger in `root`, each last written the days before `NOW` it names: its folder. */
+function ledger(root: string, sessionId: string, files: Record<string, number> = { "events.jsonl": 40 }): string {
+  const folder = sessionDirectory(root, sessionId);
+  mkdirSync(folder, { recursive: true });
+  for (const [name, days] of Object.entries(files)) {
+    writeFileSync(join(folder, name), name === "watermarks.jsonl" ? "{}\n" : LINE);
+    utimesSync(join(folder, name), (NOW - days * DAY) / 1000, (NOW - days * DAY) / 1000);
+  }
+  return folder;
+}
+
+/** A temporary folder with a database that records a checkout in it, and one that is gone. */
+async function recording(): Promise<{ folder: string; checkout: string; database: RerailDatabase }> {
+  const folder = await temporaryDirectory({ started: false });
+  const checkout = join(folder, "checkout");
+  mkdirSync(checkout);
+  const database = openRerailDatabase(join(folder, "rerail.sqlite"));
+  database.insert(repositories).values({ repositoryKey: "repo", displayName: "repo", createdAt: 1, updatedAt: 1 }).run();
+  for (const checkoutPath of [checkout, join(folder, "removed")]) {
+    database.insert(checkouts).values({ checkoutPath, repositoryKey: "repo", cloneId: checkoutPath, started: null, createdAt: 1, lastSeenAt: 1, accepted: true }).run();
+  }
+  return { folder, checkout, database };
+}
+
+/** One pass at `NOW`, with no environment unless given one, the database closed after. */
+function sweptOnce(database: RerailDatabase, options: { env?: NodeJS.ProcessEnv; files?: LedgerFiles } = {}): LedgerUpkeep {
+  try {
+    return keepLedgersWithin(database, { now: NOW, env: options.env ?? {}, ...(options.files === undefined ? {} : { files: options.files }) });
+  } finally {
+    database.$client.close();
+  }
+}
+
+describe("how long a session's ledger stays", () => {
+  it.each([
+    { what: "open in the database, however old its ledger", endedDays: null, files: { "events.jsonl": 40 }, swept: NONE },
+    { what: "ended within the day limit in the database", endedDays: 29, files: { "events.jsonl": 40 }, swept: NONE },
+    {
+      what: "gone from the database and written within the day limit, resumed on day 29", endedDays: undefined,
+      files: { "events.jsonl": 29, "watermarks.jsonl": 40 }, swept: { ...NONE, dueAt: NOW + DAY },
+    },
+    { what: "ended before the day limit", endedDays: 31, files: { "events.jsonl": 31 }, swept: REMOVED_ONE },
+    { what: "gone from the database and unwritten for the day limit", endedDays: undefined, files: { "events.jsonl": 31 }, swept: REMOVED_ONE },
+  ])("keeps or removes a ledger by its session: $what", async ({ endedDays, files, swept }) => {
+    const { checkout, database } = await recording();
+    if (endedDays !== undefined) {
+      const endedAt = endedDays === null ? null : NOW - endedDays * DAY;
+      database.insert(sessions).values({ sessionId: "s", host: "claude-code", cwd: checkout, startedAt: NOW - 50 * DAY, endedAt }).run();
+    }
+    const folder = ledger(recordsOf(checkout), "s", files);
+
+    expect(sweptOnce(database)).toEqual(swept);
+    expect(existsSync(folder)).toBe(swept.removed === 0);
+  });
+
+  it.each([
+    { link: ".rerail", at: (checkout: string) => join(checkout, ".rerail"), target: (elsewhere: string) => elsewhere },
+    {
+      link: "a session's folder", at: (checkout: string) => sessionDirectory(recordsOf(checkout), "s"),
+      target: (elsewhere: string) => sessionDirectory(join(elsewhere, "sessions"), "s"),
+    },
+  ])("follows no link at $link, which a repository can commit", async ({ at, target }) => {
+    const { folder, checkout, database } = await recording();
+    const elsewhere = join(folder, "elsewhere");
+    const old = ledger(join(elsewhere, "sessions"), "s");
+    mkdirSync(join(at(checkout), ".."), { recursive: true });
+    linkFolder(target(elsewhere), at(checkout));
+
+    expect(sweptOnce(database)).toEqual(NONE);
+    expect(readdirSync(old)).toEqual(["events.jsonl"]);
+  });
+
+  it("removes the ledgers of a checkout and of RERAIL_STORAGE_ROOT, and leaves every other file there", async () => {
+    const { folder, checkout, database } = await recording();
+    const root = join(folder, "records");
+    const own = ledger(root, "s", { "events.jsonl": 40, "watermarks.jsonl": 40 });
+    writeFileSync(join(own, "copy.jsonl"), LINE);
+    const before = ledger(recordsOf(checkout), "s");
+    // A session that opens makes its folder just before its first line.
+    const opening = sessionDirectory(root, "opening");
+    mkdirSync(opening);
+    // A folder of the person's own, though it holds a file named as a ledger is.
+    mkdirSync(join(root, "mine"));
+    writeFileSync(join(root, "mine", "events.jsonl"), LINE);
+    utimesSync(join(root, "mine", "events.jsonl"), (NOW - 40 * DAY) / 1000, (NOW - 40 * DAY) / 1000);
+    writeFileSync(join(root, "notes.txt"), "mine");
+
+    const swept = sweptOnce(database, { env: { RERAIL_STORAGE_ROOT: root } });
+
+    expect(swept).toEqual({ removed: 2, bytes: 2 * Buffer.byteLength(LINE) + 3, failed: [] });
+    expect(existsSync(before)).toBe(false);
+    expect(readdirSync(own)).toEqual(["copy.jsonl"]);
+    expect(readdirSync(root).sort()).toEqual([basename(own), basename(opening), "mine", "notes.txt"].sort());
+    expect(readdirSync(join(root, "mine"))).toEqual(["events.jsonl"]);
+  });
+
+  it("says a ledger it cannot remove and leaves it for the next pass", async () => {
+    const { checkout, database } = await recording();
+    const old = ledger(recordsOf(checkout), "s");
+    // As Windows answers while another program holds the file open without sharing its deletion.
+    const held: LedgerFiles = {
+      ...NODE_LEDGER_FILES,
+      unlink: () => {
+        throw Object.assign(new Error("resource busy or locked"), { code: "EBUSY" });
+      },
+    };
+
+    const failed = keepLedgersWithin(database, { now: NOW, env: {}, files: held });
+
+    expect(failed).toEqual({ ...NONE, failed: [{ folder: old, code: "EBUSY" }], dueAt: NOW });
+    expect(sweptOnce(database)).toEqual(REMOVED_ONE);
+    expect(existsSync(old)).toBe(false);
+  });
+
+  it.each(["readdir", "unlink"] as const)("passes over a ledger another daemon's pass removed at this one's %s", async point => {
+    const { folder, checkout, database } = await recording();
+    const old = ledger(recordsOf(checkout), "s");
+    const otherDatabase = openRerailDatabase(join(folder, "rerail.sqlite"), { readonly: true });
+    let other: LedgerUpkeep | undefined;
+    const otherPass = (): void => {
+      other ??= sweptOnce(otherDatabase);
+    };
+    const racing: LedgerFiles = point === "readdir"
+      ? {
+        ...NODE_LEDGER_FILES,
+        readdir: path => {
+          const names = NODE_LEDGER_FILES.readdir(path);
+          otherPass();
+          return names;
+        },
+      }
+      : {
+        ...NODE_LEDGER_FILES,
+        unlink: path => {
+          otherPass();
+          NODE_LEDGER_FILES.unlink(path);
+        },
+      };
+
+    expect(sweptOnce(database, { files: racing })).toEqual(NONE);
+    expect(other).toEqual(REMOVED_ONE);
+    expect(existsSync(old)).toBe(false);
+  });
+});
