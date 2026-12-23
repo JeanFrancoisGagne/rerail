@@ -1,6 +1,7 @@
 import { and, sql, type SQL } from "drizzle-orm";
 import type { RerailDatabase } from "../storage/database.js";
 import { inRepositories } from "../storage/schema.js";
+import type { StampedPart } from "../storage/session-history.js";
 
 /** The scopes a reader keeps each all-time figure for: the dashboard shows one repository or checkout at a time. */
 export const KEPT_SCOPES = 4;
@@ -26,6 +27,8 @@ export interface Above {
 
 /** One all-time figure's kept part (`K`) and its answer (`T`), as `KeptActivity` holds them. */
 export interface KeptPart<K, T> {
+  /** The stamp a write to what this part reads moves (`activity_stamps`). */
+  readonly stamped: StampedPart;
   /** The scope's history up to now: every receipt, and every audit but those still `running`. */
   whole(running: readonly string[]): K;
   /** Folds what came above the boundary into `kept`; false when it changes what `kept` holds, which is read whole again. */
@@ -57,11 +60,12 @@ type Kept = { stamp: string; boundary: Boundary; value: unknown };
  * Then the boundary moves up to what the refresh read, so the next one reads only what came after it. The audits outside
  * the scope written since and those running at the last read are read the same way, apart (`Above.outside`).
  *
- * Every write that changes a row below the boundary moves the scope's stamps (`activity_stamps`, which the session
- * history triggers write), and the kept part is read whole again: a finished audit's findings, finish or rule set
- * changed, an audit moved or deleted, a claim made or withdrawn on a finished audit with findings, a note, a receipt
- * changed or deleted, a session moved, deleted or taken into or out of a checkout while it steers, notes, claims or owns
- * an audit. An event, a receipt, an audit's start, its findings and its finish move none.
+ * Every write that changes a row below the boundary moves the scope's stamps of the parts that read it
+ * (`activity_stamps`, which the session history triggers write), and such a part is read whole again: a finished
+ * audit's findings, finish or rule set changed, an audit moved or deleted, a claim made or withdrawn on a finished audit
+ * with findings, a session moved, deleted or taken into or out of a checkout while it steers, notes, claims or owns an
+ * audit (both parts); a note or a receipt changed or deleted (the steers' alone); a rule set use deleted (the audits'
+ * alone). An event, a receipt, a note, an audit's start, its findings and its finish move none.
  */
 export class KeptActivity {
   // not checkout-keyed: by a read's repositories and checkout, at most KEPT_SCOPES of them.
@@ -73,7 +77,7 @@ export class KeptActivity {
       const key = JSON.stringify([scope.repositoryIds, scope.checkout]);
       const kept = this.#kept.get(key);
       this.#kept.delete(key);
-      const stamp = scopeStamp(database, scope.repositoryIds);
+      const stamp = scopeStamp(database, part.stamped, scope.repositoryIds);
       const next = (kept?.stamp === stamp ? folded(database, scope, part, kept) : undefined) ?? whole(database, scope, part);
       this.#keep(key, { stamp, boundary: { sequence: lastSequence(database), ...next.audits }, value: next.value });
       return part.answer(next.value, next.audits.running);
@@ -107,13 +111,13 @@ function whole<K, T>(database: RerailDatabase, scope: ActivityScope, part: KeptP
   return { audits: { ...lastAudit(database), running, outside }, value: part.whole(running) };
 }
 
-function scopeKeys(repositoryIds: ActivityScope["repositoryIds"]): string[] {
-  if (repositoryIds === undefined) return [""];
-  return [...new Set(typeof repositoryIds === "string" ? [repositoryIds] : repositoryIds)].map(id => `:${id}`);
+function scopeKeys(part: StampedPart, repositoryIds: ActivityScope["repositoryIds"]): string[] {
+  if (repositoryIds === undefined) return [part];
+  return [...new Set(typeof repositoryIds === "string" ? [repositoryIds] : repositoryIds)].map(id => `${part}:${id}`);
 }
 
-function scopeStamp(database: RerailDatabase, repositoryIds: ActivityScope["repositoryIds"]): string {
-  const keys = scopeKeys(repositoryIds);
+function scopeStamp(database: RerailDatabase, part: StampedPart, repositoryIds: ActivityScope["repositoryIds"]): string {
+  const keys = scopeKeys(part, repositoryIds);
   if (keys.length === 0) return "";
   return database.all<{ stamp: string }>(sql`SELECT scope || '=' || stamp AS stamp FROM activity_stamps
     WHERE scope IN (${sql.join(keys.map(key => sql`${key}`), sql`, `)}) ORDER BY scope`).map(row => row.stamp).join(";");

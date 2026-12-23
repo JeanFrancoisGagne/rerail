@@ -959,13 +959,14 @@ function allTimeActivity(reader: SqliteSessionReader, audits: SqliteAuditReader,
 }
 
 /**
- * An agent's audit in the checkout as the daemon writes one, in `session`: running with a finding so far, then finished
- * with one more, and the receipt of its steer, dated after the finish whichever is written first.
+ * An agent's audit in the checkout as the daemon writes one, in `session`: running with a finding so far and claimed by
+ * its session, then finished with one more, and the receipt of its steer, dated after the finish whichever is written first.
  */
 const runningAudit = (session: string) => `INSERT INTO audits (audit_id, session_id, workspace_root, scope, mode, revision,
   rule_revisions_json, rule_provenance_json, paths_json, started_at, finished_at, status, violations_json, failures_json)
   VALUES ('agent', '${session}', '/w/sub', 'repository', 'steer', 1, '[{"ruleId":"a","revision":1}]', '[]', '[]', 13, NULL,
-    'running', '[{"ruleId":"a","path":"agent.ts","code":"x"}]', '[]')`;
+    'running', '[{"ruleId":"a","path":"agent.ts","code":"x"}]', '[]');
+  INSERT INTO audit_claimants (audit_id, session_id) VALUES ('agent', '${session}')`;
 const FINISHED_AUDIT = `UPDATE audits SET status = 'completed', finished_at = 14,
     violations_json = '[{"ruleId":"a","path":"agent.ts","code":"x"},{"ruleId":"a","path":"last.ts","code":"x"}]' WHERE audit_id = 'agent'`;
 const agentSteer = (session: string) => `INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
@@ -1224,26 +1225,42 @@ describe("one database for every repository", () => {
   });
 
   // The dashboard asks for all-time activity at each refresh, while an agent audits and is steered in the scope, in a
-  // session where it declined a steer before, as every steer asks it to note. A read after nothing, after an audit
-  // started with a finding, and after it finished and its steer reached the agent costs the same however much history
-  // the scope holds, its notes included.
+  // session where it declined a steer before, as every steer asks it to note, and declines this one too. A read after
+  // nothing, after an audit started with a finding, after it finished, after its steer reached the agent and after its
+  // note costs the same however much history the scope holds, its notes included; the reads up to the audit's finish
+  // cost the same however many audits the session claimed before, its own or another repository's ties.
   it.each([["a repository", 0], ["a checkout", 1], ["the whole machine", 2]] as const)(
-    "reads %s's all-time rule activity again, after an audit, its finding and its steer in a session with a note, without reading its history", async (_, index) => {
+    "reads %s's all-time rule activity again, after an audit, its finding, its steer and its note in a session with a note, without reading its history", async (_, index) => {
       const [scope, checkout] = ACTIVITY_SCOPES[index];
-      const secondRead = async (older: number) => {
+      const each = "WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 300)";
+      // Audited, steered and noted sessions of the checkout, each in an interval of its own, each audit claimed by its
+      // session as the audit store writes a writer's audit.
+      const older = `${each} INSERT INTO sessions (session_id, host, repository_id, started_at, cwd, checkout_path)
+          SELECT 'older-' || v, 'omp', 'repo', v * 600000, '/w/sub', '/w/sub' FROM n;
+        ${each} ${auditColumns} SELECT 'older-' || v, 'older-' || v, '/w/sub', 'repository', 'steer', 1, '[]', '[]', '[]',
+          v * 600000 + 1, v * 600000 + 2, 'completed', json_array(json_object('ruleId', 'a', 'path', v || '.ts', 'code', 'x')), '[]' FROM n;
+        ${each} INSERT INTO audit_claimants (audit_id, session_id) SELECT 'older-' || v, 'older-' || v FROM n;
+        ${each} INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
+          SELECT 'older-' || v, 'receipt', 'steering-delivered', v * 600000 + 3, '{"ruleIds":["a"]}' FROM n;
+        ${each} INSERT INTO steer_feedback (id, rule_id, session_id, repository_id, reason, rerail_version, recorded_at)
+          SELECT 'older-' || v, 'a', 'older-' || v, 'repo', 'wrong', '1', v * 600000 + 4 FROM n`;
+      // The noted session's own earlier audits, claimed and steered, and another repository's ties it claimed.
+      const claimed = `${each} ${auditColumns} SELECT 'earlier-' || v, 'claimant', '/w/sub', 'repository', 'steer', 1, '[]', '[]', '[]',
+          3, 4, 'completed', json_array(json_object('ruleId', 'a', 'path', 'e' || v || '.ts', 'code', 'x')), '[]' FROM n;
+        ${each} INSERT INTO audit_claimants (audit_id, session_id) SELECT 'earlier-' || v, 'claimant' FROM n;
+        ${each} INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
+          SELECT 'claimant', 'earlier-' || v, 'steering-delivered', 4, '{"ruleIds":["a"]}' FROM n`;
+      const claimedElsewhere = `${each} INSERT INTO audits (audit_id, session_id, repository_id, attribution, workspace_root, scope,
+          mode, revision, rule_provenance_json, paths_json, started_at, finished_at, status, violations_json, failures_json)
+          SELECT 'away-' || v, NULL, 'other', 'tie', '/o', 'repository', 'steer', 1, '[]', '[]', 3, 4, 'completed',
+            json_array(json_object('ruleId', 'a', 'path', 'o' || v || '.ts', 'code', 'x')), '[]' FROM n;
+        ${each} INSERT INTO audit_claimants (audit_id, session_id) SELECT 'away-' || v, 'claimant' FROM n`;
+      const note = `INSERT INTO steer_feedback (id, rule_id, session_id, repository_id, reason, rerail_version, recorded_at)
+        VALUES ('declined', 'a', 'claimant', 'repo', 'wrong', '1', 16)`;
+      const secondRead = async (history: string) => {
         const { reader, writer, path } = await activityFixture();
         const audits = closeAfterTest(new SqliteAuditReader(path));
-        // Audited, steered and noted sessions of the checkout, each in an interval of its own.
-        const each = `WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < ${older})`;
-        writer.exec(`${each} INSERT INTO sessions (session_id, host, repository_id, started_at, cwd, checkout_path)
-            SELECT 'older-' || v, 'omp', 'repo', v * 600000, '/w/sub', '/w/sub' FROM n WHERE v <= ${older};
-          ${each} ${auditColumns} SELECT 'older-' || v, 'older-' || v, '/w/sub', 'repository', 'steer', 1, '[]', '[]', '[]',
-            v * 600000 + 1, v * 600000 + 2, 'completed', json_array(json_object('ruleId', 'a', 'path', v || '.ts', 'code', 'x')), '[]'
-            FROM n WHERE v <= ${older};
-          ${each} INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
-            SELECT 'older-' || v, 'receipt', 'steering-delivered', v * 600000 + 3, '{"ruleIds":["a"]}' FROM n WHERE v <= ${older};
-          ${each} INSERT INTO steer_feedback (id, rule_id, session_id, repository_id, reason, rerail_version, recorded_at)
-            SELECT 'older-' || v, 'a', 'older-' || v, 'repo', 'wrong', '1', v * 600000 + 4 FROM n WHERE v <= ${older}`);
+        writer.exec(history);
         // A view cannot take the INDEXED BY the machine's read names on audit_violations; its rollup rows lead it.
         const tables = ["sessions", "session_checkouts", "steer_sessions", "events", "steer_feedback", "audit_scopes", "audits",
           "audit_claimants", "rule_violation_rollup", "audit_rule_set_uses", "repository_session_totals", "checkout_session_totals",
@@ -1268,9 +1285,14 @@ describe("one database for every repository", () => {
           return seen;
         };
         read();
-        return [counted(""), counted(runningAudit("claimant")), counted(FINISHED_AUDIT), counted(agentSteer("claimant"))];
+        return [counted(""), counted(runningAudit("claimant")), counted(FINISHED_AUDIT), counted(agentSteer("claimant")), counted(note)];
       };
-      expect(await secondRead(300)).toEqual(await secondRead(0));
+      const none = await secondRead("");
+      expect(none[2]?.audits).toBeGreaterThan(0);
+      expect(await secondRead(older)).toEqual(none);
+      for (const [name, history] of [["claimed", claimed], ["claimed elsewhere", claimedElsewhere]] as const) {
+        expect((await secondRead(history)).slice(0, 3), name).toEqual(none.slice(0, 3));
+      }
     },
   );
 
@@ -1311,6 +1333,11 @@ describe("one database for every repository", () => {
       VALUES ('second', 'a', 'owner', 'repo', 'wrong', '1', 11)`],
     ["a note moves to another session", "", "UPDATE steer_feedback SET session_id = 'sibling' WHERE id = 'note'"],
     ["a note is removed", "", "DELETE FROM steer_feedback WHERE id = 'note'"],
+    // The newest note goes, which moves another repository's stamps only, and the next note written takes its rowid.
+    ["a note takes the rowid of another repository's note removed", `INSERT INTO steer_feedback (id, rule_id, session_id,
+      repository_id, reason, rerail_version, recorded_at) VALUES ('elsewhere', 'a', 'other', 'other', 'wrong', '1', 12)`,
+    `DELETE FROM steer_feedback WHERE id = 'elsewhere'; INSERT INTO steer_feedback (id, rule_id, session_id, repository_id, reason,
+      rerail_version, recorded_at) VALUES ('second', 'a', 'owner', 'repo', 'wrong', '1', 11)`],
     ["a claim is added", "", tieClaim],
     ["a claim moves to another repository's session", tieClaim, "UPDATE audit_claimants SET session_id = 'other' WHERE session_id = 'root'"],
     ["a claim is withdrawn", tieClaim, "DELETE FROM audit_claimants WHERE session_id = 'root'"],
@@ -1331,6 +1358,11 @@ describe("one database for every repository", () => {
     ["a receipt places a note on another repository's tie", "", `${tieRunning("away", "other")};
       INSERT INTO audit_claimants (audit_id, session_id) VALUES ('away', 'claimant'); ${tieFinished("away")};
       INSERT INTO events (session_id, event_id, kind, observed_at, payload_json) VALUES ('claimant', 'third', 'steering-delivered', 10, '{"ruleIds":["a"]}')`],
+    // The noted session's audit finished after its receipt before the note; a receipt dated at the note places it there.
+    ["a receipt dated at its note places it on an audit that finished after the receipt before", `${auditColumns} VALUES ('placed',
+      'claimant', '/w/sub', 'repository', 'steer', 1, '[]', '[]', '[]', 9, 10, 'completed', '[{"ruleId":"a","path":"placed.ts","code":"x"}]',
+      '[]')`, `INSERT INTO events (session_id, event_id, kind, observed_at, payload_json) VALUES ('claimant', 'third', 'steering-delivered',
+      10, '{"ruleIds":["a"]}')`],
     ["a tie that another repository's noted session claimed finishes", `INSERT INTO steer_feedback (id, rule_id, session_id, repository_id, reason,
       rerail_version, recorded_at) VALUES ('elsewhere', 'a', 'other', 'other', 'wrong', '1', 12)`, `${tieRunning("shared", "repo")};
       INSERT INTO audit_claimants (audit_id, session_id) VALUES ('shared', 'other'); ${tieFinished("shared")}`],
@@ -1562,7 +1594,7 @@ describe("one database for every repository", () => {
     expect(reader.sessionCount(0, undefined, claimed.checkout)).toBe(0);
   });
 
-  it("refreshes shared findings, claims, audit finishes and feedback on an open page", async () => {
+  it("refreshes shared findings, claims, audit finishes and feedback, written or changed, on an open page", async () => {
     const { store, reader, session, path, repositoryId } = await hudFixture("mine");
     store.openSession(session, 1);
     store.recordSteer(session, "sent", ["a"]);
@@ -1579,7 +1611,11 @@ describe("one database for every repository", () => {
       ["UPDATE audits SET finished_at = 2, status = 'completed'", { deliveredViolations: 1 }],
       [`INSERT INTO steer_feedback (id, rule_id, session_id, repository_id, reason, rerail_version, recorded_at)
         VALUES ('note', 'a', 'mine', 'hud-repository', 'wrong', '1', 3)`, { declinedViolations: 1 }],
+      ["UPDATE steer_feedback SET recorded_at = 0", { declinedViolations: 0 }],
+      ["UPDATE steer_feedback SET recorded_at = 3", { declinedViolations: 1 }],
       ["DELETE FROM steer_feedback", { declinedViolations: 0 }],
+      ["UPDATE audit_claimants SET session_id = 'mine', agent_id = 'second' WHERE session_id = 'other'", { sharedViolations: 0 }],
+      ["UPDATE audit_claimants SET session_id = 'other', agent_id = '' WHERE agent_id = 'second'", { sharedViolations: 1 }],
       ["DELETE FROM audit_claimants WHERE session_id = 'other'", { sharedViolations: 0 }],
       ["UPDATE audits SET finished_at = 4000000000000", { deliveredViolations: 0 }],
       // A receipt writes no session row: the page tells it by the session's newest receipt.

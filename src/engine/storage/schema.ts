@@ -526,7 +526,10 @@ export const auditScopes = sqliteTable("audit_scopes", {
   index("activity_checkout_repository").on(table.checkoutPath, table.repositoryId, table.startedAt, table.auditId),
 ]);
 
-/** A random stamp per scope that a write changing its rule activity moves: '' for the machine, ':' and a repository key. */
+/**
+ * A random stamp per all-time figure and scope that a write changing what the figure reads moves: the figure
+ * ('audits' or 'steers') for the machine, then ':' and a repository key for a repository.
+ */
 export const activityStamps = sqliteTable("activity_stamps", {
   scope: text("scope").primaryKey(),
   stamp: text("stamp").notNull(),

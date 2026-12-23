@@ -11,11 +11,18 @@ const claimants = (row: string) => `session_id IN (SELECT session_id FROM audit_
 const affected = (row: string) => `${mark(`session_id = ${row}.session_id`)}
     ${mark(`${row}.session_id IS NULL AND ${claimants(row)}`)}`;
 
-// A reader keeps a scope's all-time rule activity below a boundary until a write there moves its stamp: the machine's
-// (keyed '') and each repository's (':' and its key) that `repositories`, a select of `id`, names. A new receipt or
-// audit writes no row here: the reader finds the events and audits written since its last read by sequence and rowid.
-const stamp = (repositories: string, when = "1") => `INSERT INTO activity_stamps (scope, stamp)
-    SELECT scope, hex(randomblob(8)) FROM (SELECT '' AS scope UNION SELECT ':' || id FROM (${repositories}) WHERE id IS NOT NULL)
+/** The all-time figure a stamp keeps: the audits' (findings, claims, rule set uses) or the steers' (receipts, notes). */
+export type StampedPart = "audits" | "steers";
+const BOTH: readonly StampedPart[] = ["audits", "steers"];
+const STEERS: readonly StampedPart[] = ["steers"];
+
+// A reader keeps a scope's all-time rule activity below a boundary until a write to what a figure reads moves that
+// figure's stamp (`parts`): the machine's (keyed by the part) and each repository's (the part, ':' and its key) that
+// `repositories`, a select of `id`, names. A new receipt, note or audit writes no row here: the reader finds the
+// events, notes and audits written since its last read by sequence and rowid.
+const stamp = (repositories: string, when = "1", parts = BOTH) => `INSERT INTO activity_stamps (scope, stamp)
+    SELECT part || scope, hex(randomblob(8)) FROM (${parts.map(part => `SELECT '${part}' AS part`).join(" UNION ALL ")})
+      CROSS JOIN (SELECT '' AS scope UNION SELECT ':' || id FROM (${repositories}) WHERE id IS NOT NULL)
     WHERE ${when} ON CONFLICT DO UPDATE SET stamp = excluded.stamp;`;
 const sessionRepository = (row: string) => `SELECT repository_id AS id FROM sessions WHERE session_id = ${row}.session_id`;
 // An audit, a note and a rule set use name a repository and a session; a finding and a claim go by their audit's too.
@@ -274,16 +281,17 @@ const activityHistory = [
   `CREATE TRIGGER IF NOT EXISTS \`scope_receipt_insert\` AFTER INSERT ON events WHEN NEW.kind = 'steering-delivered'
     AND ${newReceiptInterval} BEGIN ${newSteers} END`,
   `CREATE TRIGGER IF NOT EXISTS \`scope_receipt_delete\` AFTER DELETE ON events WHEN OLD.kind = 'steering-delivered' BEGIN
-    ${oldSteers} ${stamp(sessionRepository("OLD"))} END`,
+    ${oldSteers} ${stamp(sessionRepository("OLD"), "1", STEERS)} END`,
   // A scrub rewrites a receipt's rules, which the steer figures count.
   `CREATE TRIGGER IF NOT EXISTS \`scope_receipt_update\` AFTER UPDATE OF session_id, kind, observed_at, payload_json ON events
-    WHEN OLD.kind = 'steering-delivered' OR NEW.kind = 'steering-delivered' BEGIN ${oldSteers} ${newSteers} ${stamp(bothSessions)} END`,
-  `CREATE TRIGGER IF NOT EXISTS \`scope_feedback_insert\` AFTER INSERT ON steer_feedback BEGIN ${newSteers} ${stamp(ownedRepositories("NEW"))} END`,
-  `CREATE TRIGGER IF NOT EXISTS \`scope_feedback_delete\` AFTER DELETE ON steer_feedback BEGIN ${oldSteers} ${stamp(ownedRepositories("OLD"))} END`,
+    WHEN OLD.kind = 'steering-delivered' OR NEW.kind = 'steering-delivered' BEGIN ${oldSteers} ${newSteers} ${stamp(bothSessions, "1", STEERS)} END`,
+  // A new note stamps nothing: the reader finds the notes written since by rowid.
+  `CREATE TRIGGER IF NOT EXISTS \`scope_feedback_insert\` AFTER INSERT ON steer_feedback BEGIN ${newSteers} END`,
+  `CREATE TRIGGER IF NOT EXISTS \`scope_feedback_delete\` AFTER DELETE ON steer_feedback BEGIN ${oldSteers} ${stamp(ownedRepositories("OLD"), "1", STEERS)} END`,
   `CREATE TRIGGER IF NOT EXISTS \`scope_feedback_update\` AFTER UPDATE OF session_id, rule_id, repository_id, recorded_at ON steer_feedback BEGIN
-    ${oldSteers} ${newSteers} ${stamp(bothNotes)} END`,
+    ${oldSteers} ${newSteers} ${stamp(bothNotes, "1", STEERS)} END`,
   // An audit's rule set uses are its count of audits per rule: a new audit's come with it.
-  `CREATE TRIGGER IF NOT EXISTS \`activity_uses_delete\` AFTER DELETE ON audit_rule_set_uses BEGIN ${stamp(ownedRepositories("OLD"))} END`,
+  `CREATE TRIGGER IF NOT EXISTS \`activity_uses_delete\` AFTER DELETE ON audit_rule_set_uses BEGIN ${stamp(ownedRepositories("OLD"), "1", ["audits"])} END`,
 ];
 
 const receipt = (row: "NEW" | "OLD") => mark(`session_id = ${row}.session_id AND ${row}.kind = 'steering-delivered'`);
@@ -362,4 +370,10 @@ export const SESSION_HISTORY_STATEMENTS = [
       END`,
     ];
   }),
+  `CREATE TRIGGER IF NOT EXISTS \`claims_page_update\` AFTER UPDATE OF session_id, audit_id ON audit_claimants BEGIN
+    ${mark(`session_id IN (OLD.session_id, NEW.session_id) OR ${claimants("OLD")} OR ${claimants("NEW")}`)}
+  END`,
+  `CREATE TRIGGER IF NOT EXISTS \`feedback_page_update\` AFTER UPDATE OF session_id, rule_id, recorded_at ON steer_feedback BEGIN
+    ${mark("session_id IN (OLD.session_id, NEW.session_id)")}
+  END`,
 ];

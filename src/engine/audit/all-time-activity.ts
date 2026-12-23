@@ -162,6 +162,7 @@ export type AuditAnswer = AuditParts & { extra: AuditParts };
 
 /** The all-time rule activity and sessions with a violation, kept below a reader's boundary (`KeptActivity`). */
 export class AllTimeAudits implements KeptPart<AuditParts, AuditAnswer> {
+  readonly stamped = "audits";
   readonly #database: RerailDatabase;
   readonly #scope: ActivityScope;
 
