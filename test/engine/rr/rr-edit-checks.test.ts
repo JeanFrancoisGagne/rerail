@@ -606,7 +606,7 @@ describe("a session's edits checked by its .rerail rules in the checkout's sessi
     expect(fake.steers).toHaveLength(1);
   });
 
-  it("drops a waited session preimage when a repository edit changes file content so external lines are not attributed to the session", async () => {
+  it("reports a waited session line at the session's next write, on the text a repository edit left, and none of that edit's lines", async () => {
     const assert = rule("assert");
     const slots = new RrRunSlots();
     const fake = checks([assert], "ai-output", root, slots);
@@ -615,25 +615,24 @@ describe("a session's edits checked by its .rerail rules in the checkout's sessi
     const { promise: otherRun, resolve: endOtherRun } = Promise.withResolvers<void>();
     void slots.take(() => otherRun);
     try {
-      onDisk("a.py", "x = 1\n");
-      await fake.check(1, written("a.py", "x = 1\n", ""));
+      onDisk("a.py", "assert mine\n");
+      await fake.check(1, written("a.py", "assert mine\n", ""));
       expect(fake.finished[0]).toMatchObject({ status: "completed", violations: [] });
       endOtherRun();
-      // External write introduces a violating line after the session check ended `waited`.
-      onDisk("a.py", "x = 1\nassert external\n");
-      const repoCheck = fake.edits.check([written("a.py", "x = 1\nassert external\n", "x = 1\n")], 2, "ai-output", "log", "repository");
+      // Another program adds a violating line after the session check ended `waited`, before its retry reads the file.
+      onDisk("a.py", "assert mine\nassert external\n");
+      const repoCheck = fake.edits.check([written("a.py", "assert mine\nassert external\n", "assert mine\n")], 2, "ai-output", "log", "repository");
       await vi.waitFor(() => expect(fake.runs).toHaveLength(2));
-      fake.runs[1]!(completed([finding("assert", "a.py", 1, 6, 21)]));
+      fake.runs[1]!(completed([finding("assert", "a.py", 0, 0, 11), finding("assert", "a.py", 1, 12, 27)]));
       await repoCheck;
-      // Next session edit appends a clean line; the external `assert external` line must not be attributed to the session.
-      onDisk("a.py", "x = 1\nassert external\ny = 2\n");
-      const next = fake.check(3, written("a.py", "x = 1\nassert external\ny = 2\n", "x = 1\nassert external\n"));
+      // The session's next edit appends a clean line: it reports the session's `assert mine`, which no check reported,
+      // measured from the waited edit's preimage, and not the other program's `assert external`.
+      onDisk("a.py", "assert mine\nassert external\ny = 2\n");
+      const next = fake.check(3, written("a.py", "assert mine\nassert external\ny = 2\n", "assert mine\nassert external\n"));
       await vi.waitFor(() => expect(fake.runs).toHaveLength(3));
-      fake.runs[2]!(completed([finding("assert", "a.py", 1, 6, 21)]));
+      fake.runs[2]!(completed([finding("assert", "a.py", 0, 0, 11), finding("assert", "a.py", 1, 12, 27)]));
       await next;
-      // The waited check and the repository's are each checked again in an audit of its own: the next edit's ends last.
-      expect(fake.finished.at(-1)).toMatchObject({ status: "completed", violations: [] });
-      expect(fake.steers).toEqual([]);
+      expect(fake.steers.map(s => [s.metadata?.revision, s.metadata?.generatedEdit?.violations.map(v => v.span?.startLine)])).toEqual([[3, [0]]]);
     } finally {
       vi.unstubAllEnvs();
     }
