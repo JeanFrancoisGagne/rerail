@@ -318,7 +318,7 @@ jobs:
           reused = reused_run()
           scope = "whole" if whole else "files-" + hashlib.sha256("\n".join(files).encode()).hexdigest()[:16]
           browser_rounds = rounds if repeating and matrices["e2e"] else 1
-          browser_timeout = 20 + 5 * browser_rounds if browser_rounds > 1 else 20
+          browser_timeout = 20 + 5 * browser_rounds if browser_rounds > 1 else 35  # ci.yml's own limit
           # Main's kept results must cover the same systems and number of rounds.
           if not (linux and windows) or browser_rounds > 1:
               scope += f"-{system}-{rounds}"
