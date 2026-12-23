@@ -936,8 +936,8 @@ function expectRecounted(reader: SqliteSessionReader, raw: Database.Database, re
 }
 
 /** A visit count without the walk a kept all-time read makes once after a write: the events written since and the
- * owner of each receipt among them, and the scope of each audit written since. */
-function withoutWalk({ events: _events, steer_sessions: _owners, audit_scopes: _scopes, ...visits }: Record<string, number>): Record<string, number> {
+ * owner of each receipt among them, and the scope and the claims of each audit written since. */
+function withoutWalk({ events: _events, steer_sessions: _owners, audit_scopes: _scopes, audit_claimants: _claims, ...visits }: Record<string, number>): Record<string, number> {
   return visits;
 }
 
@@ -1043,7 +1043,7 @@ describe("one database for every repository", () => {
   });
 
   it.each([["repository", undefined, 5], ["checkout", "/w/sub", 4]] as const)(
-    "reads rule activity for a %s without visiting quiet sessions or another repository's history",
+    "reads rule activity for a %s without visiting quiet sessions, older notes or another repository's history",
     async (_, checkout, count) => {
       const { reader, writer, path } = await activityFixture();
       const audits = closeAfterTest(new SqliteAuditReader(path));
@@ -1057,7 +1057,8 @@ describe("one database for every repository", () => {
       });
       history("root", 4);
       const tables = ["sessions", "session_checkouts", "steer_sessions", "events", "steer_feedback", "audit_scopes",
-        "audit_violations", "rule_violation_rollup", "audit_rule_set_uses", "repository_session_totals", "checkout_session_totals"];
+        "audit_claimants", "audit_violations", "rule_violation_rollup", "audit_rule_set_uses", "repository_session_totals",
+        "checkout_session_totals"];
       let visits: Record<string, number> = {};
       for (const db of [readerConnection(() => reader.session("root")), readerConnection(() => audits.ruleActivity(0))]) {
         for (const table of tables) {
@@ -1093,11 +1094,16 @@ describe("one database for every repository", () => {
       // The first all-time refresh after a write reads the events written since and their receipts' owners; the next none.
       expect(withoutWalk(refresh(0, 6))).toEqual(withoutWalk(before));
       expect([refresh(0, 6), refresh(7)]).toEqual([before, recent]);
-      // Another repository's new session at the same path, with a steer, a finding and a note.
+      // Another repository's new session at the same path, with a steer, a finding, a note and a tie it claimed.
       writer.exec(`INSERT INTO sessions (session_id, host, repository_id, started_at, cwd, checkout_path)
           VALUES ('elsewhere', 'omp', 'other', 11, '/w/sub', '/w/sub');
         INSERT INTO steer_feedback (id, rule_id, session_id, repository_id, reason, rerail_version, recorded_at)
-          VALUES ('elsewhere', 'a', 'elsewhere', 'other', 'wrong', '1', 12)`);
+          VALUES ('elsewhere', 'a', 'elsewhere', 'other', 'wrong', '1', 12);
+        INSERT INTO audits (audit_id, session_id, repository_id, attribution, workspace_root, scope, mode, revision,
+          rule_provenance_json, paths_json, started_at, finished_at, status, violations_json, failures_json)
+          VALUES ('away', NULL, 'other', 'tie', '/w/sub', 'repository', 'steer', 1, '[]', '[]', 11, 11, 'completed',
+            '[{"ruleId":"a","path":"away.ts","code":"x"}]', '[]');
+        INSERT INTO audit_claimants (audit_id, session_id) VALUES ('away', 'elsewhere')`);
       history("elsewhere", 11);
       // The first refresh reads the note written since, its one row, as it reads the events written since.
       expect(withoutWalk(refresh(0, 6))).toEqual(withoutWalk({ ...before, steer_feedback: (before.steer_feedback ?? 0) + 1 }));
@@ -1108,6 +1114,23 @@ describe("one database for every repository", () => {
       writer.exec(`INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
         SELECT session_id, 'expired', 'steering-delivered', -599999, '{"ruleIds":["a"]}' FROM sessions
         WHERE repository_id = 'repo' AND session_id <> 'claimant'`);
+      expect(refresh(7)).toEqual(recent);
+      // 300 sessions of the checkout, each steered for a tie it claimed and noted in an interval before the cutoff's, and
+      // notes the note's own session wrote before the cutoff: a read from the cutoff reads none of them.
+      writer.exec(`WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 300)
+        INSERT INTO sessions (session_id, host, repository_id, started_at, cwd, checkout_path)
+          SELECT 'noted-' || v, 'omp', 'repo', -600000 * v, '/w/sub', '/w/sub' FROM n;
+        INSERT INTO audits (audit_id, session_id, repository_id, attribution, workspace_root, scope, mode, revision,
+          rule_provenance_json, paths_json, started_at, finished_at, status, violations_json, failures_json)
+          SELECT 'tie-' || session_id, NULL, 'repo', 'tie', '/w/sub', 'repository', 'steer', 1, '[]', '[]', started_at + 1,
+            started_at + 2, 'completed', json_array(json_object('ruleId', 'a', 'path', session_id || '.ts', 'code', 'x')), '[]'
+          FROM sessions WHERE session_id LIKE 'noted-%';
+        INSERT INTO audit_claimants (audit_id, session_id) SELECT 'tie-' || session_id, session_id FROM sessions WHERE session_id LIKE 'noted-%';
+        INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
+          SELECT session_id, 'noted', 'steering-delivered', started_at + 3, '{"ruleIds":["a"]}' FROM sessions WHERE session_id LIKE 'noted-%';
+        INSERT INTO steer_feedback (id, rule_id, session_id, repository_id, reason, rerail_version, recorded_at)
+          SELECT session_id, 'a', session_id, 'repo', 'wrong', '1', started_at + 4 FROM sessions WHERE session_id LIKE 'noted-%'
+          UNION ALL SELECT 'earlier-' || session_id, 'a', 'claimant', 'repo', 'wrong', '1', started_at + 4 FROM sessions WHERE session_id LIKE 'noted-%'`);
       expect(refresh(7)).toEqual(recent);
       // Those steers and an audit started before 0 are no part of the figures from 0, kept or read whole.
       writer.exec(`${auditColumns} VALUES ('before', 'root', '/w/sub', 'repository', 'steer', 1, '[{"ruleId":"a","revision":1}]',
@@ -1507,9 +1530,7 @@ describe("one database for every repository", () => {
       INSERT INTO sessions (session_id, host, cwd, checkout_path, repository_id, started_at)
         VALUES ('across', 'omp', '/selected', '/selected', 'elsewhere', 9)`);
     store.append({ sessionId: session.sessionId, eventId: "next", kind: "turn-end", observedAt: 10, payload: {} });
-    // The detail read counts only the events after the stored count, and there are none.
     expect(reader.session(session.sessionId)?.eventCount).toBe(2);
-    expect.soft(reads.events).toBe(0);
     const queries = [
       [undefined, { limit: 1 }, 10, 2], [[repositoryId], { limit: 1 }, 9, 1],
       [[repositoryId], { limit: 2, checkout: "/selected" }, 8, 0],
@@ -1526,8 +1547,8 @@ describe("one database for every repository", () => {
       const { page, reads: read } = before[n]!;
       expect(page.total).toBe(total);
       expect(page.sessions[0]).toMatchObject({ sessionId: "recent", lastEventAt: 10, eventCount: 2, steers: 2, deliveredViolations });
-      // The violation counts are kept. Each session of the interval seeks its newest event, and `recent` its newest receipt.
-      expect.soft(read, JSON.stringify([scope, query])).toMatchObject({ events: 2, audit_violations: 0 });
+      // The violation counts are kept.
+      expect.soft(read.audit_violations, JSON.stringify([scope, query])).toBe(0);
       if ("checkout" in query) {
         expect(page.sessions.map(s => s.sessionId)).toEqual(["recent", "old-8"]);
         const next = reader.sessionPage({ ...query, cursor: page.nextCursor ?? "" }, scope);

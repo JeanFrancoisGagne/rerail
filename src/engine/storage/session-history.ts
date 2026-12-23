@@ -204,26 +204,27 @@ const checkoutHistory = [
   END`,
 ];
 
-// Keep only the interval of the last receipt, not the payload, so a receipt in the same interval writes no row here.
-// It can move backwards after a deletion or replay.
+// Keep only the interval of the last receipt and of the last note, not the rows, so a receipt or a note in the same
+// interval writes no row here. Either can move backwards after a deletion or replay.
 // The empty checkout key is the session itself. A new checkout membership can copy that row directly.
 export function indexSteers(filter: string): string {
-  return `INSERT INTO steer_sessions (session_id, checkout_key, repository_id, last_receipt_interval, has_feedback)
+  return `INSERT INTO steer_sessions (session_id, checkout_key, repository_id, last_receipt_interval, last_note_interval)
     WITH evidence AS MATERIALIZED (
       SELECT s.session_id, s.repository_id,
         (SELECT max(observed_at) FROM events WHERE session_id = s.session_id AND kind = 'steering-delivered') AS last_at,
-        EXISTS (SELECT 1 FROM steer_feedback WHERE session_id = s.session_id) AS notes
+        (SELECT max(recorded_at) FROM steer_feedback WHERE session_id = s.session_id) AS noted_at
       FROM sessions s WHERE ${filter}
-    ), active AS (SELECT session_id, repository_id, ${interval("last_at")} AS last_at, notes FROM evidence WHERE last_at IS NOT NULL OR notes)
-    SELECT session_id, '', repository_id, last_at, notes FROM active
-    UNION ALL SELECT a.session_id, ':' || c.checkout_path, a.repository_id, a.last_at, a.notes
+    ), active AS (SELECT session_id, repository_id, ${interval("last_at")} AS last_at, ${interval("noted_at")} AS noted_at
+      FROM evidence WHERE last_at IS NOT NULL OR noted_at IS NOT NULL)
+    SELECT session_id, '', repository_id, last_at, noted_at FROM active
+    UNION ALL SELECT a.session_id, ':' || c.checkout_path, a.repository_id, a.last_at, a.noted_at
       FROM active a CROSS JOIN session_checkouts c ON c.session_id = a.session_id WHERE 1
-    ON CONFLICT DO UPDATE SET last_receipt_interval = excluded.last_receipt_interval, has_feedback = excluded.has_feedback;`;
+    ON CONFLICT DO UPDATE SET last_receipt_interval = excluded.last_receipt_interval, last_note_interval = excluded.last_note_interval;`;
 }
 
-// A receipt whose interval the session's newest receipt already reached changes no row.
-const newReceiptInterval = `NOT EXISTS (SELECT 1 FROM steer_sessions WHERE session_id = NEW.session_id AND checkout_key = ''
-    AND last_receipt_interval >= ${interval("NEW.observed_at")})`;
+// A receipt or a note whose interval the session's newest one of its kind already reached changes no row.
+const newInterval = (column: string, at: string) => `NOT EXISTS (SELECT 1 FROM steer_sessions WHERE session_id = NEW.session_id AND checkout_key = ''
+    AND ${column} >= ${interval(at)})`;
 
 // A session may arrive after its audits. Until it does, only repository-owned audits have a scope.
 export function indexAudits(filter: string): string {
@@ -263,7 +264,7 @@ const activityHistory = [
     ${stamp("SELECT OLD.repository_id AS id UNION ALL SELECT NEW.repository_id", takesPart("NEW"))}
   END`,
   `CREATE TRIGGER IF NOT EXISTS \`scope_checkout_insert\` AFTER INSERT ON session_checkouts BEGIN
-    INSERT INTO steer_sessions SELECT session_id, ':' || NEW.checkout_path, repository_id, last_receipt_interval, has_feedback
+    INSERT INTO steer_sessions SELECT session_id, ':' || NEW.checkout_path, repository_id, last_receipt_interval, last_note_interval
     FROM steer_sessions WHERE session_id = NEW.session_id AND checkout_key = '';
     ${stamp("SELECT NEW.repository_id AS id", takesPart("NEW"))}
   END`,
@@ -279,14 +280,15 @@ const activityHistory = [
   `CREATE TRIGGER IF NOT EXISTS \`scope_audit_finished\` AFTER UPDATE OF status, finished_at, violations_json, rule_revisions_json ON audits
     WHEN OLD.status <> 'running' BEGIN ${stamp(auditScope("NEW"))} END`,
   `CREATE TRIGGER IF NOT EXISTS \`scope_receipt_insert\` AFTER INSERT ON events WHEN NEW.kind = 'steering-delivered'
-    AND ${newReceiptInterval} BEGIN ${newSteers} END`,
+    AND ${newInterval("last_receipt_interval", "NEW.observed_at")} BEGIN ${newSteers} END`,
   `CREATE TRIGGER IF NOT EXISTS \`scope_receipt_delete\` AFTER DELETE ON events WHEN OLD.kind = 'steering-delivered' BEGIN
     ${oldSteers} ${stamp(sessionRepository("OLD"), "1", STEERS)} END`,
   // A scrub rewrites a receipt's rules, which the steer figures count.
   `CREATE TRIGGER IF NOT EXISTS \`scope_receipt_update\` AFTER UPDATE OF session_id, kind, observed_at, payload_json ON events
     WHEN OLD.kind = 'steering-delivered' OR NEW.kind = 'steering-delivered' BEGIN ${oldSteers} ${newSteers} ${stamp(bothSessions, "1", STEERS)} END`,
   // A new note stamps nothing: the reader finds the notes written since by rowid.
-  `CREATE TRIGGER IF NOT EXISTS \`scope_feedback_insert\` AFTER INSERT ON steer_feedback BEGIN ${newSteers} END`,
+  `CREATE TRIGGER IF NOT EXISTS \`scope_feedback_insert\` AFTER INSERT ON steer_feedback
+    WHEN ${newInterval("last_note_interval", "NEW.recorded_at")} BEGIN ${newSteers} END`,
   `CREATE TRIGGER IF NOT EXISTS \`scope_feedback_delete\` AFTER DELETE ON steer_feedback BEGIN ${oldSteers} ${stamp(ownedRepositories("OLD"), "1", STEERS)} END`,
   `CREATE TRIGGER IF NOT EXISTS \`scope_feedback_update\` AFTER UPDATE OF session_id, rule_id, repository_id, recorded_at ON steer_feedback BEGIN
     ${oldSteers} ${newSteers} ${stamp(bothNotes, "1", STEERS)} END`,

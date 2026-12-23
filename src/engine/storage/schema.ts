@@ -508,11 +508,13 @@ export const steerSessions = sqliteTable("steer_sessions", {
   repositoryId: text("repository_id"),
   /** The ten-minute interval of the newest receipt. */
   lastReceiptInterval: integer("last_receipt_interval"),
-  hasFeedback: integer("has_feedback").notNull(),
+  /** The ten-minute interval of the newest note. */
+  lastNoteInterval: integer("last_note_interval"),
 }, table => [
   primaryKey({ columns: [table.sessionId, table.checkoutKey] }),
   index("steers_scope").on(table.checkoutKey, table.repositoryId, table.lastReceiptInterval, table.sessionId),
-  index("feedback_scope").on(table.checkoutKey, table.repositoryId, table.sessionId).where(sql`${table.hasFeedback} = 1`),
+  index("feedback_scope").on(table.checkoutKey, table.repositoryId, table.lastNoteInterval, table.sessionId)
+    .where(sql`${table.lastNoteInterval} IS NOT NULL`),
 ]);
 
 /** An ongoing audit's own checkout and the repository of its session, or its direct owner for a tie or unattributed audit. */
@@ -600,7 +602,7 @@ export const steerFeedback = sqliteTable(
   table => [
     index("steer_feedback_rule_recorded").on(table.ruleId, table.recordedAt),
     index("steer_feedback_repository").on(table.repositoryId),
-    index("steer_feedback_session").on(table.sessionId),
+    index("steer_feedback_session").on(table.sessionId, table.recordedAt),
   ],
 );
 
