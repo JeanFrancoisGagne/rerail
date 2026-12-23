@@ -472,6 +472,39 @@ describe("a session's .rerail runs after its edits", () => {
     }
   });
 
+  // The agent heard the session's `assert x`. A tie's `assert t` below it, its drops kept under "rr-checkout:tied",
+  // drops as another program's `import os` comes at revision 3, and the check the turn's end starts says it again; that
+  // steer drops too as `import re` comes at revision 4. The next turn's end says `assert t` once more, not `assert x`.
+  it("says a tie's line again at each drop, and never the session's line the agent heard", async () => {
+    vi.useFakeTimers();
+    const assert = rule("rr-sample-assert", [{ folder: "", mode: "steer" }]);
+    const { runs, steers, edits, write, runtime } = session([assert], "ai-output");
+    const path = "shop/twice.py";
+    const ran = async (text: string) => {
+      onDisk(path, text);
+      if (runs.length > 0) edits.turnEnded();
+      await vi.advanceTimersByTimeAsync(1);
+      runs.at(-1)!.end(assertsIn(assert.id, path, text));
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    try {
+      const before = "x = 1\nassert x\n";
+      write(1, written(path, before, "x = 1\n"));
+      await ran(before);
+      const tied = `${before}assert t\n`;
+      onDisk(path, tied);
+      edits.adopt([written(path, tied, before)], 2, "ai-output", "steer");
+      runtime.drops.drop({ revision: 2, scope: [path], lane: "rr-checkout:tied" }, 3);
+      await ran(`import os\n${tied}`);
+      runtime.drops.drop(steers.at(-1)!.metadata, 4);
+      await ran(`import re\nimport os\n${tied}`);
+      expect(steers.map(s => [s.metadata?.revision, s.metadata?.generatedEdit?.violations.map(violation => violation.span?.startLine)])).toEqual([[1, [1]], [3, [3]], [4, [4]]]);
+    } finally {
+      edits.close();
+      vi.useRealTimers();
+    }
+  });
+
   it("starts no child for a checkout removed while its run waited for the turn, and records its audit interrupted as removed", async () => {
     const worktree = join(root, "worktree-b");
     mkdirSync(worktree);
