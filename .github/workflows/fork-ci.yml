@@ -1134,7 +1134,9 @@ jobs:
     name: Rust engine (macOS tree watch, ${{ matrix.side.name }})
     needs: plan
     if: needs.plan.outputs.rust-macos != '[]'
-    runs-on: macos-15
+    # Intel, where ci.yml runs it on Apple silicon: GitHub gave this repository no arm64 macOS runner for hours and
+    # cancelled the job each time. ci.yml's own run on the pull request covers arm64.
+    runs-on: macos-15-intel
     # A cold cargo cache (a new toolchain or Cargo.lock) ran past 30 minutes on 17 December 2026.
     timeout-minutes: 60
     strategy:
