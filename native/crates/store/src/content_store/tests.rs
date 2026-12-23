@@ -2,6 +2,7 @@ use super::object_segments::CODEC_RAW;
 use super::publication::{AFTER_PUBLICATION_READ_HOOK, BEFORE_RELATIONSHIP_WRITE_HOOK};
 use super::reclamation::{
     EXECUTED_COLLECT_SQL, STORE_ABSOLUTE_LIMIT, STORE_HARD_LIMIT, STORE_SOFT_LIMIT, capacity_state,
+    no_file,
 };
 use super::rows::hash_params;
 use super::schema::SCHEMA_VERSION;
@@ -104,18 +105,37 @@ fn local_result_workspace(
     (workspace, candidate_catalog(label))
 }
 
+/// Windows may answer a stat of a write-ahead log or shared memory going away with ERROR_ACCESS_DENIED or
+/// ERROR_DELETE_PENDING: there it holds no bytes. The database file's such error, any other error, and those codes
+/// elsewhere fail the size check.
+#[test]
+fn only_windows_reads_a_side_file_going_away_as_no_bytes() {
+    for code in [5, 303] {
+        let error = std::io::Error::from_raw_os_error(code);
+        let read = [
+            no_file(&error, true, true),
+            no_file(&error, false, true),
+            no_file(&error, true, false),
+        ];
+        assert_eq!(read, [true, false, false], "{code}");
+    }
+    assert!(!no_file(&std::io::Error::from_raw_os_error(32), true, true));
+}
+
 /// A write-ahead log going away (removed while a handle is open, as SQLite removes it at the last connection's close)
-/// holds no bytes: the store's size is read, not refused.
+/// is read, not refused: where Windows fails its stat, it holds no bytes; where Windows answers from its folder
+/// entry, it holds the bytes the entry lists.
 #[cfg(windows)]
 #[test]
-fn a_side_file_going_away_counts_no_bytes() {
+fn a_side_file_going_away_counts_no_bytes_or_its_folder_entry_size() {
     let store = ContentStore::open_ephemeral().unwrap();
     let before = store.capacity().unwrap().bytes;
     let wal = std::path::PathBuf::from(format!("{}-wal", store.database_path.display()));
     let held = segments::removed_while_open(&wal);
+    let listed = fs::metadata(&wal).map_or(0, |entry| entry.len());
     let capacity = store.capacity().map(|c| c.bytes).map_err(|e| e.to_string());
     drop(held);
-    assert_eq!(capacity, Ok(before));
+    assert_eq!(capacity, Ok(before + listed));
 }
 
 #[test]

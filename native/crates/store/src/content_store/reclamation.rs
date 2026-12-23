@@ -225,7 +225,7 @@ impl ContentStore {
                         StoreError::Corrupt("content store size overflow".to_owned())
                     })?;
                 }
-                Err(error) if no_file(&error, !suffix.is_empty()) => {}
+                Err(error) if no_file(&error, !suffix.is_empty(), cfg!(windows)) => {}
                 Err(error) => return Err(StoreError::Io(error)),
             }
         }
@@ -625,11 +625,12 @@ pub(super) fn capacity_state(bytes: u64) -> CapacityState {
 }
 
 /// Whether a stat's error says the store's file holds no bytes: none is there, or, for a side file (`side`: the
-/// write-ahead log or shared memory, which SQLite deletes as the last connection closes), the one there is going away
-/// (`segments::going_away`).
-fn no_file(error: &std::io::Error, side: bool) -> bool {
+/// write-ahead log or shared memory, which SQLite deletes as the last connection closes), the error Windows
+/// (`windows`) may give for one going away (`segments::going_away`). Where Windows answers that stat from the side
+/// file's folder entry instead, its bytes count: they stay on the disk until its last handle closes.
+pub(super) fn no_file(error: &std::io::Error, side: bool, windows: bool) -> bool {
     error.kind() == std::io::ErrorKind::NotFound
-        || (side && super::segments::going_away(error, cfg!(windows)))
+        || (side && super::segments::going_away(error, windows))
 }
 
 /// The stored source of each of `hashes`, in their order, read on `connection` in one statement.

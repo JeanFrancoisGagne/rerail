@@ -153,20 +153,22 @@ fn occupied(stat: std::io::Result<()>, windows: bool) -> StoreResult<bool> {
     }
 }
 
-/// Whether a stat's error `e` says the name's file was removed and is going away: on Windows (`windows`), a file
-/// removed while a handle to it is open keeps its name until the last handle closes, and a stat of it answers
-/// ERROR_ACCESS_DENIED or ERROR_DELETE_PENDING.
+/// Whether a stat's error `e` is one Windows (`windows`) may give for a name a removed file still holds: a file removed
+/// while a handle to it is open can keep its name until the last handle closes, and a stat of that name can then fail
+/// with ERROR_ACCESS_DENIED or ERROR_DELETE_PENDING, or answer from the name's folder entry. ERROR_ACCESS_DENIED also
+/// answers a name this account may not open, which the error does not tell apart: either way a file holds the name.
 pub fn going_away(e: &std::io::Error, windows: bool) -> bool {
     windows && matches!(e.raw_os_error(), Some(5 | 303))
 }
 
-/// A file made at `path` and removed while the returned handle keeps it open (opened for DELETE, shared for delete,
-/// its delete disposition set): Windows keeps the name until that handle closes. For the cases of a name going away.
+/// A file of a few bytes made at `path` and removed while the returned handle keeps it open (opened for DELETE, shared
+/// for delete, its delete disposition set): Windows keeps the name until that handle closes. For the cases of a name
+/// going away.
 #[cfg(all(windows, any(test, feature = "test-hooks")))]
 pub fn removed_while_open(path: &Path) -> std::fs::File {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem as fs;
-    std::fs::write(path, []).expect("a file to remove");
+    std::fs::write(path, b"removed while open").expect("a file to remove");
     let share = fs::FILE_SHARE_READ | fs::FILE_SHARE_WRITE | fs::FILE_SHARE_DELETE;
     let file = std::fs::OpenOptions::new().access_mode(fs::DELETE).share_mode(share).open(path).expect("the file opened for DELETE");
     let info = fs::FILE_DISPOSITION_INFO { DeleteFile: true };
