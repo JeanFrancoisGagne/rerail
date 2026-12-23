@@ -4,6 +4,8 @@ import { data, hasPendingPackDefinitions, packById, setScope, ui } from "../../.
 import * as shell from "../../../ui/shell.js";
 import { editedIn } from "../../../ui/render/rule-changes.js";
 import { currentNeeds } from "../../../ui/views/index.js";
+import { enter as enterSessions } from "../../../ui/views/sessions.js";
+import { loadRepoRuleCounts, repoRuleCounts } from "../../../ui/repo-rule-counts.js";
 import type { MergeAssistStatus } from "../../../src/engine/index.js";
 import { sampleStatus } from "../../support/merge-assist/status.js";
 
@@ -434,13 +436,13 @@ describe("the dashboard following the daemon's change stream", () => {
     }
   });
 
-  // Two needs hold two reads each: the one that lands is drawn whatever became of the other.
+  // Two needs hold two reads each: the one that lands is drawn whatever became of the other, and the need is not in.
   const sinceInstall = (url: URL): boolean => url.pathname === "/api/rules/activity" && url.searchParams.get("since") === "0";
   it.each([
     { other: "the since-install activity read failed", view: "pack" as View, session: null, fails: true },
     { other: "the since-install activity read is held", view: "pack" as View, session: null, fails: false },
     { other: "the selected session's violations read is held", view: "sessions" as View, session: "s1", fails: false },
-  ])("draws a need's read a short wait after it lands, though $other", async ({ view, session, fails }) => {
+  ])("draws a need's read a short wait after it lands, still loading, though $other", async ({ view, session, fails }) => {
     const other = Promise.withResolvers<void>();
     const lands = Promise.withResolvers<void>();
     const answers: Record<string, unknown> = {
@@ -457,7 +459,7 @@ describe("the dashboard following the daemon's change stream", () => {
       return path in answers ? json(answers[path]) : undefined;
     });
     const drawn: unknown[] = [];
-    atEachDraw(() => drawn.push(session === null ? data.activitySessions : data.sessionDetail.get(session)?.loaded));
+    atEachDraw(() => drawn.push([session === null ? data.activitySessions : data.sessionDetail.get(session)?.loaded, data.loaded]));
     ui.view = view;
     ui.selectedSession = session;
 
@@ -468,11 +470,111 @@ describe("the dashboard following the daemon's change stream", () => {
       lands.resolve();
       await after(100);
 
-      expect(drawn.slice(before)).toEqual([session === null ? 3 : true]);
+      expect(drawn.slice(before)).toEqual([[session === null ? 3 : true, false]]);
     } finally {
       other.resolve();
       lands.resolve();
       await settle();
+      ui.selectedSession = null;
+    }
+  });
+
+  it("draws the reads that land within a short wait of the first one not drawn when that wait ends, and a later one a short wait after it lands", async () => {
+    const repositories = Promise.withResolvers<void>();
+    const packs = Promise.withResolvers<void>();
+    const activity = Promise.withResolvers<void>();
+    readsThrough(async path => {
+      if (path === "/api/repositories") await repositories.promise;
+      if (path === "/api/rule-packs") {
+        await packs.promise;
+        return json({ packs: [{ id: "typescript", name: "TypeScript", rules: [{ id: "no-any" }] }] });
+      }
+      if (path === "/api/rules/activity") {
+        await activity.promise;
+        return json({ rules: {}, sessions: 3 });
+      }
+      if (path !== "/api/repository/rules") return undefined;
+      return json({ rules: [{ rule: { id: "no-any" }, folder: "", on: true, source: { kind: "pack", id: "typescript" } }], unavailable: [] });
+    });
+    const start = Date.now();
+    const drawn: unknown[] = [];
+    atEachDraw(() => drawn.push([Date.now() - start, data.rules.size, data.packs.length, data.activitySessions]));
+
+    try {
+      // A new scope's pack page: its rules land at 0 ms, its packs at 60 ms and its activity at 120 ms, while its
+      // repositories read is held.
+      await openOn("pack");
+      await after(60);
+      packs.resolve();
+      await settle();
+      await after(60);
+      activity.resolve();
+      await settle();
+      await after(100);
+
+      expect(drawn).toEqual([[100, 1, 1, null], [220, 1, 1, 3]]);
+    } finally {
+      repositories.resolve();
+      packs.resolve();
+      activity.resolve();
+      await settle();
+    }
+  });
+
+  it("draws each repository's rule count a short wait after it lands, while another repository's count is held", async () => {
+    const held = Promise.withResolvers<void>();
+    readsThrough(async (path, url) => {
+      const key = url.searchParams.get("repository");
+      if (path !== "/api/repository/rules" || (key !== "store" && key !== "billing")) return undefined;
+      if (key === "billing") await held.promise;
+      return json({ rules: [{ rule: { id: "no-any" }, folder: "", on: true, source: { kind: "pack", id: "typescript" } }], unavailable: [] });
+    });
+    const drawn: unknown[] = [];
+    atEachDraw(() => drawn.push([repoRuleCounts("store"), repoRuleCounts("billing")]));
+
+    try {
+      void loadRepoRuleCounts(["store", "billing"]);
+      await after(100);
+
+      expect(drawn).toEqual([[{ total: 1, on: 1 }, null]]);
+    } finally {
+      held.resolve();
+      await loadRepoRuleCounts([]);
+      await after(100);
+    }
+  });
+
+  it.each([
+    { selected: "s9", drawn: [[false, 0], [true, 0], [true, 1]] },
+    { selected: "s8", drawn: [[false, 0], [true, 0]] },
+  ])("draws a clicked session's transcript as it lands though its violations read is held, and those as they land while $selected is selected", async ({ selected, drawn }) => {
+    const violations = Promise.withResolvers<void>();
+    const answers: Record<string, unknown> = {
+      "/api/sessions/s9": { session: { sessionId: "s9", eventCount: 1, endedAt: null }, gaps: null, declined: { violations: 0 } },
+      "/api/sessions/s9/events": { events: [], nextAfter: 0 },
+      "/api/violations": { violations: [], total: 0, nextCursor: null },
+    };
+    readsThrough(async path => {
+      if (path === "/api/violations") await violations.promise;
+      return path in answers ? json(answers[path]) : undefined;
+    });
+    const seen: unknown[] = [];
+    shell.connectShell({ render: () => seen.push([data.sessionDetail.get("s9")?.loaded ?? false, data.sessionFindings.pages]) });
+
+    try {
+      enterSessions({ view: "sessions", session: "s9" });
+      await settle();
+      expect(seen).toEqual([[false, 0], [true, 0]]);
+
+      ui.selectedSession = selected;
+      violations.resolve();
+      await settle();
+
+      expect(seen).toEqual(drawn);
+    } finally {
+      violations.resolve();
+      await settle();
+      shell.connectShell({ render: () => {}, enter: () => {} });
       ui.selectedSession = null;
     }
   });
@@ -695,10 +797,11 @@ describe("the dashboard following the daemon's change stream", () => {
     expect([data.disconnected, loadedAtDraw.at(-1)]).toEqual([true, true]);
   });
 
-  // A health answer that finds a release: the daemon and its version stay, as in most answers that move what a page shows.
-  const releaseFound = { version: "1", pid: 1, update: { latest: "9.9.9" } };
+  // A health answer that moves only the channel this computer updates from: the daemon and its version stay, as in
+  // most answers that move what a page shows.
+  const channelMoved = { version: "1", pid: 1, updateChannel: "next" };
   it.each([
-    { path: "/healthz", body: releaseFound, shown: () => data.health, drawn: releaseFound },
+    { path: "/healthz", body: channelMoved, shown: () => data.health, drawn: channelMoved },
     { path: "/api/repositories", body: { repositories: [{ repositoryKey: "A", name: "app" }] }, shown: () => data.repositories.length, drawn: 1 },
   ])("draws what $path brings as it lands after the poll's rules read failed", async ({ path, body, shown, drawn }) => {
     const held = Promise.withResolvers<void>();

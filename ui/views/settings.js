@@ -179,11 +179,11 @@ function uninstall() {
       copyButton(UNINSTALL_COMMAND, "Copy uninstall command"))));
 }
 
-/** After each poll, read every repo's rule count again (one 304 each when nothing changed). */
+/** After each poll, read every repo's rule count again (one 304 each when nothing changed); each is drawn as it lands. */
 function refreshCounts() {
   if (data.updatedAt === 0 || countsRound === data.updatedAt) return;
   countsRound = data.updatedAt;
-  loadRepoRuleCounts(data.repositories.map(r => r.repositoryKey)).then(changed => { if (changed) invalidate(); });
+  void loadRepoRuleCounts(data.repositories.map(r => r.repositoryKey));
 }
 
 export function render(root) {

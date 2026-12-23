@@ -4,7 +4,6 @@
  */
 import { h, setContent, icon } from "../dom.js";
 import { data } from "../state.js";
-import { invalidate } from "../shell.js";
 import { loadRepoRuleCounts } from "../repo-rule-counts.js";
 import { repoHint, repoMeta, repoOption } from "../render/repos.js";
 
@@ -22,11 +21,11 @@ function note(seen) {
 /** The poll whose repository list the rule counts were last read for. */
 let countedAt = -1;
 
-/** Each listed repository's rules, read once per poll so the list says what each one holds. */
+/** Each listed repository's rules, read once per poll so the list says what each one holds; each is drawn as it lands. */
 function loadCounts(list) {
   if (countedAt === data.updatedAt || list.length === 0) return;
   countedAt = data.updatedAt;
-  loadRepoRuleCounts(list.map(r => r.repositoryKey)).then(changed => { if (changed) invalidate(); }, () => { /* the list keeps On or Off */ });
+  void loadRepoRuleCounts(list.map(r => r.repositoryKey));
 }
 
 export function render(root) {

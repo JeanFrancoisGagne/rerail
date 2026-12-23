@@ -21,7 +21,8 @@ let selecting = null;
 
 /**
  * Select a session and load it: its head and first transcript page, and its violations (the previous selection's are
- * dropped). Resolves to the transcript's load error (`null` on success) so a caller can tell a missing session from a slow one.
+ * dropped), each drawn as it lands while the session is still selected. Resolves to the transcript's load error (`null`
+ * on success) so a caller can tell a missing session from a slow one, once both reads are done and `then` ran.
  */
 async function selectSession(id, then) {
   if (id !== ui.selectedSession) ui.sessRule = null;
@@ -29,13 +30,13 @@ async function selectSession(id, then) {
   ui.resumeOpen = false;
   invalidate();
   if (id === null) return null;
-  const violations = loadSessionFindings(id).catch(e => console.warn("session violations failed", e));
+  const drawn = () => { if (ui.selectedSession === id) renderNow(); };
+  const violations = loadSessionFindings(id).catch(e => console.warn("session violations failed", e)).then(drawn);
   const load = loadSession(id).then(() => null, e => e);
   selecting = load;
-  const [error] = await Promise.all([load, violations]);
+  const [error] = await Promise.all([load.then(failure => { drawn(); return failure; }), violations]);
   if (selecting === load) selecting = null;
   if (error) console.warn("session load failed", error);
-  renderNow();
   if (then) then();
   return error;
 }

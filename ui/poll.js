@@ -345,11 +345,14 @@ async function loadPacksShown() {
   return changed || before.size !== data.missingPacks.size || [...before].some(id => !data.missingPacks.has(id));
 }
 
+/** The fields of a health answer that move in every answer and that no page draws. */
+const HEALTH_UNSHOWN = new Set(["uptimeMs", "gitStarts"]);
+
 /**
- * What the page shows of a health answer (`health`): its uptime and Git start counts move in every answer and are
- * drawn nowhere, so an answer that moves only those brings no change.
+ * What the page may show of a health answer (`health`): every field but those that move in every answer
+ * (`HEALTH_UNSHOWN`), so an answer that moves only those brings no change, and a field the daemon adds counts.
  */
-const healthShown = health => JSON.stringify(health && [health.version, health.pid, health.database, health.experiments, health.update, health.model]);
+const healthShown = health => JSON.stringify(health && Object.entries(health).filter(([field]) => !HEALTH_UNSHOWN.has(field)));
 
 /**
  * The daemon's health. Its experiment list gates reads and resets that gate when the daemon restarts. Whether it
@@ -988,13 +991,21 @@ const LANDED_WAIT = 100;
 let landedTimer = null;
 
 /**
- * A read of the poll `asked` answered: the needs it brings are in. A change it brings is drawn with the poll's own draw
- * when the poll ends within `LANDED_WAIT` of the first read not drawn yet, else when that wait is over (`drawLanded`),
- * whatever else is still out; a read that lands after its poll failed is drawn the same way.
+ * A read of the poll `asked` answered: the needs it brings are in, and a change it brings is drawn (`drawChange`); a
+ * read that lands after its poll failed is drawn the same way.
  */
 function landed(asked, changed, needs) {
   if (needs !== null) answered(needs, asked.range);
-  if (changed) landedTimer ??= setTimeout(drawLanded, LANDED_WAIT);
+  if (changed) drawChange();
+}
+
+/**
+ * A read brought a change the page shows: it is drawn with the poll's own draw when the poll ends within `LANDED_WAIT`
+ * of the first read not drawn yet, else when that wait is over (`drawLanded`), whatever else is still out. A read
+ * outside the poll (each repository's rule count) is drawn the same way, so reads that land together draw once.
+ */
+export function drawChange() {
+  landedTimer ??= setTimeout(drawLanded, LANDED_WAIT);
 }
 
 /** The wait is over: draws what the reads brought. A listener that throws is reported, as at the poll's draw. */

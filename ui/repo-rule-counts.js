@@ -1,9 +1,11 @@
 /**
  * How many rules each repository Rerail knows has, and how many of them run, read from that repository's own rules
  * (`GET /api/repository/rules?repository=<key>`). Each read is conditional on the ETag of the counts it holds, so a round
- * where nothing changed costs one 304 per repository.
+ * where nothing changed costs one 304 per repository. Each count that changed is drawn as it lands, with the poll's
+ * reads (`drawChange`), whatever became of the other repositories' reads.
  */
 import { get } from "./api.js";
+import { drawChange } from "./poll.js";
 import { ruleCountsOf } from "./repo-rules.js";
 
 /** repositoryKey → `{ etag, counts: { total, on } }`. */
@@ -31,8 +33,14 @@ async function readCounts(keys) {
   const listed = new Set(keys);
   const dropped = [...known.keys()].filter(key => !listed.has(key));
   for (const key of dropped) known.delete(key);
-  const changed = await Promise.all([...listed].map(loadOne));
+  const changed = await Promise.all([...listed].map(key => loadOne(key).then(drawn)));
   return dropped.length > 0 || changed.some(Boolean);
+}
+
+/** A count read landed: one that changed is drawn (`drawChange`). Whether it changed. */
+function drawn(changed) {
+  if (changed) drawChange();
+  return changed;
 }
 
 /**

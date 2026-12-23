@@ -618,6 +618,7 @@ declare module "*/ui/views/overview.js" {
 }
 
 declare module "*/ui/views/sessions.js" {
+  export function enter(route: import("*/ui/routes.js").Route): void;
   /** Warning banner in the session header when the session's latest audit failed. */
   export function renderAuditFailure(
     root: unknown,
