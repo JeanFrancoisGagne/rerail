@@ -82,7 +82,7 @@ it.each([
     if (loss === "evaluation threw") enforcer.turnEnded();
     else enforcer.refreshCodeRules();
     await enforcer.settleGeneratedEdits();
-    expect(queued).toMatchObject([{ revision, generatedEdit: { violations: [
+    expect(queued).toMatchObject([{ revision, generatedEdit: { trigger: { kind: "edit" }, violations: [
       { ruleId: "test:needle", path: "a.py", span: { startLine: line, startColumn: 4 } },
     ] } }]);
     enforcer.refreshCodeRules();
@@ -91,6 +91,70 @@ it.each([
     expect(queued).toHaveLength(1);
   } finally {
     vi.restoreAllMocks();
+    await enforcer.close();
+  }
+});
+
+it("checks an edit whose check always throws once more at the next event, then only at the turn's end", async () => {
+  const root = await realpath(await temporaryDirectory());
+  const generatedText = "a = NEEDLE\n";
+  await writeFile(join(root, "a.py"), generatedText);
+  const ended: string[] = [];
+  const enforcer = new NativeCodeRuleEnforcer(needleCatalog(), {
+    workspaceRoot: root, scope: "ai-output", mode: "steer",
+    audits: { start: input => input.paths.join(","), finish(id, result) { ended.push(`${id} ${result.status}`); }, progress() {}, interrupt() {} },
+    steerDelivery: { requestSteer: async () => {} },
+  });
+  try {
+    await enforcer.openWorkspace("throws");
+    vi.spyOn(loadNativeBinding().CodeRuleDslWorkspace.prototype, "tryApply").mockImplementation(() => { throw new Error("evaluation failed"); });
+    await enforcer.auditGeneratedEdits("throws", {
+      revision: 1, checkpoints: ["edit"], edits: [{ path: "a.py", language: "python", previousText: "a = 1\n", generatedText }],
+    });
+    await enforcer.settleGeneratedEdits();
+    for (let event = 0; event < 3; event += 1) {
+      enforcer.refreshCodeRules();
+      await enforcer.settleGeneratedEdits();
+    }
+    enforcer.turnEnded();
+    await enforcer.settleGeneratedEdits();
+    expect(ended).toEqual(["a.py failed", "a.py failed", "a.py failed"]);
+  } finally {
+    vi.restoreAllMocks();
+    await enforcer.close();
+  }
+});
+
+it("lists an event's failed look for what the checks owe under its own name, until a later look succeeds", async () => {
+  const root = await realpath(await temporaryDirectory());
+  await writeFile(join(root, "a.py"), "a = NEEDLE\n");
+  let refused = false;
+  const enforcer = new NativeCodeRuleEnforcer(needleCatalog(), {
+    workspaceRoot: root, scope: "ai-output", mode: "steer",
+    steerDelivery: {
+      sourceRevision: () => 1,
+      wasUndelivered: () => {
+        if (refused) throw new Error("drop query failed");
+        return false;
+      },
+      requestSteer: async () => {},
+    },
+  });
+  try {
+    await enforcer.openWorkspace("owed");
+    await enforcer.auditGeneratedEdits("owed", {
+      revision: 1, checkpoints: ["edit"], edits: [{ path: "a.py", language: "python", previousText: "a = 1\n", generatedText: "a = NEEDLE\n" }],
+    });
+    await enforcer.settleGeneratedEdits();
+    refused = true;
+    enforcer.refreshCodeRules();
+    const failed = enforcer.snapshotStatus().failures;
+    refused = false;
+    enforcer.refreshCodeRules();
+    expect([failed, enforcer.snapshotStatus().failures]).toEqual([
+      [{ clauseId: "owed", code: "adapter-error", message: "drop query failed", stage: "evaluate" }], [],
+    ]);
+  } finally {
     await enforcer.close();
   }
 });

@@ -1,6 +1,6 @@
 import type { DirectoryAnalysisRegistration } from "../native/analysis-scope.js";
-import { constants, type Dirent, type Stats } from "node:fs";
-import { openNoFollow } from "../no-follow.js";
+import { type Dirent, type Stats } from "node:fs";
+import { MAX_SOURCE_BYTES, readInCheckout } from "./edit-findings/checkout-file.js";
 import { lstat, mkdtemp, opendir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, posix, relative, resolve, sep } from "node:path";
@@ -76,11 +76,8 @@ import { EngineCallTimeout, withinEngineDeadline } from "../native/engine-call-d
 import { IGNORED_DIRECTORIES } from "./ignored-directories.js";
 import { SENSITIVE_FILE_NAMES, SENSITIVE_FOLDER_NAMES, sensitiveByName } from "../path-boundary.js";
 
-export { SOURCE_LANGUAGES };
+export { SOURCE_LANGUAGES, MAX_SOURCE_BYTES };
 
-
-/** The largest source file the repository walk reads. */
-export const MAX_SOURCE_BYTES = 32_000_000;
 /** The most bytes of edit text the enforcer keeps in memory for its checks; an edit past it is kept in a spool file. */
 export const MAX_PENDING_BYTES = 8 * 1024 * 1024;
 const AUDIT_BATCH_FILES = 32;
@@ -1187,11 +1184,13 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
     }
   }
 
+  /** Checks again what this session's native checks owe; a failure to look is listed under its own name until a look succeeds. */
   #retryOwed(): void {
     try {
-      this.#owed.turnEnded();
+      this.#owed.event();
+      this.#readFailures.delete("owed");
     } catch (error) {
-      this.#readFailures.set("catalog", failure("catalog", "adapter-error", errorMessage(error), undefined, "evaluate"));
+      this.#readFailures.set("owed", failure("owed", "adapter-error", errorMessage(error), undefined, "evaluate"));
     }
   }
 
@@ -2162,9 +2161,11 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
     // Let a log batch finish its own audit before taking its queue slot.
     if (version >= file.revision) await this.#pump;
     const revision = this.#retryRevision(file, version);
-    const edit = await this.#currentEdit(path, language);
+    const edit = this.#currentEdit(path, language);
+    if (!this.#owesFromDisk(file, edit, attributed)) return;
     const stored = await this.#retryFromDisk(file, edit, version, attributed);
-    // A new write takes the record. A log batch only makes this read stale: leave it for the next event.
+    // A new write takes the record. A log batch or another session's change only makes this read stale: it waits for
+    // the turn's end, which checks the file again.
     if (stored && this.#retryStillCurrent(file, version, revision)) {
       stored.timedOut = timedOut;
       this.#retryEdit({ ...file, revision }, stored);
@@ -2180,10 +2181,23 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
     return this.#owed.current([file]).length > 0 && this.#versions.get(file.edit.path) === version && this.#retryRevision(file, version) === revision;
   }
 
+  /**
+   * Whether `edit`, the file on disk now, still holds lines the check from disk owes `file`. In ai-output scope one that
+   * is gone or holds none of the agent's lines owes nothing more, and one that cannot be read is recorded with the
+   * failure the edit's own check records (`#readFailureForEdit`): each is forgotten, so no later event reads it again.
+   */
+  #owesFromDisk(file: Gathered, edit: CodeRuleEdit, attributed: AuditAttributed): boolean {
+    const { scope, mode, revision } = file;
+    if (scope !== "ai-output" || (edit.generatedText !== undefined && hasSurvivingGeneratedLines(scope, file.edit, file.base, edit.generatedText))) return true;
+    const unread = this.#readFailureForEdit(edit.path, edit);
+    if (unread !== undefined) this.#recordImmediate(scope, mode, revision, [edit.path], [unread], attributed);
+    this.#owed.forget([file]);
+    return false;
+  }
+
   async #retryFromDisk(file: Gathered, edit: CodeRuleEdit, version: number, attributed: AuditAttributed): Promise<StoredEdit | undefined> {
     const { scope, mode } = file;
-    const { path, generatedText } = edit;
-    if (scope === "ai-output" && (generatedText === undefined || !hasSurvivingGeneratedLines(scope, file.edit, file.base, generatedText))) return undefined;
+    const { path } = edit;
     try {
       const stored = await this.#store(edit, version, scope, mode, attributed);
       if (scope === "ai-output") stored.projected = { edit: file.edit, base: file.base };
@@ -2194,9 +2208,9 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
     }
   }
 
-  async #currentEdit(path: string, language: CodeRuleSourceLanguage): Promise<CodeRuleEdit> {
+  #currentEdit(path: string, language: CodeRuleSourceLanguage): CodeRuleEdit {
     try {
-      const generatedText = await this.#currentText(path);
+      const generatedText = this.#currentText(path);
       return { path, language, generatedText };
     } catch (error) {
       if (error instanceof Error && "code" in error && error.code === "ENOENT") return { path, language, deleted: true };
@@ -2204,34 +2218,12 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
     }
   }
 
-  /**
-   * Whether `path` still names the file opened as `opened`, inside this checkout: it resolves below the checkout's real
-   * folder, and its name holds that same file. Asked by place and identity, never by spelling: where names ignore case
-   * (Windows, and macOS by default) the realpath spells each name as stored, not as the session wrote it.
-   */
-  async #stillNamed(path: string, opened: { dev: bigint; ino: bigint }): Promise<boolean> {
-    const absolute = resolve(this.#workspaceRoot, path);
-    if (!withinCheckout(await realpath(this.#workspaceRoot), await realpath(absolute))) return false;
-    const named = await lstat(absolute, { bigint: true });
-    return named.dev === opened.dev && named.ino === opened.ino;
-  }
-
-  /** Read only the regular file still named by this path in its checkout. */
-  async #currentText(path: string): Promise<string> {
+  /** The text of the regular file this path names in its checkout now, read as every check from disk reads it. */
+  #currentText(path: string): string {
     if (!this.#ownsEdit(path)) throw new Error("Source no longer belongs to this checkout");
-    const absolute = resolve(this.#workspaceRoot, path);
-    const handle = await openNoFollow(absolute, constants.O_RDONLY | constants.O_NONBLOCK);
-    try {
-      const info = await handle.stat({ bigint: true });
-      if (!info.isFile()) throw new Error("Source is not a regular file");
-      if (info.size > MAX_SOURCE_BYTES) throw new Error("Source exceeds the per-file byte budget");
-      if (!(await this.#stillNamed(path, info))) throw new Error("Source changed location before it could be checked");
-      const bytes = await handle.readFile();
-      if (bytes.includes(0)) throw new Error(BINARY_SOURCE_MESSAGE);
-      return bytes.toString("utf8");
-    } finally {
-      await handle.close();
-    }
+    const bytes = readInCheckout(this.#workspaceRoot, path);
+    if (bytes.includes(0)) throw new Error(BINARY_SOURCE_MESSAGE);
+    return bytes.toString("utf8");
   }
 
   #readyViolationsAt(revision: number): Map<string, CodeRuleViolation[]> {

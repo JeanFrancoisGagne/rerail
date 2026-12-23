@@ -1,5 +1,6 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
@@ -14,6 +15,7 @@ import { RrRunQueue } from "../../../src/engine/rr/rr-run-queue.js";
 import { RrRunSlots } from "../../../src/engine/rr/rr-run-slots.js";
 import type { RrBudgets, RrFinding, RrRun, RrRunOutcome } from "../../../src/engine/rr/rr-runner.js";
 import { defaultRerailHome } from "../../../src/engine/index.js";
+import { symlinkOrSkip } from "../../support/platform/links.js";
 import { removeFolder } from "../../support/platform/remove-folder.js";
 import { installPackDirectory, removeInstalledPacks, uninstallPack, versionOf } from "../../support/installed-packs.js";
 import { fixturesPath } from "../../support/oracles.js";
@@ -233,6 +235,71 @@ describe("a session's .rerail runs after its edits", () => {
       vi.useRealTimers();
     }
   });
+
+  it("checks an edit whose run keeps missing its turn once more at once, then only at the turn's end, and steers it once", async () => {
+    vi.useFakeTimers();
+    const assert = rule("rr-sample-assert", [{ folder: "", mode: "steer" }]);
+    const { runs, finished, steers, write, slots, edits } = session([assert]);
+    const held = Promise.withResolvers<void>();
+    void slots.take(() => held.promise);
+    try {
+      write(1, written("a.py"));
+      await vi.advanceTimersByTimeAsync(1);
+      for (let wait = 0; wait < 4; wait += 1) await vi.advanceTimersByTimeAsync(30_010);
+      edits.turnEnded();
+      await vi.advanceTimersByTimeAsync(30_010);
+      expect(finished.map(result => result.failures?.map(failure => failure.code))).toEqual([["budget-exceeded"], ["budget-exceeded"], ["budget-exceeded"]]);
+      held.resolve();
+      edits.turnEnded();
+      await vi.advanceTimersByTimeAsync(1);
+      runs.at(-1)!.end(completed([finding("rr-sample-assert", "a.py", 0, 0, 5)]));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(runs).toHaveLength(1);
+      expect(steers.map(s => s.metadata?.revision)).toEqual([1]);
+    } finally {
+      held.resolve();
+      edits.close();
+      vi.useRealTimers();
+    }
+  });
+
+  // In ai-output scope the retry reads the file, as the native check from disk does: a link at its name or a FIFO is no
+  // file it can check.
+  it.for(["a link to a file outside the checkout that holds the text it wrote", "a FIFO"])(
+    "runs nothing for a waited edit whose file became %s", async (became, context) => {
+      if (became === "a FIFO" && process.platform === "win32") context.skip("Windows has no FIFO");
+      vi.useFakeTimers();
+      const assert = rule("rr-sample-assert", [{ folder: "", mode: "steer" }]);
+      const { runs, finished, write, slots, edits } = session([assert], "ai-output");
+      const held = Promise.withResolvers<void>();
+      void slots.take(() => held.promise);
+      const outside = mkdtempSync(join(tmpdir(), "rr-edit-runs-outside-"));
+      const file = join(root, "replaced.py");
+      try {
+        onDisk("replaced.py", "x = 1\n");
+        write(1, written("replaced.py"));
+        await vi.advanceTimersByTimeAsync(1);
+        rmSync(file);
+        if (became === "a FIFO") execFileSync("mkfifo", [file]);
+        else {
+          writeFileSync(join(outside, "replaced.py"), "x = 1\n");
+          symlinkOrSkip(context, join(outside, "replaced.py"), file);
+        }
+        await vi.advanceTimersByTimeAsync(30_010);
+        held.resolve();
+        edits.turnEnded();
+        await vi.advanceTimersByTimeAsync(10);
+        expect(runs).toEqual([]);
+        expect(finished.map(result => result.failures?.map(failure => failure.code))).toEqual([["budget-exceeded"]]);
+      } finally {
+        held.resolve();
+        edits.close();
+        vi.useRealTimers();
+        rmSync(file, { force: true });
+        await removeFolder(outside);
+      }
+    },
+  );
 
   it("reports the oldest unchecked lines only at the newest revision when a write overtakes a retry", async () => {
     vi.useFakeTimers();
@@ -712,6 +779,22 @@ describe("a session's .rerail runs when the session or its rules change", () => 
     );
     expect(finishedAudits).toMatchObject([{ status: "failed", failures: [{ code: "adapter-error" }] }]);
     expect(retried).toEqual([["unsettled.py"]]);
+  });
+
+  it("writes an error a check throws after recording its outcome to the daemon's log, once", async () => {
+    const owed = new OwedEdits(root);
+    const file = owed.note({ edit: written("settled.py"), base: written("settled.py"), revision: 1, scope: "touched-files", mode: "steer" });
+    const finished: AuditResult[] = [];
+    const log = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    try {
+      await owed.runAttempt([file], { finish: result => void finished.push(result), retry: async () => undefined }, attempt => {
+        attempt.complete({ status: "completed" });
+        throw new Error("steer failed");
+      });
+      expect([finished, log.mock.calls]).toEqual([[{ status: "completed" }], [["rerail: a .rerail check failed after it recorded its outcome: steer failed\n"]]]);
+    } finally {
+      log.mockRestore();
+    }
   });
 });
 
