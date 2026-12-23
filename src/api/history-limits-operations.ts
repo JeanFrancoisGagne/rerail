@@ -8,10 +8,12 @@ import { ApiError, defineOperation, writtenWhenFree, type Operation } from "./op
 
 /** A day to ten years; 64 MB, about a busy morning of agent work, to 1 TB. */
 const historyLimitsSchema = z.object({
-  keepDays: z.number().int().min(1).max(3_650).describe("Days to keep a session after it ends or while it stays suspended."),
+  keepDays: z.number().int().min(1).max(3_650)
+    .describe("Days to keep each event, and each audit after it finishes, whatever its session's state: ended, resumed, suspended or open."),
   keepMegabytes: z.number().int().min(64).max(1_048_576)
-    .describe("Above this many megabytes in use, the daemon removes the oldest sessions their agent ended. Open sessions, sessions "
-      + "the daemon ended within the day limit and Since install records can exceed it."),
+    .describe("Above this many megabytes in use, the daemon removes more, oldest first: sessions their agent ended, finished "
+      + "repository-owned audits and feedback without a session, then events older than 7 days. The last 7 days of events, "
+      + "audits within the day limit and Since install records can exceed it."),
 }).strict();
 
 export const historyLimitsOperations: readonly Operation[] = [
@@ -28,9 +30,9 @@ export const historyLimitsOperations: readonly Operation[] = [
     id: "history_limits_set",
     method: "PUT",
     path: "/api/history/limits",
-    summary: "Change how much history this computer keeps. At startup and every hour the daemon removes ended sessions with their "
-      + "events, feedback and audits, oldest first. Either limit also expires finished audits and feedback without a session. "
-      + "Sessions suspended longer than the day limit expire even without an end event. People only.",
+    summary: "Change how much history this computer keeps. At startup and every hour the daemon removes each event older than the "
+      + "day limit and each audit that finished that long ago, whatever its session's state, and each session that ended before "
+      + "then with its feedback; above the size limit, more. People only.",
     body: historyLimitsSchema,
     output: historyLimitsSchema,
     handler: async (stores, input, caller) => {

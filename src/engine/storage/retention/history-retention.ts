@@ -228,7 +228,7 @@ const rebuildDue = (pages: Pages): boolean => pages.free >= pages.used;
 
 /** The same remedy in the daemon log and in `rerail status`, including outside a checkout. */
 export function historyLimitWarning(keepMegabytes: number): string {
-  return `Rerail database: over the ${keepMegabytes} MB history limit. The daemon ends sessions that stay suspended past the day limit in Settings. `
+  return `Rerail database: over the ${keepMegabytes} MB history limit. The last 7 days of events and the audits within the day limit in Settings stay. `
     + "To free space now, run rerail reset in a repository to erase its history and Since install counts.";
 }
 

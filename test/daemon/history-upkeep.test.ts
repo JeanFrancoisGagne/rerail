@@ -9,8 +9,8 @@ import { events, historyLimits, openRerailDatabase, sessions } from "../../src/e
 import { removeFolder } from "../support/platform/remove-folder.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
-const WARNING = "rerail daemon: Rerail database: over the 1 MB history limit. The daemon ends sessions that stay suspended past the day limit in "
-  + "Settings. To free space now, run rerail reset in a repository to erase its history and Since install counts.\n";
+const WARNING = "rerail daemon: Rerail database: over the 1 MB history limit. The last 7 days of events and the audits within the day "
+  + "limit in Settings stay. To free space now, run rerail reset in a repository to erase its history and Since install counts.\n";
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
@@ -57,16 +57,21 @@ describe("the daemon's history upkeep", () => {
     expect(history()).toEqual([WARNING]);
   }, 30_000);
 
-  it("says once that a disk lacks the room for the rebuild, and again only after a pass that found room", () => {
+  const fits = { sessions: 0, events: 0, audits: 0, bytesBefore: 1, bytesAfter: 1, overLimit: false, keepMegabytes: 1 };
+  it.each([
+    { what: "the database exceeds its size limit", over: { ...fits, overLimit: true }, line: WARNING },
+    {
+      what: "a disk lacks the room for the rebuild",
+      over: { ...fits, roomShort: { folder: "/home/me/.rerail", needed: 3 * 1_048_576, free: 1_048_576 } },
+      line: "rerail daemon: giving back the database's free pages needs a rebuild, which needs 3.0 MB free on the disk that holds "
+        + "/home/me/.rerail; it has 1.0 MB. The daemon looks again at each hourly upkeep and when it starts\n",
+    },
+  ])("says once that $what, and again only after a pass that found it no longer so", ({ over, line }) => {
     const lines: string[] = [];
-    const report = upkeepReporter(line => lines.push(line));
-    const fits = { sessions: 0, events: 0, audits: 0, bytesBefore: 1, bytesAfter: 1, overLimit: false, keepMegabytes: 1 };
-    const short = { ...fits, roomShort: { folder: "/home/me/.rerail", needed: 3 * 1_048_576, free: 1_048_576 } };
+    const report = upkeepReporter(text => lines.push(text));
 
-    for (const kept of [short, short, fits, short]) report(kept);
+    for (const kept of [over, over, fits, over]) report(kept);
 
-    const line = "rerail daemon: giving back the database's free pages needs a rebuild, which needs 3.0 MB free on the disk that holds "
-      + "/home/me/.rerail; it has 1.0 MB. The daemon looks again at each hourly upkeep and when it starts\n";
     expect(lines).toEqual([line, line]);
   });
 
