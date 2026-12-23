@@ -20,7 +20,7 @@ import { borrowConnection, flushRecordWrites, openRecordWriter, type BorrowedCon
 import { nameOnce, type StoredListLog } from "../engine/storage/stored-list.js";
 import { ruleConfigurationSignature } from "../engine/catalog/rule-configuration.js";
 import type { RuleCatalog } from "../engine/catalog/repository-model.js";
-import { auditClaimants, audits, auditViolations, checkouts, events, inRepositories, ownedByRepository, ruleViolationRollup, sessionInScope, sessions, steerFeedback, workLinks, type WorkLinkRow } from "../engine/storage/schema.js";
+import { auditClaimants, audits, auditViolations, checkouts, events, inRepositories, ownedByRepository, ruleViolationRollup, sessions, steerFeedback, workLinks, type WorkLinkRow } from "../engine/storage/schema.js";
 import { violationIdentity } from "../engine/storage/audit-history.js";
 import { activityKey, receiptSize, SESSION_INTERVAL } from "../engine/storage/session-history.js";
 import { KeptActivity, receiptsAbove, type Above, type KeptPart } from "../engine/audit/kept-activity.js";
@@ -139,7 +139,7 @@ export interface DeclineNote {
   /** The one line the agent gave the person. */
   reason: string;
   recordedAt: number;
-  /** The audit that steered the rule's violations the agent declined ({@link DECLINED_AUDIT}); null when none did. */
+  /** The audit that steered the rule's violations the agent declined (`declinedAudit`); null when none did. */
   auditId: string | null;
 }
 
@@ -301,7 +301,6 @@ const declinedAudit = (ties: SQL) => sql`(
       ORDER BY tied.startedAt DESC, tied.seq DESC LIMIT 1)
   ) ORDER BY startedAt DESC, seq DESC LIMIT 1)`;
 
-const DECLINED_AUDIT = declinedAudit(CLAIMED_TIES);
 const PAGE_TIES = sql`page_ties tied`;
 const PAGE_DECLINED_AUDIT = declinedAudit(PAGE_TIES);
 
@@ -327,7 +326,7 @@ function steerActivity(scope: Scope, checkout?: string, since?: number) {
   return { prefix: sql`${requestedTies(owners)},`, notes: sql`note.session_id IN (${feedback})`, ties: PAGE_TIES };
 }
 
-/** Each audit and rule (`auditId`, `ruleId`) of `session` whose steer a note declined (`DECLINED_AUDIT`). */
+/** Each audit and rule (`auditId`, `ruleId`) of `session` whose steer a note declined (`declinedAudit`). */
 const declinedSteersOf = (session: SQL, ties: SQL) => sql`SELECT ${declinedAudit(ties)} AS auditId, note.rule_id AS ruleId FROM ${steerFeedback} note WHERE note.session_id = ${session}`;
 
 /**
@@ -353,11 +352,12 @@ const declinedViolationCount = (session: SQL, scope: Scope, ties: SQL, checkout?
 
 /**
  * The `declined_steers` table of a read: each audit and rule (`auditId`, `ruleId`) of a steer a note declined
- * (`DECLINED_AUDIT`), once however many notes name it. `notes` scopes the notes. Notes are few, so they drive a read.
+ * (`declinedAudit`), once however many notes name it, or once for each session whose notes do (`sessionId`) when
+ * `bySession`. `notes` scopes the notes. Notes are few, so they drive a read.
  */
-const declinedSteers = (notes: SQL, ties: SQL) => sql`
+const declinedSteers = (notes: SQL, ties: SQL, bySession = false) => sql`
   declined_steers AS (
-    SELECT DISTINCT ${declinedAudit(ties)} AS auditId, note.rule_id AS ruleId
+    SELECT DISTINCT ${declinedAudit(ties)} AS auditId, note.rule_id AS ruleId${bySession ? sql`, note.session_id AS sessionId` : sql``}
     FROM ${steerFeedback} note WHERE ${notes}
   )`;
 
@@ -385,7 +385,7 @@ const violationsOfSteers = (steers: string, since: number, scope: Scope, checkou
  * often started by then. `valid` is `readPastDamage`'s test. A session's ties are read as `CLAIMED_TIES` reads them. The
  * answer holds each audit and rule once.
  */
-const deliveredAudits = (receipts: SQL | undefined, valid: SQL, ties = CLAIMED_TIES) => {
+const deliveredAudits = (receipts: SQL | undefined, valid: SQL, ties: SQL) => {
   const latest = sql`(
     SELECT ${events.sessionId} AS sessionId, rule.value AS ruleId, max(${events.observedAt}) AS lastAt
     FROM ${events}, ${receiptRules(valid)}
@@ -429,24 +429,39 @@ const declinedDeliveredViolationCount = (session: SQL, scope: Scope, checkout?: 
     INTERSECT
     SELECT violation FROM ${violationsOfSteerSet(deliveredSteersOf(session), scope, checkout)}))`;
 
-/** Match receipts and notes using the same rule and session IDs the audit store uses to select findings. */
+/**
+ * Match receipts and notes using the same rule and session IDs the audit store uses to select findings: those of the
+ * read's sessions that hold them (`outcomeOwned`), each placed against the ties its own session claimed (`requestedTies`).
+ */
 export function violationOutcomeQuery({ outcome }: {
   outcome?: ViolationHistoryOutcomeFilter["kind"] | undefined;
 }): Pick<ViolationHistoryQuery, "outcomeFilter"> {
   if (outcome === undefined) return {};
   if (outcome === "logged") return { outcomeFilter: () => ({ kind: outcome }) };
   const outcomeFilter: NonNullable<ViolationHistoryQuery["outcomeFilter"]> = (repositoryIds, { ruleId, sessionId }) => {
-    const scoped = (session: SQL) => and(
-      sessionId === null ? undefined : sql`${session} = ${sessionId}`,
-      sessionInScope(session, repositoryIds),
-    );
-    const notes = and(scoped(sql`note.session_id`), ruleId === null ? undefined : sql`note.rule_id = ${ruleId}`) ?? sql`1 = 1`;
-    const declined = sql`SELECT ${DECLINED_AUDIT} AS auditId, note.rule_id AS ruleId FROM ${steerFeedback} note WHERE ${notes}`;
+    const notes = and(outcomeOwned(sql`note.session_id`, repositoryIds, sessionId, sql`has_feedback = 1`),
+      ruleId === null ? undefined : sql`note.rule_id = ${ruleId}`) ?? sql`1 = 1`;
+    const declined = sql`WITH ${requestedTies(sql`SELECT note.session_id FROM ${steerFeedback} note WHERE ${notes}`)}
+      SELECT ${PAGE_DECLINED_AUDIT} AS auditId, note.rule_id AS ruleId FROM ${steerFeedback} note WHERE ${notes}`;
     if (outcome === "declined") return { kind: outcome, declined };
-    const receipts = and(eq(events.kind, "steering-delivered"), scoped(sql`${events.sessionId}`), ruleId === null ? undefined : sql`rule.value = ${ruleId}`);
-    return { kind: outcome, declined, delivered: deliveredAudits(receipts, sql`json_valid(${events.payloadJson})`) };
+    const receipt = sql`last_receipt_interval IS NOT NULL`;
+    const receipts = and(eq(events.kind, "steering-delivered"), outcomeOwned(sql`${events.sessionId}`, repositoryIds, sessionId, receipt),
+      ruleId === null ? undefined : sql`rule.value = ${ruleId}`);
+    const ties = requestedTies(steerOwners(repositoryIds, undefined, sessionId === null ? receipt : sql`${receipt} AND session_id = ${sessionId}`));
+    return { kind: outcome, declined, delivered: sql`WITH ${ties} ${deliveredAudits(receipts, sql`json_valid(${events.payloadJson})`, PAGE_TIES)}` };
   };
   return { outcomeFilter };
+}
+
+/**
+ * Whether the note or receipt of `session` is History's: of the session asked for, if any, and of a session of the
+ * read's repositories that holds the `evidence` (`steerOwners`), any session for the machine.
+ */
+function outcomeOwned(session: SQL, repositoryIds: Scope, sessionId: string | null, evidence: SQL): SQL | undefined {
+  return and(
+    sessionId === null ? undefined : sql`${session} = ${sessionId}`,
+    repositoryIds === undefined ? undefined : sql`${session} IN (${steerOwners(repositoryIds, undefined, evidence)})`,
+  );
 }
 
 export interface SessionPageQuery {
@@ -1566,27 +1581,29 @@ function insertEvent(database: RerailDatabase, row: EventRow, restore: typeof se
 }
 
 /**
- * A scope's all-time steer figures as their parts: its steers, each rule's, each rule's violations a steer reached the
- * coding agent for, those a note declined a steer of, and how many of the first are among the second.
+ * A scope's all-time steer figures as their kept parts: its steers, each rule's, each rule's violations a steer reached
+ * the coding agent for, and each noted session's declines: the violations its notes declined a steer of.
  */
 interface SteerParts {
   steers: number;
   readonly byRule: Map<string, number>;
   readonly delivered: Map<string, Set<string>>;
-  readonly declined: Map<string, Set<string>>;
-  readonly alsoDeclined: Map<string, number>;
+  readonly declines: Map<string, readonly RuleViolation[]>;
 }
+
+/** The all-time steer figures: the kept parts, each rule's declined violations, and how many of its delivered are among them. */
+type SteerFigures = SteerParts & { readonly declined: Map<string, Set<string>>; readonly alsoDeclined: Map<string, number> };
 
 type RuleViolation = { ruleId: string; violation: string };
 
 /**
  * The all-time steer figures, kept below a reader's boundary (`KeptActivity`). The receipts above it add their steers.
- * A session with a receipt above it, or a finished audit or a tie it claimed, has its deliveries read again: a steer
- * reaches the agent after its audit finished, so a delivery can join a violation already kept. Each of the session's own
- * receipts and findings, not the scope's. A note places its decline by the session's receipts and audits before it, so
- * such a session with a note sends the figures to a whole read.
+ * A session with a receipt above it, or a finished audit or a tie it claimed, has its deliveries and its declines read
+ * again: a steer reaches the agent after its audit finished, so a delivery can join a violation already kept, and a
+ * note is placed by its session's receipts and audits. Each of the session's own notes, receipts and findings, not the
+ * scope's: its declines take the place of those kept for it.
  */
-class AllTimeSteers implements KeptPart<SteerParts, SteerParts> {
+class AllTimeSteers implements KeptPart<SteerParts, SteerFigures> {
   readonly #source: EventSource;
   readonly #scope: Scope;
   readonly #checkout: string | undefined;
@@ -1599,12 +1616,9 @@ class AllTimeSteers implements KeptPart<SteerParts, SteerParts> {
 
   whole(): SteerParts {
     const receipts = receiptsSince(0, this.#scope, this.#checkout);
-    const parts: SteerParts = { steers: 0, byRule: new Map(), delivered: new Map(), declined: new Map(), alsoDeclined: new Map() };
-    this.#addReceipts(parts, receipts);
     const { prefix, notes, ties } = steerActivity(this.#scope, this.#checkout);
-    for (const row of this.#source.database.all<RuleViolation>(sql`WITH ${prefix} ${declinedSteers(notes, ties)}
-      SELECT DISTINCT violation.rule_id AS ruleId, ${violationIdentity("violation")} AS violation
-      FROM ${violationsOfSteers("declined_steers", 0, this.#scope, this.#checkout)}`)) addTo(parts.declined, row);
+    const parts: SteerParts = { steers: 0, byRule: new Map(), delivered: new Map(), declines: this.#declinesOf(prefix, notes, ties) };
+    this.#addReceipts(parts, receipts);
     const owners = steerActivity(this.#scope, this.#checkout, 0);
     this.#addDeliveries(parts, owners.prefix, receipts, owners.ties);
     return parts;
@@ -1622,16 +1636,27 @@ class AllTimeSteers implements KeptPart<SteerParts, SteerParts> {
       UNION SELECT session_id FROM ${auditClaimants} WHERE audit_id IN (SELECT value FROM json_each(${finished}))`).map(row => row.sessionId);
     if (touched.length === 0) return true;
     const ids = JSON.stringify(touched);
-    if (this.#source.database.get<{ noted: number } | undefined>(sql`SELECT 1 AS noted FROM ${steerFeedback} WHERE session_id IN (SELECT value FROM json_each(${ids})) LIMIT 1`)) return false;
+    const requested = sql`${requestedTies(sql`SELECT value FROM json_each(${ids})`)},`;
+    // Each touched session's notes, when it notes in the scope (a probe of its owner row), placed again by its own rows.
+    const noted = sql`note.session_id IN (SELECT value FROM json_each(${ids})) AND ${ownsSteers(sql`note.session_id`, this.#scope, this.#checkout)}`;
+    for (const session of touched) kept.declines.delete(session);
+    for (const [session, rows] of this.#declinesOf(requested, noted, PAGE_TIES)) kept.declines.set(session, rows);
     // Each touched session's receipts from 0, when it steers in the scope: a probe of its owner row, not every owner's.
     const owners = sql`SELECT value FROM json_each(${ids}) touched WHERE ${ownsSteers(sql`touched.value`, this.#scope, this.#checkout)}`;
     const steered = sql`${events.sessionId} IN (${owners}) AND ${events.kind} = 'steering-delivered' AND ${events.observedAt} >= 0`;
-    this.#addDeliveries(kept, sql`${requestedTies(sql`SELECT value FROM json_each(${ids})`)},`, steered, PAGE_TIES);
+    this.#addDeliveries(kept, requested, steered, PAGE_TIES);
     return true;
   }
 
-  answer(kept: SteerParts): SteerParts {
-    return kept;
+  /** The kept parts with each rule's declined violations, over every noted session's, and how many were delivered too. */
+  answer(kept: SteerParts): SteerFigures {
+    const declined = new Map<string, Set<string>>();
+    for (const rows of kept.declines.values()) for (const row of rows) addTo(declined, row);
+    const alsoDeclined = new Map([...declined].map(([ruleId, violations]): [string, number] => {
+      const delivered = kept.delivered.get(ruleId);
+      return [ruleId, [...violations].filter(violation => delivered?.has(violation) === true).length];
+    }));
+    return { ...kept, declined, alsoDeclined };
   }
 
   /** The steers of the receipts `receipts` selects, overall and by the rules each names. */
@@ -1652,11 +1677,21 @@ class AllTimeSteers implements KeptPart<SteerParts, SteerParts> {
       WITH ${prefix} delivered_steers AS (${deliveredAudits(receipts, valid, ties)})
       SELECT DISTINCT violation.rule_id AS ruleId, ${violationIdentity("violation")} AS violation
       FROM ${violationsOfSteers("delivered_steers", 0, this.#scope, this.#checkout)}`));
-    for (const row of rows) {
-      if (parts.delivered.get(row.ruleId)?.has(row.violation) === true) continue;
-      addTo(parts.delivered, row);
-      if (parts.declined.get(row.ruleId)?.has(row.violation) === true) parts.alsoDeclined.set(row.ruleId, (parts.alsoDeclined.get(row.ruleId) ?? 0) + 1);
+    for (const row of rows) addTo(parts.delivered, row);
+  }
+
+  /** The violations the notes `notes` selects declined a steer of (`declinedSteers`), by each note's session; `prefix` as above. */
+  #declinesOf(prefix: SQL, notes: SQL, ties: SQL): Map<string, RuleViolation[]> {
+    const rows = this.#source.database.all<RuleViolation & { sessionId: string }>(sql`WITH ${prefix} ${declinedSteers(notes, ties, true)}
+      SELECT DISTINCT steer.sessionId AS sessionId, violation.rule_id AS ruleId, ${violationIdentity("violation")} AS violation
+      FROM ${violationsOfSteers("declined_steers", 0, this.#scope, this.#checkout)}`);
+    const declines = new Map<string, RuleViolation[]>();
+    for (const { sessionId, ruleId, violation } of rows) {
+      const session = declines.get(sessionId);
+      if (session === undefined) declines.set(sessionId, [{ ruleId, violation }]);
+      else session.push({ ruleId, violation });
     }
+    return declines;
   }
 }
 
@@ -1895,7 +1930,7 @@ export class SqliteSessionReader {
   }
 
   /** The scope's all-time steer figures (`AllTimeSteers`), read from what came above the kept part's boundary. */
-  #steerParts(database: RerailDatabase, scope: Scope, checkout: string | undefined): SteerParts {
+  #steerParts(database: RerailDatabase, scope: Scope, checkout: string | undefined): SteerFigures {
     return this.#allTime.read(database, { repositoryIds: scope, checkout }, new AllTimeSteers({ database, log: this.#log }, scope, checkout));
   }
 
