@@ -921,8 +921,9 @@ function pumpTitles() {
  * - `mergeAssist`: Merge Assist for the scoped checkout (`data.mergeAssist`), every poll, once the health read says
  *   whether the daemon runs it.
  * - `mergeAssistCount`: the same, the sidebar's count of open conflicts: read at a conflict event, a new stream or
- *   scope, else at most every 30 s. Not in a scope's first poll (`data.polled`), which then waits for neither the
- *   count nor the health read, so the count never holds the page's first lists up.
+ *   scope, else at most every 30 s. Not in a scope's first poll (`data.polled`), nor while the daemon does not
+ *   answer: the count's read waits for the health read, and the page's lists for every need, so the count never
+ *   holds them up.
  */
 const NEEDS = {
   rules: () => loadRules(),
@@ -939,7 +940,7 @@ const NEEDS = {
   sessions: () => loadFirstPage("sessions", "sessions", `/api/sessions?limit=${SESSIONS_PAGE}${historyFilter()}`),
   selectedSession: () => (ui.selectedSession ? [loadSession(ui.selectedSession), loadSessionFindings(ui.selectedSession)] : []),
   mergeAssist: (since, health) => health.then(() => loadMergeAssist()),
-  mergeAssistCount: (since, health) => (data.polled ? health.then(() => loadMergeAssistCount()) : false),
+  mergeAssistCount: (since, health) => (data.polled && !data.disconnected ? health.then(() => loadMergeAssistCount()) : false),
 };
 
 /** The names of what the page needs now, beyond the shared reads; set once by the page (`setNeeds`). */
