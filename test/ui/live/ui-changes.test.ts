@@ -2,12 +2,15 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import { changeScope, refreshNow, setNeeds, startPolling } from "../../../ui/poll.js";
 import { data, hasPendingPackDefinitions, packById, setScope, ui } from "../../../ui/state.js";
 import * as shell from "../../../ui/shell.js";
-import { editedIn } from "../../../ui/render/rule-changes.js";
+import { editedCopyOf, editedIn } from "../../../ui/render/rule-changes.js";
+import { repoCounts } from "../../../ui/render/repos.js";
+import { renderSidenav } from "../../../ui/frame/sidenav.js";
 import { currentNeeds } from "../../../ui/views/index.js";
 import { enter as enterSessions } from "../../../ui/views/sessions.js";
 import { loadRepoRuleCounts, repoRuleCounts } from "../../../ui/repo-rule-counts.js";
 import type { MergeAssistStatus } from "../../../src/engine/index.js";
 import { sampleStatus } from "../../support/merge-assist/status.js";
+import { installDom } from "../support/dom-stub.js";
 
 /** The shell's own opening and close of a sheet, which the dashboard modules' declarations (test/support/ui-modules.d.ts) leave out. */
 const { closePanel, openRule } = shell as unknown as { closePanel: () => void; openRule: (id: string) => void };
@@ -735,11 +738,7 @@ describe("the dashboard following the daemon's change stream", () => {
     }
   });
 
-  // A browser hides a page it leaves, so a page left ends its wait as a hidden one does.
-  it.each([
-    { left: "hides", leave: () => setHidden(true) },
-    { left: "shows another repository", leave: () => changeScope({ repository: "A", checkout: "/work/b" }) },
-  ])("draws nothing for the reads that landed once the page $left within the wait", async ({ leave }) => {
+  it("draws nothing for the reads that landed once the page shows another repository within the wait", async () => {
     const repositories = Promise.withResolvers<void>();
     readsThrough(async path => {
       if (path === "/api/repositories") await repositories.promise;
@@ -749,7 +748,7 @@ describe("the dashboard following the daemon's change stream", () => {
     try {
       void refreshNow();
       await settle();
-      leave();
+      changeScope({ repository: "A", checkout: "/work/b" });
       await after(100);
 
       expect(renders).toEqual([]);
@@ -759,8 +758,12 @@ describe("the dashboard following the daemon's change stream", () => {
     }
   });
 
-  // Shown again, the page reads at once, and that read joins the poll still out: it shows what it holds meanwhile.
-  it("draws a read that lands after the page hid a short wait after it lands, while another read of its poll is out", async () => {
+  // Shown again, the page reads at once, and that read joins the poll still out: the read that landed is drawn as the
+  // page shows, not when that poll ends or at the daemon's next beat. A page drawn before the hide has nothing owed.
+  it.each<{ landed: string; before: (rules: PromiseWithResolvers<void>) => Promise<void>; hidden: (rules: PromiseWithResolvers<void>) => void }>([
+    { landed: "within the wait before it hid", before: async rules => { rules.resolve(); await settle(); }, hidden: () => undefined },
+    { landed: "while it was hidden", before: () => after(100), hidden: rules => rules.resolve() },
+  ])("draws a read that landed $landed once, as the page shows again, and nothing while hidden", async ({ before, hidden }) => {
     const repositories = Promise.withResolvers<void>();
     const rules = Promise.withResolvers<void>();
     readsThrough(async path => {
@@ -775,16 +778,40 @@ describe("the dashboard following the daemon's change stream", () => {
     try {
       void refreshNow();
       await settle();
+      await before(rules);
+      drawnRules.length = 0;
       setHidden(true);
-      rules.resolve();
+      hidden(rules);
       await after(100);
+      expect(drawnRules).toEqual([]);
 
+      setHidden(false);
+      setHidden(true);
+      setHidden(false);
       expect(drawnRules).toEqual([1]);
     } finally {
       repositories.resolve();
       rules.resolve();
       await settle();
     }
+  });
+
+  it("draws nothing more as the page shows again when the poll out as it hid ended while it was hidden", async () => {
+    const repositories = Promise.withResolvers<void>();
+    readsThrough(async path => {
+      if (path === "/api/repositories") await repositories.promise;
+      return undefined;
+    });
+    void refreshNow();
+    await settle();
+    setHidden(true);
+    repositories.resolve();
+    await settle();
+    renders = [];
+
+    setHidden(false);
+
+    expect(renders).toEqual([]);
   });
 
   it("shows Loading on a scope's first load until its own reads answer, then its lists, though its first repositories read failed and the next is held", async () => {
@@ -1004,6 +1031,48 @@ describe("the dashboard following the daemon's change stream", () => {
     held.resolve();
     await settle();
     expect([loadedAtDraw[0], loadedAtDraw.at(-1)]).toEqual([false, true]);
+  });
+
+  // The sidebar, the repository menu and a rule's sheet show the scope's rules, which every view reads, on any view.
+  it("keeps the sidebar's No rule packs yet, the shown repository's rule count and a rule's edited copy as a view is entered while its reads are held", async () => {
+    readsThrough(async path => (path === "/api/repository/rules" ? json(editedRules) : undefined));
+    const sidebar = installDom();
+    await openOn("settings");
+    const shown = (): unknown[] => {
+      renderSidenav(sidebar);
+      return [sidebar.findAll(node => node.className === "sn-empty").map(node => node.textContent),
+        repoCounts({ repositoryKey: "A" }), editedCopyOf(data.rules.get("no-any"))?.rule.id];
+    };
+    const before = shown();
+    const held = Promise.withResolvers<void>();
+    heldReads = held;
+
+    try {
+      expect(enter("overview")).toBe(false);
+      const kept = [["No rule packs yet."], { total: 2, on: 1 }, "no-any-copy"];
+      expect([before, shown()]).toEqual([kept, kept]);
+    } finally {
+      held.resolve();
+      await settle();
+    }
+  });
+
+  it("shows a pack page's edited-copy notice with its rules as it is entered from Settings, while its activity read is held", async () => {
+    readsThrough(async path => {
+      if (path === "/api/repository/rules") return json(editedRules);
+      if (path === "/api/rule-packs") return json({ packs: [{ id: "typescript", name: "TypeScript", rules: [{ id: "no-any" }] }] });
+      return undefined;
+    });
+    await openOn("settings");
+    const held = Promise.withResolvers<void>();
+    heldReads = held;
+
+    try {
+      expect([enter("pack"), notice()]).toEqual([false, ["no-any-copy"]]);
+    } finally {
+      held.resolve();
+      await settle();
+    }
   });
 
   // A rule's sheet opened while a poll is out, on a page that follows the stream, so no read comes after that poll

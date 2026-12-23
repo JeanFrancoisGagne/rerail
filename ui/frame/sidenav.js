@@ -82,11 +82,14 @@ function experimentalSection(scoped) {
   };
 }
 
-/** What the sidebar says under Rule packs: why there are none, or nothing. */
+/**
+ * What the sidebar says under Rule packs: why there are none, or nothing. "No rule packs yet." waits for the scope's
+ * rules and for the pack of each rule from a pack, not for the view's own reads, so a view switch keeps it.
+ */
 function packsNote(scoped, setUp, packs) {
   if (!scoped) return null;
   if (!setUp) return `${repoName()} is not set up.`;
-  return packs.length === 0 && data.loaded && !hasPendingPackDefinitions() ? "No rule packs yet." : null;
+  return packs.length === 0 && data.rulesAnswered && !hasPendingPackDefinitions() ? "No rule packs yet." : null;
 }
 
 const isScoped = () => ui.scope !== null && !data.missing && data.repository !== null;

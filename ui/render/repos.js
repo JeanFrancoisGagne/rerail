@@ -12,12 +12,12 @@ import { fmt, plural } from "../format.js";
 
 /**
  * `{ total, on }` for repository `repo`: its own rules as last read (`loadRepoRuleCounts`), else for the repository
- * the page shows the rules it polled; `null` while unknown.
+ * the page shows the rules read in this scope, whatever view shows; `null` while unknown.
  */
 export function repoCounts(repo) {
   const read = repoRuleCounts(repo.repositoryKey);
   if (read !== null) return read;
-  const shown = data.loaded && repo.repositoryKey === data.repository?.repositoryKey;
+  const shown = data.rulesAnswered && repo.repositoryKey === data.repository?.repositoryKey;
   return shown ? { total: data.rules.size, on: runningCount() } : null;
 }
 

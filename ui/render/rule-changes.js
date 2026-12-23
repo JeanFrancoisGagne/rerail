@@ -45,8 +45,8 @@ export function editedCopiesIn(rules) {
 }
 /** The edited copy of `stored` among `rules` that runs in its place (`editedCopiesIn`); `null` when it has none. */
 export const editedCopyIn = (rules, stored) => editedCopiesIn(rules).get(stored.rule.id) ?? null;
-/** The edited copy of `stored` that this repository runs in its place, if any. */
-export const editedCopyOf = stored => (data.loaded ? editedCopyIn(rulesArray(), stored) : null);
+/** The edited copy of `stored` that this repository runs in its place, if any, once its rules are read in this scope. */
+export const editedCopyOf = stored => (data.rulesAnswered ? editedCopyIn(rulesArray(), stored) : null);
 
 /** When a rule created by you was last edited, if that was after it was added; `null` otherwise. */
 export function lastEditedAt(stored) {
@@ -150,9 +150,12 @@ export const ruleChangesKey = () => {
 
 /* ---------- a pack's page: a rule here was edited and turned off ---------- */
 
-/** The pack's rules that are off while their edited copy runs in their place, each with that copy. */
+/**
+ * The pack's rules that are off while their edited copy runs in their place, each with that copy. It reads the
+ * scope's rules and packs, as the page's list does, so it shows with that list, not after the page's other reads.
+ */
 export function editedIn(pack) {
-  if (!data.loaded || !pack) return [];
+  if (!data.rulesAnswered || !pack) return [];
   return [...editedCopiesIn(rulesArray()).values()].map(copy => ({ original: originalOf(copy), copy }))
     .filter(({ original }) => original && packOf(original)?.id === pack.id && !original.enabled)
     .sort((a, b) => byTitle(a.original, b.original));

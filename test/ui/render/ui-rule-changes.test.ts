@@ -118,9 +118,9 @@ describe("a pack's rules that were edited, and deleting an edited copy", () => {
   const PACKS = [{ id: "javascript", name: "JavaScript", category: "language", rules: [{ id: "no-debugger", title: "No debugger" }, { id: "no-console", title: "No console" }] }];
   const original = (id: string, enabled = false) => ({ ...rule(id, { origin: "pack", enabled }), source: { kind: "pack", id: "javascript" } });
   const load = (...rules: Array<ReturnType<typeof rule>>) => {
-    Object.assign(data, { loaded: true, packs: PACKS, rules: new Map(rules.map(stored => [stored.rule.id, stored])) });
+    Object.assign(data, { rulesAnswered: true, packs: PACKS, rules: new Map(rules.map(stored => [stored.rule.id, stored])) });
   };
-  afterEach(() => { Object.assign(data, { loaded: false, packs: [], rules: new Map() }); });
+  afterEach(() => { Object.assign(data, { rulesAnswered: false, packs: [], rules: new Map() }); });
 
   it("names the pack's rules that are off while an edited copy that is on runs in their place", () => {
     load(original("no-debugger"), rule("no-debugger-copy", { copiedFromRuleId: "no-debugger" }),

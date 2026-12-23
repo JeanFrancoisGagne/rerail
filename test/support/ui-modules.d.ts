@@ -496,6 +496,8 @@ declare module "*/ui/routes.js" {
 }
 
 declare module "*/ui/render/repos.js" {
+  /** A repository's rule count and how many of its rules are on: its own last read, else the shown one's rules; null while unknown. */
+  export function repoCounts(repo: { repositoryKey: string }): { total: number; on: number } | null;
   /** A checkout as `GET /api/repository/checkouts` lists it. */
   export interface RepositoryCheckout {
     checkoutPath: string; main: boolean; branch: string | null; state: "stopped" | "not-set-up" | "started";
@@ -720,6 +722,8 @@ declare module "*/ui/render/rule-changes.js" {
   export function lastEditedAt(stored: Changed): number | null;
   /** The edited copy of `stored` among `rules` that runs in its place: the newest that is on. */
   export function editedCopyIn<T extends Changed>(rules: readonly T[], stored: Changed): T | null;
+  /** The edited copy of a rule the page holds (`data.rules`, whose values are untyped here) that runs in its place. */
+  export function editedCopyOf(stored: unknown): Changed | null;
   /** What the toast says once rule `stored` is deleted from `repo`. */
   export function deletedText(stored: Changed, repo: string): string;
   /** The pack's rules that are off while their edited copy runs in their place, each with that copy. */

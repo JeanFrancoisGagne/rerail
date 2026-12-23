@@ -997,6 +997,8 @@ function landing(asked, read, needs) {
 /** How long a read that brought a change waits for its poll's own draw before it is drawn alone (`landedTimer`). */
 const LANDED_WAIT = 100;
 let landedTimer = null;
+/** Whether a read brought a change while the tab was hidden, or as it hid: drawn as the tab shows (`onShow`). */
+let landedOwed = false;
 
 /**
  * A read of the poll `asked` answered: the needs it brings are in, and a change it brings is drawn (`drawChange`); a
@@ -1011,22 +1013,26 @@ function landed(asked, changed, needs) {
  * A read brought a change the page shows: it is drawn with the poll's own draw when the poll ends within `LANDED_WAIT`
  * of the first read not drawn yet, else when that wait is over (`drawLanded`), whatever else is still out. A read
  * outside the poll (each repository's rule count) is drawn the same way, so reads that land together draw once.
+ * While the tab is hidden nothing is drawn: the change is owed to the tab's show (`landedOwed`).
  */
 export function drawChange() {
-  landedTimer ??= setTimeout(drawLanded, LANDED_WAIT);
+  if (hidden()) landedOwed = true;
+  else landedTimer ??= setTimeout(drawLanded, LANDED_WAIT);
 }
 
 /** The wait is over: draws what the reads brought. A listener that throws is reported, as at the poll's draw. */
 function drawLanded() {
   landedTimer = null;
+  landedOwed = false;
   data.loaded = loadedNow();
   try { onChange(true); } catch (error) { console.warn("late draw failed", error); }
 }
 
-/** The poll draws what its reads brought, so no draw waits for them (`landedTimer`). */
+/** The poll draws what its reads brought, so no draw waits for them (`landedTimer`) or is owed (`landedOwed`). */
 function landedDrawn() {
   clearTimeout(landedTimer);
   landedTimer = null;
+  landedOwed = false;
 }
 
 /**
@@ -1405,10 +1411,22 @@ function readAndFollow() {
   followChanges();
 }
 
+/** The tab hides: a change still waiting for its draw (`landedTimer`) is owed to the tab's show, and reading stops. */
+function onHide() {
+  landedOwed ||= landedTimer !== null;
+  endChanges();
+}
+
+/** The tab shows: a change owed while it was hidden is drawn now, then the page reads and follows as it opened. */
+function onShow() {
+  if (landedOwed) drawLanded();
+  readAndFollow();
+}
+
 export function startPolling(listener) {
   onChange = listener;
   readAndFollow();
-  document.addEventListener("visibilitychange", () => { if (hidden()) endChanges(); else readAndFollow(); });
+  document.addEventListener("visibilitychange", () => { if (hidden()) onHide(); else onShow(); });
   // Another tab of this origin stored the capability (the link `rerail manage` opens): read with it now.
   // Outside a browser page (a test's Node) there is no window, as there is no document for `hidden`.
   globalThis.window?.addEventListener("storage", event => { if (event.key === ACCESS_KEY && !hidden()) refreshNow(); });
