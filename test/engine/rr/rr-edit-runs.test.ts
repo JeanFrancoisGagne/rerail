@@ -429,18 +429,18 @@ describe("a session's .rerail runs after its edits", () => {
     }
   });
 
-  // The session's own `assert x` and `w = 1` below `x = 1` steered at revision 1, unless it wrote neither. Another
-  // session's evaluator then checked a tie this session took as its own at revision 2, `assert t` in place of `w = 1`,
-  // and its steer reached this session, its drops kept under "rr-checkout:tied"; the tie's revision dropped the session's
-  // own steer before the agent heard it. At revision 3 the agent has heard the tie's steer, or it drops too: the
-  // session's next write, or another program's `import os` above, found at the turn's end. Each run finds every line of
-  // the file that starts with `assert`.
+  // The session's own `assert x` below `x = 1` (and `w = 1` below it, in the last row) steered at revision 1, unless it
+  // wrote none. Another session's evaluator then checked a tie this session took as its own at revision 2, `assert t`
+  // below them (in place of `w = 1`, in the last row), and its steer reached this session, its drops kept under
+  // "rr-checkout:tied"; the tie's revision dropped the session's own steer before the agent heard it. At revision 3 the
+  // agent has heard the tie's steer, or it drops too: the session's next write, or another program's `import os` above,
+  // found at the turn's end. Each run finds every line of the file that starts with `assert`.
   it.each([
-    { earlier: false, tie: "dropped", end: "turn end", steered: [[3, [2]]] },
-    { earlier: true, tie: "dropped", end: "turn end", steered: [[1, [1]], [3, [2, 3]]] },
-    { earlier: true, tie: "dropped", end: "write", steered: [[1, [1]], [3, [1, 2, 3]]] },
-    { earlier: true, tie: "heard", end: "write", steered: [[1, [1]], [3, [1, 3]]] },
-  ] as const)("says the session's dropped lines once at the $end after a tie, its own steer dropped: $earlier, the tie's $tie", async ({ earlier, tie, end, steered }) => {
+    { earlier: false, tie: "dropped", end: "turn end", before: "x = 1\n", tied: "x = 1\nassert t\n", steered: [[3, [2]]] },
+    { earlier: true, tie: "dropped", end: "turn end", before: "x = 1\nassert x\n", tied: "x = 1\nassert x\nassert t\n", steered: [[1, [1]], [3, [2, 3]]] },
+    { earlier: true, tie: "dropped", end: "write", before: "x = 1\nassert x\n", tied: "x = 1\nassert x\nassert t\n", steered: [[1, [1]], [3, [1, 2, 3]]] },
+    { earlier: true, tie: "heard", end: "write", before: "x = 1\nassert x\nw = 1\n", tied: "x = 1\nassert x\nassert t\n", steered: [[1, [1]], [3, [1, 3]]] },
+  ] as const)("says the session's dropped lines once at the $end after a tie, its own steer dropped: $earlier, the tie's $tie", async ({ earlier, tie, end, before, tied, steered }) => {
     vi.useFakeTimers();
     const assert = rule("rr-sample-assert", [{ folder: "", mode: "steer" }]);
     const { runs, steers, edits, write, runtime } = session([assert], "ai-output");
@@ -451,14 +451,12 @@ describe("a session's .rerail runs after its edits", () => {
       await vi.advanceTimersByTimeAsync(0);
     };
     try {
-      const before = earlier ? "x = 1\nassert x\nw = 1\n" : "x = 1\nw = 1\n";
       onDisk(path, before);
       if (earlier) {
         write(1, written(path, before, "x = 1\n"));
         await ran(before);
         runtime.drops.drop(steers[0]!.metadata, 2);
       }
-      const tied = before.replace("w = 1\n", "assert t\n");
       onDisk(path, tied);
       edits.adopt([written(path, tied, before)], 2, "ai-output", "steer");
       if (tie === "dropped") runtime.drops.drop({ revision: 2, scope: [path], lane: "rr-checkout:tied" }, 3);
