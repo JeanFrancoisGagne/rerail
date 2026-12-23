@@ -12,7 +12,7 @@ const historyLimitsSchema = z.object({
     .describe("Days to keep each event, and each audit after it finishes, whatever its session's state: ended, resumed, suspended or open."),
   keepMegabytes: z.number().int().min(64).max(1_048_576)
     .describe("Above this many megabytes in use, the daemon removes more, oldest first: sessions their agent ended, finished "
-      + "repository-owned audits and feedback without a session, then events older than 7 days. The last 7 days of events, "
+      + "repository-owned audits, events older than 7 days, then feedback without a session. The last 7 days of events, "
       + "audits within the day limit and Since install records can exceed it."),
 }).strict();
 

@@ -312,11 +312,11 @@ function timedBatch<T>(batch: () => T, now: () => number): { done: T; took: numb
 }
 
 /**
- * How many audits the batch after one of `size` that held the write lock `took` ms takes: as many as fit in `BATCH_MS`
+ * How many rows the batch after one of `size` that held the write lock `took` ms takes: as many as fit in `BATCH_MS`
  * at that pace, at least one, at most twice `size`, so one quick batch does not make the next one long, and at most
  * `most`.
  */
-function nextBatchSize(size: number, took: number, most: number): number {
+export function nextBatchSize(size: number, took: number, most: number): number {
   return Math.max(1, Math.min(most, 2 * size, Math.floor((size * BATCH_MS) / Math.max(took, 1))));
 }
 

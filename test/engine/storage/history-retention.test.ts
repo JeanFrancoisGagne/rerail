@@ -209,6 +209,29 @@ describe("keepHistoryWithin", () => {
     }
   });
 
+  it("keeps feedback no session owns when removing the events past the floor brings the pages within the cap", async () => {
+    const database = openRerailDatabase(await databaseFile());
+    try {
+      writeHistoryLimits(database, { keepDays: 30, keepMegabytes: 2 }, NOW);
+      // 50 events a day from 20 days ago to 8 exceed the cap; the 5 a day of the last week fit within it.
+      database.insert(sessions).values({ sessionId: "resumed", host: "claude-code", cwd: "/work", startedAt: NOW - 20 * DAY }).run();
+      for (let day = 20; day >= 1; day -= 1) {
+        for (let index = 0; index < (day > 7 ? 50 : 5); index += 1) {
+          database.insert(events).values({ sessionId: "resumed", eventId: `${day}-${index}`, kind: "tool-call", observedAt: NOW - day * DAY, payloadJson: JSON.stringify(PAYLOAD) }).run();
+        }
+      }
+      database.insert(steerFeedback).values({ id: "note", repositoryId: "repo", ruleId: "rule", reason: "wrong", rerailVersion: "0", recordedAt: NOW }).run();
+
+      const kept = await keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause, quietSpell: noPause });
+
+      expect(database.select({ id: steerFeedback.id }).from(steerFeedback).all()).toEqual([{ id: "note" }]);
+      expect(kept.overLimit).toBe(false);
+      expect(kept.events).toBeGreaterThan(0);
+    } finally {
+      database.$client.close();
+    }
+  });
+
   it("removes recent finished repository audits and unowned feedback before reporting that an open session still exceeds the cap", async () => {
     const database = openRerailDatabase(await databaseFile());
     try {
