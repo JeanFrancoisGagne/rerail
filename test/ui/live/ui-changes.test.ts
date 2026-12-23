@@ -667,8 +667,10 @@ describe("the dashboard following the daemon's change stream", () => {
     expect([data.disconnected, loadedAtDraw.at(-1)]).toEqual([true, true]);
   });
 
+  // A health answer that finds a release: the daemon and its version stay, as in most answers that move what a page shows.
+  const releaseFound = { version: "1", pid: 1, update: { latest: "9.9.9" } };
   it.each([
-    { path: "/healthz", body: { version: "2", pid: 1 }, shown: () => data.health?.version, drawn: "2" },
+    { path: "/healthz", body: releaseFound, shown: () => data.health, drawn: releaseFound },
     { path: "/api/repositories", body: { repositories: [{ repositoryKey: "A", name: "app" }] }, shown: () => data.repositories.length, drawn: 1 },
   ])("draws what $path brings as it lands after the poll's rules read failed", async ({ path, body, shown, drawn }) => {
     const held = Promise.withResolvers<void>();
@@ -691,7 +693,7 @@ describe("the dashboard following the daemon's change stream", () => {
       held.resolve();
       await after(100);
 
-      expect(seen.at(-1)).toBe(drawn);
+      expect(seen.at(-1)).toEqual(drawn);
     } finally {
       held.resolve();
       count.resolve();

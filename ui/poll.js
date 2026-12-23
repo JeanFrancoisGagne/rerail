@@ -345,9 +345,19 @@ async function loadPacksShown() {
   return changed || before.size !== data.missingPacks.size || [...before].some(id => !data.missingPacks.has(id));
 }
 
-/** The daemon's health. Its experiment list gates reads and resets that gate when the daemon restarts. */
+/**
+ * What the page shows of a health answer (`health`): its uptime and Git start counts move in every answer and are
+ * drawn nowhere, so an answer that moves only those brings no change.
+ */
+const healthShown = health => JSON.stringify(health && [health.version, health.pid, health.database, health.experiments, health.update, health.model]);
+
+/**
+ * The daemon's health. Its experiment list gates reads and resets that gate when the daemon restarts. Whether it
+ * changed what the page shows (`healthShown`).
+ */
 async function loadHealth() {
   const { body } = await get("/healthz");
+  const shown = healthShown(data.health) !== healthShown(body);
   const changed = data.health?.version !== body.version || data.health?.pid !== body.pid;
   if (changed && data.health !== null) {
     Object.assign(data, { mergeAssist: null, mergeAssistError: null, mergeAssistExperiment: null });
@@ -361,7 +371,7 @@ async function loadHealth() {
     });
   }
   data.health = body;
-  return changed;
+  return shown;
 }
 
 /** Settings: which coding agents are found and connected. A dry run on the daemon, so only on demand. */
