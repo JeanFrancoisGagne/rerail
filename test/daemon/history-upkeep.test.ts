@@ -61,8 +61,10 @@ describe("the daemon's history upkeep", () => {
     expect(database.select({ id: sessions.sessionId }).from(sessions).all()).toEqual([{ id: "open" }]);
     expect(await readdir(join(own, ".rerail", "sessions"))).toEqual([]);
     expect(await readdir(records)).toEqual([basename(sessionDirectory(records, "open"))]);
-    const history = () => log.mock.calls.map(([line]) => String(line))
-      .filter(line => line.includes("history limit") || line.includes("history kept") || line.includes("session ledger"));
+    // Every line the upkeep writes, by the start each kind of them has, whatever follows it.
+    const starts = ["Rerail database:", "history kept", "giving back", "session ledgers", "could not remove the session ledger", "keeping history"]
+      .map(words => `rerail daemon: ${words}`);
+    const history = () => log.mock.calls.map(([line]) => String(line)).filter(line => starts.some(start => line.startsWith(start)));
     const said = ["rerail daemon: session ledgers past the day limit removed 1, 0.0 MB\n", WARNING];
     await vi.waitFor(() => expect(history()).not.toEqual([]), { timeout: 5_000 });
     expect(history()).toEqual(said);

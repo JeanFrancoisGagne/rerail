@@ -298,6 +298,23 @@ describe("a session record of any size", () => {
     expect(samples).toEqual([["prompt", texts[0]], ["reply:message:0", texts[1]], ["again:message:2", texts[2]]]);
   });
 
+  it("writes no text to the record for the result of a call that names a secret-like path, though the session reads sample text back", async () => {
+    const at = await world();
+    const session = { host: "omp" as const, sessionId: SESSION.sessionId, cwd: at.root };
+    const tool = { sessionId: session.sessionId, toolCallId: "env", toolName: "read" };
+    const runtime = runtimeIn(at);
+    try {
+      await runtime.ingest({ kind: "session-start", eventId: "start", session });
+      await runtime.ingest({ kind: "call", eventId: "env-call", ...tool, input: { path: ".env" } });
+      await runtime.ingest({ kind: "result", eventId: "env-result", ...tool, output: "MODE=development" });
+    } finally {
+      await runtime.dispose();
+    }
+    const texts = (await linesAfter(at.record, 0) as Array<{ type: string; item: { metadata: { fields: { eventId: string } }; text: string } }>)
+      .filter(line => line.type === "sample" && line.item.metadata.fields.eventId === "env-result").map(({ item }) => item.text);
+    expect(texts).toEqual([""]);
+  });
+
   it("records the session's folder as it opens, which the history upkeep reads after the session's row is gone", async () => {
     const at = await world();
     const runtime = runtimeIn(at);
