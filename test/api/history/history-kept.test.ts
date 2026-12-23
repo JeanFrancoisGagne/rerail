@@ -268,10 +268,11 @@ describe("Since install after the history upkeep", () => {
     database.$client.prepare("VACUUM INTO ?").run(join(root, "whole.sqlite"));
     const whole = historyAt(join(root, "whole.sqlite"));
     const reader = new SqliteSessionReader(join(root, "rerail.sqlite"));
-    // `open-tie` goes on working past the window: its own check finds e.ts, and its steer reaches the agent.
+    // `open-tie` goes on working past the window: its own check finds e.ts, and a steer naming no rule reaches the agent, so
+    // no later receipt of the rule places the shared finding its old receipt delivered.
     const grow = (history: Pick<History, "auditStore" | "database" | "sessionStore">): void => {
       seedAudit(tie.sessionId, { at: PASS_AT - 100, path: "src/e.ts", attribution: "writer" }, tie.cwd, history);
-      history.sessionStore.append({ sessionId: tie.sessionId, kind: "steering-delivered", observedAt: PASS_AT, payload: { ruleIds: [RULE] } });
+      history.sessionStore.append({ sessionId: tie.sessionId, kind: "steering-delivered", observedAt: PASS_AT, payload: { ruleIds: [] } });
     };
     let pauses = 0;
     const compare = async (): Promise<void> => {
