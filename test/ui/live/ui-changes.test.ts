@@ -499,6 +499,64 @@ describe("the dashboard following the daemon's change stream", () => {
     }
   });
 
+  it("shows the Overview's lists a short wait after its migrations read fails last, while its repositories read is held", async () => {
+    const repositories = Promise.withResolvers<void>();
+    const migrations = Promise.withResolvers<void>();
+    readsThrough(async path => {
+      if (path === "/api/repositories") await repositories.promise;
+      if (path !== "/api/migrations") return undefined;
+      await migrations.promise;
+      throw new TypeError("fetch failed");
+    });
+    const loadedAtDraw: boolean[] = [];
+    atEachDraw(() => loadedAtDraw.push(data.loaded));
+
+    try {
+      await openOn("overview");
+      await after(100);
+      // The Overview reads a failed migrations read as none pending: the need is in, and its read brings no change.
+      migrations.resolve();
+      await after(100);
+
+      expect(loadedAtDraw).toEqual([false, true]);
+    } finally {
+      repositories.resolve();
+      migrations.resolve();
+      await settle();
+    }
+  });
+
+  it("draws a poll of an unchanged page once, as it ends, though the daemon's uptime moved and its repositories read is held past the wait", async () => {
+    let uptimeMs = 1_000;
+    let repositories: Promise<void> | null = null;
+    readsThrough(async path => {
+      if (path === "/healthz") return json({ version: "1", pid: 1, uptimeMs, gitStarts: uptimeMs / 1_000 });
+      if (repositories === null) return undefined;
+      if (path === "/api/repositories") await repositories;
+      return new Response(null, { status: 304 });
+    });
+    stream().send("t1");
+    await settle();
+    // The next poll: every read but the health read answers 304, and that one moves only the uptime and Git starts.
+    const held = Promise.withResolvers<void>();
+    repositories = held.promise;
+    uptimeMs = 6_000;
+    renders = [];
+
+    try {
+      void refreshNow();
+      await after(100);
+      expect(renders).toEqual([]);
+
+      held.resolve();
+      await settle();
+      expect(renders).toEqual([false]);
+    } finally {
+      held.resolve();
+      await settle();
+    }
+  });
+
   it("draws two reads that land together in one draw, which a third read landing before it does not put off", async () => {
     const repositories = Promise.withResolvers<void>();
     const activity = Promise.withResolvers<void>();

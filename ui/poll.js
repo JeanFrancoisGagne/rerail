@@ -966,9 +966,16 @@ function neededJobs(since, health, asked) {
   return jobs;
 }
 
-/** The need `name` of the poll `asked` is in once all its reads (`reads`) answered; each drew what it brought itself. */
+/**
+ * The need `name` of the poll `asked` is in once all its reads (`reads`) answered; each drew what it brought itself.
+ * When that changes whether the page shows its lists (`loadedNow`), the page is drawn, though no read brought a change.
+ */
 function needLanded(asked, reads, name) {
-  void reads.then(() => { if (asked.generation === generation) answered([name], asked.range); }, () => undefined);
+  void reads.then(() => {
+    if (asked.generation !== generation) return;
+    answered([name], asked.range);
+    if (loadedNow() !== data.loaded) drawChange();
+  }, () => undefined);
   return reads;
 }
 
