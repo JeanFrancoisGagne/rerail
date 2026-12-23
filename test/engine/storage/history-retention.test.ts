@@ -110,7 +110,7 @@ describe("keepHistoryWithin", () => {
       expect([kept.sessions, kept.events, kept.audits]).toEqual([1, 7, 3]);
       expect(sessionIds(database)).toEqual(["ended-yesterday", "open-for-60-days", "resumed"]);
       expect(database.$client.prepare(`SELECT session_id FROM work_links UNION ALL SELECT session_id FROM audit_requests
-        UNION ALL SELECT session_id FROM provenance_claims`).pluck().all()).toEqual(["ended-yesterday", "ended-yesterday", "ended-yesterday"]);
+        UNION ALL SELECT session_id FROM provenance_claims`).pluck().all()).toEqual(["ended-yesterday", "ended-yesterday", "open-for-60-days", "ended-yesterday"]);
     } finally {
       database.$client.close();
     }
@@ -274,7 +274,7 @@ describe("keepHistoryWithinFile", () => {
     const database = openRerailDatabase(path);
     writeHistoryLimits(database, { keepDays: 30, keepMegabytes: 1 }, NOW);
     session(database, "open", NOW - DAY, null, 300);
-    session(database, "old", NOW - 41 * DAY, null, 600);
+    session(database, "old", NOW - 2 * DAY, null, 600); // recent: neither the day limit nor the floor frees a page of it
     expect((await keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause })).overLimit).toBe(true);
     // No page is free yet: a rebuild would hold the write lock for nothing given back.
     expect(pragma(database, "auto_vacuum")).toBe(0);
