@@ -93,8 +93,8 @@ function keepEvents(database: RerailDatabase, rowids: readonly number[]): void {
 
 /**
  * Count a session's receipts in each of its places, even after a tie's audit went. A session that stays (open, resumed,
- * or ended within the window) becomes a member of its places first. Its later receipts no longer place the steers
- * these delivered, nor the audits its notes declined (`LAST_STEER_SENT`), so both are kept while the receipts are there.
+ * or ended within the window) becomes a member of its places first. Its later receipts no longer place the steers these
+ * delivered, so those are kept while the receipts are there.
  */
 function keepSessionEvents(database: RerailDatabase, session: string, rowids: readonly number[]): void {
   keepPlaces(database, session, sessionPlaces(session), false);
@@ -107,10 +107,7 @@ function keepSessionEvents(database: RerailDatabase, session: string, rowids: re
     WHERE ${places} AND ${events}.rowid IN ${batch} AND ${events.kind} = 'steering-delivered' AND ${RULE_NAMED}
     GROUP BY kept.place, rule.value
     ${ADD_RULE_COUNTS}`);
-  const receipts = sql`${events}.rowid IN ${batch} AND ${events.kind} = 'steering-delivered'`;
-  if (database.get(sql`SELECT 1 FROM ${events} WHERE ${receipts}`) === undefined) return;
-  keepSteered(database, session, "delivered", deliveredSteersIn(receipts));
-  keepSteered(database, session, "declined", declinedSteersOf(sql`${session}`));
+  keepSteered(database, session, "delivered", deliveredSteersIn(sql`${events}.rowid IN ${batch} AND ${events.kind} = 'steering-delivered'`));
 }
 
 /** The repository a row of an audit counts in: the session's, or the audit's own. */

@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { openRerailDatabase, type RerailDatabase, resetRepositoryHistory } from "../../../src/engine/storage/database.js";
 import { keptRepositoryAudit, registerKeptSets } from "../../../src/engine/storage/retention/kept-history.js";
 import * as schema from "../../../src/engine/storage/schema.js";
-import { type Disk, type HistoryKeeper, keepHistoryWithin, keepHistoryWithinFile, readDisk, writeHistoryLimits } from "../../../src/engine/storage/retention/history-retention.js";
+import { type Disk, type HistoryKeeper, historyUpkeepDue, keepHistoryWithin, keepHistoryWithinFile, readDisk, writeHistoryLimits } from "../../../src/engine/storage/retention/history-retention.js";
 import { audits, events, sessions, steerFeedback } from "../../../src/engine/storage/schema.js";
 import { removeFolder } from "../../support/platform/remove-folder.js";
 
@@ -204,6 +204,19 @@ describe("keepHistoryWithin", () => {
       expect(other.prepare("SELECT key FROM merge_assist_state WHERE key = 'delivered:ended-40-days-ago'").get()).toBeUndefined();
     } finally {
       other.close();
+      database.$client.close();
+    }
+  });
+});
+
+describe("historyUpkeepDue", () => {
+  it("finds a pass due for an open session's event older than the window, and none while it is within it", async () => {
+    const database = openRerailDatabase(await databaseFile());
+    try {
+      session(database, "open", NOW - 40 * DAY, null, 1);
+
+      expect([historyUpkeepDue(database, NOW), historyUpkeepDue(database, NOW - 20 * DAY)]).toEqual([true, false]);
+    } finally {
       database.$client.close();
     }
   });

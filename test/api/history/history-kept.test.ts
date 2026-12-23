@@ -254,6 +254,12 @@ describe("Since install after the history upkeep", () => {
     seedHistory();
     const tie = { host: "codex" as const, sessionId: "open-tie", cwd: join(root, "nested") };
     sessionStore.append({ sessionId: tie.sessionId, eventId: "hud-tracking-start", kind: "hud-tracking-start", observedAt: T0, payload: { complete: true } });
+    // `open` found f.ts in the nested checkout, which only that audit makes its place; a steer naming no rule reached it
+    // then, a note declined f.ts, and a steer of the rule reached it today.
+    seedAudit("open", { at: T0 + 520, path: "src/f.ts", attribution: "writer" }, join(root, "nested"));
+    sessionStore.append({ sessionId: "open", kind: "steering-delivered", observedAt: T0 + 580, payload: { ruleIds: [] } });
+    database.insert(steerFeedback).values({ id: "open-note", ruleId: RULE, sessionId: "open", repositoryId: "repo", reason: "kept on purpose", rerailVersion: "0", recordedAt: T0 + 700 }).run();
+    sessionStore.append({ sessionId: "open", kind: "steering-delivered", observedAt: PASS_AT, payload: { ruleIds: [RULE] } });
     const [{ eventId }] = database.select({ eventId: events.eventId }).from(events).where(eq(events.observedAt, T0 + 600)).all() as [{ eventId: string }];
     const oldReceipt = { eventId, kind: "steering-delivered", observedAt: T0 + 600 };
     // The same history that nothing removes: Since install over it is a recount of the whole history.
@@ -278,7 +284,7 @@ describe("Since install after the history upkeep", () => {
         await compare();
       };
 
-      await keepHistoryWithin(database, { keeper: historyKeeper, now: () => PASS_AT, pause, most: 1 });
+      await keepHistoryWithin(database, { keeper: historyKeeper, now: () => PASS_AT, pause, most: 2 });
 
       await compare();
       expect(database.select({ kind: events.kind }).from(events).where(eq(events.sessionId, tie.sessionId)).all()).toEqual([{ kind: "steering-delivered" }]);

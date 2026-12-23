@@ -69,4 +69,13 @@ describe("the daemon's history upkeep", () => {
       + "/home/me/.rerail; it has 1.0 MB. The daemon looks again at each hourly upkeep and when it starts\n";
     expect(lines).toEqual([line, line]);
   });
+
+  it("says how many events a pass removed by their age, though the file kept its size", () => {
+    const lines: string[] = [];
+
+    upkeepReporter(line => lines.push(line))({ sessions: 0, events: 2, audits: 0, bytesBefore: 1_048_576, bytesAfter: 1_048_576, overLimit: false, keepMegabytes: 1 });
+
+    expect(lines).toEqual(["rerail daemon: history kept within its limits: ended sessions removed 0, older events removed 2, finished audits removed 0; "
+      + "the database went from 1.0 MB to 1.0 MB\n"]);
+  });
 });
