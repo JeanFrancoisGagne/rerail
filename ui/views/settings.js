@@ -73,7 +73,7 @@ const KEEP_MEGABYTES = [[1_024, "1 GB"], [2_048, "2 GB"], [5_120, "5 GB"], [10_2
 /** History kept: the days and the size of history this computer keeps, whichever comes first. */
 function keptRow() {
   const limits = data.historyLimits;
-  const sub = "Either limit starts cleanup of ended sessions. The database can stay larger. Sessions suspended longer than the days you set expire. Since install keeps counting.";
+  const sub = "Events and finished audits older than the days you set go, whatever their session's state. Above the size, more goes, down to the last 7 days of events. The database can stay larger. Since install keeps counting.";
   if (limits === null) return row("History kept", sub, h("span.val", null, "…"));
   return row("History kept", sub, h("span.btns", null,
     seg("keepdays", KEEP_DAYS, limits.keepDays), seg("keepsize", KEEP_MEGABYTES, limits.keepMegabytes)));
