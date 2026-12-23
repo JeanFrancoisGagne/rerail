@@ -9,8 +9,8 @@ import { loadRepoRuleCounts, repoRuleCounts } from "../../../ui/repo-rule-counts
 import type { MergeAssistStatus } from "../../../src/engine/index.js";
 import { sampleStatus } from "../../support/merge-assist/status.js";
 
-/** The shell's own close of the sheet, which the dashboard modules' declarations (test/support/ui-modules.d.ts) leave out. */
-const { closePanel } = shell as unknown as { closePanel: () => void };
+/** The shell's own opening and close of a sheet, which the dashboard modules' declarations (test/support/ui-modules.d.ts) leave out. */
+const { closePanel, openRule } = shell as unknown as { closePanel: () => void; openRule: (id: string) => void };
 
 /**
  * The daemon's change stream as the test writes it: `send` one message, `end` it as a stopping daemon does; `cancelled`
@@ -192,7 +192,7 @@ beforeEach(async () => {
     return failing.has(url.pathname) ? json({ error: "internal" }, 500) : answer(url);
   });
   setScope({ repository: "A", checkout: "/work/a" });
-  Object.assign(data, { mergeAssist: null, mergeAssistError: null, mergeAssistExperiment: null, disconnected: false, loaded: false, behindSince: 0 });
+  Object.assign(data, { mergeAssist: null, mergeAssistError: null, mergeAssistExperiment: null, disconnected: false, loaded: false, polled: false, behindSince: 0 });
   ui.view = "settings";
   ui.range = 7;
   ui.panel = null;
@@ -499,16 +499,12 @@ describe("the dashboard following the daemon's change stream", () => {
     }
   });
 
-  it("draws the reads that land within a short wait of the first one not drawn when that wait ends, and a later one a short wait after it lands", async () => {
+  it("draws two reads that land together in one draw, which a third read landing before it does not put off", async () => {
     const repositories = Promise.withResolvers<void>();
-    const packs = Promise.withResolvers<void>();
     const activity = Promise.withResolvers<void>();
     readsThrough(async path => {
       if (path === "/api/repositories") await repositories.promise;
-      if (path === "/api/rule-packs") {
-        await packs.promise;
-        return json({ packs: [{ id: "typescript", name: "TypeScript", rules: [{ id: "no-any" }] }] });
-      }
+      if (path === "/api/rule-packs") return json({ packs: [{ id: "typescript", name: "TypeScript", rules: [{ id: "no-any" }] }] });
       if (path === "/api/rules/activity") {
         await activity.promise;
         return json({ rules: {}, sessions: 3 });
@@ -517,25 +513,26 @@ describe("the dashboard following the daemon's change stream", () => {
       return json({ rules: [{ rule: { id: "no-any" }, folder: "", on: true, source: { kind: "pack", id: "typescript" } }], unavailable: [] });
     });
     const start = Date.now();
-    const drawn: unknown[] = [];
+    type Drawn = [at: number, rules: number, packs: number, sessions: unknown];
+    const drawn: Drawn[] = [];
     atEachDraw(() => drawn.push([Date.now() - start, data.rules.size, data.packs.length, data.activitySessions]));
+    const shownAfter = (shows: (draw: Drawn) => boolean, landedAt: number): number => drawn.find(shows)![0] - landedAt;
 
     try {
-      // A new scope's pack page: its rules land at 0 ms, its packs at 60 ms and its activity at 120 ms, while its
+      // A new scope's pack page: its rules and packs land together at 0 ms and its activity at 60 ms, while its
       // repositories read is held.
       await openOn("pack");
-      await after(60);
-      packs.resolve();
-      await settle();
       await after(60);
       activity.resolve();
       await settle();
       await after(100);
 
-      expect(drawn).toEqual([[100, 1, 1, null], [220, 1, 1, 3]]);
+      // The rules and packs show in one draw, and the activity landing before it does not put that draw off past the
+      // 100 ms the page promises; the activity shows within 100 ms of its own landing.
+      expect(drawn[0]?.slice(1, 3)).toEqual([1, 1]);
+      expect(Math.max(shownAfter(([, rules]) => rules === 1, 0), shownAfter(([, , , sessions]) => sessions === 3, 60))).toBeLessThanOrEqual(100);
     } finally {
       repositories.resolve();
-      packs.resolve();
       activity.resolve();
       await settle();
     }
@@ -921,6 +918,55 @@ describe("the dashboard following the daemon's change stream", () => {
     held.resolve();
     await settle();
     expect([loadedAtDraw[0], loadedAtDraw.at(-1)]).toEqual([false, true]);
+  });
+
+  // A rule's sheet opened while a poll is out, on a page that follows the stream, so no read comes after that poll
+  // unasked: the pack page's activity read, or the stream's first read after the scope's first poll failed.
+  it.each<{ opened: string; from: View; to: View | null; fails: string | null; holds: string }>([
+    { opened: "a pack page entered from Sessions", from: "sessions", to: "pack", fails: null, holds: "/api/rules/activity" },
+    { opened: "a pack page whose first poll failed", from: "pack", to: null, fails: "/api/repositories", holds: "/api/repositories" },
+  ])("reads the violations of a rule's sheet opened on $opened, and shows them", async ({ from, to, fails, holds }) => {
+    const held = Promise.withResolvers<void>();
+    let failed = false;
+    const violation = { id: "v1", auditId: "a1", ruleId: "no-any", sessionId: "s1", at: 0 };
+    readsThrough(async path => {
+      if (path === fails && !failed) {
+        failed = true;
+        throw new TypeError("fetch failed");
+      }
+      if (path === holds) await held.promise;
+      return path === "/api/violations" ? json({ violations: [violation], total: 1, nextCursor: null }) : undefined;
+    });
+    const shown: unknown[] = [];
+    atEachDraw(() => shown.push(data.ruleFindings.owner === "no-any" ? data.ruleFindings.rows : null));
+
+    try {
+      await openOn(from);
+      stream().send("t1");
+      await settle();
+      if (to !== null) enter(to);
+      // The person clicks a rule the page drew.
+      await after(100);
+      openRule("no-any");
+      held.resolve();
+      await settle();
+      await after(100);
+
+      expect([readsOf("/api/violations"), shown.at(-1)]).toEqual([1, [violation]]);
+    } finally {
+      held.resolve();
+      await settle();
+    }
+  });
+
+  it("reads the sidebar's due count with the reads of a view entered before its own reads answered in the scope", async () => {
+    // The scope's first poll leaves the count, due, to the read after it.
+    await openOn("sessions");
+    const atOpen = readsOf("/api/merge-assist");
+    enter("pack");
+    await settle();
+
+    expect([atOpen, readsOf("/api/merge-assist")]).toEqual([0, 1]);
   });
 
   it("keeps the lists of a view whose reads answered earlier in the scope when it is entered again while the daemon does not answer", async () => {

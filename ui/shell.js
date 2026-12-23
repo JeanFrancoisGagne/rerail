@@ -186,8 +186,9 @@ export function openRule(id, fromPack = null) {
   ui.backToPack = fromPack;
   ui.panel = { kind: "rule", id };
   invalidate();
-  // The sheet shows the rule's violations in range, which only an open sheet loads.
-  if (changed && data.loaded) refreshNow();
+  // The sheet shows the rule's violations in range, which only a poll begun with the sheet open reads: one is asked
+  // for, after the poll out if there is one. Until the scope's first poll ends, the read after it comes anyway.
+  if (changed && data.polled) refreshNow();
 }
 
 /** Open pack `id`'s sheet. */

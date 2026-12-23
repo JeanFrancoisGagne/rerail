@@ -921,8 +921,8 @@ function pumpTitles() {
  * - `mergeAssist`: Merge Assist for the scoped checkout (`data.mergeAssist`), every poll, once the health read says
  *   whether the daemon runs it.
  * - `mergeAssistCount`: the same, the sidebar's count of open conflicts: read at a conflict event, a new stream or
- *   scope, else at most every 30 s. Not while the page shows Loading (a scope's first poll), which then waits for
- *   neither the count nor the health read, so the count never holds the page up.
+ *   scope, else at most every 30 s. Not in a scope's first poll (`data.polled`), which then waits for neither the
+ *   count nor the health read, so the count never holds the page's first lists up.
  */
 const NEEDS = {
   rules: () => loadRules(),
@@ -939,7 +939,7 @@ const NEEDS = {
   sessions: () => loadFirstPage("sessions", "sessions", `/api/sessions?limit=${SESSIONS_PAGE}${historyFilter()}`),
   selectedSession: () => (ui.selectedSession ? [loadSession(ui.selectedSession), loadSessionFindings(ui.selectedSession)] : []),
   mergeAssist: (since, health) => health.then(() => loadMergeAssist()),
-  mergeAssistCount: (since, health) => (data.loaded ? health.then(() => loadMergeAssistCount()) : false),
+  mergeAssistCount: (since, health) => (data.polled ? health.then(() => loadMergeAssistCount()) : false),
 };
 
 /** The names of what the page needs now, beyond the shared reads; set once by the page (`setNeeds`). */
@@ -1056,6 +1056,7 @@ function pollAnswered(results) {
   data.disconnected = false;
   data.accessRequired = false;
   data.missing = false;
+  data.polled = true;
   data.loaded = loadedNow();
   backoff = INTERVAL;
   landedDrawn();
@@ -1071,6 +1072,7 @@ function pollFailed(error) {
   data.accessRequired = error.name === "AccessRequired";
   data.missing = !data.accessRequired && /^\/api\/repository(\/rules)?\?.* answered 404$/u.test(error.message);
   data.disconnected = !data.missing && !data.accessRequired;
+  data.polled = true;
   data.loaded = loadedNow();
   // Only a daemon that did not answer is asked less often. One that refused this browser is asked at the usual pace,
   // so the page that asks to connect it continues soon after `rerail manage` does.
@@ -1436,7 +1438,7 @@ export function changeScope(scope) {
     repository: null, checkout: null, checkoutBranch: null, rules: new Map(), attachedPacks: new Map(), rulesAnswered: false,
     packs: [], packsSkipped: [], migrations: [], quarantinedRules: [], packsAnswered: false, packsPending: false, missingPacks: new Set(), activity: {}, activityAll: {},
     activitySessions: null, activityAllSessions: null, findings: pagedList(), ruleFindings: pagedList(), sessions: pagedList(),
-    sessionFindings: pagedList(), recentSessions: null, recommendations: null, publishedPacks: null, followGitignore: null, loaded: false, missing: false,
+    sessionFindings: pagedList(), recentSessions: null, recommendations: null, publishedPacks: null, followGitignore: null, loaded: false, polled: false, missing: false,
     mergeAssist: null, mergeAssistError: null, behindSince: 0,
   });
   mergeAssistRead = { at: 0, loading: null, generation: -1 };

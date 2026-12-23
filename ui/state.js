@@ -127,7 +127,18 @@ export const data = {
   missing: false,
   /** The daemon answered `401`: this browser has not opened the dashboard link, so it holds no capability. */
   accessRequired: false,
+  /**
+   * Whether the view shown has its lists: its needs, and its sheet's, answered in this scope (`loadedNow` in
+   * `poll.js`). What a page draws reads it; a gate on a read reads `polled`.
+   */
   loaded: false,
+  /**
+   * Whether this scope's first poll has ended, answered or not. Until then the poll after it is still to come, so a
+   * rule's sheet opened meanwhile asks for no read of its own, and the sidebar's count is left out of that first poll.
+   * Not `loaded`: after a view switch it stays false until the switch's poll answers, and no poll follows that one
+   * unasked.
+   */
+  polled: false,
 };
 
 /** The Since install range: every range button's `data-i` is its days, and this one reaches back to the first record. */
