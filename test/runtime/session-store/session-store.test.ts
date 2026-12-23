@@ -1102,12 +1102,15 @@ describe("one database for every repository", () => {
       // for the receipts of its newest receipt's interval. The note's own session reads its earlier steers to place the
       // note, so it gets none.
       writer.exec(`INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
-        SELECT session_id, 'expired', 'steering-delivered', -599999, '{"ruleIds":["a"]}' FROM sessions
+        SELECT session_id, 'expired', 'steering-delivered', -599999, '{"ruleIds":["a","b"]}' FROM sessions
         WHERE repository_id = 'repo' AND session_id <> 'claimant'`);
       expect(refresh(7)).toEqual(recent);
-      // Those steers and an audit started before 0 are no part of the figures from 0, kept or read whole.
+      // Those steers and an audit started before 0 are no part of the figures from 0, kept or read whole. Nor do they
+      // deliver the steer of an audit started after 0 whose clock stepped back, so that it finished before them.
       writer.exec(`${auditColumns} VALUES ('before', 'root', '/w/sub', 'repository', 'steer', 1, '[{"ruleId":"a","revision":1}]',
-        '[]', '[]', -1, NULL, 'running', '[{"ruleId":"a","path":"before.ts","code":"x"}]', '[]')`);
+        '[]', '[]', -1, NULL, 'running', '[{"ruleId":"a","path":"before.ts","code":"x"}]', '[]'),
+        ('stepped', 'root', '/w/sub', 'repository', 'steer', 1, '[]', '[]', '[]', 1, -600000, 'completed',
+        '[{"ruleId":"b","path":"stepped.ts","code":"x"}]', '[]')`);
       // Those steers are now the sessions' last activity, so only the note's session is active from 0, as from 1.
       const ranged = () => allTimeActivity(closeAfterTest(new SqliteSessionReader(path)), closeAfterTest(new SqliteAuditReader(path)), ACTIVITY_SCOPES, 1);
       expect(allTimeActivity(reader, audits)).toEqual(ranged());
@@ -1245,9 +1248,11 @@ describe("one database for every repository", () => {
   const tieClaim = "INSERT INTO audit_claimants (audit_id, session_id) VALUES ('tie', 'root')";
   const plainAudit = `${auditColumns} VALUES ('plain', 'root', '/w/sub', 'repository', 'steer', 1,
     '[{"ruleId":"a","revision":1}]', '[]', '[]', 11, 12, 'completed', '[]', '[]')`;
-  const emptyTie = `INSERT INTO audits (audit_id, session_id, repository_id, attribution, workspace_root, scope, mode, revision,
+  // A tie whose one finding names no rule: of its claimants, only a checkout's sessions with a violation count them.
+  const rulelessTie = `INSERT INTO audits (audit_id, session_id, repository_id, attribution, workspace_root, scope, mode, revision,
     rule_provenance_json, paths_json, started_at, finished_at, status, violations_json, failures_json)
-    VALUES ('empty', NULL, 'repo', 'tie', '/w/sub', 'repository', 'steer', 1, '[]', '[]', 11, 12, 'completed', '[]', '[]')`;
+    VALUES ('ruleless', NULL, 'repo', 'tie', '/w/sub', 'repository', 'steer', 1, '[]', '[]', 11, 12, 'completed',
+      '[{"path":"n.ts","code":"x"}]', '[]')`;
   // A repository's own check: no rule set use, a finding no agent's audit found.
   const unattributedAudit = `INSERT INTO audits (audit_id, session_id, repository_id, attribution, workspace_root, scope, mode, revision,
     rule_provenance_json, paths_json, started_at, finished_at, status, violations_json, failures_json)
@@ -1270,9 +1275,9 @@ describe("one database for every repository", () => {
     ["a claim is added", "", tieClaim],
     ["a claim moves to another repository's session", tieClaim, "UPDATE audit_claimants SET session_id = 'other' WHERE session_id = 'root'"],
     ["a claim is withdrawn", tieClaim, "DELETE FROM audit_claimants WHERE session_id = 'root'"],
-    ["a claim takes its session into the checkout", emptyTie, "INSERT INTO audit_claimants (audit_id, session_id) VALUES ('empty', 'sibling')"],
-    ["a claim's withdrawal takes its session out of the checkout", `${emptyTie}; INSERT INTO audit_claimants (audit_id, session_id)
-      VALUES ('empty', 'sibling')`, "DELETE FROM audit_claimants WHERE audit_id = 'empty'"],
+    ["a claim takes its session into the checkout", rulelessTie, "INSERT INTO audit_claimants (audit_id, session_id) VALUES ('ruleless', 'sibling')"],
+    ["a claim's withdrawal takes its session out of the checkout", `${rulelessTie}; INSERT INTO audit_claimants (audit_id, session_id)
+      VALUES ('ruleless', 'sibling')`, "DELETE FROM audit_claimants WHERE audit_id = 'ruleless'"],
     ["an audit recorded late takes the place of a note's", "", `${auditColumns} VALUES ('late', 'claimant', '/w/sub', 'repository',
       'steer', 1, '[]', '[]', '[]', 9, 9, 'completed', '[{"ruleId":"a","path":"late.ts","code":"x"},{"ruleId":"a","path":"later.ts","code":"x"}]',
       '[]')`],
@@ -1592,6 +1597,9 @@ describe("one database for every repository", () => {
     expect(reader.sessionPage({ since: 310, limit: 50 }).sessions.map(session => session.sessionId)).toEqual(["long", "ended", "short"]);
     expect(reader.activeSessionCount(310)).toBe(3);
     expect(reader.sessionCount(310)).toBe(0);
+    // `ended` and `unheard`, opened after `short`, started before it: the first start stays `long`'s, so starts from 150
+    // count three, not all four.
+    expect(reader.sessionCount(150)).toBe(3);
 
     // Reopening under a new key moves both totals. Merge the old key once, even if it is also a clone id.
     store.openSession({ host: "omp", sessionId: "ended", cwd: "/w" }, 510, "beta");
