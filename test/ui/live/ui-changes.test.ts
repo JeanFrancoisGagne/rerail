@@ -928,6 +928,7 @@ describe("the dashboard following the daemon's change stream", () => {
   ])("reads the violations of a rule's sheet opened on $opened, and shows them", async ({ from, to, fails, holds }) => {
     const held = Promise.withResolvers<void>();
     let failed = false;
+    let violationReads = 0;
     const violation = { id: "v1", auditId: "a1", ruleId: "no-any", sessionId: "s1", at: 0 };
     readsThrough(async path => {
       if (path === fails && !failed) {
@@ -935,7 +936,9 @@ describe("the dashboard following the daemon's change stream", () => {
         throw new TypeError("fetch failed");
       }
       if (path === holds) await held.promise;
-      return path === "/api/violations" ? json({ violations: [violation], total: 1, nextCursor: null }) : undefined;
+      if (path !== "/api/violations") return undefined;
+      violationReads += 1;
+      return json({ violations: [violation], total: 1, nextCursor: null });
     });
     const shown: unknown[] = [];
     atEachDraw(() => shown.push(data.ruleFindings.owner === "no-any" ? data.ruleFindings.rows : null));
@@ -952,7 +955,7 @@ describe("the dashboard following the daemon's change stream", () => {
       await settle();
       await after(100);
 
-      expect([readsOf("/api/violations"), shown.at(-1)]).toEqual([1, [violation]]);
+      expect([violationReads, shown.at(-1)]).toEqual([1, [violation]]);
     } finally {
       held.resolve();
       await settle();
