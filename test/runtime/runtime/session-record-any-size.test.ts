@@ -9,6 +9,7 @@ import { mkdir, mkdtemp, open, readFile, stat, writeFile } from "node:fs/promise
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ledgerFolders, openRerailDatabase } from "../../../src/engine/index.js";
 import { readSessionLedger, RerailRuntime } from "../../../src/runtime/runtime.js";
 import { SqliteSessionReader } from "../../../src/runtime/session-store.js";
 import { withExperiments } from "../../support/environment/experiments.js";
@@ -244,6 +245,49 @@ describe("a session record of any size", () => {
       expect(selected.items.map(restored => restored.text)).toEqual(["Keep the guest checkout."]);
     } finally {
       await runtime.dispose();
+    }
+  });
+
+  // A hook host's session reads no sample's text back (`keepsSamples`): its record keeps each sample without it, and an
+  // open still counts them, so the next sample after it takes the number it took before.
+  it.each([
+    { host: "claude-code" as const, texts: ["", "", ""] },
+    { host: "omp" as const, texts: ["Keep the guest checkout.", "Kept.", "Kept again."] },
+  ])("writes a sample's text to the record only for a session that reads it back, and counts every sample at an open: $host", async ({ host, texts }) => {
+    const at = await world();
+    const session = { host, sessionId: SESSION.sessionId, cwd: at.root };
+    const prompt = (eventId: string, text: string) => ({ kind: "user-prompt" as const, eventId, sessionId: session.sessionId, text });
+    const reply = (eventId: string, text: string) => ({ kind: "assistant-message" as const, eventId, sessionId: session.sessionId, messageId: eventId, text });
+    for (const [index, events] of [
+      [prompt("prompt", "Keep the guest checkout."), reply("reply", "Kept.")],
+      [reply("again", "Kept again.")],
+    ].entries()) {
+      const runtime = runtimeIn(at);
+      try {
+        await runtime.ingest({ kind: "session-start", eventId: `start-${index}`, session });
+        for (const event of events) await runtime.ingest(event);
+      } finally {
+        await runtime.dispose();
+      }
+    }
+    const samples = (await linesAfter(at.record, 0) as Array<{ type: string; item: { ref: { id: string }; text: string } }>)
+      .filter(line => line.type === "sample").map(({ item }) => [item.ref.id, item.text]);
+    expect(samples).toEqual([["prompt", texts[0]], ["reply:message:0", texts[1]], ["again:message:2", texts[2]]]);
+  });
+
+  it("records the session's folder as it opens, which the history upkeep reads after the session's row is gone", async () => {
+    const at = await world();
+    const runtime = runtimeIn(at);
+    try {
+      await runtime.ingest({ kind: "session-start", eventId: "start", session: { ...SESSION, cwd: at.root } });
+    } finally {
+      await runtime.dispose();
+    }
+    const database = openRerailDatabase(join(at.root, "rerail.sqlite"), { readonly: true });
+    try {
+      expect(database.select().from(ledgerFolders).all()).toEqual([{ folder: dirname(at.record) }]);
+    } finally {
+      database.$client.close();
     }
   });
 

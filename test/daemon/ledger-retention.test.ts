@@ -2,8 +2,8 @@ import { existsSync, mkdirSync, readdirSync, utimesSync, writeFileSync } from "n
 import { basename, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { keepLedgersWithin, NODE_LEDGER_FILES, type LedgerFiles, type LedgerUpkeep } from "../../src/daemon/ledger-retention.js";
-import { checkouts, openRerailDatabase, repositories, sessions, type RerailDatabase } from "../../src/engine/index.js";
-import { sessionDirectory } from "../../src/runtime/index.js";
+import { checkouts, ledgerFolders, openRerailDatabase, repositories, resetRepositoryHistoryIn, sessions, type RerailDatabase } from "../../src/engine/index.js";
+import { sessionDirectory, SqliteSessionStore } from "../../src/runtime/index.js";
 import { temporaryDirectories } from "../support/hook-events.js";
 import { linkFolder } from "../support/platform/links.js";
 
@@ -72,6 +72,37 @@ describe("how long a session's ledger stays", () => {
     expect(existsSync(folder)).toBe(swept.removed === 0);
   });
 
+  /** Removes the session's row whole, as the size limit's pass does (`deleteEndedSessions`). */
+  const sizeLimit = (database: RerailDatabase): void => {
+    database.$client.prepare("DELETE FROM sessions WHERE session_id = 's'").run();
+  };
+  const reset = (database: RerailDatabase): void => {
+    resetRepositoryHistoryIn(database, ["repo"]);
+  };
+  it.each([
+    { what: "its open recorded its folder, and the size limit removed its row on day 5", recordedBy: "open", forget: sizeLimit },
+    { what: "its open recorded its folder, and rerail reset removed its row on day 5", recordedBy: "open", forget: reset },
+    { what: "a pass on day 5 recorded its folder, then the size limit removed its row", recordedBy: "pass", forget: sizeLimit },
+  ])("removes, after the day limit, the ledger of a session that ran alone in a folder of its own: $what", async ({ recordedBy, forget }) => {
+    const { folder, checkout, database } = await recording();
+    const own = join(checkout, "packages", "web");
+    database.insert(sessions).values({ sessionId: "s", host: "claude-code", cwd: own, repositoryId: "repo", startedAt: NOW - 32 * DAY, endedAt: NOW - 31 * DAY }).run();
+    const old = ledger(recordsOf(own), "s", { "events.jsonl": 31 });
+    if (recordedBy === "open") {
+      const store = new SqliteSessionStore(join(folder, "rerail.sqlite"));
+      store.recordLedgerFolder(old);
+      store.close();
+    } else {
+      expect(keepLedgersWithin(database, { now: NOW - 26 * DAY, env: {} })).toEqual(NONE);
+    }
+    forget(database);
+
+    expect(keepLedgersWithin(database, { now: NOW, env: {} })).toEqual(REMOVED_ONE);
+    expect(existsSync(old)).toBe(false);
+    expect(database.select().from(ledgerFolders).all()).toEqual([]);
+    database.$client.close();
+  });
+
   it.each([
     { link: ".rerail", at: (checkout: string) => join(checkout, ".rerail"), target: (elsewhere: string) => elsewhere },
     {
@@ -113,20 +144,21 @@ describe("how long a session's ledger stays", () => {
     expect(readdirSync(join(root, "mine"))).toEqual(["events.jsonl"]);
   });
 
-  it("says a ledger it cannot remove and leaves it for the next pass", async () => {
+  it.each<{ code: string; held: Partial<LedgerFiles> }>([
+    // As Windows answers while another program holds the file open without sharing its deletion.
+    { code: "EBUSY", held: { unlink: () => { throw Object.assign(new Error("resource busy or locked"), { code: "EBUSY" }); } } },
+    // As Windows answers where that program shares the file's deletion: the folder lists the file until it lets go.
+    {
+      code: "ENOTEMPTY",
+      held: { unlink: () => undefined, rmdir: () => { throw Object.assign(new Error("directory not empty"), { code: "ENOTEMPTY" }); } },
+    },
+  ])("says a ledger it cannot remove ($code) and leaves it for the next pass", async ({ code, held }) => {
     const { checkout, database } = await recording();
     const old = ledger(recordsOf(checkout), "s");
-    // As Windows answers while another program holds the file open without sharing its deletion.
-    const held: LedgerFiles = {
-      ...NODE_LEDGER_FILES,
-      unlink: () => {
-        throw Object.assign(new Error("resource busy or locked"), { code: "EBUSY" });
-      },
-    };
 
-    const failed = keepLedgersWithin(database, { now: NOW, env: {}, files: held });
+    const failed = keepLedgersWithin(database, { now: NOW, env: {}, files: { ...NODE_LEDGER_FILES, ...held } });
 
-    expect(failed).toEqual({ ...NONE, failed: [{ folder: old, code: "EBUSY" }], dueAt: NOW });
+    expect(failed).toEqual({ ...NONE, failed: [{ folder: old, code }], dueAt: NOW });
     expect(sweptOnce(database)).toEqual(REMOVED_ONE);
     expect(existsSync(old)).toBe(false);
   });
@@ -134,7 +166,7 @@ describe("how long a session's ledger stays", () => {
   it.each(["readdir", "unlink"] as const)("passes over a ledger another daemon's pass removed at this one's %s", async point => {
     const { folder, checkout, database } = await recording();
     const old = ledger(recordsOf(checkout), "s");
-    const otherDatabase = openRerailDatabase(join(folder, "rerail.sqlite"), { readonly: true });
+    const otherDatabase = openRerailDatabase(join(folder, "rerail.sqlite"));
     let other: LedgerUpkeep | undefined;
     const otherPass = (): void => {
       other ??= sweptOnce(otherDatabase);

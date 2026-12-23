@@ -112,6 +112,15 @@ function keepsSamples(host: RerailHost): boolean {
 }
 
 /**
+ * A sample as the session's ledger keeps it: with its text only where an open reads that text back (`keepsSamples`), so
+ * a hook host's ledger counts its samples and holds none of the conversation, as its open makes them (`KeptLedger`). A
+ * result stored without its output leaves its text out too; matching still reads it.
+ */
+function ledgerSample(state: RuntimeSessionState, eventId: string, item: ContentItem): ContentItem {
+  return keepsSamples(state.descriptor.host) && !state.withheldResults.has(eventId) ? item : { ...item, text: "" };
+}
+
+/**
  * Keeps a session's tool calls awaiting their result (`callsAwaitingResult`) current with `event`: a call waits for its
  * result, and the turn's end settles every call left, since a call the user refused gets none.
  */
@@ -3450,6 +3459,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     if (this.#storageRootIsDefault) await ignoreInGit(this.#storageRoot);
     await makeLedgerFolder(directory, { repair: this.#storageRootIsDefault });
     keepFolderPrivate(directory);
+    this.#sessionStore.recordLedgerFolder(directory);
     const path = join(directory, SESSION_LEDGER.file);
     const { entries, lines, appendState } = await readSessionLedger(path, { sampleText: keepsSamples(session.host) });
     // The ledger marker survives a database reset. Never mistake resumed or reset history for a fresh session.
@@ -3923,8 +3933,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     const state = this.#session(sample.sessionId);
     const item = this.#sampleItem(state, sample);
     state.source.append(item);
-    // A result stored without its output leaves its text out of the ledger as well; matching still reads it.
-    await this.#append(state, { type: "sample", item: state.withheldResults.has(sample.eventId) ? { ...item, text: "" } : item });
+    await this.#append(state, { type: "sample", item: ledgerSample(state, sample.eventId, item) });
     const registry = state.registry;
     // Internal testing: no conversation rule is checked while they are off, a session's own included.
     if (registry === undefined || !conversationRulesEnabled()) return;

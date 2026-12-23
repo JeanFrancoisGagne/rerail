@@ -7,8 +7,10 @@
  * removed its record from the database; a session the database holds open keeps its ledger however old. The size limit
  * counts the database alone.
  *
- * Only the records folders of the places the database records are read: each checkout's and each session folder's
- * `.rerail/sessions`, and the root `RERAIL_STORAGE_ROOT` names for them in this process. Below the innermost `.rerail`
+ * Only the session folders the database records are read: each one a session's open recorded (`ledger_folders`), and
+ * those in each checkout's and each session folder's `.rerail/sessions` and in the root `RERAIL_STORAGE_ROOT` names for
+ * them in this process. A pass records each folder it finds there and forgets each recorded one that is gone, so a
+ * ledger stays found after the size limit or `rerail reset` removed its session's row. Below the innermost `.rerail`
  * every folder must be a real one, as for every session record (`ledger-paths.ts`): a committed link there could point
  * the removal anywhere. Only a session's own files go, then its folder once that leaves it empty, so a file a person
  * put there stays, and a folder that holds none of them is left as it is: a session that opens makes its folder just
@@ -17,7 +19,7 @@
  * serve the daemon's own reads and writes.
  */
 import { existsSync, lstatSync, readdirSync, rmdirSync, type Stats, unlinkSync } from "node:fs";
-import { join, sep } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import { openRerailDatabase, type RerailDatabase } from "../engine/storage/database.js";
 import { historyCutoff, readHistoryLimits } from "../engine/storage/retention/history-retention.js";
 import { defaultStorageRoot, resolveSessionPaths, sessionDirectory } from "../runtime/session-paths.js";
@@ -69,15 +71,14 @@ export interface LedgerUpkeepOptions {
 const SESSION_FOLDER = /^[0-9a-f]{64}$/u;
 /** The files a session's own folder holds: all a removal takes. */
 const SESSION_FILES = SESSION_RECORD_STORES.filter(store => store.folder === "session").map(store => store.file);
-/** Codes of a folder's removal another pass got to first (`ENOENT`), or that met a file a person put there (`ENOTEMPTY`). */
-// not checkout-keyed: two error codes, fixed.
-const PASSED = new Set(["ENOENT", "ENOTEMPTY"]);
 
-/** What the database says of the ledgers: the sessions that keep theirs, the places it records, and the window. */
+/** What the database says of the ledgers: the sessions that keep theirs, the places and folders it records, and the window. */
 interface Recorded {
   /** The folder names of the sessions open, or ended within the day limit. */
   readonly kept: ReadonlySet<string>;
   readonly places: readonly string[];
+  /** The session folders recorded in `ledger_folders`. */
+  readonly folders: readonly string[];
   readonly cutoff: number;
   readonly now: number;
 }
@@ -85,11 +86,12 @@ interface Recorded {
 function recorded(database: RerailDatabase, now: number): Recorded {
   const client = database.$client;
   const cutoff = historyCutoff(readHistoryLimits(database), now);
-  // An id is a string column of the session table, as is a checkout's path and a session's folder.
+  // An id is a string column of the session table, as is a checkout's path, a session's folder and a ledger's folder.
   const kept = client.prepare("SELECT session_id FROM sessions WHERE ended_at IS NULL OR ended_at >= ?").pluck().all(cutoff) as string[];
   const places = client.prepare("SELECT checkout_path FROM checkouts UNION SELECT cwd FROM sessions").pluck().all() as string[];
+  const folders = client.prepare("SELECT folder FROM ledger_folders").pluck().all() as string[];
   // A session's records folder in an empty root is its folder's name.
-  return { kept: new Set(kept.map(id => sessionDirectory("", id))), places, cutoff, now };
+  return { kept: new Set(kept.map(id => sessionDirectory("", id))), places, folders, cutoff, now };
 }
 
 /** The records folders of `places`: each one's own, and the one `RERAIL_STORAGE_ROOT` names for it in `env`. */
@@ -122,8 +124,8 @@ function realBelowRerail(root: string, files: LedgerFiles): boolean {
   return true;
 }
 
-/** The session folders in `root` whose session the database keeps no longer; none when `root` cannot be read. */
-function unkeptFolders(root: string, kept: ReadonlySet<string>, files: LedgerFiles): string[] {
+/** The session folders in `root`; none when `root` cannot be read. */
+function sessionFolders(root: string, files: LedgerFiles): string[] {
   if (!realBelowRerail(root, files)) return [];
   let names: string[];
   try {
@@ -131,8 +133,11 @@ function unkeptFolders(root: string, kept: ReadonlySet<string>, files: LedgerFil
   } catch {
     return [];
   }
-  return names.filter(name => SESSION_FOLDER.test(name) && !kept.has(name)).map(name => join(root, name));
+  return names.filter(name => SESSION_FOLDER.test(name)).map(name => join(root, name));
 }
+
+/** A recorded folder named as a session's, in a root no link below `.rerail` leads to. */
+const sessionFolder = (folder: string, files: LedgerFiles): boolean => SESSION_FOLDER.test(basename(folder)) && realBelowRerail(dirname(folder), files);
 
 /** A session's own file in its folder. */
 interface LedgerFile {
@@ -164,6 +169,26 @@ function failure(call: () => void): string | undefined {
   }
 }
 
+/** Whether `folder` still lists a file of the session's own; false when it cannot be read. */
+function listsOwn(folder: string, files: LedgerFiles): boolean {
+  try {
+    return files.readdir(folder).some(name => SESSION_FILES.includes(name));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Removes `folder` once the session's files are gone: the code of a removal that failed, none when another pass took
+ * the folder first or a person's file keeps it. Windows lists a removed file until every program holding it open lets
+ * go, so a folder that still lists one is due again.
+ */
+function folderLeft(folder: string, files: LedgerFiles): string | undefined {
+  const code = failure(() => files.rmdir(folder));
+  if (code !== "ENOTEMPTY") return code === "ENOENT" ? undefined : code;
+  return listsOwn(folder, files) ? code : undefined;
+}
+
 /**
  * Removes the session's own files, then its folder: the bytes this removal took, none when another pass took them
  * first, or the code of the call that failed.
@@ -175,8 +200,8 @@ function removeLedger(folder: string, own: readonly LedgerFile[], files: LedgerF
     if (code === undefined) bytes += file.stats.size;
     else if (code !== "ENOENT") return { code };
   }
-  const code = failure(() => files.rmdir(folder));
-  return code === undefined || PASSED.has(code) ? { bytes } : { code };
+  const code = folderLeft(folder, files);
+  return code === undefined ? { bytes } : { code };
 }
 
 /** What a sweep has done so far. */
@@ -206,29 +231,52 @@ function sweepFolder(folder: string, known: Recorded, files: LedgerFiles, sweep:
   }
 }
 
-/** Keeps or removes the ledger of each session folder `known` does not keep, in each records folder of its places. */
-function sweepAll(known: Recorded, env: NodeJS.ProcessEnv, files: LedgerFiles, sweep: Sweep): void {
-  for (const root of recordsFolders(known.places, env)) {
-    for (const folder of unkeptFolders(root, known.kept, files)) sweepFolder(folder, known, files, sweep);
+/**
+ * Keeps or removes the ledger of each session folder `known` does not keep, among those recorded and those in the
+ * records folders of its places: the latter, which the pass then records.
+ */
+function sweepAll(known: Recorded, env: NodeJS.ProcessEnv, files: LedgerFiles, sweep: Sweep): string[] {
+  const seen = recordsFolders(known.places, env).flatMap(root => sessionFolders(root, files));
+  const folders = new Set([...seen, ...known.folders.filter(folder => sessionFolder(folder, files))]);
+  for (const folder of folders) {
+    if (!known.kept.has(basename(folder))) sweepFolder(folder, known, files, sweep);
   }
+  return seen;
+}
+
+/**
+ * Records each folder of `seen` still there, and forgets each recorded folder that is gone, under the write lock: a
+ * session that opens meanwhile records its folder once the folder is there (`recordLedgerFolder`), so its row stays.
+ */
+function recordFolders(database: RerailDatabase, known: Recorded, seen: readonly string[], files: LedgerFiles): void {
+  const client = database.$client;
+  const recordedFolders = new Set(known.folders);
+  const add = client.prepare("INSERT INTO ledger_folders (folder) VALUES (?) ON CONFLICT DO NOTHING");
+  const forget = client.prepare("DELETE FROM ledger_folders WHERE folder = ?");
+  const there = (folder: string): boolean => found(files, folder)?.isDirectory() === true;
+  client.transaction(() => {
+    for (const folder of seen.filter(folder => !recordedFolders.has(folder) && there(folder))) add.run(folder);
+    for (const folder of known.folders.filter(folder => !there(folder))) forget.run(folder);
+  }).immediate();
 }
 
 /**
  * Removes the ledgers past the day limit of the database's history (see the module's comment), one folder at a time,
- * reading the database once first.
+ * reading the database once first and recording the folders it found once done.
  */
 export function keepLedgersWithin(database: RerailDatabase, options: LedgerUpkeepOptions = {}): LedgerUpkeep {
   const known = recorded(database, options.now ?? Date.now());
+  const files = options.files ?? NODE_LEDGER_FILES;
   const sweep: Sweep = { removed: 0, bytes: 0, failed: [], dueAt: undefined };
-  sweepAll(known, options.env ?? process.env, options.files ?? NODE_LEDGER_FILES, sweep);
+  recordFolders(database, known, sweepAll(known, options.env ?? process.env, files, sweep), files);
   const { dueAt, ...done } = sweep;
   return dueAt === undefined ? done : { ...done, dueAt };
 }
 
-/** {@link keepLedgersWithin} on a read-only connection to the file at `path`; nothing for a file not there yet. */
+/** {@link keepLedgersWithin} on a connection of its own to the file at `path`; nothing for a file not there yet. */
 export function keepLedgersWithinFile(path: string, options: LedgerUpkeepOptions = {}): LedgerUpkeep | undefined {
   if (!existsSync(path)) return undefined;
-  const database = openRerailDatabase(path, { readonly: true });
+  const database = openRerailDatabase(path);
   try {
     return keepLedgersWithin(database, options);
   } finally {

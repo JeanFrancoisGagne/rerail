@@ -990,6 +990,16 @@ export const keptViolations = sqliteTable(
   table => [uniqueIndex("kept_violations_place").on(table.part, table.place, table.claimed, table.attributed, table.logged, table.delivered, table.declined)],
 );
 
+/**
+ * Each session's ledger folder (`<storage root>/<session folder>`), so the history upkeep finds a ledger after its
+ * session's row is gone, as the size limit and `rerail reset` remove it (`ledger-retention.ts`). A session's open adds
+ * its folder, the upkeep adds each one it finds in the places the database records, and removes a folder's row once the
+ * folder is gone. `rerail reset` leaves it.
+ */
+export const ledgerFolders = sqliteTable("ledger_folders", {
+  folder: text("folder").primaryKey(),
+});
+
 /** The `migrations.ts` steps a file has run, by id. */
 export const schemaMigrations = sqliteTable("schema_migrations", {
   id: text("id").primaryKey(),

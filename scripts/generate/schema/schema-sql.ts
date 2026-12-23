@@ -11,6 +11,7 @@ import {
   keptSessions,
   keptRuleCounts,
   keptViolations,
+  ledgerFolders,
   presentationPreferences,
   repositoryAudits,
   auditResultPages,
@@ -104,6 +105,7 @@ export async function renderRerailSchemaStatements(): Promise<string[]> {
   keptSessions,
   keptRuleCounts,
   keptViolations,
+  ledgerFolders,
   });
   const statements = await generateSQLiteMigration(empty, current);
   return [

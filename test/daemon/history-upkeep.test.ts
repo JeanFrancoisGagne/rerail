@@ -24,7 +24,9 @@ describe("the daemon's history upkeep", () => {
     const database = openRerailDatabase(databasePath);
     cleanups.push(() => { database.$client.close(); });
     const ended = Date.now() - 40 * 86_400_000;
-    database.insert(sessions).values({ sessionId: "old", host: "claude-code", cwd: home, startedAt: ended - 1, endedAt: ended }).run();
+    // The ended session ran alone in a folder of its own, which only its row names until the database pass removes it.
+    const own = join(home, "packages", "web");
+    database.insert(sessions).values({ sessionId: "old", host: "claude-code", cwd: own, startedAt: ended - 1, endedAt: ended }).run();
     database.insert(events).values({ sessionId: "old", eventId: "e", kind: "tool-call", observedAt: ended, payloadJson: "{}" }).run();
 
     database.insert(historyLimits).values({ id: 1, keepDays: 30, keepMegabytes: 1, updatedAt: ended }).run();
@@ -33,10 +35,10 @@ describe("the daemon's history upkeep", () => {
     database.insert(events).values({ sessionId: "open", eventId: "e", kind: "tool-call", observedAt: Date.now(), payloadJson: JSON.stringify("x".repeat(1_048_576)) }).run();
     // Each session's ledger in the folder it ran in, last written when the old one ended.
     const records = join(home, ".rerail", "sessions");
-    for (const session of ["old", "open"]) {
-      await mkdir(sessionDirectory(records, session), { recursive: true });
-      await writeFile(join(sessionDirectory(records, session), "events.jsonl"), "{\"type\":\"event\",\"eventId\":\"e\"}\n");
-      await utimes(join(sessionDirectory(records, session), "events.jsonl"), ended / 1000, ended / 1000);
+    for (const [session, root] of [["old", join(own, ".rerail", "sessions")], ["open", records]] as const) {
+      await mkdir(sessionDirectory(root, session), { recursive: true });
+      await writeFile(join(sessionDirectory(root, session), "events.jsonl"), "{\"type\":\"event\",\"eventId\":\"e\"}\n");
+      await utimes(join(sessionDirectory(root, session), "events.jsonl"), ended / 1000, ended / 1000);
     }
 
     // Leave worker I/O and startup deadlines real. Advance only the hourly check.
@@ -57,6 +59,7 @@ describe("the daemon's history upkeep", () => {
 
     await vi.waitFor(() => expect(reports).toHaveBeenCalledWith(expect.objectContaining({ sessions: 1, audits: 0 })), { timeout: 20_000, interval: 50 });
     expect(database.select({ id: sessions.sessionId }).from(sessions).all()).toEqual([{ id: "open" }]);
+    expect(await readdir(join(own, ".rerail", "sessions"))).toEqual([]);
     expect(await readdir(records)).toEqual([basename(sessionDirectory(records, "open"))]);
     const history = () => log.mock.calls.map(([line]) => String(line))
       .filter(line => line.includes("history limit") || line.includes("history kept") || line.includes("session ledger"));

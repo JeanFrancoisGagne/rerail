@@ -20,7 +20,7 @@ import { borrowConnection, flushRecordWrites, openRecordWriter, type BorrowedCon
 import { nameOnce, type StoredListLog } from "../engine/storage/stored-list.js";
 import { ruleConfigurationSignature } from "../engine/catalog/rule-configuration.js";
 import type { RuleCatalog } from "../engine/catalog/repository-model.js";
-import { auditClaimants, audits, auditViolations, checkouts, events, inRepositories, ownedByRepository, ruleViolationRollup, sessionInCheckout, sessions, sessionsMatchingScope, steerFeedback, workLinks, type WorkLinkRow } from "../engine/storage/schema.js";
+import { auditClaimants, audits, auditViolations, checkouts, events, inRepositories, ledgerFolders, ownedByRepository, ruleViolationRollup, sessionInCheckout, sessions, sessionsMatchingScope, steerFeedback, workLinks, type WorkLinkRow } from "../engine/storage/schema.js";
 import { violationIdentity } from "../engine/storage/audit-history.js";
 import { keptAt, keptSessionTotals, keptSteered, keptSteersByRule, plusKept } from "../engine/storage/retention/kept-history.js";
 import { stableJsonText } from "../engine/stable-json.js";
@@ -947,6 +947,18 @@ export class SqliteSessionStore {
           },
         })
         .run();
+    });
+  }
+
+  /**
+   * Records a session's ledger folder, once it is there, so the history upkeep finds the ledger after the session's row
+   * is gone (`ledger-retention.ts`), which removes the folder's row once the folder is gone. A reopen finds it recorded
+   * and takes no write lock.
+   */
+  recordLedgerFolder(folder: string): void {
+    const recorded = (): boolean => this.#database.select().from(ledgerFolders).where(eq(ledgerFolders.folder, folder)).get() !== undefined;
+    this.#records.writeUnless(recorded, database => {
+      database.insert(ledgerFolders).values({ folder }).onConflictDoNothing().run();
     });
   }
 
