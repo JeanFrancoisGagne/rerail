@@ -263,6 +263,49 @@ describe("a session's .rerail runs after its edits", () => {
     }
   });
 
+  // The session's `assert x` steered at revision 1; a tie's `assert t` below it came at revision 2. Another program's
+  // `import os` at revision 3 drops the session's steer, and the check the next reading of the rules starts misses its
+  // turn. The tie's steer then drops too, at the same revision, before the next reading: that check takes its line and
+  // still runs only at the turn's end, where it says both lines once.
+  it("checks a tie's line that drops after the file's check missed its turn again only at the turn's end", async () => {
+    vi.useFakeTimers();
+    const assert = rule("rr-sample-assert", [{ folder: "", mode: "steer" }]);
+    const { runs, finished, steers, edits, write, slots, runtime } = session([assert], "ai-output");
+    const path = "shop/held.py";
+    const held = Promise.withResolvers<void>();
+    try {
+      const before = "x = 1\nassert x\n";
+      onDisk(path, before);
+      write(1, written(path, before, "x = 1\n"));
+      await vi.advanceTimersByTimeAsync(1);
+      runs[0]!.end(assertsIn(assert.id, path, before));
+      await vi.advanceTimersByTimeAsync(0);
+      const tied = `${before}assert t\n`;
+      edits.adopt([written(path, tied, before)], 2, "ai-output", "steer");
+      const now = `import os\n${tied}`;
+      onDisk(path, now);
+      runtime.drops.drop(steers[0]!.metadata, 3);
+      void slots.take(() => held.promise);
+      edits.rulesChanged();
+      await vi.advanceTimersByTimeAsync(30_010);
+      edits.tieSteered("rr-checkout", 2, [path]);
+      runtime.drops.drop({ revision: 2, scope: [path], lane: "rr-checkout:tied" }, 3);
+      edits.rulesChanged();
+      await vi.advanceTimersByTimeAsync(30_010);
+      expect(finished.slice(1).map(result => result.failures?.map(failure => failure.code))).toEqual([["budget-exceeded"]]);
+      held.resolve();
+      edits.turnEnded();
+      await vi.advanceTimersByTimeAsync(1);
+      runs.at(-1)!.end(assertsIn(assert.id, path, now));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(steers.map(s => [s.metadata?.revision, s.metadata?.generatedEdit?.violations.map(violation => violation.span?.startLine)])).toEqual([[1, [1]], [3, [2, 3]]]);
+    } finally {
+      held.resolve();
+      edits.close();
+      vi.useRealTimers();
+    }
+  });
+
   // In ai-output scope the retry reads the file, as the native check from disk does: a link at its name or a FIFO is no
   // file it can check.
   it.for(["a link to a file outside the checkout that holds the text it wrote", "a FIFO"])(

@@ -910,7 +910,8 @@ export class OwedEdits {
    * not write moved the file to a newer revision, is checked again at the file's revision now, once for all such steers
    * and its unreported lines, each measured from its own base (`mergedReport`): their lines steer at the next event that
    * can carry them, not at a write of the file that may never come. One that no longer holds the text the session wrote
-   * waits for it (`missed`). A write of the file asks for itself (`note`).
+   * waits for it (`missed`). A write of the file asks for itself (`note`). A file whose check already waits for the
+   * turn's end at that revision gives that check their lines instead (`#joined`).
    */
   #recoverDropped(): Promise<void> | undefined {
     const due: Pending[] = [];
@@ -918,7 +919,20 @@ export class OwedEdits {
       const dropped = sent.flatMap(steer => this.#droppedNow(path, steer));
       if (dropped.length > 0) due.push(this.#owedAgain(path, sent, dropped));
     }
-    return this.#checkAgain(due, false);
+    return this.#checkAgain(due.filter(item => !this.#joined(item)), false);
+  }
+
+  /**
+   * Whether `due` went to the check of its file that, tried again at its revision, failed or missed its turn there
+   * again and waits for the turn's end (`#tryAgain`): that check takes `due`'s file, which holds every line still owed,
+   * so a steer of the file that drops after that retry, a tie's among them, adds no run at that revision.
+   */
+  #joined(due: Pending): boolean {
+    const key = fileKey(due.file);
+    const parked = this.#pending.get(key);
+    if (parked?.file.revision !== due.file.revision || this.#recovering.get(key) !== due.file.revision) return false;
+    this.#pending.set(key, { ...parked, file: due.file });
+    return true;
   }
 
   /** `steer` with the revision the session holds its file at now, where the runtime dropped it as the file moved past it. */
