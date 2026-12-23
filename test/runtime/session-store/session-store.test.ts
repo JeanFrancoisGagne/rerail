@@ -1116,6 +1116,34 @@ describe("one database for every repository", () => {
     expect(recent()).toEqual(before);
   });
 
+  // A selected session's detail and a page of violations place notes and receipts against the ties their sessions claimed.
+  it.each([
+    ["a session's declines", (reader: SqliteSessionReader) => reader.declines("claimant")],
+    ["the notes a page of violations shows", (reader: SqliteSessionReader) => reader.placedDeclineNotes(["claimant"])],
+    ["the steers a page of violations marks delivered", (reader: SqliteSessionReader) => reader.deliveredSteers(["claimant"])],
+  ])("reads %s without visiting the ties of unrelated sessions", async (_, read) => {
+    const { reader, writer } = await activityFixture();
+    const db = readerConnection(() => reader.session("root"));
+    const visits: Record<string, number> = {};
+    for (const table of ["audit_violations", "audit_claimants"]) {
+      db.function(`visit_${table}`, () => visits[table] = (visits[table] ?? 0) + 1);
+      db.exec(`CREATE TEMP VIEW ${table} AS SELECT rowid AS rowid, * FROM main.${table} WHERE visit_${table}()`);
+    }
+    const counted = () => {
+      for (const table of Object.keys(visits)) visits[table] = 0;
+      return { answer: read(reader), visits: { ...visits } };
+    };
+    const before = counted();
+    expect(before.visits.audit_violations).toBeGreaterThan(0);
+    writer.exec(`WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 5)
+      INSERT INTO audits (audit_id, session_id, repository_id, attribution, workspace_root, scope, mode, revision,
+        rule_provenance_json, paths_json, started_at, finished_at, status, violations_json, failures_json)
+      SELECT 'unrelated-' || v, NULL, 'repo', 'tie', '/w/sub', 'repository', 'steer', 1, '[]', '[]', 7, 8, 'completed',
+        json_array(json_object('ruleId', 'a', 'path', v || '.ts', 'code', 'x')), '[]' FROM n;
+      INSERT INTO audit_claimants (audit_id, session_id) SELECT audit_id, 'sibling' FROM audits WHERE audit_id LIKE 'unrelated-%'`);
+    expect(counted()).toEqual(before);
+  });
+
   // A repository with many worktrees asks for one of them.
   it("reads a checkout's rule activity without visiting the repository's audits in its other checkouts", async () => {
     const { writer, path } = await activityFixture();

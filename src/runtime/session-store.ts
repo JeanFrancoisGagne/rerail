@@ -303,6 +303,7 @@ const declinedAudit = (ties: SQL) => sql`(
 
 const DECLINED_AUDIT = declinedAudit(CLAIMED_TIES);
 const PAGE_TIES = sql`page_ties tied`;
+const PAGE_DECLINED_AUDIT = declinedAudit(PAGE_TIES);
 
 // Place a note against all ties its session claimed, including ties another repository owns. Filter
 // the resulting findings afterwards. No tie of an unrelated session needs to enter this read.
@@ -1690,10 +1691,12 @@ export class SqliteSessionReader {
     const database = this.#database.open();
     if (database === undefined) return { violations: 0, notes: [] };
     const scope = repositoryIds ?? this.#repositoryIds;
+    const ties = requestedTies(sql`SELECT ${sessionId}`);
     return database.transaction(() => ({
-      violations: database.all<{ total: number }>(sql`SELECT ${declinedViolationCount(sql`${sessionId}`, scope, CLAIMED_TIES)} AS total`)[0]?.total ?? 0,
-      notes: database.all<DeclineNote>(sql`
-        SELECT note.rule_id AS ruleId, note.reason AS reason, note.recorded_at AS recordedAt, ${DECLINED_AUDIT} AS auditId
+      violations: database.all<{ total: number }>(sql`WITH ${ties}
+        SELECT ${declinedViolationCount(sql`${sessionId}`, scope, PAGE_TIES)} AS total`)[0]?.total ?? 0,
+      notes: database.all<DeclineNote>(sql`WITH ${ties}
+        SELECT note.rule_id AS ruleId, note.reason AS reason, note.recorded_at AS recordedAt, ${PAGE_DECLINED_AUDIT} AS auditId
         FROM ${steerFeedback} note
         WHERE note.session_id = ${sessionId}
         ORDER BY note.recorded_at, note.rowid
@@ -1708,9 +1711,9 @@ export class SqliteSessionReader {
   placedDeclineNotes(sessionIds: readonly string[]): Array<DeclineNote & { auditId: string }> {
     const database = this.#database.open();
     if (database === undefined || sessionIds.length === 0) return [];
-    return database.all<DeclineNote & { auditId: string }>(sql`
+    return database.all<DeclineNote & { auditId: string }>(sql`WITH ${requestedTies(sql`SELECT value FROM json_each(${JSON.stringify(sessionIds)})`)}
       SELECT ruleId, reason, recordedAt, auditId FROM (
-        SELECT note.rule_id AS ruleId, note.reason AS reason, note.recorded_at AS recordedAt, ${DECLINED_AUDIT} AS auditId,
+        SELECT note.rule_id AS ruleId, note.reason AS reason, note.recorded_at AS recordedAt, ${PAGE_DECLINED_AUDIT} AS auditId,
           note.rowid AS seq
         FROM ${steerFeedback} note
         WHERE note.session_id IN (${sql.join(sessionIds.map(id => sql`${id}`), sql`, `)})
@@ -1728,8 +1731,9 @@ export class SqliteSessionReader {
     const database = this.#database.open();
     if (database === undefined || sessionIds.length === 0) return [];
     const receipts = and(inArray(events.sessionId, [...sessionIds]), eq(events.kind, "steering-delivered"));
+    const ties = requestedTies(sql`SELECT value FROM json_each(${JSON.stringify(sessionIds)})`);
     return readPastDamage({ database, log: this.#log }, receipts, valid => database.all<{ auditId: string; ruleId: string }>(
-      deliveredAudits(receipts, valid)));
+      sql`WITH ${ties} ${deliveredAudits(receipts, valid, PAGE_TIES)}`));
   }
 
   /**
