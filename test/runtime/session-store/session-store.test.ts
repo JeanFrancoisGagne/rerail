@@ -1354,6 +1354,11 @@ describe("one database for every repository", () => {
       INSERT INTO audit_claimants (audit_id, session_id) VALUES ('away', 'claimant')`, tieFinished("away")],
     ["a receipt comes to a session that claimed a declined tie", tieClaim, `INSERT INTO events (session_id, event_id, kind, observed_at,
       payload_json) VALUES ('root', 'third', 'steering-delivered', 12, '{"ruleIds":["a"]}')`],
+    ["a receipt delivers a tie its session claimed that finished after its last receipt", `INSERT INTO audits (audit_id, session_id,
+      repository_id, attribution, workspace_root, scope, mode, revision, rule_provenance_json, paths_json, started_at, finished_at, status,
+      violations_json, failures_json) VALUES ('later', NULL, 'repo', 'tie', '/w/sub', 'repository', 'steer', 1, '[]', '[]', 11, 12,
+      'completed', '[{"ruleId":"a","path":"later.ts","code":"x"}]', '[]'); INSERT INTO audit_claimants (audit_id, session_id) VALUES ('later', 'root')`,
+    `INSERT INTO events (session_id, event_id, kind, observed_at, payload_json) VALUES ('root', 'third', 'steering-delivered', 13, '{"ruleIds":["a"]}')`],
     ["a receipt comes in its session's interval", "", `INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
       VALUES ('root', 'second', 'steering-delivered', 11, '{"ruleIds":["a"]}')`],
     ["a receipt places a note on another repository's tie", "", `${tieRunning("away", "other")};
