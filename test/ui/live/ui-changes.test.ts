@@ -759,6 +759,34 @@ describe("the dashboard following the daemon's change stream", () => {
     }
   });
 
+  // Shown again, the page reads at once, and that read joins the poll still out: it shows what it holds meanwhile.
+  it("draws a read that lands after the page hid a short wait after it lands, while another read of its poll is out", async () => {
+    const repositories = Promise.withResolvers<void>();
+    const rules = Promise.withResolvers<void>();
+    readsThrough(async path => {
+      if (path === "/api/repositories") await repositories.promise;
+      if (path !== "/api/repository/rules") return undefined;
+      await rules.promise;
+      return json({ rules: [{ rule: { id: "no-any" }, folder: "", on: true, source: { kind: "pack", id: "typescript" } }], unavailable: [] });
+    });
+    const drawnRules: number[] = [];
+    atEachDraw(() => drawnRules.push(data.rules.size));
+
+    try {
+      void refreshNow();
+      await settle();
+      setHidden(true);
+      rules.resolve();
+      await after(100);
+
+      expect(drawnRules).toEqual([1]);
+    } finally {
+      repositories.resolve();
+      rules.resolve();
+      await settle();
+    }
+  });
+
   it("shows Loading on a scope's first load until its own reads answer, then its lists, though its first repositories read failed and the next is held", async () => {
     const rules = Promise.withResolvers<void>();
     const laterRepositories = Promise.withResolvers<void>();
