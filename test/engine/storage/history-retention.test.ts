@@ -262,12 +262,17 @@ describe("keepHistoryWithin", () => {
 });
 
 describe("historyUpkeepDue", () => {
-  it("finds a pass due for an open session's event older than the window, and none while it is within it", async () => {
+  it("finds a pass due for an open session's event older than the window, none while it is within it, and one for a rebuild", async () => {
     const database = openRerailDatabase(await databaseFile());
     try {
       session(database, "open", NOW - 40 * DAY, null, 1);
 
       expect([historyUpkeepDue(database, NOW), historyUpkeepDue(database, NOW - 20 * DAY)]).toEqual([true, false]);
+      // A few free pages new events take: no pass. As many free as in use: a pass gives them back by a rebuild.
+      session(database, "removed", NOW, null, 600);
+      const remove = database.$client.prepare("DELETE FROM events WHERE session_id = 'removed' AND CAST(substr(event_id, 2) AS INTEGER) < ?");
+      const dueOnceRemoved = (first: number): boolean => remove.run(first).changes > 0 && historyUpkeepDue(database, NOW - 20 * DAY);
+      expect([dueOnceRemoved(10), dueOnceRemoved(600)]).toEqual([false, true]);
     } finally {
       database.$client.close();
     }
@@ -349,7 +354,7 @@ describe("keepHistoryWithinFile", () => {
       expect([pragma(database, "schema_version") - version, pragma(database, "freelist_count") > 0]).toEqual([0, true]);
       disks = () => [{ id: 1, free: 2 * each }, { id: 1, free: 2 * each }];
       expect((await pass()).roomShort).toBeUndefined();
-      expect([pragma(database, "schema_version") - version, pragma(database, "freelist_count")]).toEqual([1, 0]);
+      expect([pragma(database, "schema_version") - version, pragma(database, "freelist_count"), pragma(database, "auto_vacuum")]).toEqual([1, 0, 0]);
     } finally {
       database.$client.close();
       vi.unstubAllEnvs();
