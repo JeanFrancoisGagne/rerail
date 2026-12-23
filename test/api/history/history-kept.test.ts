@@ -6,7 +6,7 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { OpenAPIHono } from "@hono/zod-openapi";
-import { eq, or } from "drizzle-orm";
+import { and, eq, or } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createRerailApi } from "../../../src/api/http.js";
 import { operations } from "../../../src/api/operations.js";
@@ -278,7 +278,8 @@ describe("Since install after the history upkeep", () => {
     const compare = async (): Promise<void> => {
       expect(await sinceInstall()).toEqual(await sinceInstall(whole.app));
       // The HUD counts the steers the session holds while its start is there, and says it cannot once it is gone.
-      expect([null, whole.reader.hud(tie.sessionId).steeringCount]).toContain(reader.hud(tie.sessionId).steeringCount);
+      const start = database.select().from(events).where(and(eq(events.sessionId, tie.sessionId), eq(events.kind, "hud-tracking-start"))).get();
+      expect(reader.hud(tie.sessionId).steeringCount).toBe(start === undefined ? null : whole.reader.hud(tie.sessionId).steeringCount);
     };
     try {
       const pause = async (): Promise<void> => {
