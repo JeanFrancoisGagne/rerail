@@ -1194,10 +1194,11 @@ describe("one database for every repository", () => {
     expect(counted()).toEqual(before);
   });
 
-  // History's outcome filter places the repository's notes and receipts against the ties their own sessions claimed,
-  // and reads a finding's session only for a violation a declined or delivered steer names.
+  // A rule's History, filtered by outcome, places the repository's notes and receipts against the ties their own
+  // sessions claimed, seeks those sessions' notes, and reads a finding's session only for a violation a declined or
+  // delivered steer names.
   it.each([["declined", "a repository"], ["declined", "a checkout"], ["steered", "a repository"], ["steered", "a checkout"]] as const)(
-    "filters History by %s for %s without visiting unrelated ties, another repository's receipts and notes, or findings no steer names",
+    "filters a rule's History by %s for %s without visiting unrelated ties, another repository's receipts and notes, or findings no steer names",
     async (outcome, scope) => {
       const { writer, path } = await activityFixture();
       const audits = closeAfterTest(new SqliteAuditReader(path));
@@ -1210,7 +1211,7 @@ describe("one database for every repository", () => {
       const checkout = scope === "a checkout" ? { checkout: "/w/sub" } : {};
       const counted = () => {
         for (const table of Object.keys(visits)) visits[table] = 0;
-        const page = audits.listViolationHistory({ since: 0, ...checkout, ...violationOutcomeQuery({ outcome }) }, ["repo"]);
+        const page = audits.listViolationHistory({ since: 0, ruleId: "a", ...checkout, ...violationOutcomeQuery({ outcome }) }, ["repo"]);
         return { shown: page.violations.map(entry => entry.auditId), total: page.total, visits: { ...visits } };
       };
       const before = counted();
