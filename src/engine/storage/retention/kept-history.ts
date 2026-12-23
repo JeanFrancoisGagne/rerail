@@ -168,6 +168,16 @@ export function keptRepositoryAudit(database: RerailDatabase, repositoryIds: str
   return sql`${detached} AND repository_audits.session_id IN (SELECT value FROM json_each(${JSON.stringify(matches)}))`;
 }
 
+/**
+ * The sessions a steer of `ruleId` reached whose receipts the upkeep removed, as a list to test a session id against
+ * (`rerail feedback`); undefined in a file that holds no kept rows.
+ */
+export function keptSteeredSessions(database: RerailDatabase, ruleId: string): SQL | undefined {
+  if (!keptAt(database, 0)) return undefined;
+  return sql`(SELECT member.value FROM kept_violations kept, json_each(kept_members(kept.session_ids)) member
+    WHERE kept.rule_id = ${ruleId} AND kept.delivered)`;
+}
+
 /** Removes the kept history of `repositoryId`, as `rerail reset` removes the rest of its history. */
 export function forgetKeptHistory(database: RerailDatabase, repositoryId: string): void {
   const kept = keptRepositoryAudit(database, repositoryId);

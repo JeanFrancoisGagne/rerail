@@ -9,6 +9,8 @@ import { events, historyLimits, openRerailDatabase, sessions } from "../../src/e
 import { removeFolder } from "../support/platform/remove-folder.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
+const WARNING = "rerail daemon: Rerail database: over the 1 MB history limit. The daemon ends sessions that stay suspended past the day limit in "
+  + "Settings. To free space now, run rerail reset in a repository to erase its history and Since install counts.\n";
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
@@ -26,7 +28,8 @@ describe("the daemon's history upkeep", () => {
 
     database.insert(historyLimits).values({ id: 1, keepDays: 30, keepMegabytes: 1, updatedAt: ended }).run();
     database.insert(sessions).values({ sessionId: "open", host: "claude-code", cwd: home, startedAt: ended }).run();
-    database.insert(events).values({ sessionId: "open", eventId: "e", kind: "tool-call", observedAt: ended, payloadJson: JSON.stringify("x".repeat(1_048_576)) }).run();
+    // The open session's own event is recent: one older than the day limit would go by its age.
+    database.insert(events).values({ sessionId: "open", eventId: "e", kind: "tool-call", observedAt: Date.now(), payloadJson: JSON.stringify("x".repeat(1_048_576)) }).run();
 
     // Leave worker I/O and startup deadlines real. Advance only the hourly check.
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
@@ -48,16 +51,16 @@ describe("the daemon's history upkeep", () => {
     expect(database.select({ id: sessions.sessionId }).from(sessions).all()).toEqual([{ id: "open" }]);
     const history = () => log.mock.calls.map(([line]) => String(line)).filter(line => line.includes("history limit") || line.includes("history kept"));
     await vi.waitFor(() => expect(history()).not.toEqual([]), { timeout: 5_000 });
-    expect(history()[0]).toContain("over the 1 MB history limit");
+    expect(history()).toEqual([WARNING]);
     await vi.advanceTimersByTimeAsync(60_000);
     await vi.waitFor(() => expect(reports).toHaveBeenCalledWith(expect.objectContaining({ sessions: 0, overLimit: true })), { timeout: 10_000 });
-    expect(history()).toHaveLength(1);
+    expect(history()).toEqual([WARNING]);
   }, 30_000);
 
   it("says once that a disk lacks the room for the rebuild, and again only after a pass that found room", () => {
     const lines: string[] = [];
     const report = upkeepReporter(line => lines.push(line));
-    const fits = { sessions: 0, audits: 0, bytesBefore: 1, bytesAfter: 1, overLimit: false, keepMegabytes: 1 };
+    const fits = { sessions: 0, events: 0, audits: 0, bytesBefore: 1, bytesAfter: 1, overLimit: false, keepMegabytes: 1 };
     const short = { ...fits, roomShort: { folder: "/home/me/.rerail", needed: 3 * 1_048_576, free: 1_048_576 } };
 
     for (const kept of [short, short, fits, short]) report(kept);

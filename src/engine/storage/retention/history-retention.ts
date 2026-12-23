@@ -1,14 +1,15 @@
 /**
  * How much history a Rerail database keeps, and the upkeep that holds it there.
  *
- * `keepDays` and `keepMegabytes` tell the daemon when to remove ended sessions, not how large the file can get.
- * Settings changes both limits. Upkeep removes ended sessions oldest first, with their events, audits, feedback,
- * work links, audit requests, provenance claims and runtime ownership. Audit triggers remove derived violations.
- * Each checkout keeps its first audit and its entries. An audit waiting for its session row keeps the full window
- * after it finishes. Size pressure can remove sessions their agent ended, other finished repository audits and unowned
- * feedback early. Open sessions keep their history, and so do sessions the daemon ended until their day limit (a stop
- * ends those still open, suspended ones included). A session that a new event opens again keeps what is left of it.
- * When the remaining rows exceed the limit, the daemon and status say how to free space.
+ * `keepDays` is an age for each event and each finished audit; `keepMegabytes` tells the daemon when to remove more,
+ * not how large the file can get. Settings changes both limits. An event goes once it is older than the day limit,
+ * and a finished audit once it finished that long ago, whatever the state of its session: ended, resumed, suspended
+ * or open. Audit triggers remove derived violations. A session ended before the window goes whole, oldest end first,
+ * with its feedback, work links, audit requests, provenance claims and runtime ownership; any other session keeps its
+ * row. Each checkout keeps its first audit and its entries, and an audit stays while it runs or an open request names
+ * it. Size pressure removes, in this order, sessions their agent ended, other finished repository audits and unowned
+ * feedback, then events older than `FLOOR_DAYS` of any session, oldest first. When the remaining rows exceed the
+ * limit, the daemon and status say how to free space.
  *
  * Each batch is one write transaction on the upkeep's own connection, sized to hold the write lock about `BATCH_MS`,
  * after a pause, so other writers commit between batches; the daemon runs it on a thread of its own
@@ -36,7 +37,7 @@ import { historyLimits, PRUNED_SESSION_HISTORY_TABLES } from "../schema.js";
 import { isBusy } from "../sqlite-wal.js";
 import { holdsTable } from "../table-probe.js";
 
-/** Remove ended sessions by age or when the database uses more than this many megabytes. */
+/** Remove events and finished audits older than this many days, and more when the database uses more than this many megabytes. */
 export interface HistoryLimits {
   readonly keepDays: number;
   readonly keepMegabytes: number;
@@ -115,7 +116,9 @@ export interface RebuildRoom {
 export interface HistoryUpkeep {
   /** Ended sessions removed with their history. */
   readonly sessions: number;
-  /** Audits no session owned, removed. */
+  /** Events removed by their own age, or past the floor while the pages exceeded the size limit. */
+  readonly events: number;
+  /** Finished audits removed by their own age, or by size when no session owned them. */
   readonly audits: number;
   /** The file's pages, in bytes, before and after: free pages included, the log beside it not. */
   readonly bytesBefore: number;
@@ -127,10 +130,18 @@ export interface HistoryUpkeep {
   readonly roomShort?: RebuildRoom;
 }
 
-/** Ended sessions and sessions still suspended since before this time can expire. */
+const DAY_MS = 86_400_000;
+
+/** Events and audits older than this time, ended sessions and sessions still suspended since before it can expire. */
 export function historyCutoff(limits: HistoryLimits, now: number): number {
-  return now - limits.keepDays * 86_400_000;
+  return now - limits.keepDays * DAY_MS;
 }
+
+/**
+ * The days of events the size limit leaves: past them it takes the oldest events of sessions that stay, a session
+ * resumed every day among them, while the pages exceed the limit. A week of work is what a person looks back on.
+ */
+export const FLOOR_DAYS = 7;
 
 const MEGABYTE = 1_048_576;
 
@@ -242,8 +253,9 @@ const UNREFERENCED = "audit_id NOT IN (SELECT audit_id FROM repository_audits WH
 const AGENT_END: AdapterEvent["kind"] = "session-end";
 
 /**
- * Whether the size limit may take the session: its last event is its agent's end. A session the daemon ended keeps
- * its history until its day limit, and so does one whose removal a stop cut after its events went.
+ * Whether the size limit may take the session whole: its last event is its agent's end. A session the daemon ended
+ * keeps its row until its day limit, and so does one whose removal a stop cut after its events went; their events go
+ * by age, or past the floor (`removeOldEvents`).
  */
 const AGENT_ENDED = "(SELECT kind FROM events WHERE events.session_id = sessions.session_id ORDER BY sequence DESC LIMIT 1) = @end";
 
@@ -320,13 +332,27 @@ async function removeEndedSessions(pass: Pass, cutoff: number, limits: HistoryLi
   return removed;
 }
 
-// A session writer can arrive after evaluation finishes. Give it the full window even under size pressure.
-const FINISHED_AUDIT = `finished_at IS NOT NULL AND status <> 'running' AND ${UNREFERENCED}
-  AND (session_id IS NULL OR finished_at < @cutoff)
-  AND NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.session_id = audits.session_id)`;
+/**
+ * Removes events observed before `before`, oldest first, whatever their session's state, while `more` holds: how many,
+ * or `STOPPED`. One that arrived late with an old time goes with the others of its time.
+ */
+async function removeOldEvents(pass: Pass, before: number, more: () => boolean = () => true): Promise<number | typeof STOPPED> {
+  const select = "SELECT rowid FROM events WHERE observed_at < @before ORDER BY observed_at, rowid LIMIT @limit";
+  const batch = removeBatch(pass, { table: "events", select, values: { before } });
+  return await pass.batches.drain(limit => (more() ? batch(limit) : 0));
+}
+
+/** An audit a check still owes names: one an open request (`audit_requests`, queued or running) lists. */
+const OWED = `audit_id NOT IN (SELECT owed.value FROM audit_requests
+  CROSS JOIN json_each(CASE WHEN json_valid(audit_ids_json) THEN audit_ids_json ELSE '[]' END) AS owed WHERE status IN ('queued', 'running'))`;
+
+// A session writer can arrive after evaluation finishes. Give a session's audit the full window from its finish even
+// under size pressure; then it goes whether its session is open, resumed or ended.
+const FINISHED_AUDIT = `finished_at IS NOT NULL AND status <> 'running' AND ${UNREFERENCED} AND ${OWED}
+  AND (session_id IS NULL OR finished_at < @cutoff)`;
 const UNOWNED_NOTE = "NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.session_id = steer_feedback.session_id)";
 
-/** Check page use again between batches. Do not lose a running evaluator's row or an open session's notes. */
+/** Check page use again between batches. Do not lose a running evaluator's row or a session's notes. */
 async function removeUnowned(pass: Pass, cutoff: number, limits: HistoryLimits, table: "audits" | "steer_feedback"): Promise<number | typeof STOPPED> {
   const [where, time] = table === "audits" ? [FINISHED_AUDIT, "started_at"] : [UNOWNED_NOTE, "recorded_at"];
   const select = `SELECT rowid FROM ${table} WHERE ${where} AND (${time} < @cutoff OR @over) ORDER BY ${time} LIMIT @limit`;
@@ -514,6 +540,38 @@ async function copyRebuiltLog(client: Database.Database, batches: Batches, waitM
   }
 }
 
+/** What a pass's removals took, and whether a stop ended them. */
+interface Removed {
+  sessions: number;
+  events: number;
+  audits: number;
+  stopped: boolean;
+}
+
+/**
+ * The removals of a pass at `now`, each after the one before, until one is stopped: ended sessions, then events and
+ * audits by age, then, while the pages exceed the limit, events older than the floor.
+ */
+async function removeDue(pass: Pass, now: number, limits: HistoryLimits): Promise<Removed> {
+  const cutoff = historyCutoff(limits, now);
+  const over = (): boolean => overCap(pagesOf(pass.database.$client), limits);
+  const steps: ReadonlyArray<readonly [keyof Omit<Removed, "stopped"> | undefined, () => Promise<number | typeof STOPPED>]> = [
+    ["sessions", () => removeEndedSessions(pass, cutoff, limits)],
+    ["events", () => removeOldEvents(pass, cutoff)],
+    ["audits", () => removeUnowned(pass, cutoff, limits, "audits")],
+    ["events", () => removeOldEvents(pass, now - FLOOR_DAYS * DAY_MS, over)],
+    [undefined, () => removeUnusedSets(pass)],
+    [undefined, () => removeUnowned(pass, cutoff, limits, "steer_feedback")],
+  ];
+  const removed: Removed = { sessions: 0, events: 0, audits: 0, stopped: false };
+  for (const [what, step] of steps) {
+    const count = await step();
+    if (count === STOPPED) return { ...removed, stopped: true };
+    if (what !== undefined) removed[what] += count;
+  }
+  return removed;
+}
+
 /**
  * One upkeep pass over `database`: removes the history past the person's limits (`readHistoryLimits`), oldest first,
  * then gives the freed pages back. A stop ends it before its next batch; what it removed so far stays removed.
@@ -522,29 +580,21 @@ export async function keepHistoryWithin(database: RerailDatabase, options: Histo
   const client = database.$client;
   const bytesBefore = fileBytes(pagesOf(client));
   const limits = readHistoryLimits(database);
-  const cutoff = historyCutoff(limits, (options.now ?? Date.now)());
   const pass: Pass = { database, keeper: options.keeper, batches: new Batches(options) };
-  const sessions = await removeEndedSessions(pass, cutoff, limits);
-  const audits = sessions === STOPPED ? STOPPED : await removeUnowned(pass, cutoff, limits, "audits");
-  let roomShort: RebuildRoom | undefined;
-  if (audits !== STOPPED) {
-    await removeUnusedSets(pass);
-    await removeUnowned(pass, cutoff, limits, "steer_feedback");
-    roomShort = await giveBackPages(database, options);
-  }
+  const { stopped, ...removed } = await removeDue(pass, (options.now ?? Date.now)(), limits);
+  const roomShort = stopped ? undefined : await giveBackPages(database, options);
   const pages = pagesOf(client);
   return {
-    sessions: counted(sessions), audits: counted(audits), bytesBefore, bytesAfter: fileBytes(pages),
+    ...removed, bytesBefore, bytesAfter: fileBytes(pages),
     overLimit: overCap(pages, limits), keepMegabytes: limits.keepMegabytes, ...(roomShort === undefined ? {} : { roomShort }),
   };
 }
-
-const counted = (value: number | typeof STOPPED): number => (value === STOPPED ? 0 : value);
 
 /** Whether the file has any expired history. Avoid starting a thread when the file is already within its limits. */
 function historyDue(client: Database.Database, cutoff: number): boolean {
   const has = (query: string): boolean => client.prepare(`${query} LIMIT 1`).get({ cutoff }) !== undefined;
   return has("SELECT 1 FROM sessions WHERE ended_at < @cutoff")
+    || has("SELECT 1 FROM events WHERE observed_at < @cutoff")
     || has(`SELECT 1 FROM audits WHERE ${FINISHED_AUDIT} AND started_at < @cutoff`)
     || has(`SELECT 1 FROM steer_feedback WHERE recorded_at < @cutoff AND ${UNOWNED_NOTE}`);
 }

@@ -67,8 +67,9 @@ const megabytes = (bytes: number): string => (bytes / 1_048_576).toFixed(1);
 
 /** What `kept` says in the daemon's log, when it removed or gave back anything. */
 function upkeepLine(kept: HistoryUpkeep | undefined): string | undefined {
-  if (kept === undefined || (kept.sessions === 0 && kept.audits === 0 && kept.bytesAfter === kept.bytesBefore)) return undefined;
-  return `rerail daemon: history kept within its limits: ended sessions removed ${kept.sessions}, audits no session owned removed ${kept.audits}; `
+  if (kept === undefined || (kept.sessions + kept.events + kept.audits === 0 && kept.bytesAfter === kept.bytesBefore)) return undefined;
+  return `rerail daemon: history kept within its limits: ended sessions removed ${kept.sessions}, older events removed ${kept.events}, `
+    + `finished audits removed ${kept.audits}; `
     + `the database went from ${megabytes(kept.bytesBefore)} MB to ${megabytes(kept.bytesAfter)} MB\n`;
 }
 

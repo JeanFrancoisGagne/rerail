@@ -369,9 +369,11 @@ const deliveredAudits = (receipts: SQL | undefined, valid: SQL) => {
     WHERE tied.logged = 0 AND audit.finished_at <= receipt.lastAt`;
 };
 
+/** Each audit and rule whose steer reached the coding agent by the receipts `receipts` selects (`deliveredAudits`). */
+export const deliveredSteersIn = (receipts: SQL) => deliveredAudits(receipts, sql`json_valid(${events.payloadJson})`);
+
 /** Each audit and rule of `session` whose steer reached the coding agent (`deliveredAudits`). */
-export const deliveredSteersOf = (session: SQL) => deliveredAudits(
-  sql`${events.sessionId} = ${session} AND ${events.kind} = 'steering-delivered'`, sql`json_valid(${events.payloadJson})`);
+export const deliveredSteersOf = (session: SQL) => deliveredSteersIn(sql`${events.sessionId} = ${session} AND ${events.kind} = 'steering-delivered'`);
 
 /**
  * How many steered violations of `session` a steer reached the coding agent for: the violations of each audit and rule
@@ -1279,14 +1281,23 @@ function kindCounts(lost: readonly LostEvent[]): Record<string, number> {
 
 /**
  * The events of `lost`, a stretch of the session's ledger oldest first, that no record of lost events has counted and
- * whose rows the history lacks. A record names the last event of the stretch it looked over, and an open's stretch
+ * whose rows the history lacks, none older than its first row. A record names the last event of the stretch it looked over, and an open's stretch
  * ends at the ledger's end, so the session's newest record names the furthest: its write looked at every event up to
  * that one, and only those after it are left.
  */
 function uncountedLostEvents(database: RerailDatabase, sessionId: string, lost: readonly LostEvent[]): LostEvent[] {
   const countedThrough = newestLostEventsEnd(database, sessionId);
   const from = lost.findIndex(event => event.eventId === countedThrough) + 1;
-  return lost.slice(from).filter(event => !holdsEvent(database, sessionId, event.eventId));
+  // The upkeep removes rows by age, oldest first (`history-retention.ts`): an event older than the first row it left,
+  // one that came late with an old time, is history past the limit, not a lost one.
+  const first = firstRecordedAt(database, sessionId) ?? Number.NEGATIVE_INFINITY;
+  return lost.slice(from).filter(event => event.observedAt >= first && !holdsEvent(database, sessionId, event.eventId));
+}
+
+/** The time of the session's first row (one seek of `events_session_sequence`). */
+function firstRecordedAt(database: RerailDatabase, sessionId: string): number | undefined {
+  return database.select({ at: events.observedAt }).from(events).where(eq(events.sessionId, sessionId))
+    .orderBy(asc(events.sequence)).limit(1).get()?.at;
 }
 
 /** The event the session's newest record of lost events names (one read on `events_session_kind_sequence`). */

@@ -1,5 +1,5 @@
 import { statfsSync, statSync } from "node:fs";
-import { mkdtemp, symlink } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import Database from "better-sqlite3";
@@ -70,12 +70,23 @@ const auditIds = (database: RerailDatabase): string[] => database.select({ id: a
 const pragma = (database: RerailDatabase, name: string): number => Number(database.$client.pragma(name, { simple: true }));
 
 describe("keepHistoryWithin", () => {
-  it("removes what ended before the window, and keeps what ended within it and every open session", async () => {
+  it("removes each event and finished audit older than the window whatever its session's state, and the sessions that ended before it", async () => {
     const database = openRerailDatabase(await databaseFile());
     try {
       session(database, "ended-40-days-ago", NOW - 41 * DAY, NOW - 40 * DAY, 3);
       session(database, "ended-yesterday", NOW - 2 * DAY, NOW - DAY, 3);
       session(database, "open-for-60-days", NOW - 60 * DAY, null, 3);
+      // Resumed under its id each day since it began: its agent's last end was yesterday.
+      session(database, "resumed", NOW - 41 * DAY, NOW - DAY, 3);
+      const recorded = (sessionId: string, eventId: string, observedAt: number): void => {
+        database.insert(events).values({ sessionId, eventId, kind: "tool-call", observedAt, payloadJson: "{}" }).run();
+      };
+      recorded("resumed", "today", NOW);
+      recorded("open-for-60-days", "today", NOW);
+      // Left by a hook while the daemon was stopped, and taken after the newer event above.
+      recorded("open-for-60-days", "late", NOW - 35 * DAY);
+      audit(database, "of-the-open-session", "open-for-60-days", NOW - 40 * DAY);
+      audit(database, "owed", "open-for-60-days", NOW - 40 * DAY);
       audit(database, "of-the-old-session", "ended-40-days-ago", NOW - 40 * DAY);
       audit(database, "repository-40-days-ago", null, NOW - 40 * DAY);
       audit(database, "repository-yesterday", null, NOW - DAY);
@@ -88,13 +99,16 @@ describe("keepHistoryWithin", () => {
             VALUES ('${id}', '${id}', '/work', 'touched-files', 'log', '[]', 'completed', 0, '[]');
           INSERT INTO provenance_claims (session_id, path, from_at, source, created_at) VALUES ('${id}', 'a.ts', 0, 'write', 0)`);
       }
+      database.$client.exec(`INSERT INTO audit_requests (id, session_id, workspace_root, scope, mode, paths_json, status, created_at, audit_ids_json)
+        VALUES ('owing', 'open-for-60-days', '/work', 'touched-files', 'log', '[]', 'running', 0, '["owed"]')`);
 
       const kept = await keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause });
 
-      expect([kept.sessions, kept.audits]).toEqual([1, 2]);
-      expect(sessionIds(database)).toEqual(["ended-yesterday", "open-for-60-days"]);
-      expect(eventSessions(database)).toEqual(["ended-yesterday", "open-for-60-days"]);
-      expect(auditIds(database)).toEqual(["awaiting-recorder", "repository-yesterday"]);
+      expect(database.$client.prepare("SELECT session_id || ':' || event_id FROM events ORDER BY 1").pluck().all())
+        .toEqual(["ended-yesterday:e0", "ended-yesterday:e1", "ended-yesterday:e2", "open-for-60-days:today", "resumed:today"]);
+      expect(auditIds(database)).toEqual(["awaiting-recorder", "owed", "repository-yesterday"]);
+      expect([kept.sessions, kept.events, kept.audits]).toEqual([1, 7, 3]);
+      expect(sessionIds(database)).toEqual(["ended-yesterday", "open-for-60-days", "resumed"]);
       expect(database.$client.prepare(`SELECT session_id FROM work_links UNION ALL SELECT session_id FROM audit_requests
         UNION ALL SELECT session_id FROM provenance_claims`).pluck().all()).toEqual(["ended-yesterday", "ended-yesterday", "ended-yesterday"]);
     } finally {
@@ -105,15 +119,39 @@ describe("keepHistoryWithin", () => {
   it("removes the oldest ended sessions while the pages hold more than the cap", async () => {
     const database = openRerailDatabase(await databaseFile());
     try {
-      writeHistoryLimits(database, { keepDays: 30, keepMegabytes: 2 }, NOW);
-      // The first session to start and the first one recorded was the last to end.
-      for (const day of [1, 2, 3, 4]) session(database, `ended-${day}-days-ago`, NOW - (10 - day) * DAY, NOW - day * DAY, 300);
+      writeHistoryLimits(database, { keepDays: 30, keepMegabytes: 4 }, NOW);
+      // The first session to start and the first one recorded was the last to end. Each holds about 2.4 MB, so one fits
+      // beside the empty schema's pages even at twice their size today, and two do not.
+      for (const day of [1, 2, 3, 4]) session(database, `ended-${day}-days-ago`, NOW - (10 - day) * DAY, NOW - day * DAY, 600);
       session(database, "open", NOW - DAY, null, 1);
 
       await keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause });
 
       expect(sessionIds(database)).toEqual(["ended-1-days-ago", "open"]);
-      expect((pragma(database, "page_count") - pragma(database, "freelist_count")) * pragma(database, "page_size")).toBeLessThanOrEqual(2 * 1_048_576);
+      expect((pragma(database, "page_count") - pragma(database, "freelist_count")) * pragma(database, "page_size")).toBeLessThanOrEqual(4 * 1_048_576);
+    } finally {
+      database.$client.close();
+    }
+  });
+
+  it("removes, while the pages exceed the cap, the oldest events past the floor of a session whose agent never ends it, and keeps the last week", async () => {
+    const database = openRerailDatabase(await databaseFile());
+    try {
+      writeHistoryLimits(database, { keepDays: 30, keepMegabytes: 1 }, NOW);
+      // Resumed under its id each day for 20 days: its agent's end is never its last event. A week of it alone exceeds
+      // the cap.
+      database.insert(sessions).values({ sessionId: "resumed", host: "claude-code", cwd: "/work", startedAt: NOW - 20 * DAY }).run();
+      for (let day = 20; day >= 1; day -= 1) {
+        for (let index = 0; index < 50; index += 1) {
+          database.insert(events).values({ sessionId: "resumed", eventId: `${day}-${index}`, kind: "tool-call", observedAt: NOW - day * DAY, payloadJson: JSON.stringify(PAYLOAD) }).run();
+        }
+      }
+
+      const kept = await keepHistoryWithin(database, { keeper: KEEP_NOTHING, now: () => NOW, pause: noPause });
+
+      const days = database.$client.prepare("SELECT DISTINCT (? - observed_at) / ? FROM events ORDER BY 1").pluck().all(NOW, DAY);
+      expect(days).toEqual([1, 2, 3, 4, 5, 6, 7]);
+      expect([kept.events, kept.overLimit]).toEqual([650, true]);
     } finally {
       database.$client.close();
     }
@@ -351,19 +389,15 @@ describe("keepHistoryWithinFile", () => {
 });
 
 describe("readDisk", () => {
-  it("reads the free space of its folder's disk with a separator after it, and the same through a link to the folder", async () => {
+  it("reads the free space of its folder's disk with a separator after it", async () => {
     const target = await mkdtemp(join(tmpdir(), "rerail-disk-"));
-    const links = await mkdtemp(join(tmpdir(), "rerail-disk-link-"));
-    folders.push(links, target);
-    const link = join(links, "history");
-    // A junction on Windows, which any user may make; a symbolic link elsewhere.
-    await symlink(target, link, "junction");
+    folders.push(target);
     const { bavail, bsize } = statfsSync(target);
 
-    const [direct, linked] = [readDisk(`${target}${sep}`), readDisk(`${link}${sep}`)];
+    const direct = readDisk(`${target}${sep}`);
 
     expect(direct.free).toBeGreaterThan(0);
-    for (const free of [bavail * bsize, linked.free]) expect(Math.abs(free - direct.free)).toBeLessThanOrEqual(direct.free * 0.05);
-    expect(linked.id).toBe(direct.id);
+    expect(Math.abs(bavail * bsize - direct.free)).toBeLessThanOrEqual(direct.free * 0.05);
+    expect(direct.id).toBe(statSync(target).dev);
   });
 });

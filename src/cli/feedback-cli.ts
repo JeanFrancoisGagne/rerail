@@ -8,6 +8,7 @@ import { managedCoreVersion, installedPackDirectories, readRuleCatalog } from ".
 import { scrubSecrets } from "../engine/secret-scrub.js";
 import { defaultRerailDatabasePath, openRerailDatabase, type RerailDatabase } from "../engine/storage/database.js";
 import { defaultRerailHome } from "../engine/storage/rerail-home.js";
+import { keptSteeredSessions } from "../engine/storage/retention/kept-history.js";
 import { checkoutRuleFiles, checkouts, events, libraryRules, rules, sessionInCheckout, sessions, steerFeedback } from "../engine/storage/schema.js";
 import { hasHelpFlag, isHelpFlag, writeCommandUsage } from "./usage/usage.js";
 
@@ -101,7 +102,10 @@ function shellSessionId(database: RerailDatabase, repositoryIds: readonly string
   return rerailActiveInRepo ? rerail : codex;
 }
 
-/** The latest session in `repositoryIds` matching `scope` that received a steer for `ruleId`. */
+/**
+ * The latest session in `repositoryIds` matching `scope` that received a steer for `ruleId`, by its receipts, or by those
+ * the history upkeep removed (`keptSteeredSession`).
+ */
 function steeredSession(
   database: RerailDatabase,
   ruleId: string,
@@ -120,7 +124,24 @@ function steeredSession(
       sql`EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(${events.payloadJson}) THEN ${events.payloadJson} ELSE '{}' END, '$.ruleIds')
         WHERE value = ${ruleId} AND typeof(key) = 'integer' AND type = 'text')`,
     ))
-    .orderBy(sql`${events.sequence} DESC`).limit(1).get();
+    .orderBy(sql`${events.sequence} DESC`).limit(1).get() ?? keptSteeredSession(database, ruleId, repositoryIds, scope);
+}
+
+/**
+ * The latest session that stays in `repositoryIds` matching `scope` that a steer for `ruleId` reached, by receipts the
+ * history upkeep removed past its day limit (`keptSteeredSessions`).
+ */
+function keptSteeredSession(
+  database: RerailDatabase,
+  ruleId: string,
+  repositoryIds: readonly string[],
+  scope: SQL,
+): { sessionId: string; host: RerailHost } | undefined {
+  const steered = keptSteeredSessions(database, ruleId);
+  if (steered === undefined) return undefined;
+  return database.select({ sessionId: sessions.sessionId, host: sessions.host }).from(sessions)
+    .where(and(inArray(sessions.repositoryId, repositoryIds), scope, sql`${sessions.sessionId} IN ${steered}`))
+    .orderBy(sql`${sessions.startedAt} DESC`).limit(1).get();
 }
 
 /**

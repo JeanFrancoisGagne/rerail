@@ -7,11 +7,14 @@ import { join } from "node:path";
 import { sql } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runFeedbackCommand } from "../../src/cli/feedback-cli.js";
+import { historyKeeper } from "../../src/daemon/index.js";
 import {
   checkoutRuleFiles,
   defaultRerailDatabasePath,
+  keepHistoryWithin,
   openRerailDatabase,
   recordCheckout,
+  SqliteAuditStore,
   steerFeedback,
   type AdapterSession,
   type RerailHost,
@@ -144,6 +147,35 @@ describe("rerail feedback", () => {
     expect(output).toMatch(/^Rerail kept your note on bandit-b101-assert-used on this computer and sends it nowhere\. Nothing more to do\. /u);
     // Sharing is the person's to do, through an issue, with the command that prints the note.
     expect(output).toContain(`\`rerail feedback list --rule ${RULE}\` prints it for a rule misfire issue (https://github.com/neralabs/rerail/issues/new?template=2-rule-misfire.yml)`);
+  });
+
+  it("keeps the note with the open session a rule steered before the history's day limit, whose receipt the upkeep removed", async () => {
+    const { run, notes, workspace } = await steeredRepository();
+    const path = defaultRerailDatabasePath();
+    const steeredAt = Date.now() - 40 * 86_400_000;
+    const audits = new SqliteAuditStore(path);
+    const auditId = audits.start({
+      sessionId: "steered", workspaceRoot: workspace, scope: "touched-files", mode: "steer", revision: 1, catalogRevision: null,
+      ruleRevisions: [{ ruleId: RULE, revision: 1 }], paths: ["a.py"], attribution: "writer",
+    });
+    audits.finish(auditId, { status: "completed", violations: [{
+      id: "v", ruleId: RULE, clauseId: "assert", code: "assert-used", mode: "steer", message: "assert", path: "a.py",
+      span: { startByte: 0, endByte: 6, startLine: 1, startColumn: 1, endLine: 1, endColumn: 7 }, captures: {}, variables: {},
+    }], failures: [] });
+    audits.close();
+    const database = openRerailDatabase(path);
+    try {
+      database.run(sql`UPDATE audits SET started_at = ${steeredAt - 100}, finished_at = ${steeredAt - 50}`);
+      database.run(sql`UPDATE events SET observed_at = ${steeredAt} WHERE kind = 'steering-delivered'`);
+      await keepHistoryWithin(database, { keeper: historyKeeper, pause: async () => {} });
+      expect(database.all(sql`SELECT 1 FROM events WHERE kind = 'steering-delivered'`)).toEqual([]);
+    } finally {
+      database.$client.close();
+    }
+
+    await run(RULE, "pytest asserts are the repo convention");
+
+    expect(notes()).toEqual([expect.objectContaining({ ruleId: RULE, host: "claude-code", sessionId: "steered" })]);
   });
 
   // The coding agent's line may quote a key it read or a command it was told to keep, and `rerail feedback list` prints

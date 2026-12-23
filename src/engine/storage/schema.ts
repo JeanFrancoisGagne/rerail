@@ -475,6 +475,8 @@ export const events = sqliteTable(
     unique("events_session_event").on(table.sessionId, table.eventId),
     index("events_session_sequence").on(table.sessionId, table.sequence),
     index("events_session_kind_sequence").on(table.sessionId, table.kind, table.sequence),
+    // The history upkeep takes events by their own age, oldest first (`history-retention.ts`).
+    index("events_observed").on(table.observedAt),
   ],
 );
 
