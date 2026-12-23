@@ -167,8 +167,8 @@ session across lanes with timed backoff, which ended waits and kills `failed`, a
   tie's when the session's retry at the tie's revision drops. A tie's line whose steer the writer's own change drops
   after the writer heard its earlier line is said once, and so is one the writer writes the file over before the
   tie's check has steered it; each check kind's table has that row too. A tie's line whose steer reaches the writer
-  after the writer heard its own line again at the tie's revision, and which the writer's next write drops, is said
-  once, and the writer's own line not again: the tie's drops are kept under the tied name.
+  after the writer heard its own line again at the tie's revision, and which a change the writer's claim takes then
+  drops, is said once, and the writer's own line not again: the tie's drops are kept under the tied name.
 - `code-rule-enforcer-mechanical.test.ts`, `ecma/source-type.test.ts`: only the replacement rule steers a current
   edit, including a source whose package changed. A timeout followed by a package change gives the same findings
   as a fresh audit. A second timeout ends the check with its reason, not the other checks in the batch.
