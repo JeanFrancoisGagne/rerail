@@ -3442,6 +3442,8 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
   async #ledgerWhilePlaced(session: AdapterSession, unrecorded: boolean): Promise<OpenedLedger> {
     const [ledger, placed] = await Promise.allSettled([this.#openLedger(session, unrecorded), this.#placeCheckout(session)]);
     if (ledger.status === "rejected") throw ledger.reason;
+    // Recorded once its folder is there, though the checkout could not be placed: the upkeep finds it after its row goes.
+    this.#sessionStore.recordLedgerFolder(ledger.value.directory);
     if (placed.status === "rejected") throw placed.reason;
     return ledger.value;
   }
@@ -3461,7 +3463,6 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     if (this.#storageRootIsDefault) await ignoreInGit(this.#storageRoot);
     await makeLedgerFolder(directory, { repair: this.#storageRootIsDefault });
     keepFolderPrivate(directory);
-    this.#sessionStore.recordLedgerFolder(directory);
     const path = join(directory, SESSION_LEDGER.file);
     const { entries, lines, appendState } = await readSessionLedger(path, { sampleText: keepsSamples(session.host) });
     // The ledger marker survives a database reset. Never mistake resumed or reset history for a fresh session.
