@@ -1204,25 +1204,30 @@ const historyOutcomeHas = (query: NormalizedHistoryQuery, repositoryId: Reposito
 /**
  * In one repository's history, whether the shown finding's rule and key are those of a finding of one of `steers` (its
  * `auditId`, `ruleId`), each steer's findings an `audit_violations_audit_key` probe. A finding `historyOutcomeHas` takes
- * for a steer passes it. Its list names no column of the walk's row, so SQLite reads it once and tests it before the
- * terms that look a finding's session up (`scopedOwner`): a finding no such steer could name costs no session read.
- * The machine's history looks no session up, and reads its steers once.
+ * for a steer passes it. Its list names no column of the walk's row, so SQLite reads it once; a finding no such steer
+ * could name is dropped there, before the terms that look its session up (`scopedOwner`). The machine's history looks
+ * no session up, and reads its steers once.
  */
 const namedBySteers = (steers: SQL, repositoryId: Repository) => (repositoryId === undefined ? sql`1 = 1` : sql`(shown.rule_id, shown.violation_key) IN (
   SELECT named.rule_id, named.violation_key FROM (${steers}) steer
   CROSS JOIN ${auditViolations} named ON named.audit_id = steer.auditId AND named.rule_id = steer.ruleId)`);
 
-/** Test the violation's outcome without changing which finding shows it or dropping any of its findings. */
-function historyOutcomeMatching(query: NormalizedHistoryQuery, repositoryId: Repository): SQL {
+/**
+ * Test the violation's outcome without changing which finding shows it or dropping any of its findings, as two terms:
+ * `named` (`namedBySteers`) goes before the finding's own terms (`historyMatching`), `test` after the others. SQLite
+ * tests a term that holds a correlated subquery, anywhere inside it, after the other terms and in the order written, and
+ * the declined steers hold one (the audit a note declined): written first, their list still comes before the session's.
+ */
+function historyOutcomeMatching(query: NormalizedHistoryQuery, repositoryId: Repository): { named: SQL; test: SQL } {
   const filter = query.outcomeFilter?.(repositoryId, query);
-  if (filter === undefined) return sql`1 = 1`;
+  if (filter === undefined) return { named: sql`1 = 1`, test: sql`1 = 1` };
   const attributed = sql.raw(byAgent("shown"));
-  if (filter.kind === "logged") return sql`${attributed} AND NOT ${historyOutcomeHas(query, repositoryId, sql`1 = 1`)}`;
+  if (filter.kind === "logged") return { named: sql`1 = 1`, test: sql`${attributed} AND NOT ${historyOutcomeHas(query, repositoryId, sql`1 = 1`)}` };
   const pair = sql`(outcome_member.audit_id, outcome_member.rule_id)`;
   const declined = historyOutcomeHas(query, repositoryId, sql`${pair} IN (${filter.declined})`);
-  if (filter.kind === "declined") return sql`${attributed} AND ${namedBySteers(filter.declined, repositoryId)} AND ${declined}`;
+  if (filter.kind === "declined") return { named: namedBySteers(filter.declined, repositoryId), test: sql`${attributed} AND ${declined}` };
   const delivered = historyOutcomeHas(query, repositoryId, sql`${pair} IN (${filter.delivered})`);
-  return sql`${attributed} AND ${namedBySteers(filter.delivered, repositoryId)} AND ${delivered} AND NOT ${declined}`;
+  return { named: namedBySteers(filter.delivered, repositoryId), test: sql`${attributed} AND ${delivered} AND NOT ${declined}` };
 }
 
 /**
@@ -1231,7 +1236,8 @@ function historyOutcomeMatching(query: NormalizedHistoryQuery, repositoryId: Rep
  * it, as the page shows them.
  */
 function historyTotal(query: NormalizedHistoryQuery, repositoryId: Repository): SQL {
-  const matching = sql`${historyMatching(query, repositoryId, "shown")} AND ${historyOutcomeMatching(query, repositoryId)}`;
+  const outcome = historyOutcomeMatching(query, repositoryId);
+  const matching = sql`${outcome.named} AND ${historyMatching(query, repositoryId, "shown")} AND ${outcome.test}`;
   const walk = query.sessionId !== null ? sql`` : sql.raw("INDEXED BY audit_violations_place");
   if (query.attribution === undefined) {
     return sql`SELECT count(*) AS total FROM (SELECT DISTINCT shown.rule_id, shown.workspace_root, shown.violation_key
@@ -1301,6 +1307,7 @@ function listViolationHistory(source: AuditSource, input: ViolationHistoryQuery,
   const { database } = source;
   const { limit } = paging(query);
   const attribution = query.attribution === undefined ? sql`1 = 1` : sql`shown.attribution = ${query.attribution}`;
+  const outcome = historyOutcomeMatching(query, repositoryId);
   // The page and its total from one snapshot, so a commit between them cannot make them disagree. Each audit on the
   // page has its text tested once (`held`), and only a text that parses is read at each row's place, with `->`, the one
   // JSON call a row makes on it: `json_extract` raises on text that does not parse, and each further call on a row
@@ -1311,8 +1318,8 @@ function listViolationHistory(source: AuditSource, input: ViolationHistoryQuery,
       SELECT shown.audit_id, shown.ordinal, shown.session_id, shown.started_at, shown.attribution,
         shown.rule_id, shown.workspace_root, shown.violation_key
       FROM ${auditViolations} shown ${historyWalk(query)}
-      WHERE ${historyMatching(query, repositoryId, "shown")} AND ${attribution} AND ${historyContinuing(query.cursor)}
-        AND ${shownFinding(query, repositoryId)} AND ${historyOutcomeMatching(query, repositoryId)}
+      WHERE ${outcome.named} AND ${historyMatching(query, repositoryId, "shown")} AND ${attribution} AND ${historyContinuing(query.cursor)}
+        AND ${shownFinding(query, repositoryId)} AND ${outcome.test}
       ORDER BY shown.started_at DESC, shown.audit_id DESC, shown.ordinal
       LIMIT ${limit + 1}
     ),
