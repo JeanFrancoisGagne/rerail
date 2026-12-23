@@ -23,7 +23,7 @@ import type { RuleCatalog } from "../engine/catalog/repository-model.js";
 import { auditClaimants, audits, auditViolations, checkouts, events, inRepositories, ownedByRepository, ruleViolationRollup, sessionInScope, sessions, steerFeedback, workLinks, type WorkLinkRow } from "../engine/storage/schema.js";
 import { violationIdentity } from "../engine/storage/audit-history.js";
 import { activityKey, receiptSize, SESSION_INTERVAL } from "../engine/storage/session-history.js";
-import { KeptActivity } from "../engine/storage/session-history.js";
+import { KeptActivity, receiptsAbove, type Above, type KeptPart } from "../engine/audit/kept-activity.js";
 import { stableJsonText } from "../engine/stable-json.js";
 import { scrubSecrets } from "../engine/secret-scrub.js";
 import type { DroppedEvents, LostEvent, LostEvents } from "./session-state.js";
@@ -1566,6 +1566,115 @@ function insertEvent(database: RerailDatabase, row: EventRow, restore: typeof se
 }
 
 /**
+ * A scope's all-time steer figures as their parts: its steers, each rule's, each rule's violations a steer reached the
+ * coding agent for, those a note declined a steer of, and how many of the first are among the second.
+ */
+interface SteerParts {
+  steers: number;
+  readonly byRule: Map<string, number>;
+  readonly delivered: Map<string, Set<string>>;
+  readonly declined: Map<string, Set<string>>;
+  readonly alsoDeclined: Map<string, number>;
+}
+
+type RuleViolation = { ruleId: string; violation: string };
+
+/**
+ * The all-time steer figures, kept below a reader's boundary (`KeptActivity`). The receipts above it add their steers.
+ * A session with a receipt above it, or a finished audit or a tie it claimed, has its deliveries read again: a steer
+ * reaches the agent after its audit finished, so a delivery can join a violation already kept. Each of the session's own
+ * receipts and findings, not the scope's. A note places its decline by the session's receipts and audits before it, so
+ * such a session with a note sends the figures to a whole read.
+ */
+class AllTimeSteers implements KeptPart<SteerParts, SteerParts> {
+  readonly #source: EventSource;
+  readonly #scope: Scope;
+  readonly #checkout: string | undefined;
+
+  constructor(source: EventSource, scope: Scope, checkout: string | undefined) {
+    this.#source = source;
+    this.#scope = scope;
+    this.#checkout = checkout;
+  }
+
+  whole(): SteerParts {
+    const receipts = receiptsSince(0, this.#scope, this.#checkout);
+    const parts: SteerParts = { steers: 0, byRule: new Map(), delivered: new Map(), declined: new Map(), alsoDeclined: new Map() };
+    this.#addReceipts(parts, receipts);
+    const { prefix, notes, ties } = steerActivity(this.#scope, this.#checkout);
+    for (const row of this.#source.database.all<RuleViolation>(sql`WITH ${prefix} ${declinedSteers(notes, ties)}
+      SELECT DISTINCT violation.rule_id AS ruleId, ${violationIdentity("violation")} AS violation
+      FROM ${violationsOfSteers("declined_steers", 0, this.#scope, this.#checkout)}`)) addTo(parts.declined, row);
+    const owners = steerActivity(this.#scope, this.#checkout, 0);
+    this.#addDeliveries(parts, owners.prefix, receipts, owners.ties);
+    return parts;
+  }
+
+  fold(kept: SteerParts, above: Above): boolean {
+    const fresh = receiptsAbove(this.#source.database, { repositoryIds: this.#scope, checkout: this.#checkout }, above.sequence);
+    // The receipts since, by sequence, from 0 on as `receiptsSince(0)` takes them.
+    const receipts = sql`${events.sequence} IN (SELECT value FROM json_each(${JSON.stringify(fresh)})) AND ${events.observedAt} >= 0`;
+    if (fresh.length > 0) this.#addReceipts(kept, receipts);
+    const finished = JSON.stringify(above.finished);
+    const touched = this.#source.database.all<{ sessionId: string }>(sql`
+      SELECT ${events.sessionId} AS sessionId FROM ${events} WHERE ${receipts}
+      UNION SELECT session_id FROM ${audits} WHERE audit_id IN (SELECT value FROM json_each(${finished})) AND session_id IS NOT NULL
+      UNION SELECT session_id FROM ${auditClaimants} WHERE audit_id IN (SELECT value FROM json_each(${finished}))`).map(row => row.sessionId);
+    if (touched.length === 0) return true;
+    const ids = JSON.stringify(touched);
+    if (this.#source.database.get<{ noted: number } | undefined>(sql`SELECT 1 AS noted FROM ${steerFeedback} WHERE session_id IN (SELECT value FROM json_each(${ids})) LIMIT 1`)) return false;
+    // Each touched session's receipts from 0, when it steers in the scope: a probe of its owner row, not every owner's.
+    const owners = sql`SELECT value FROM json_each(${ids}) touched WHERE ${ownsSteers(sql`touched.value`, this.#scope, this.#checkout)}`;
+    const steered = sql`${events.sessionId} IN (${owners}) AND ${events.kind} = 'steering-delivered' AND ${events.observedAt} >= 0`;
+    this.#addDeliveries(kept, sql`${requestedTies(sql`SELECT value FROM json_each(${ids})`)},`, steered, PAGE_TIES);
+    return true;
+  }
+
+  answer(kept: SteerParts): SteerParts {
+    return kept;
+  }
+
+  /** The steers of the receipts `receipts` selects, overall and by the rules each names. */
+  #addReceipts(parts: SteerParts, receipts: SQL | undefined): void {
+    const { database } = this.#source;
+    parts.steers += database.get<{ steers: number }>(sql`SELECT ${steerTotal(receipts ?? sql`1`)} AS steers`).steers;
+    for (const row of readPastDamage(this.#source, receipts, valid => database.all<{ ruleId: string; deliveries: number }>(sql`
+      SELECT rule.value AS ruleId, count(DISTINCT ${events.sequence}) AS deliveries FROM ${events}, ${receiptRules(valid)}
+      WHERE ${receipts} AND ${RULE_NAMED} GROUP BY rule.value`))) {
+      parts.byRule.set(row.ruleId, (parts.byRule.get(row.ruleId) ?? 0) + row.deliveries);
+    }
+  }
+
+  /** The violations the receipts `receipts` delivered a steer of (`deliveredAudits`); `prefix`, empty or ending in a comma, names `ties`. */
+  #addDeliveries(parts: SteerParts, prefix: SQL, receipts: SQL | undefined, ties: SQL): void {
+    const { database } = this.#source;
+    const rows = readPastDamage(this.#source, receipts, valid => database.all<RuleViolation>(sql`
+      WITH ${prefix} delivered_steers AS (${deliveredAudits(receipts, valid, ties)})
+      SELECT DISTINCT violation.rule_id AS ruleId, ${violationIdentity("violation")} AS violation
+      FROM ${violationsOfSteers("delivered_steers", 0, this.#scope, this.#checkout)}`));
+    for (const row of rows) {
+      if (parts.delivered.get(row.ruleId)?.has(row.violation) === true) continue;
+      addTo(parts.delivered, row);
+      if (parts.declined.get(row.ruleId)?.has(row.violation) === true) parts.alsoDeclined.set(row.ruleId, (parts.alsoDeclined.get(row.ruleId) ?? 0) + 1);
+    }
+  }
+}
+
+/** Whether `session` steers in the scope (`steer_sessions`, probed by its key), as `steerOwners` selects; any for the machine. */
+function ownsSteers(session: SQL, scope: Scope, checkout: string | undefined): SQL {
+  if (scope === undefined && checkout === undefined) return sql`1 = 1`;
+  const key = sql`owner.checkout_key = ${checkout === undefined ? "" : `:${checkout}`}`;
+  const repository = scope === undefined ? undefined : inRepositories(sql`owner.repository_id`, scope);
+  return sql`EXISTS (SELECT 1 FROM steer_sessions owner WHERE ${and(sql`owner.session_id = ${session}`, key, repository)})`;
+}
+
+function addTo(sets: Map<string, Set<string>>, { ruleId, violation }: RuleViolation): void {
+  const set = sets.get(ruleId);
+  if (set === undefined) sets.set(ruleId, new Set([violation]));
+  else set.add(violation);
+}
+
+/**
  * Read-only view over a database written by {@link SqliteSessionStore}.
  *
  * With a `repositoryId` (a key, or a key and the clone ids of its checkouts), listings and aggregates cover
@@ -1583,11 +1692,8 @@ export class SqliteSessionReader {
   readonly #log: StoredListLog;
   // not checkout-keyed: counts by session id, replaced on each page read.
   readonly #pageCounts: PageCounts = { filter: "", rows: new Map() };
-  // The all-time figures of a few scopes, each kept until a write under its scope (`KeptActivity`).
-  readonly #steers = new KeptActivity({ receipts: true });
-  readonly #steersByRule = new KeptActivity({ receipts: true });
-  readonly #delivered = new KeptActivity({ receipts: true });
-  readonly #declined = new KeptActivity({ receipts: true });
+  // The all-time steer figures of a few scopes, kept below a boundary (`KeptActivity`): the four share one kept part.
+  readonly #allTime = new KeptActivity();
 
   /** `log`: where the line that names an event whose stored text does not read goes (`sayLeftOut`). */
   constructor(path: string, { repositoryId, log = process.stderr, opener }: RepositoryScope & { log?: StoredListLog; opener?: OpenReader } = {}) {
@@ -1748,22 +1854,24 @@ export class SqliteSessionReader {
     const database = this.#database.open();
     if (database === undefined) return new Map();
     const scope = repositoryIds ?? this.#repositoryIds;
-    return this.#delivered.read(database, since, { repositoryIds: scope, checkout }, () => {
-      const receipts = receiptsSince(since, scope, checkout);
-      const { prefix, notes, ties } = steerActivity(scope, checkout, since);
-      const rows = readPastDamage({ database, log: this.#log }, receipts, valid => database.all<DeliveredViolations & { ruleId: string }>(sql`
-        WITH ${prefix} delivered_steers AS (${deliveredAudits(receipts, valid, ties)}),
-        ${declinedSteers(notes, ties)},
-        declined_violations AS MATERIALIZED (
-          SELECT DISTINCT ${violationIdentity("violation")} AS violation FROM ${violationsOfSteers("declined_steers", since, scope, checkout)}
-        )
-        SELECT ruleId, count(*) AS delivered, sum(violation IN (SELECT violation FROM declined_violations)) AS alsoDeclined FROM (
-          SELECT DISTINCT violation.rule_id AS ruleId, ${violationIdentity("violation")} AS violation
-          FROM ${violationsOfSteers("delivered_steers", since, scope, checkout)}
-        ) GROUP BY ruleId
-      `));
-      return new Map(rows.map(({ ruleId, delivered, alsoDeclined }) => [ruleId, { delivered, alsoDeclined }]));
-    });
+    if (since === 0) {
+      const { delivered, alsoDeclined } = this.#steerParts(database, scope, checkout);
+      return new Map([...delivered].map(([ruleId, violations]) => [ruleId, { delivered: violations.size, alsoDeclined: alsoDeclined.get(ruleId) ?? 0 }]));
+    }
+    const receipts = receiptsSince(since, scope, checkout);
+    const { prefix, notes, ties } = steerActivity(scope, checkout, since);
+    const rows = readPastDamage({ database, log: this.#log }, receipts, valid => database.all<DeliveredViolations & { ruleId: string }>(sql`
+      WITH ${prefix} delivered_steers AS (${deliveredAudits(receipts, valid, ties)}),
+      ${declinedSteers(notes, ties)},
+      declined_violations AS MATERIALIZED (
+        SELECT DISTINCT ${violationIdentity("violation")} AS violation FROM ${violationsOfSteers("declined_steers", since, scope, checkout)}
+      )
+      SELECT ruleId, count(*) AS delivered, sum(violation IN (SELECT violation FROM declined_violations)) AS alsoDeclined FROM (
+        SELECT DISTINCT violation.rule_id AS ruleId, ${violationIdentity("violation")} AS violation
+        FROM ${violationsOfSteers("delivered_steers", since, scope, checkout)}
+      ) GROUP BY ruleId
+    `));
+    return new Map(rows.map(({ ruleId, delivered, alsoDeclined }) => [ruleId, { delivered, alsoDeclined }]));
   }
 
   /**
@@ -1775,16 +1883,20 @@ export class SqliteSessionReader {
     const database = this.#database.open();
     if (database === undefined) return new Map();
     const scope = repositoryIds ?? this.#repositoryIds;
-    return this.#declined.read(database, since, { repositoryIds: scope, checkout }, () => {
-      const { prefix, notes, ties } = steerActivity(scope, checkout);
-      const rows = database.all<{ ruleId: string; declined: number }>(sql`
-        WITH ${prefix} ${declinedSteers(notes, ties)}
-        SELECT violation.rule_id AS ruleId, count(DISTINCT ${violationIdentity("violation")}) AS declined
-        FROM ${violationsOfSteers("declined_steers", since, scope, checkout)}
-        GROUP BY violation.rule_id
-      `);
-      return new Map(rows.map(({ ruleId, declined }) => [ruleId, declined]));
-    });
+    if (since === 0) return new Map([...this.#steerParts(database, scope, checkout).declined].map(([ruleId, violations]) => [ruleId, violations.size]));
+    const { prefix, notes, ties } = steerActivity(scope, checkout);
+    const rows = database.all<{ ruleId: string; declined: number }>(sql`
+      WITH ${prefix} ${declinedSteers(notes, ties)}
+      SELECT violation.rule_id AS ruleId, count(DISTINCT ${violationIdentity("violation")}) AS declined
+      FROM ${violationsOfSteers("declined_steers", since, scope, checkout)}
+      GROUP BY violation.rule_id
+    `);
+    return new Map(rows.map(({ ruleId, declined }) => [ruleId, declined]));
+  }
+
+  /** The scope's all-time steer figures (`AllTimeSteers`), read from what came above the kept part's boundary. */
+  #steerParts(database: RerailDatabase, scope: Scope, checkout: string | undefined): SteerParts {
+    return this.#allTime.read(database, { repositoryIds: scope, checkout }, new AllTimeSteers({ database, log: this.#log }, scope, checkout));
   }
 
   events(sessionId: string, query: SessionEventQuery = {}): readonly SessionEventRecord[] {
@@ -1862,8 +1974,8 @@ export class SqliteSessionReader {
     const database = this.#database.open();
     if (database === undefined) return 0;
     const scope = repositoryIds ?? this.#repositoryIds;
-    return this.#steers.read(database, since, { repositoryIds: scope, checkout }, () =>
-      database.get<{ steers: number }>(sql`SELECT ${steerTotal(receiptsSince(since, scope, checkout))} AS steers`).steers);
+    if (since === 0) return this.#steerParts(database, scope, checkout).steers;
+    return database.get<{ steers: number }>(sql`SELECT ${steerTotal(receiptsSince(since, scope, checkout))} AS steers`).steers;
   }
 
   /**
@@ -1875,21 +1987,20 @@ export class SqliteSessionReader {
     const database = this.#database.open();
     if (database === undefined) return new Map();
     const scope = repositoryIds ?? this.#repositoryIds;
-    return this.#steersByRule.read(database, since, { repositoryIds: scope, checkout }, () => {
-      const receipts = receiptsSince(since, scope, checkout);
-      const rows = readPastDamage({ database, log: this.#log }, receipts, valid => database.all<{ ruleId: string; deliveries: number }>(sql`
-        SELECT rule.value AS ruleId, count(DISTINCT ${events.sequence}) AS deliveries
-        FROM ${events}, ${receiptRules(valid)}
-        WHERE ${receipts} AND ${RULE_NAMED}
-        GROUP BY rule.value
-      `));
-      return new Map(rows.map(row => [row.ruleId, row.deliveries]));
-    });
+    if (since === 0) return new Map(this.#steerParts(database, scope, checkout).byRule);
+    const receipts = receiptsSince(since, scope, checkout);
+    const rows = readPastDamage({ database, log: this.#log }, receipts, valid => database.all<{ ruleId: string; deliveries: number }>(sql`
+      SELECT rule.value AS ruleId, count(DISTINCT ${events.sequence}) AS deliveries
+      FROM ${events}, ${receiptRules(valid)}
+      WHERE ${receipts} AND ${RULE_NAMED}
+      GROUP BY rule.value
+    `));
+    return new Map(rows.map(row => [row.ruleId, row.deliveries]));
   }
 
   close(): void {
     this.#pageCounts.rows.clear();
-    for (const kept of [this.#steers, this.#steersByRule, this.#delivered, this.#declined]) kept.clear();
+    this.#allTime.clear();
     this.#database.close();
   }
 }

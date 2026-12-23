@@ -1,6 +1,3 @@
-import { and, sql, type SQL } from "drizzle-orm";
-import type { RerailDatabase } from "./database.js";
-import { inRepositories } from "./schema.js";
 
 /** A receipt counts once per rule, once if unnamed, and not at all if unreadable. */
 export function receiptSize(payload: string): string {
@@ -14,10 +11,9 @@ const claimants = (row: string) => `session_id IN (SELECT session_id FROM audit_
 const affected = (row: string) => `${mark(`session_id = ${row}.session_id`)}
     ${mark(`${row}.session_id IS NULL AND ${claimants(row)}`)}`;
 
-// A reader keeps a scope's all-time rule activity until a write under the scope moves its stamp: the machine's (keyed
-// '') and each repository's (':' and its key) that `repositories`, a select of `id`, names. Only writes that
-// change activity stamp, so an ordinary event writes no row here; a receipt's insert neither, as the reader finds the
-// receipts written since it kept its figures by their sequence.
+// A reader keeps a scope's all-time rule activity below a boundary until a write there moves its stamp: the machine's
+// (keyed '') and each repository's (':' and its key) that `repositories`, a select of `id`, names. A new receipt or
+// audit writes no row here: the reader finds the events and audits written since its last read by sequence and rowid.
 const stamp = (repositories: string, when = "1") => `INSERT INTO activity_stamps (scope, stamp)
     SELECT scope, hex(randomblob(8)) FROM (SELECT '' AS scope UNION SELECT ':' || id FROM (${repositories}) WHERE id IS NOT NULL)
     WHERE ${when} ON CONFLICT DO UPDATE SET stamp = excluded.stamp;`;
@@ -239,7 +235,9 @@ const sessionAudits = "audit_id IN (SELECT audit_id FROM audits WHERE session_id
 const bothSessions = `${sessionRepository("OLD")} UNION ALL ${sessionRepository("NEW")}`;
 const bothNotes = `${ownedRepositories("OLD")} UNION ALL ${ownedRepositories("NEW")}`;
 
-// An audit's insert and deletion stamp through its findings and rule set uses; its move stamps here.
+// A reader reads the audits written since its last read, and the ones running then, by itself (`KeptActivity`): an
+// audit's start, its findings and its finish stamp nothing. A finished audit's change, its move and its deletion stamp.
+const auditScope = (row: string) => auditRepositories(row, ownedRepositories(row));
 const activityHistory = [
   `CREATE TRIGGER IF NOT EXISTS \`scope_session_insert\` AFTER INSERT ON sessions BEGIN
     ${newSteers}
@@ -267,9 +265,12 @@ const activityHistory = [
     DELETE FROM steer_sessions WHERE session_id = OLD.session_id AND checkout_key = ':' || OLD.checkout_path;
   END`,
   `CREATE TRIGGER IF NOT EXISTS \`scope_audit_insert\` AFTER INSERT ON audits BEGIN ${newAudit} END`,
-  `CREATE TRIGGER IF NOT EXISTS \`scope_audit_delete\` AFTER DELETE ON audits BEGIN ${oldAudit} END`,
+  `CREATE TRIGGER IF NOT EXISTS \`scope_audit_delete\` AFTER DELETE ON audits BEGIN ${stamp(auditScope("OLD"))} ${oldAudit} END`,
   `CREATE TRIGGER IF NOT EXISTS \`scope_audit_update\` AFTER UPDATE OF audit_id, repository_id, session_id, workspace_root, started_at, origin ON audits
-    BEGIN ${stamp(auditRepositories("OLD", ownedRepositories("OLD")))} ${oldAudit} ${newAudit} ${stamp(auditRepositories("NEW", ownedRepositories("NEW")))} END`,
+    BEGIN ${stamp(auditScope("OLD"))} ${oldAudit} ${newAudit} ${stamp(auditScope("NEW"))} END`,
+  // A finished audit's findings, finish or rules, as a scrub or a late finish changes them.
+  `CREATE TRIGGER IF NOT EXISTS \`scope_audit_finished\` AFTER UPDATE OF status, finished_at, violations_json, rule_revisions_json ON audits
+    WHEN OLD.status <> 'running' BEGIN ${stamp(auditScope("NEW"))} END`,
   `CREATE TRIGGER IF NOT EXISTS \`scope_receipt_insert\` AFTER INSERT ON events WHEN NEW.kind = 'steering-delivered'
     AND ${newReceiptInterval} BEGIN ${newSteers} END`,
   `CREATE TRIGGER IF NOT EXISTS \`scope_receipt_delete\` AFTER DELETE ON events WHEN OLD.kind = 'steering-delivered' BEGIN
@@ -281,12 +282,8 @@ const activityHistory = [
   `CREATE TRIGGER IF NOT EXISTS \`scope_feedback_delete\` AFTER DELETE ON steer_feedback BEGIN ${oldSteers} ${stamp(ownedRepositories("OLD"))} END`,
   `CREATE TRIGGER IF NOT EXISTS \`scope_feedback_update\` AFTER UPDATE OF session_id, rule_id, repository_id, recorded_at ON steer_feedback BEGIN
     ${oldSteers} ${newSteers} ${stamp(bothNotes)} END`,
-  // An audit's rule set uses are its count of audits per rule.
-  ...["INSERT", "DELETE"].map(action => {
-    const row = action === "INSERT" ? "NEW" : "OLD";
-    return `CREATE TRIGGER IF NOT EXISTS \`activity_uses_${action.toLowerCase()}\` AFTER ${action} ON audit_rule_set_uses BEGIN
-    ${stamp(ownedRepositories(row))} END`;
-  }),
+  // An audit's rule set uses are its count of audits per rule: a new audit's come with it.
+  `CREATE TRIGGER IF NOT EXISTS \`activity_uses_delete\` AFTER DELETE ON audit_rule_set_uses BEGIN ${stamp(ownedRepositories("OLD"))} END`,
 ];
 
 const receipt = (row: "NEW" | "OLD") => mark(`session_id = ${row}.session_id AND ${row}.kind = 'steering-delivered'`);
@@ -347,14 +344,12 @@ export const SESSION_HISTORY_STATEMENTS = [
   `CREATE TRIGGER IF NOT EXISTS \`audits_page_finish\` AFTER UPDATE OF finished_at ON audits
   WHEN OLD.finished_at IS NOT NEW.finished_at AND EXISTS (SELECT 1 FROM audit_violations WHERE audit_id = NEW.audit_id) BEGIN
     ${affected("NEW")}
-    ${stamp(auditRepositories("NEW", ownedRepositories("NEW")))}
   END`,
   ...["INSERT", "DELETE"].flatMap(action => {
     const row = action === "INSERT" ? "NEW" : "OLD";
     return [
       `CREATE TRIGGER IF NOT EXISTS \`violations_page_${action.toLowerCase()}\` AFTER ${action} ON audit_violations BEGIN
         ${affected(row)}
-        ${stamp(auditRepositories(row, `SELECT ${row}.repository_id AS id`))}
       END`,
       // A second claimant changes the shared count of the first one. On delete include the departing session too.
       `CREATE TRIGGER IF NOT EXISTS \`claims_page_${action.toLowerCase()}\` AFTER ${action} ON audit_claimants
@@ -368,99 +363,3 @@ export const SESSION_HISTORY_STATEMENTS = [
     ];
   }),
 ];
-
-/** The scopes a reader keeps each all-time figure for: the dashboard shows one repository or checkout at a time. */
-export const KEPT_SCOPES = 4;
-
-/** A read's repositories (every one when undefined) and checkout, as the activity readers take them. */
-export interface ActivityScope {
-  repositoryIds: string | readonly string[] | undefined;
-  checkout: string | undefined;
-}
-
-type Kept = { stamp: string; sequence: number; value: unknown };
-
-/**
- * A reader's all-time rule activity figures (a read from 0, as the dashboard's all-time request sends), kept for each
- * scope until a write under it moves the scope's stamps (`activity_stamps`, which the session history triggers write):
- * the machine's for a read of every repository, else each of the read's repositories'. A refresh with nothing changed
- * under its scope then reads a few stamp rows, however long the history. A receipt's insert moves no stamp, so a figure
- * that counts receipts also reads the events written since it was kept, by sequence, and is read again when one of
- * them is a receipt of the scope.
- */
-export class KeptActivity {
-  // not checkout-keyed: by a read's repositories and checkout, at most KEPT_SCOPES of them.
-  readonly #kept = new Map<string, Kept>();
-  readonly #receipts: boolean;
-
-  constructor({ receipts }: { receipts: boolean }) {
-    this.#receipts = receipts;
-  }
-
-  /** `read`'s answer from `since`, kept for the scope when `since` is 0; the stamps and the read share one snapshot. */
-  read<T>(database: RerailDatabase, since: number, scope: ActivityScope, read: () => T): T {
-    if (since > 0) return read();
-    return database.transaction(() => {
-      const key = JSON.stringify([scope.repositoryIds, scope.checkout]);
-      const kept = this.#kept.get(key);
-      this.#kept.delete(key);
-      const stamp = scopeStamp(database, scope.repositoryIds);
-      const sequence = this.#receipts ? lastSequence(database) : 0;
-      const value = kept !== undefined && this.#unchanged(database, scope, kept, stamp) ? (kept.value as T) : read();
-      this.#keep(key, { stamp, sequence, value });
-      return value;
-    });
-  }
-
-  clear(): void {
-    this.#kept.clear();
-  }
-
-  #unchanged(database: RerailDatabase, scope: ActivityScope, kept: Kept, stamp: string): boolean {
-    return kept.stamp === stamp && !(this.#receipts && receiptsSince(database, scope, kept.sequence));
-  }
-
-  /** The least recently read scope goes first. */
-  #keep(key: string, kept: Kept): void {
-    this.#kept.set(key, kept);
-    const [oldest] = this.#kept.keys();
-    if (this.#kept.size > KEPT_SCOPES && oldest !== undefined) this.#kept.delete(oldest);
-  }
-}
-
-function scopeKeys(repositoryIds: ActivityScope["repositoryIds"]): string[] {
-  if (repositoryIds === undefined) return [""];
-  return [...new Set(typeof repositoryIds === "string" ? [repositoryIds] : repositoryIds)].map(id => `:${id}`);
-}
-
-function scopeStamp(database: RerailDatabase, repositoryIds: ActivityScope["repositoryIds"]): string {
-  const keys = scopeKeys(repositoryIds);
-  if (keys.length === 0) return "";
-  return database.all<{ stamp: string }>(sql`SELECT scope || '=' || stamp AS stamp FROM activity_stamps
-    WHERE scope IN (${sql.join(keys.map(key => sql`${key}`), sql`, `)}) ORDER BY scope`).map(row => row.stamp).join(";");
-}
-
-/** The newest event's sequence: AUTOINCREMENT keeps it in `sqlite_sequence` and never gives a lower one again. */
-function lastSequence(database: RerailDatabase): number {
-  return database.get<{ seq: number } | undefined>(sql`SELECT seq FROM sqlite_sequence WHERE name = 'events'`)?.seq ?? 0;
-}
-
-/** The scope's steer owner (`steer_sessions`) of the event `e`; none for the machine, whose every receipt counts. */
-function receiptOwner({ repositoryIds, checkout }: ActivityScope): SQL | undefined {
-  if (repositoryIds === undefined && checkout === undefined) return undefined;
-  const key = sql`owner.checkout_key = ${checkout === undefined ? "" : `:${checkout}`}`;
-  const repository = repositoryIds === undefined ? undefined : inRepositories(sql`owner.repository_id`, repositoryIds);
-  return and(sql`owner.session_id = e.session_id`, key, repository);
-}
-
-/**
- * Whether a receipt of the scope came after `sequence`: a walk of the events written since, one row each, and one probe
- * of the owner of each receipt among them. The kind is tested inside the CASE, so SQLite neither takes the receipt
- * indexes, which hold every receipt of the history, nor probes an owner for an ordinary event.
- */
-function receiptsSince(database: RerailDatabase, scope: ActivityScope, sequence: number): boolean {
-  const owner = receiptOwner(scope);
-  const scoped = owner === undefined ? sql`1` : sql`EXISTS (SELECT 1 FROM steer_sessions owner WHERE ${owner})`;
-  return database.get<{ found: number } | undefined>(sql`SELECT 1 AS found FROM events e
-    WHERE e.sequence > ${sequence} AND CASE WHEN e.kind = 'steering-delivered' THEN ${scoped} ELSE 0 END LIMIT 1`) !== undefined;
-}

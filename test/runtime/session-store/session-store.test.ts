@@ -935,28 +935,41 @@ function expectRecounted(reader: SqliteSessionReader, raw: Database.Database, re
   expect(reader.steerCount(at, scope, checkout), read).toBe(recountedSteers(raw, scope, checkout, at));
 }
 
-/** A visit count without the walk a kept all-time read makes once after a write: the events written since, and the
- * owner of each receipt among them. */
-function withoutWalk({ events: _events, steer_sessions: _owners, ...visits }: Record<string, number>): Record<string, number> {
+/** A visit count without the walk a kept all-time read makes once after a write: the events written since and the
+ * owner of each receipt among them, and the scope of each audit written since. */
+function withoutWalk({ events: _events, steer_sessions: _owners, audit_scopes: _scopes, ...visits }: Record<string, number>): Record<string, number> {
   return visits;
 }
 
 /** The repository, its checkout `/w/sub` and the whole machine, as the dashboard's all-time request scopes them. */
 const ACTIVITY_SCOPES = [[["repo"], undefined], [["repo"], "/w/sub"], [undefined, undefined]] as const;
 
-/** Every all-time figure of the dashboard's activity request for each scope. */
-function allTimeActivity(reader: SqliteSessionReader, audits: SqliteAuditReader, scopes: readonly (typeof ACTIVITY_SCOPES)[number][] = ACTIVITY_SCOPES) {
+/** Every all-time figure of the dashboard's activity request for each scope, or each figure from `since`. */
+function allTimeActivity(reader: SqliteSessionReader, audits: SqliteAuditReader, scopes: readonly (typeof ACTIVITY_SCOPES)[number][] = ACTIVITY_SCOPES, since = 0) {
   return scopes.map(([scope, checkout]) => ({
-    started: reader.sessionCount(0, scope, checkout),
-    active: reader.activeSessionCount(0, scope, checkout),
-    steers: reader.steerCount(0, scope, checkout),
-    byRule: Object.fromEntries(reader.steersByRule(0, scope, checkout)),
-    delivered: Object.fromEntries(reader.deliveredByRule(0, scope, checkout)),
-    declined: Object.fromEntries(reader.declinedByRule(0, scope, checkout)),
-    rules: Object.fromEntries(audits.ruleActivity(0, scope, checkout)),
-    withViolations: audits.sessionsWithViolations(0, scope, checkout),
+    started: reader.sessionCount(since, scope, checkout),
+    active: reader.activeSessionCount(since, scope, checkout),
+    steers: reader.steerCount(since, scope, checkout),
+    byRule: Object.fromEntries(reader.steersByRule(since, scope, checkout)),
+    delivered: Object.fromEntries(reader.deliveredByRule(since, scope, checkout)),
+    declined: Object.fromEntries(reader.declinedByRule(since, scope, checkout)),
+    rules: Object.fromEntries(audits.ruleActivity(since, scope, checkout)),
+    withViolations: audits.sessionsWithViolations(since, scope, checkout),
   }));
 }
+
+/**
+ * An agent's audit in the checkout as the daemon writes one: running with a finding so far, then finished with one
+ * more, and the receipt of its steer, dated after the finish whichever is written first.
+ */
+const RUNNING_AUDIT = `INSERT INTO audits (audit_id, session_id, workspace_root, scope, mode, revision, rule_revisions_json,
+  rule_provenance_json, paths_json, started_at, finished_at, status, violations_json, failures_json)
+  VALUES ('agent', 'fallback', '/w/sub', 'repository', 'steer', 1, '[{"ruleId":"a","revision":1}]', '[]', '[]', 13, NULL,
+    'running', '[{"ruleId":"a","path":"agent.ts","code":"x"}]', '[]')`;
+const FINISHED_AUDIT = `UPDATE audits SET status = 'completed', finished_at = 14,
+    violations_json = '[{"ruleId":"a","path":"agent.ts","code":"x"},{"ruleId":"a","path":"last.ts","code":"x"}]' WHERE audit_id = 'agent'`;
+const AGENT_STEER = `INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
+  VALUES ('fallback', 'agent', 'steering-delivered', 15, '{"ruleIds":["a"]}')`;
 
 const auditColumns = `INSERT INTO audits (audit_id, session_id, workspace_root, scope, mode, revision, rule_revisions_json,
   rule_provenance_json, paths_json, started_at, finished_at, status, violations_json, failures_json)`;
@@ -1092,6 +1105,12 @@ describe("one database for every repository", () => {
         SELECT session_id, 'expired', 'steering-delivered', -599999, '{"ruleIds":["a"]}' FROM sessions
         WHERE repository_id = 'repo' AND session_id <> 'claimant'`);
       expect(refresh(7)).toEqual(recent);
+      // Those steers and an audit started before 0 are no part of the figures from 0, kept or read whole.
+      writer.exec(`${auditColumns} VALUES ('before', 'root', '/w/sub', 'repository', 'steer', 1, '[{"ruleId":"a","revision":1}]',
+        '[]', '[]', -1, NULL, 'running', '[{"ruleId":"a","path":"before.ts","code":"x"}]', '[]')`);
+      refresh(0, 6);
+      const whole = () => allTimeActivity(closeAfterTest(new SqliteSessionReader(path)), closeAfterTest(new SqliteAuditReader(path)));
+      expect(whole()).toEqual(allTimeActivity(closeAfterTest(new SqliteSessionReader(path)), closeAfterTest(new SqliteAuditReader(path)), ACTIVITY_SCOPES, 1));
     },
   );
 
@@ -1144,16 +1163,15 @@ describe("one database for every repository", () => {
     expect(counted()).toEqual(before);
   });
 
-  // A repository with many worktrees asks for one of them.
+  // A repository with many worktrees asks for one of them. Each read is a reader's first, which reads the whole history.
   it("reads a checkout's rule activity without visiting the repository's audits in its other checkouts", async () => {
     const { writer, path } = await activityFixture();
-    const audits = closeAfterTest(new SqliteAuditReader(path));
-    const db = readerConnection(() => audits.ruleActivity(0));
-    let visits = 0;
-    db.function("visit_audit_scopes", () => ++visits);
-    db.exec("CREATE TEMP VIEW audit_scopes AS SELECT rowid AS rowid, * FROM main.audit_scopes WHERE visit_audit_scopes()");
     const read = () => {
-      visits = 0;
+      const audits = closeAfterTest(new SqliteAuditReader(path));
+      const db = readerConnection(() => audits.workspaceRoots(["own"]));
+      let visits = 0;
+      db.function("visit_audit_scopes", () => ++visits);
+      db.exec("CREATE TEMP VIEW audit_scopes AS SELECT rowid AS rowid, * FROM main.audit_scopes WHERE visit_audit_scopes()");
       return { activity: [...audits.ruleActivity(0, ["repo"], "/w/sub")], visits };
     };
     const before = read();
@@ -1171,10 +1189,11 @@ describe("one database for every repository", () => {
     expect(read()).toEqual(before);
   });
 
-  // The dashboard asks for all-time activity at each refresh. With nothing written since, the second read costs the
-  // same however much history the scope holds.
+  // The dashboard asks for all-time activity at each refresh, while an agent audits and is steered in the scope. A read
+  // after nothing, after an audit started with a finding, and after it finished and its steer reached the agent costs
+  // the same however much history the scope holds.
   it.each([["a repository", 0], ["a checkout", 1], ["the whole machine", 2]] as const)(
-    "reads %s's all-time rule activity again without reading its history", async (_, index) => {
+    "reads %s's all-time rule activity again, after an audit, its finding and its steer, without reading its history", async (_, index) => {
       const [scope, checkout] = ACTIVITY_SCOPES[index];
       const secondRead = async (older: number) => {
         const { reader, writer, path } = await activityFixture();
@@ -1200,23 +1219,39 @@ describe("one database for every repository", () => {
           }
         }
         const read = () => allTimeActivity(reader, audits, [ACTIVITY_SCOPES[index]])[0];
-        const first = read();
-        visits = {};
-        expect(read()).toEqual(first);
-        return visits;
+        // The figures from 1, which every row is after, read as a range is.
+        const fresh = () => allTimeActivity(closeAfterTest(new SqliteSessionReader(path)), closeAfterTest(new SqliteAuditReader(path)),
+          [ACTIVITY_SCOPES[index]], 1)[0];
+        const counted = (write: string) => {
+          writer.exec(write);
+          visits = {};
+          const answer = read();
+          const seen = visits;
+          expect(answer).toEqual(fresh());
+          return seen;
+        };
+        read();
+        return [counted(""), counted(RUNNING_AUDIT), counted(FINISHED_AUDIT), counted(AGENT_STEER)];
       };
       expect(await secondRead(300)).toEqual(await secondRead(0));
     },
   );
 
   // Each write that changes what the dashboard's all-time request reports, made on another connection to a reader that
-  // kept its answer after `setup`.
+  // kept its answer after `setup` while an agent's audit ran, and read it again after its steer and its finish: the row
+  // the write changes is below the boundary the reader moved up. Each answer equals the figures from 1, which every row
+  // of the history is after, read as a range is.
   const tieClaim = "INSERT INTO audit_claimants (audit_id, session_id) VALUES ('tie', 'root')";
   const plainAudit = `${auditColumns} VALUES ('plain', 'root', '/w/sub', 'repository', 'steer', 1,
     '[{"ruleId":"a","revision":1}]', '[]', '[]', 11, 12, 'completed', '[]', '[]')`;
   const emptyTie = `INSERT INTO audits (audit_id, session_id, repository_id, attribution, workspace_root, scope, mode, revision,
     rule_provenance_json, paths_json, started_at, finished_at, status, violations_json, failures_json)
     VALUES ('empty', NULL, 'repo', 'tie', '/w/sub', 'repository', 'steer', 1, '[]', '[]', 11, 12, 'completed', '[]', '[]')`;
+  // A repository's own check: no rule set use, a finding no agent's audit found.
+  const unattributedAudit = `INSERT INTO audits (audit_id, session_id, repository_id, attribution, workspace_root, scope, mode, revision,
+    rule_provenance_json, paths_json, started_at, finished_at, status, violations_json, failures_json)
+    VALUES ('unattributed', NULL, 'repo', 'unattributed', '/w/sub', 'repository', 'log', 1, '[]', '[]', 11, 12, 'completed',
+      '[{"ruleId":"a","path":"u.ts","code":"x"}]', '[]')`;
   it.each([
     ["an audit moves to another checkout", "", "UPDATE audits SET workspace_root = '/w' WHERE audit_id = 'own'"],
     ["an audit moves to another repository", "", "UPDATE audits SET repository_id = 'other' WHERE audit_id = 'tie'"],
@@ -1226,6 +1261,7 @@ describe("one database for every repository", () => {
     ["a finding is removed", "", "UPDATE audits SET violations_json = '[]' WHERE audit_id = 'own'"],
     ["an audit with no finding comes", "", plainAudit],
     ["an audit with no finding goes", plainAudit, "DELETE FROM audits WHERE audit_id = 'plain'"],
+    ["an unattributed audit goes", unattributedAudit, "DELETE FROM audits WHERE audit_id = 'unattributed'"],
     ["a note is added", "", `INSERT INTO steer_feedback (id, rule_id, session_id, repository_id, reason, rerail_version, recorded_at)
       VALUES ('second', 'a', 'owner', 'repo', 'wrong', '1', 11)`],
     ["a note moves to another session", "", "UPDATE steer_feedback SET session_id = 'sibling' WHERE id = 'note'"],
@@ -1236,6 +1272,9 @@ describe("one database for every repository", () => {
     ["a claim takes its session into the checkout", emptyTie, "INSERT INTO audit_claimants (audit_id, session_id) VALUES ('empty', 'sibling')"],
     ["a claim's withdrawal takes its session out of the checkout", `${emptyTie}; INSERT INTO audit_claimants (audit_id, session_id)
       VALUES ('empty', 'sibling')`, "DELETE FROM audit_claimants WHERE audit_id = 'empty'"],
+    ["an audit recorded late takes the place of a note's", "", `${auditColumns} VALUES ('late', 'claimant', '/w/sub', 'repository',
+      'steer', 1, '[]', '[]', '[]', 9, 9, 'completed', '[{"ruleId":"a","path":"late.ts","code":"x"},{"ruleId":"a","path":"later.ts","code":"x"}]',
+      '[]')`],
     ["a receipt comes in its session's interval", "", `INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
       VALUES ('root', 'second', 'steering-delivered', 11, '{"ruleIds":["a"]}')`],
     ["a receipt is scrubbed", "", `UPDATE events SET payload_json = '{"ruleIds":["a","b"]}' WHERE session_id = 'root' AND kind = 'steering-delivered'`],
@@ -1245,13 +1284,33 @@ describe("one database for every repository", () => {
     ["a session leaves the checkout", "", "UPDATE sessions SET checkout_path = '/w' WHERE session_id = 'root'"],
   ])("keeps the all-time rule activity until %s, then reads it as a fresh reader does", async (_, setup, write) => {
     const { reader, writer, path } = await activityFixture();
-    writer.exec(setup);
+    writer.exec(`${setup}; ${RUNNING_AUDIT}`);
     const audits = closeAfterTest(new SqliteAuditReader(path));
+    const ranged = () => allTimeActivity(closeAfterTest(new SqliteSessionReader(path)), closeAfterTest(new SqliteAuditReader(path)), ACTIVITY_SCOPES, 1);
+    expect(allTimeActivity(reader, audits)).toEqual(ranged());
+    writer.exec(AGENT_STEER);
+    expect(allTimeActivity(reader, audits)).toEqual(ranged());
+    writer.exec(FINISHED_AUDIT);
     const before = allTimeActivity(reader, audits);
+    expect(before).toEqual(ranged());
     writer.exec(write);
     const fresh = allTimeActivity(closeAfterTest(new SqliteSessionReader(path)), closeAfterTest(new SqliteAuditReader(path)));
     expect(fresh).not.toEqual(before);
     expect(allTimeActivity(reader, audits)).toEqual(fresh);
+    expect(fresh).toEqual(ranged());
+  });
+
+  // A VACUUM may number an audit again: one written after it can take a rowid at or under the newest a reader read.
+  it("reads an audit written after the audits are numbered again", async () => {
+    const { reader, writer, path } = await activityFixture();
+    const audits = closeAfterTest(new SqliteAuditReader(path));
+    const finished = (id: string, file: string) => `${auditColumns} VALUES ('${id}', 'root', '/w/sub', 'repository', 'steer', 1,
+      '[{"ruleId":"a","revision":1}]', '[]', '[]', 11, 12, 'completed', '[{"ruleId":"a","path":"${file}","code":"x"}]', '[]')`;
+    writer.exec(`${finished("gap", "gap.ts")}; ${finished("newest", "newest.ts")}; DELETE FROM audits WHERE audit_id = 'gap'`);
+    allTimeActivity(reader, audits);
+    writer.exec(`UPDATE audits SET rowid = rowid - 1 WHERE audit_id = 'newest'; ${finished("later", "later.ts")}`);
+    expect(allTimeActivity(reader, audits)).toEqual(allTimeActivity(closeAfterTest(new SqliteSessionReader(path)),
+      closeAfterTest(new SqliteAuditReader(path)), ACTIVITY_SCOPES, 1));
   });
 
   // An audit can be recorded before its session and outlive it: it counts in its repository while its session is there.

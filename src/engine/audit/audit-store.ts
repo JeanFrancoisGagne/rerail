@@ -6,7 +6,8 @@ import { LazyReadonlyRerailDatabase, openRerailDatabase, type OpenReader, type R
 import { decodeCursor, encodeCursor } from "../storage/page-cursor.js";
 import { flushRecordWrites, openRecordWriter, type RecordWriter } from "../storage/record-writes.js";
 import { holdsTable } from "../storage/table-probe.js";
-import { KeptActivity } from "../storage/session-history.js";
+import { KeptActivity } from "./kept-activity.js";
+import { AllTimeAudits, allTimeRules, allTimeSessions } from "./all-time-activity.js";
 import { violationIdentity } from "../storage/audit-history.js";
 import { isStoredItem, ITEMS, nameOnce, storedList, type StoredItem, type StoredListLog } from "../storage/stored-list.js";
 import type { CodeRuleViolation } from "../code-rule/code-rule.js";
@@ -1544,9 +1545,8 @@ export class SqliteAuditReader implements AuditReader {
   readonly #database: LazyReadonlyRerailDatabase;
   readonly #repositoryId: Repository;
   readonly #log: AuditSource["log"];
-  // The all-time figures of a few scopes, each kept until a write under its scope (`KeptActivity`).
-  readonly #activity = new KeptActivity({ receipts: false });
-  readonly #withViolations = new KeptActivity({ receipts: false });
+  // The all-time figures of a few scopes, kept below a boundary (`KeptActivity`): both figures share one kept part.
+  readonly #allTime = new KeptActivity();
 
   /** `log`: where the line that names an audit whose stored lists do not read goes (`sayUnreadable`). */
   constructor(path: string, { repositoryId, log = process.stderr, opener }: {
@@ -1588,7 +1588,8 @@ export class SqliteAuditReader implements AuditReader {
     const database = this.#database.open();
     if (database === undefined) return new Map();
     const scope = repositoryIds ?? this.#repositoryId;
-    return this.#activity.read(database, since, { repositoryIds: scope, checkout }, () => ruleActivity(database, since, scope, checkout));
+    if (since > 0) return ruleActivity(database, since, scope, checkout);
+    return allTimeRules(this.#allTime.read(database, { repositoryIds: scope, checkout }, new AllTimeAudits(database, { repositoryIds: scope, checkout })));
   }
   listViolationHistory(query: ViolationHistoryQuery, repositoryIds?: readonly string[]): ViolationHistoryPage {
     // A malformed cursor is refused whether or not any history exists yet.
@@ -1610,7 +1611,8 @@ export class SqliteAuditReader implements AuditReader {
     const database = this.#database.open();
     if (database === undefined) return 0;
     const scope = repositoryIds ?? this.#repositoryId;
-    return this.#withViolations.read(database, since, { repositoryIds: scope, checkout }, () => sessionsWithViolations(database, since, scope, checkout));
+    if (since > 0) return sessionsWithViolations(database, since, scope, checkout);
+    return allTimeSessions(this.#allTime.read(database, { repositoryIds: scope, checkout }, new AllTimeAudits(database, { repositoryIds: scope, checkout })));
   }
 
   latestSummary(sessionId: string): AuditSummary | undefined {
@@ -1638,8 +1640,7 @@ export class SqliteAuditReader implements AuditReader {
   }
 
   close(): void {
-    this.#activity.clear();
-    this.#withViolations.clear();
+    this.#allTime.clear();
     this.#database.close();
   }
 }

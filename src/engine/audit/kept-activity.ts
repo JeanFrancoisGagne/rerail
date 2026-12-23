@@ -1,0 +1,197 @@
+import { and, sql, type SQL } from "drizzle-orm";
+import type { RerailDatabase } from "../storage/database.js";
+import { inRepositories } from "../storage/schema.js";
+
+/** The scopes a reader keeps each all-time figure for: the dashboard shows one repository or checkout at a time. */
+export const KEPT_SCOPES = 4;
+
+/** A read's repositories (every one when undefined) and checkout, as the activity readers take them. */
+export interface ActivityScope {
+  repositoryIds: string | readonly string[] | undefined;
+  checkout: string | undefined;
+}
+
+/**
+ * What a scope holds above a reader's boundary: the event sequence the kept part ends at (its receipts are after it),
+ * the audits of the scope that finished since (folded into the kept part), and those still running, whose rows are
+ * read at each refresh and never kept, since their findings can still come.
+ */
+export interface Above {
+  readonly sequence: number;
+  readonly finished: readonly string[];
+  readonly running: readonly string[];
+}
+
+/** One all-time figure's kept part (`K`) and its answer (`T`), as `KeptActivity` holds them. */
+export interface KeptPart<K, T> {
+  /** The scope's history up to now: every receipt, and every audit but those still `running`. */
+  whole(running: readonly string[]): K;
+  /** Folds what came above the boundary into `kept`; false when it changes what `kept` holds, which is read whole again. */
+  fold(kept: K, above: Above): boolean;
+  /** The figure: `kept` with the audits still running. */
+  answer(kept: K, running: readonly string[]): T;
+}
+
+/**
+ * Where a kept part ends: the newest event and audit it read, and the scope's audits running then. An audit's rowid is
+ * kept with its id: a VACUUM may number audits again, and a new audit is then known by a rowid above another's.
+ */
+interface Boundary {
+  readonly sequence: number;
+  readonly rowid: number;
+  readonly auditId: string | null;
+  readonly running: readonly string[];
+}
+
+type Kept = { stamp: string; boundary: Boundary; value: unknown };
+
+/**
+ * A reader's all-time rule activity figures (a read from 0, as the dashboard's all-time request sends), kept for each
+ * scope as the figures of its rows below a boundary: the events up to a sequence, and the audits up to a rowid that had
+ * finished. A refresh reads only what is above it: the events written since (one row each, and the owner of each receipt
+ * among them), the audits written since and those running at the last read, and the rows each figure joins to them.
+ * Then the boundary moves up to what the refresh read, so the next one reads only what came after it.
+ *
+ * Every write that changes a row below the boundary moves the scope's stamps (`activity_stamps`, which the session
+ * history triggers write), and the kept part is read whole again: a finished audit's findings, finish or rule set
+ * changed, an audit moved or deleted, a claim made or withdrawn on a finished audit with findings, a note, a receipt
+ * changed or deleted, a session moved, deleted or taken into or out of a checkout while it steers, notes, claims or owns
+ * an audit. An event, a receipt, an audit's start, its findings and its finish move none.
+ */
+export class KeptActivity {
+  // not checkout-keyed: by a read's repositories and checkout, at most KEPT_SCOPES of them.
+  readonly #kept = new Map<string, Kept>();
+
+  /** `part`'s all-time answer for the scope; the stamps, the boundary and the reads share one snapshot. */
+  read<K, T>(database: RerailDatabase, scope: ActivityScope, part: KeptPart<K, T>): T {
+    return database.transaction(() => {
+      const key = JSON.stringify([scope.repositoryIds, scope.checkout]);
+      const kept = this.#kept.get(key);
+      this.#kept.delete(key);
+      const stamp = scopeStamp(database, scope.repositoryIds);
+      const next = (kept?.stamp === stamp ? folded(database, scope, part, kept) : undefined) ?? whole(database, scope, part);
+      this.#keep(key, { stamp, boundary: { sequence: lastSequence(database), ...next.audits }, value: next.value });
+      return part.answer(next.value, next.audits.running);
+    });
+  }
+
+  clear(): void {
+    this.#kept.clear();
+  }
+
+  /** The least recently read scope goes first. */
+  #keep(key: string, kept: Kept): void {
+    this.#kept.set(key, kept);
+    const [oldest] = this.#kept.keys();
+    if (this.#kept.size > KEPT_SCOPES && oldest !== undefined) this.#kept.delete(oldest);
+  }
+}
+
+type Next<K> = { audits: Omit<Boundary, "sequence">; value: K };
+
+/** The kept part with what came above its boundary, and the boundary moved up; undefined when it must be read whole. */
+function folded<K, T>(database: RerailDatabase, scope: ActivityScope, part: KeptPart<K, T>, kept: Kept): Next<K> | undefined {
+  const above = auditsAbove(database, scope, kept.boundary);
+  if (above === undefined || !part.fold(kept.value as K, above)) return undefined;
+  return { audits: { ...above.last, running: above.running }, value: kept.value as K };
+}
+
+/** The scope's whole history but its running audits, and the newest audit. */
+function whole<K, T>(database: RerailDatabase, scope: ActivityScope, part: KeptPart<K, T>): Next<K> {
+  const running = runningAudits(database, scope);
+  return { audits: { ...lastAudit(database), running }, value: part.whole(running) };
+}
+
+function scopeKeys(repositoryIds: ActivityScope["repositoryIds"]): string[] {
+  if (repositoryIds === undefined) return [""];
+  return [...new Set(typeof repositoryIds === "string" ? [repositoryIds] : repositoryIds)].map(id => `:${id}`);
+}
+
+function scopeStamp(database: RerailDatabase, repositoryIds: ActivityScope["repositoryIds"]): string {
+  const keys = scopeKeys(repositoryIds);
+  if (keys.length === 0) return "";
+  return database.all<{ stamp: string }>(sql`SELECT scope || '=' || stamp AS stamp FROM activity_stamps
+    WHERE scope IN (${sql.join(keys.map(key => sql`${key}`), sql`, `)}) ORDER BY scope`).map(row => row.stamp).join(";");
+}
+
+/** The newest event's sequence: AUTOINCREMENT keeps it in `sqlite_sequence` and never gives a lower one again. */
+function lastSequence(database: RerailDatabase): number {
+  return database.get<{ seq: number } | undefined>(sql`SELECT seq FROM sqlite_sequence WHERE name = 'events'`)?.seq ?? 0;
+}
+
+/** The newest audit by rowid, one seek of the table's end. */
+function lastAudit(database: RerailDatabase): { rowid: number; auditId: string | null } {
+  return database.get<{ rowid: number; auditId: string } | undefined>(sql`SELECT rowid, audit_id AS auditId FROM audits
+    ORDER BY rowid DESC LIMIT 1`) ?? { rowid: 0, auditId: null };
+}
+
+/** Whether the audit `a` is in the scope: its own scope (`audit_scopes`, an ongoing audit's) is, or any for the machine. */
+function inScope({ repositoryIds, checkout }: ActivityScope): SQL {
+  if (repositoryIds === undefined && checkout === undefined) return sql`1`;
+  const repository = repositoryIds === undefined ? undefined : inRepositories(sql`own.repository_id`, repositoryIds);
+  const root = checkout === undefined ? undefined : sql`own.checkout_path = ${checkout}`;
+  return sql`EXISTS (SELECT 1 FROM audit_scopes own WHERE ${and(sql`own.audit_id = a.audit_id`, repository, root)})`;
+}
+
+/**
+ * Whether the audit `auditId` names is of the scope's history from 0, as the readers from `since` take it: in the
+ * scope's audits (`audit_scopes`), every audit for the machine; and started at or after 0 (`startedAt`).
+ */
+export function ofScope({ repositoryIds, checkout }: ActivityScope, auditId: SQL, startedAt: SQL): SQL {
+  if (repositoryIds === undefined && checkout === undefined) return sql`${startedAt} >= 0`;
+  const repository = repositoryIds === undefined ? undefined : inRepositories(sql`own.repository_id`, repositoryIds);
+  const root = checkout === undefined ? undefined : sql`own.checkout_path = ${checkout}`;
+  return sql`${auditId} IN (SELECT own.audit_id FROM audit_scopes own WHERE ${and(repository, root, sql`own.started_at >= 0`)})`;
+}
+
+/** The scope's running audits, by the status index: a running audit's findings can still come, so none is kept. */
+function runningAudits(database: RerailDatabase, scope: ActivityScope): string[] {
+  return database.all<{ auditId: string }>(sql`SELECT a.audit_id AS auditId FROM audits a
+    WHERE a.status = 'running' AND a.started_at >= 0 AND ${inScope(scope)}`).map(row => row.auditId);
+}
+
+type AuditState = { rowid: number; auditId: string; inside: number; finished: number };
+
+/**
+ * The scope's audits above `boundary`, and the newest audit then: the audits written after the boundary's newest, read
+ * from it by rowid, each tested for the scope, and those running at the last read, by id; undefined when the boundary's
+ * newest audit no longer has its rowid.
+ */
+function auditsAbove(database: RerailDatabase, scope: ActivityScope, boundary: Boundary): (Above & { last: { rowid: number; auditId: string | null } }) | undefined {
+  if (boundary.auditId !== null) {
+    const same = database.get<{ auditId: string } | undefined>(sql`SELECT audit_id AS auditId FROM audits WHERE rowid = ${boundary.rowid}`);
+    if (same?.auditId !== boundary.auditId) return undefined;
+  }
+  const written = database.all<AuditState>(sql`SELECT a.rowid AS rowid, a.audit_id AS auditId,
+    a.started_at >= 0 AND ${inScope(scope)} AS inside, a.status <> 'running' AS finished FROM audits a WHERE a.rowid > ${boundary.rowid}`);
+  const kept = database.all<AuditState>(sql`SELECT a.rowid AS rowid, a.audit_id AS auditId, 1 AS inside,
+    a.status <> 'running' AS finished FROM audits a WHERE a.audit_id IN (SELECT value FROM json_each(${JSON.stringify(boundary.running)}))`);
+  const rows = [...written.filter(row => row.inside === 1), ...kept];
+  const newest = written.reduce<AuditState | undefined>((top, row) => (top === undefined || row.rowid > top.rowid ? row : top), undefined);
+  return {
+    sequence: boundary.sequence,
+    finished: rows.filter(row => row.finished === 1).map(row => row.auditId),
+    running: rows.filter(row => row.finished !== 1).map(row => row.auditId),
+    last: newest === undefined ? { rowid: boundary.rowid, auditId: boundary.auditId } : { rowid: newest.rowid, auditId: newest.auditId },
+  };
+}
+
+/** The scope's steer owner (`steer_sessions`) of the event `e`; none for the machine, whose every receipt counts. */
+function receiptOwner({ repositoryIds, checkout }: ActivityScope): SQL | undefined {
+  if (repositoryIds === undefined && checkout === undefined) return undefined;
+  const key = sql`owner.checkout_key = ${checkout === undefined ? "" : `:${checkout}`}`;
+  const repository = repositoryIds === undefined ? undefined : inRepositories(sql`owner.repository_id`, repositoryIds);
+  return and(sql`owner.session_id = e.session_id`, key, repository);
+}
+
+/**
+ * The sequences of the scope's receipts after `sequence`: a walk of the events written since, one row each, and one
+ * probe of the owner of each receipt among them. The kind is tested inside the CASE, so SQLite neither takes the receipt
+ * indexes, which hold every receipt of the history, nor probes an owner for an ordinary event.
+ */
+export function receiptsAbove(database: RerailDatabase, scope: ActivityScope, sequence: number): number[] {
+  const owner = receiptOwner(scope);
+  const scoped = owner === undefined ? sql`1` : sql`EXISTS (SELECT 1 FROM steer_sessions owner WHERE ${owner})`;
+  return database.all<{ sequence: number }>(sql`SELECT e.sequence AS sequence FROM events e
+    WHERE e.sequence > ${sequence} AND CASE WHEN e.kind = 'steering-delivered' THEN ${scoped} ELSE 0 END`).map(row => row.sequence);
+}
