@@ -229,10 +229,10 @@ declare module "*/ui/state.js" {
     disconnected: boolean;
     /** The daemon answered 401: this browser holds no access capability. */
     accessRequired: boolean;
-    /** Whether the view shown has its lists: its needs answered in this scope. */
-    loaded: boolean;
     /** Whether this scope's first poll has ended, answered or not: the sidebar's Merge Assist count waits for it. */
     polled: boolean;
+    /** Whether the view shown has its lists: its needs answered in this scope. */
+    loaded: boolean;
     /** `GET /api/merge-assist` for the scoped checkout (`MergeAssistStatus`). */
     mergeAssist: import("../../src/engine/index.js").MergeAssistStatus | null;
     mergeAssistError: string | null;
