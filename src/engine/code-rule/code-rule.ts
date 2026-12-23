@@ -1705,8 +1705,10 @@ export interface CodeRuleAuditor {
   /**
    * The session's runtime now holds the steer of the check kind `lane` (`SteerMetadata.lane`) that another claimant's
    * audit of a tie found for `paths`, which the session took at `revision` (`adoptEdits`). Until then the tie's lines
-   * count as not yet heard, so a write of the file, or a newer tie, before that steer comes reports them, and the late
-   * steer, then at an older revision, drops. Absent: an evaluator that keeps nothing of a file between its edits.
+   * count as not yet heard: a write of the file before that steer comes reports them, and the late steer, then at an
+   * older revision, drops; where another program's change or a newer tie moved the file on first, the session refuses
+   * that steer, and the next event or turn's end reports them. Absent: an evaluator that keeps nothing of a file
+   * between its edits.
    */
   tieSteered?(lane: string, revision: number, paths: readonly string[]): void;
   /**

@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { CheckoutCodeRuleRouter } from "../../../src/engine/code-rule/checkout-code-rule-router.js";
 import { CodeRuleBridge } from "../../../src/engine/code-rule/code-rule-bridge.js";
-import { BREAKS, RULE, scene } from "./support/attribution-scene.js";
+import { BREAKS, CLEAN, RULE, scene } from "./support/attribution-scene.js";
 
 /** The steer line for line `line` of `src/app.py`. */
 const said = (line: number): string => `- \`src/app.py:${line}:1\` — No print [test:print]`;
@@ -54,7 +54,7 @@ it("delivers a writer's earlier finding and a tie's own once after the tie", { t
     await s.settle();
     expect(s.auditsOf(file)).toMatchObject([{ sessionId: "b" }, { attribution: "tie", ruleIds: [RULE] }]);
 
-    const replies = [await b.write(file, `${tied}print(3)\n`), await b.next()];
+    const replies = [await b.write(file, `${tied}print(3)\n`), await b.next(), await b.turnEnd(), await b.next()];
     expect(replies.flatMap(reply => reply.steers).sort()).toEqual([said(1), said(2), said(3)]);
   } finally {
     await s.close();
@@ -109,8 +109,37 @@ it("delivers a tie's finding once when the writer writes again before the tie's 
     const replies = [await b.write(file, `${tied}print(3)\n`)];
     hold.release();
     await ended;
-    replies.push(await b.next());
+    replies.push(await b.next(), await b.turnEnd(), await b.next());
     expect(replies.flatMap(reply => reply.steers).sort()).toEqual([said(1), said(2), said(3)]);
+  } finally {
+    hold.restore();
+    await s.close();
+  }
+});
+
+it("delivers a tie's finding once at the writer's turn end when another agent's write refuses the tie's steer", { timeout: 60_000 }, async () => {
+  const s = await scene();
+  const hold = holdTieSteer();
+  try {
+    const a = await s.session("a", s.main);
+    const b = await s.session("b", s.main);
+    const c = await s.session("c", s.main);
+    const file = join(s.main, "src", "app.py");
+    await s.declare({ sessionId: "b", paths: [file] });
+
+    // A's command and B's claim tie on an addition that breaks the rule. Before A's check of the tie steers B, C's agent
+    // writes a clean line above it: B takes C's change, and B's session refuses the tie's steer when it comes.
+    const make = await a.shell("make");
+    const tied = `${CLEAN}print(2)\n`;
+    await s.writes(file, tied);
+    const ended = make.end();
+    await Promise.all([hold.taken, hold.steering]);
+    expect((await c.write(file, `y = 0\n${tied}`)).steers).toEqual([]);
+    await s.settle();
+    hold.release();
+    await ended;
+    const replies = [await b.turnEnd(), await b.next()];
+    expect(replies.flatMap(reply => reply.steers)).toEqual([said(3)]);
   } finally {
     hold.restore();
     await s.close();

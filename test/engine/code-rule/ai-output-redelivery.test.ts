@@ -262,8 +262,9 @@ it.each(["queued", "evaluating", "failing its check", "waiting for the batch", "
 
 // The tie moves x and replaces y. The other evaluator reports e and t, and its steer reaches this one, its drops kept
 // under "native:tied", unless the writer writes before that check steers (`unsteered`). This one owes x, which the tie's
-// revision dropped, said again at the turn's end of revision 2 where `retry` says; the writer's next write drops each
-// steer still waiting up to `own` among its own and up to `tie` among the tie's, and says each line of those once.
+// revision dropped, said again at the turn's end of revision 2 where `retry` says; that steer may not reach the runtime,
+// which discards it, or its send fails (`lost`). The writer's next write drops each steer still waiting up to `own`
+// among its own and up to `tie` among the tie's, and says each line of those once, and the line of a lost steer.
 it.each([
   { next: "turn end before a write", retry: true, own: 1, tie: 0, expected: [[2, [2]], [3, [4]]] },
   { next: "a write after hearing the tie", retry: false, own: 1, tie: 0, expected: [[3, [2, 4]]] },
@@ -272,7 +273,9 @@ it.each([
   { next: "a write after dropping the retry and the tie", retry: true, own: 2, tie: 2, expected: [[2, [2]], [3, [0, 2, 3, 4]]] },
   { next: "a write after dropping the retry, the tie heard", retry: true, own: 2, tie: 0, expected: [[2, [2]], [3, [2, 4]]] },
   { next: "a write after hearing the retry, the tie dropped", retry: true, own: 1, tie: 2, expected: [[2, [2]], [3, [0, 3, 4]]] },
-])("keeps a writer's dropped steer across adoption at $next", async ({ retry, own, tie, unsteered, expected }) => {
+  { next: "a write after the retry's steer was discarded, the tie heard", retry: true, lost: "discarded", own: 1, tie: 0, expected: [[3, [2, 4]]] },
+  { next: "a write after the retry's steer failed, the tie heard", retry: true, lost: "failed", own: 1, tie: 0, expected: [[3, [2, 4]]] },
+])("keeps a writer's dropped steer across adoption at $next", async ({ retry, own, tie, unsteered, lost, expected }) => {
   const root = await realpath(await temporaryDirectory());
   const edit = { path: "a.py", language: "python", previousText: "a = 1\n", generatedText: "a = 1\nx = NEEDLE\ny = NEEDLE\n" } as const;
   const tied = { ...edit, previousText: edit.generatedText, generatedText: "e = NEEDLE\na = 1\nx = NEEDLE\nt = NEEDLE\n" };
@@ -284,7 +287,11 @@ it.each([
     steerDelivery: {
       sourceRevision: () => revision,
       wasUndelivered: (_session, _path, sent, lane) => sent <= (lane === "native:tied" ? dropped.tie : dropped.own),
-      requestSteer: async (_session, _delivery, _content, metadata) => { queued.push(metadata!); },
+      requestSteer: async (_session, _delivery, _content, metadata) => {
+        if (lost === "discarded" && metadata!.revision === 2) return "discarded";
+        if (lost === "failed" && metadata!.revision === 2) throw new Error("the steer was not sent");
+        queued.push(metadata!);
+      },
     },
   });
   try {
@@ -361,6 +368,57 @@ it.each([
       drops.drop(queued.at(-1), 4);
       await event();
     }
+    expect(queued.map(steer => [steer.revision, steer.generatedEdit?.violations.map(item => item.span?.startLine)])).toEqual(steered);
+  } finally {
+    await enforcer.close();
+  }
+});
+
+/** How the file moves past the tie this session took at revision 2 before that tie's steer reaches it, if it does. */
+const PAST_THE_TIE = {
+  "another program's change": async (enforcer: NativeCodeRuleEnforcer, root: string, drops: ReturnType<typeof droppedSteers>) => {
+    await writeFile(join(root, "a.py"), "e = 1\na = 1\nt = NEEDLE\n");
+    drops.move("a.py", 3);
+  },
+  "a newer tie": async (enforcer: NativeCodeRuleEnforcer, root: string, drops: ReturnType<typeof droppedSteers>) => {
+    const newer = "a = 1\nt = NEEDLE\nu = NEEDLE\n";
+    await writeFile(join(root, "a.py"), newer);
+    drops.move("a.py", 3);
+    await enforcer.adoptEdits("tied", { revision: 3, edits: [{ path: "a.py", language: "python", previousText: "a = 1\nt = NEEDLE\n", generatedText: newer }] });
+    enforcer.tieSteered("native", 3, ["a.py"]);
+  },
+  "nothing": async () => undefined,
+};
+
+// Another session's evaluator checks a tie, `t = NEEDLE` below the session's text, that this session took as its own at
+// revision 2. Before that check's steer reaches the session, another program's `e = 1` above, or a newer tie's
+// `u = NEEDLE` below, whose steer the agent hears, takes the file to revision 3, and the session refuses the late steer.
+// The next event or turn's end says `t = NEEDLE` once, where the file holds it; a tie still at its revision is left to
+// its own steer.
+it.each([
+  { next: "another program's change", end: "event", steered: [[3, [2]]] },
+  { next: "another program's change", end: "turn end", steered: [[3, [2]]] },
+  { next: "a newer tie", end: "event", steered: [[3, [1]]] },
+  { next: "nothing", end: "event", steered: [] },
+] as const)("says a tie's native line the session refused once at the $end after $next", async ({ next, end, steered }) => {
+  const root = await realpath(await temporaryDirectory());
+  const drops = droppedSteers();
+  const queued: SteerMetadata[] = [];
+  const enforcer = new NativeCodeRuleEnforcer(needleCatalog(), {
+    workspaceRoot: root, scope: "ai-output", mode: "steer",
+    steerDelivery: { ...drops, requestSteer: async (_session, _delivery, _content, metadata) => { queued.push(metadata!); } },
+  });
+  try {
+    await enforcer.openWorkspace("tied");
+    const before = await writeEarlierNeedle(enforcer, root, "none");
+    const tied = `${before}t = NEEDLE\n`;
+    await writeFile(join(root, "a.py"), tied);
+    await enforcer.adoptEdits("tied", { revision: 2, edits: [{ path: "a.py", language: "python", previousText: before, generatedText: tied }] });
+    await enforcer.settleGeneratedEdits();
+    await PAST_THE_TIE[next](enforcer, root, drops);
+    if (end === "event") enforcer.refreshCodeRules();
+    else enforcer.turnEnded();
+    await enforcer.settleGeneratedEdits();
     expect(queued.map(steer => [steer.revision, steer.generatedEdit?.violations.map(item => item.span?.startLine)])).toEqual(steered);
   } finally {
     await enforcer.close();

@@ -21,7 +21,7 @@ import { type AuditFailure, type AuditMode, type AuditOwner, type AuditRecorder,
 import type { CodeRuleEdit, CodeRuleViolation } from "../code-rule/code-rule.js";
 import type { RerailRuleEntry } from "../code-rule/code-rule-dsl-catalog.js";
 import { editViolations, hasSurvivingGeneratedLines, reportsWholeFile, type ReportBase, withoutClaimedLines } from "../code-rule/edit-findings/generated-lines.js";
-import { deliverEditSteer, laneDrops, steerByRevision, type SteerDeliveryReport, steerSourceOf, type SteerTarget } from "../code-rule/edit-findings/steer-publication.js";
+import { deliverEditSteer, type LaneDrops, laneDrops, steerByRevision, type SteerDeliveryReport, steerSourceOf, type SteerTarget } from "../code-rule/edit-findings/steer-publication.js";
 import { steers } from "../catalog/rule-mode.js";
 import type { RrClaim, RrRunOwner, RrRunQueue, RrRunTiming } from "./rr-run-queue.js";
 import { rrRunOptions, rrRunPolicies, type RrRunOutcome } from "./rr-runner.js";
@@ -559,19 +559,16 @@ export class OwedEdits {
   // not checkout-keyed: files of this record's one checkout, as in #latest.
   readonly #sent = new Map<string, SentSteer[]>();
   readonly #root: string;
-  readonly #dropped: (path: string, revision: number, tied: boolean) => number | undefined;
+  readonly #dropped: LaneDrops;
   readonly #allowDiskProjection: boolean;
 
   /**
    * `dropped` says where this record's steer of a file at a revision or later was dropped before reaching the agent: the
    * revision the session holds the file at now (`steerDropped`); undefined where it was not. `tied` asks of a tie's
-   * steer, which the runtime keeps apart from the lane's own (`tiedLane`).
+   * steer, which the runtime keeps apart from the lane's own (`tiedLane`); one it does not hold yet (`held` false) is
+   * dropped once the file is past its revision (`laneDrops`).
    */
-  constructor(
-    root: string,
-    dropped: (path: string, revision: number, tied: boolean) => number | undefined = () => undefined,
-    allowDiskProjection = false,
-  ) {
+  constructor(root: string, dropped: LaneDrops = () => undefined, allowDiskProjection = false) {
     this.#root = root;
     this.#dropped = dropped;
     this.#allowDiskProjection = allowDiskProjection;
@@ -674,7 +671,7 @@ export class OwedEdits {
    * hold yet, whose lines a write, a tie or a newer steer of the file takes as owed, as the late steer then drops.
    */
   #undelivered(path: string, sent: SentSteer): boolean {
-    return !sent.steered || sent.discarded || this.#dropped(path, sent.file.revision, sent.tied) !== undefined;
+    return !sent.steered || sent.discarded || this.#dropped(path, sent.file.revision, sent.tied, true) !== undefined;
   }
 
   /**
@@ -935,12 +932,12 @@ export class OwedEdits {
   }
 
   /**
-   * Each file a steer of which the runtime dropped or discarded before the agent had it, as a change this session did
-   * not write moved the file to a newer revision, is checked again at the file's revision now, once for all such steers
-   * and its unreported lines, each measured from its own base (`mergedReport`): their lines steer at the next event that
-   * can carry them, not at a write of the file that may never come. One that no longer holds the text the session wrote
-   * waits for it (`missed`). A write of the file asks for itself (`note`). A file whose check already waits for the
-   * turn's end at that revision gives that check their lines instead (`#joined`).
+   * Each file a steer of which the runtime dropped or discarded before the agent had it, or a tie's it never held, as a
+   * change this session did not write moved the file to a newer revision, is checked again at the file's revision now,
+   * once for all such steers and its unreported lines, each measured from its own base (`mergedReport`): their lines
+   * steer at the next event that can carry them, not at a write of the file that may never come. One that no longer
+   * holds the text the session wrote waits for it (`missed`). A write of the file asks for itself (`note`). A file whose
+   * check already waits for the turn's end at that revision gives that check their lines instead (`#joined`).
    */
   #recoverDropped(): Promise<void> | undefined {
     const due: Pending[] = [];
@@ -964,9 +961,12 @@ export class OwedEdits {
     return true;
   }
 
-  /** `steer` with the revision the session holds its file at now, where the runtime dropped it as the file moved past it. */
+  /**
+   * `steer` with the revision the session holds its file at now, where the runtime dropped it as the file moved past it,
+   * or, a tie's it never held, where the file moved past it: that steer reaches the agent no more (`laneDrops`).
+   */
   #droppedNow(path: string, steer: SentSteer): { steer: SentSteer; now: number }[] {
-    const now = this.#dropped(path, steer.file.revision, steer.tied);
+    const now = this.#dropped(path, steer.file.revision, steer.tied, steer.steered);
     return now === undefined || now <= steer.file.revision ? [] : [{ steer, now }];
   }
 

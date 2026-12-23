@@ -228,3 +228,47 @@ it.each([
     await scene.enforcer.close();
   }
 });
+
+/** How the file moves past the tie this session took at revision 2 before that tie's steer reaches it, if it does. */
+const PAST_THE_TIE = {
+  "another program's change": async (scene: TieScene, tied: string) => {
+    await writeFile(join(scene.root, "a.py"), `import os\n${tied}`);
+    scene.drops.move("a.py", 3);
+  },
+  "a newer tie": async (scene: TieScene, tied: string) => {
+    const newer = `${tied}assert u\n`;
+    await writeFile(join(scene.root, "a.py"), newer);
+    scene.drops.move("a.py", 3);
+    await scene.enforcer.adoptEdits("refused", { revision: 3, edits: [{ path: "a.py", language: "python", previousText: tied, generatedText: newer }] });
+    scene.enforcer.tieSteered("rr-local", 3, ["a.py"]);
+  },
+  "nothing": async () => undefined,
+};
+
+// Another session's evaluator checks a tie, `assert t` below the session's text, that this session took as its own at
+// revision 2, its drops kept under "rr-local:tied". Before that check's steer reaches the session, another program's
+// `import os` above, or a newer tie's `assert u` below, whose steer the agent hears, takes the file to revision 3, and
+// the session refuses the late steer. The next event or turn's end says `assert t` once, where the file holds it; a tie
+// still at its revision is left to its own steer.
+it.each([
+  { next: "another program's change", end: "event", steered: [[3, [2]]] },
+  { next: "another program's change", end: "turn end", steered: [[3, [2]]] },
+  { next: "a newer tie", end: "event", steered: [[3, [1]]] },
+  { next: "nothing", end: "event", steered: [] },
+] as const)("says a tie's line the session refused once at the $end after $next", async ({ next, end, steered }) => {
+  worker.gate.resolve();
+  const drops = droppedSteers();
+  const scene: TieScene = { ...await rerailEnforcer("refused", drops), drops };
+  try {
+    const tied = "x = 1\nassert t\n";
+    await writeFile(join(scene.root, "a.py"), tied);
+    await scene.enforcer.adoptEdits("refused", { revision: 2, edits: [{ path: "a.py", language: "python", previousText: "x = 1\n", generatedText: tied }] });
+    await settled(scene);
+    await PAST_THE_TIE[next](scene, tied);
+    await REVISION_3[end].end(scene);
+    await settled(scene);
+    expect(scene.steers.map(steer => [steer?.revision, steer?.generatedEdit?.violations.map(item => item.span?.startLine)])).toEqual(steered);
+  } finally {
+    await scene.enforcer.close();
+  }
+});

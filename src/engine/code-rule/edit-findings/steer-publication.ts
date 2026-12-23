@@ -74,17 +74,29 @@ export function steerDropped(target: SteerTarget, path: string, revision: number
 }
 
 /**
- * The lane a tie's steer is kept under in a session that took the tie (`CodeRuleBridge.steerTied`): another session's
- * check of `lane` found it, and its drop is asked apart from the steers the session's own `lane` sends of the file at
- * the same revision, so the one heard is not said again when the other drops.
+ * The lane a tie's steer is kept under in a session that took the tie (`CodeRuleBridge.#takeTiedSteer`): another
+ * session's check of `lane` found it, and its drop is asked apart from the steers the session's own `lane` sends of the
+ * file at the same revision, so the one heard is not said again when the other drops.
  */
 export function tiedLane(lane: string): string {
   return `${lane}:tied`;
 }
 
-/** What answers `lane`'s question of a file at a revision (`OwedEdits`): its own steers' drops, or, `tied`, a tie's. */
-export function laneDrops(target: SteerTarget, lane: string): (path: string, revision: number, tied: boolean) => number | undefined {
-  return (path, revision, tied) => steerDropped(target, path, revision, tied ? tiedLane(lane) : lane);
+/**
+ * Where a steer of a file at a revision went unheard (`OwedEdits`): the revision the session holds the file at now; a
+ * tie's steer is `tied`, and one the runtime does not hold yet is not `held`.
+ */
+export type LaneDrops = (path: string, revision: number, tied: boolean, held: boolean) => number | undefined;
+
+/**
+ * What answers `lane`'s question of a file at a revision (`OwedEdits`): its own steers' drops, or, `tied`, a tie's. For
+ * a tie's steer the runtime does not hold, the revision the session holds the file at now: the record counts it dropped
+ * once that is past the steer's, where the session refuses it (`CodeRuleBridge.#takeTiedSteer`) or the runtime drops
+ * it as late.
+ */
+export function laneDrops(target: SteerTarget, lane: string): LaneDrops {
+  return (path, revision, tied, held) =>
+    held ? steerDropped(target, path, revision, tied ? tiedLane(lane) : lane) : target.delivery.sourceRevision?.(target.sessionId, target.presentPath(path));
 }
 
 /** One outcome per path. A discarded steer has a newer revision to check; a failed send does not. */

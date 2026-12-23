@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, realpathSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
@@ -14,6 +14,7 @@ import { RrRunQueue } from "../../../src/engine/rr/rr-run-queue.js";
 import { RrRunSlots } from "../../../src/engine/rr/rr-run-slots.js";
 import type { RrBudgets, RrFinding, RrRunOutcome } from "../../../src/engine/rr/rr-runner.js";
 import { ruleFileSha256 } from "../../../src/engine/rr/rr-rule-reads.js";
+import { symlinkOrSkip } from "../../support/platform/links.js";
 import { removeFolder } from "../../support/platform/remove-folder.js";
 import { droppedSteers } from "../../support/steers.js";
 
@@ -548,6 +549,45 @@ describe("a session's edits checked by its .rerail rules in the checkout's sessi
     expect(fake.finished[0]!.violations?.map(violation => violation.path)).toEqual(["shell.py"]);
     expect(fake.steers).toEqual([]);
     expect(fake.handedOver).toEqual([]);
+  });
+
+  // The session's check of linked.py waits past its deadline behind another checkout's run, and its retry, taken at
+  // once, runs when that run ends. While it runs, the file becomes a link to a file outside the checkout that holds the
+  // text the edit wrote: the retry's look at the file to report it reads no link, so the check steers nothing and hands
+  // the file to the runs after edits.
+  it("steers nothing for a retry whose file became a link while its run ran", async context => {
+    const slots = new RrRunSlots();
+    const fake = checks([rule("assert")], "ai-output", root, slots);
+    await warmed(fake);
+    const outside = realpathSync(mkdtempSync(join(tmpdir(), "rr-edit-checks-outside-")));
+    const file = join(root, "linked.py");
+    vi.useFakeTimers();
+    vi.stubEnv("RERAIL_RR_DEADLINE_MS", "50");
+    const { promise: otherRun, resolve: endOtherRun } = Promise.withResolvers<void>();
+    void slots.take(() => otherRun);
+    try {
+      onDisk("linked.py", "assert x\n");
+      const checked = fake.check(1, written("linked.py", "assert x\n", ""));
+      await vi.advanceTimersByTimeAsync(50);
+      await checked;
+      endOtherRun();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fake.runs).toHaveLength(2);
+      rmSync(file);
+      writeFileSync(join(outside, "linked.py"), "assert x\n");
+      symlinkOrSkip(context, join(outside, "linked.py"), file);
+      fake.runs[1]!(completed([finding("assert", "linked.py", 0, 0, 8)], [...READ, "linked.py"]));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fake.handedOver.map(handed => handed.edit.path)).toEqual(["linked.py"]);
+      expect(fake.steers).toEqual([]);
+    } finally {
+      endOtherRun();
+      fake.edits.close();
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+      rmSync(file, { force: true });
+      await removeFolder(outside);
+    }
   });
 
   it("checks a change no session made again in the session, with no other write, when its run failed", async () => {

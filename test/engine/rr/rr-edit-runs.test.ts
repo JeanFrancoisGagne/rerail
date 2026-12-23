@@ -631,6 +631,43 @@ describe("a session's .rerail runs after its edits", () => {
     }
   });
 
+  // A tie's `assert t`, which this session took as its own at revision 2, waits for the steer of the check another
+  // session ran, its drops kept under "rr-checkout:tied". Before that steer comes, another program's `import os` above,
+  // or a newer tie's `assert u` below, whose steer the agent hears, takes the file to revision 3, and the session refuses
+  // the late steer. The next event or turn's end says `assert t` once, where the file holds it; a tie still at its
+  // revision is left to its own steer.
+  it.each([
+    { next: "another program's change", end: "event", now: "import os\nx = 1\nassert t\n", steered: [[3, [2]]] },
+    { next: "another program's change", end: "turn end", now: "import os\nx = 1\nassert t\n", steered: [[3, [2]]] },
+    { next: "a newer tie", end: "event", now: "x = 1\nassert t\nassert u\n", steered: [[3, [1]]] },
+    { next: "nothing", end: "event", now: "x = 1\nassert t\n", steered: [] },
+  ] as const)("says a tie's line the session refused once at the $end after $next", async ({ next, end, now, steered }) => {
+    vi.useFakeTimers();
+    const assert = rule("rr-sample-assert", [{ folder: "", mode: "steer" }]);
+    const { runs, steers, edits, runtime } = session([assert], "ai-output");
+    const path = "shop/refused.py";
+    try {
+      const tied = "x = 1\nassert t\n";
+      onDisk(path, tied);
+      edits.adopt([written(path, tied, "x = 1\n")], 2, "ai-output", "steer");
+      onDisk(path, now);
+      if (next !== "nothing") runtime.drops.move(path, 3);
+      if (next === "a newer tie") {
+        edits.adopt([written(path, now, tied)], 3, "ai-output", "steer");
+        edits.tieSteered("rr-checkout", 3, [path]);
+      }
+      if (end === "event") edits.rulesChanged();
+      else edits.turnEnded();
+      await vi.advanceTimersByTimeAsync(1);
+      runs.at(-1)?.end(assertsIn(assert.id, path, now));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(steers.map(s => [s.metadata?.revision, s.metadata?.generatedEdit?.violations.map(violation => violation.span?.startLine)])).toEqual(steered);
+    } finally {
+      edits.close();
+      vi.useRealTimers();
+    }
+  });
+
   // The agent heard the session's `assert x`. A tie's `assert t` below it, its drops kept under "rr-checkout:tied",
   // drops as another program's `import os` comes at revision 3, and the check the turn's end starts says it again; that
   // steer drops too as `import re` comes at revision 4. The next turn's end says `assert t` once more, not `assert x`.

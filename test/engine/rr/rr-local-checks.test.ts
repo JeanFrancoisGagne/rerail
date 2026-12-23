@@ -1,4 +1,4 @@
-import { mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -11,6 +11,7 @@ import type { RrRunOutcome } from "../../../src/engine/rr/rr-runner.js";
 import { RrLocalPool, type RrLocalOutcome, type RrLocalRequest } from "../../../src/engine/rr/rr-local-pool.js";
 import { PoolMemory } from "../../../src/engine/rr/rr-run-slots.js";
 import { ruleFileSha256 } from "../../../src/engine/rr/rr-rule-reads.js";
+import { symlinkOrSkip } from "../../support/platform/links.js";
 import { removeFolder } from "../../support/platform/remove-folder.js";
 import { droppedSteers } from "../../support/steers.js";
 
@@ -175,7 +176,7 @@ describe("RerailLocalChecks", () => {
       held.resolve();
       await pool.closeAll();
     });
-    return { checks, edit, busy: checks.warm(), release: held.resolve, failWarm: held.reject, results, steers, runs, pool, start, worker, drops, rules, catalog, delivery };
+    return { root, checks, edit, busy: checks.warm(), release: held.resolve, failWarm: held.reject, results, steers, runs, pool, start, worker, drops, rules, catalog, delivery };
   }
 
   it("steers an edit that outwaited the worker, before later work and without another write to that file", async () => {
@@ -213,6 +214,27 @@ describe("RerailLocalChecks", () => {
     expect(results.map(r => r.status)).toEqual(statuses);
     expect(runs).toHaveLength(retries);
     expect(steers.map(s => [s?.revision, s?.scope])).toEqual(steered);
+  });
+
+  // The worker fails the session's check of a.py, and its retry runs at once. While it runs, a.py becomes a link to a file
+  // outside the checkout that holds the text the edit wrote: the retry's look at the file to report it reads no link, so
+  // nothing steers.
+  it("steers nothing for a retry whose file became a link while it ran", async context => {
+    const { root, checks, edit, busy, release, worker, results, steers } = busyChecks();
+    release();
+    await busy;
+    const written = edit("a.py");
+    const outside = tempDir("rr-local-outside-");
+    writeFileSync(join(outside, "a.py"), written.generatedText!);
+    symlinkOrSkip(context, join(outside, "a.py"), join(root, "a.link"));
+    vi.spyOn(worker, "run").mockResolvedValueOnce({ status: "failed", message: "worker stopped" }).mockImplementationOnce(async () => {
+      renameSync(join(root, "a.link"), join(root, "a.py"));
+      return assertLines("a.py", written.generatedText!);
+    });
+    await checks.check([written], 1, "ai-output", "steer");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(results.map(result => result.status)).toEqual(["failed", "completed"]);
+    expect(steers).toEqual([]);
   });
 
   // The session's steer of `assert x` drops as a tie of `assert t` takes the file to revision 2, before the checkout's

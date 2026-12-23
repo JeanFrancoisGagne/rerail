@@ -93,13 +93,16 @@ With eight agent sessions editing at once on an 8-core machine, seeded findings 
    at that session's revision and joins the claims of each of its lanes, whether or not they still owe the file's
    earlier lines; the runtime keeps its drop under the lane's tied name (`tiedLane`), apart from the session's own
    steers of the file at the same revision. Until the bridge hands the session's runtime that steer, and tells each
-   lane so (`CodeRuleAuditor.tieSteered`), the tie's claim counts as not heard: a write of the file, or a newer tie,
-   reports its lines, and the late steer, then older than the file, drops. A check at the tie's own revision leaves
-   them to that steer, which can still reach the agent there. A check that runs again, at a write, an event or the
-   turn's end, takes every claim still owed into one check, measures each claim's lines from its own preimage, and
-   reports each line once. A line another claim's change replaced is that claim's (`withoutClaimedLines`), so a tie's
-   line the agent heard is not said again as the writer's, and an earlier steer of the session's that the agent heard
-   is not said again.
+   lane so (`CodeRuleAuditor.tieSteered`), the tie's claim counts as not heard: a write of the file reports its
+   lines, and the late steer, then older than the file, drops. Where another program's change or a newer tie moves the
+   file past the tie's revision first, the session refuses that steer, and the next event or the turn's end checks the
+   claim again as one the runtime dropped, on the file as it stands: a line the later change removed or replaced is
+   not said. A check at the tie's own revision leaves its lines to that steer, which can still reach the agent there.
+   A check that runs again, at a write, an event or the turn's end, takes every claim still owed into one check,
+   measures each claim's lines from its own preimage, and reports each line once. A line another claim's change
+   replaced is that claim's (`withoutClaimedLines`), so a tie's line the agent heard is not said again as the
+   writer's, and an earlier steer of the session's that the agent heard is not said again. A steer of the session's
+   own at the tie's revision that is skipped, discarded or fails leaves the tie's claim as it was.
 
    A checkout rule can find a problem in a file the edit did not write. Keep those finding IDs with the edits
    that sent the steer. On a retry, the resident check or the queued check reports only IDs it still finds,

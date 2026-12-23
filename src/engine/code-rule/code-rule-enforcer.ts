@@ -895,10 +895,10 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
     this.#catalog = catalog;
     this.#workspaceRoot = resolve(options.workspaceRoot);
     this.#steerDelivery = options.steerDelivery;
-    this.#owed = new OwedEdits(this.#workspaceRoot, (path, revision, tied) => {
+    this.#owed = new OwedEdits(this.#workspaceRoot, (path, revision, tied, held) => {
       // A legacy drop answer is consumed on read and has no current revision. Leave it to the next write.
       if (this.#sessionId === undefined || this.#steerDelivery.sourceRevision === undefined) return undefined;
-      return laneDrops(this.#steerTarget(this.#sessionId), NATIVE_LANE)(path, revision, tied);
+      return laneDrops(this.#steerTarget(this.#sessionId), NATIVE_LANE)(path, revision, tied, held);
     });
     this.#scope = options.scope ?? DEFAULT_AUDIT_SETTINGS.scope;
     this.#mode = options.mode ?? DEFAULT_AUDIT_SETTINGS.mode;
@@ -3222,11 +3222,14 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
     );
   }
 
-  /** Marks a published preimage at `revision` unreported when its steer was skipped or discarded before queueing. */
+  /**
+   * Marks the session's own published preimage at `revision` unreported when its steer was skipped or discarded before
+   * queueing. A tie's claim at that revision stays as it is: its steer came apart from the session's (`tiedLane`).
+   */
   #markUnreported(path: string, revision: number): void {
     const claims = this.#unreported.get(path);
     if (claims === undefined) return;
-    this.#unreported.set(path, claims.map(claim => claim.published && claim.revision === revision ? { base: claim.base, written: claim.written, published: false } : claim));
+    this.#unreported.set(path, claims.map(claim => claim.published && !claim.tied && claim.revision === revision ? { base: claim.base, written: claim.written, published: false } : claim));
   }
 
   async #publish(
