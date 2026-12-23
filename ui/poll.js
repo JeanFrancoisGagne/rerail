@@ -328,21 +328,21 @@ async function loadPacks() {
       data.packsSkipped = body.skipped;
       data.packsAnswered = true;
     }
-    return data.packsAnswered && packsShownMoved(body);
+    if (data.packsAnswered) recordMissingPacks();
+    return body !== undefined;
   } finally {
     if (started === generation) data.packsPending = false;
   }
 }
 
 /**
- * Records the packs the rules name that are still absent (`recordMissingPacks`): whether what the page shows moved, by
- * a new packs body (`body`) or, on a 304, by those absent packs, through which alone the read's end (`packsPending`)
- * shows.
+ * The packs read (`loadPacks`): whether what the page shows changed, by a new body or, on a 304, by the packs the rules
+ * name that are absent (`missingPacks`), through which alone the read's end (`packsPending`) shows.
  */
-function packsShownMoved(body) {
+async function loadPacksShown() {
   const before = data.missingPacks;
-  recordMissingPacks();
-  return body !== undefined || before.size !== data.missingPacks.size || [...before].some(id => !data.missingPacks.has(id));
+  const changed = await loadPacks();
+  return changed || before.size !== data.missingPacks.size || [...before].some(id => !data.missingPacks.has(id));
 }
 
 /** The daemon's health. Its experiment list gates reads and resets that gate when the daemon restarts. */
@@ -902,7 +902,7 @@ function pumpTitles() {
  */
 const NEEDS = {
   rules: () => loadRules(),
-  packs: () => loadPacks(),
+  packs: () => loadPacksShown(),
   migrations: () => loadMigrations(),
   activity: since => [loadActivity(since, "activity"), since === 0 ? false : loadActivity(0, "activityAll")],
   recentSessions: since => loadRecentSessions(since),
