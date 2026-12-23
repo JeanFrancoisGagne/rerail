@@ -1361,8 +1361,8 @@ describe("one database for every repository", () => {
       INSERT INTO events (session_id, event_id, kind, observed_at, payload_json) VALUES ('claimant', 'third', 'steering-delivered', 10, '{"ruleIds":["a"]}')`],
     // The noted session's audit finished after its receipt before the note; a receipt dated at the note places it there.
     ["a receipt dated at its note places it on an audit that finished after the receipt before", `${auditColumns} VALUES ('placed',
-      'claimant', '/w/sub', 'repository', 'steer', 1, '[]', '[]', '[]', 9, 10, 'completed', '[{"ruleId":"a","path":"placed.ts","code":"x"}]',
-      '[]')`, `INSERT INTO events (session_id, event_id, kind, observed_at, payload_json) VALUES ('claimant', 'third', 'steering-delivered',
+      'claimant', '/w/sub', 'repository', 'steer', 1, '[]', '[]', '[]', 9, 10, 'completed',
+      '[{"ruleId":"a","path":"placed.ts","code":"x"},{"ruleId":"a","path":"placed-too.ts","code":"x"}]', '[]')`, `INSERT INTO events (session_id, event_id, kind, observed_at, payload_json) VALUES ('claimant', 'third', 'steering-delivered',
       10, '{"ruleIds":["a"]}')`],
     ["a tie that another repository's noted session claimed finishes", `INSERT INTO steer_feedback (id, rule_id, session_id, repository_id, reason,
       rerail_version, recorded_at) VALUES ('elsewhere', 'a', 'other', 'other', 'wrong', '1', 12)`, `${tieRunning("shared", "repo")};
