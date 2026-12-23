@@ -974,7 +974,8 @@ one and each worktree) share.
   the file before or during a check, the end of the turn checks the agent's lines the file still holds. A tie's
   warning, which a check in another session found, is kept the same way in each session it reaches, beside that
   session's own warnings of the file: one dropped before the agent read it is checked again at the next event or turn
-  end, and each line is said once. At turn end,
+  end, a write of the file before the warning reaches the session reports its lines, and each line is said once. At
+  turn end,
   the wait for checks that can steer includes the session's queued file-local checks.
   The children's memory together is bounded (`RERAIL_RR_MEMORY_MB`, half the
   machine's by default, which also bounds each child on its own; past it, the session no check used for longest and

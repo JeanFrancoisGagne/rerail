@@ -71,11 +71,14 @@ With eight agent sessions editing at once on an 8-core machine, seeded findings 
    tie's own steer, which the check in another claimant's evaluator found, reaches each session that took the change
    at that session's revision and joins the claims of each of its lanes, whether or not they still owe the file's
    earlier lines; the runtime keeps its drop under the lane's tied name (`tiedLane`), apart from the session's own
-   steers of the file at the same revision. A check that runs again, at a write, an event or the turn's end, takes
-   every claim still owed into one check, measures each claim's lines from its own preimage, and reports each line
-   once. A line another claim's change replaced is that claim's (`withoutClaimedLines`), so a tie's line the agent
-   heard is not said again as the writer's, and an earlier steer of the session's that the agent heard is not said
-   again.
+   steers of the file at the same revision. Until the bridge hands the session's runtime that steer, and tells each
+   lane so (`CodeRuleAuditor.tieSteered`), the tie's claim counts as not heard: a write of the file, or a newer tie,
+   reports its lines, and the late steer, then older than the file, drops. A check at the tie's own revision leaves
+   them to that steer, which can still reach the agent there. A check that runs again, at a write, an event or the
+   turn's end, takes every claim still owed into one check, measures each claim's lines from its own preimage, and
+   reports each line once. A line another claim's change replaced is that claim's (`withoutClaimedLines`), so a tie's
+   line the agent heard is not said again as the writer's, and an earlier steer of the session's that the agent heard
+   is not said again.
 
    A checkout rule can find a problem in a file the edit did not write. Keep those finding IDs with the edits
    that sent the warning. On a retry, the resident check or the queued check reports only IDs it still finds,
@@ -130,7 +133,9 @@ session across lanes with timed backoff, which ended waits and kills `failed`, a
   queued steer, the writer hears its line, the tie's and its next one once each; a tie's native line whose steer
   another program's change dropped is said once at the next event, with the session's own line the tie dropped,
   and again once when that steer drops too; the session's earlier steer the agent heard is not said again, nor the
-  tie's when the session's retry at the tie's revision drops.
+  tie's when the session's retry at the tie's revision drops. A tie's line whose steer the writer's own change drops
+  after the writer heard its earlier line is said once, and so is one the writer writes the file over before the
+  tie's check has steered it; each check kind's table has that row too.
 - `code-rule-enforcer-mechanical.test.ts`, `ecma/source-type.test.ts`: only the replacement rule steers a current
   edit, including a source whose package changed. A timeout followed by a package change gives the same findings
   as a fresh audit. A second timeout ends the check with its reason, not the other checks in the batch.
