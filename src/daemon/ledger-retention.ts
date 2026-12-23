@@ -206,17 +206,21 @@ function sweepFolder(folder: string, known: Recorded, files: LedgerFiles, sweep:
   }
 }
 
+/** Keeps or removes the ledger of each session folder `known` does not keep, in each records folder of its places. */
+function sweepAll(known: Recorded, env: NodeJS.ProcessEnv, files: LedgerFiles, sweep: Sweep): void {
+  for (const root of recordsFolders(known.places, env)) {
+    for (const folder of unkeptFolders(root, known.kept, files)) sweepFolder(folder, known, files, sweep);
+  }
+}
+
 /**
  * Removes the ledgers past the day limit of the database's history (see the module's comment), one folder at a time,
  * reading the database once first.
  */
 export function keepLedgersWithin(database: RerailDatabase, options: LedgerUpkeepOptions = {}): LedgerUpkeep {
   const known = recorded(database, options.now ?? Date.now());
-  const files = options.files ?? NODE_LEDGER_FILES;
   const sweep: Sweep = { removed: 0, bytes: 0, failed: [], dueAt: undefined };
-  for (const root of recordsFolders(known.places, options.env ?? process.env)) {
-    for (const folder of unkeptFolders(root, known.kept, files)) sweepFolder(folder, known, files, sweep);
-  }
+  sweepAll(known, options.env ?? process.env, options.files ?? NODE_LEDGER_FILES, sweep);
   const { dueAt, ...done } = sweep;
   return dueAt === undefined ? done : { ...done, dueAt };
 }
