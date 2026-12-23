@@ -495,20 +495,22 @@ describe("the migration path", () => {
   });
 
   // A session belongs to a checkout by its location and by each audit it ran there; the upgrade counts each source, so
-  // the membership outlives the audit only where the location holds it too.
+  // the membership outlives the audit only where the location holds it too. The upgrade stores the location as
+  // `physicalPath` gives it, which on Windows names a drive, so the checkout is spelled that way.
   it("takes a session into the checkout of each audit it ran at the upgrade, once for each source", async () => {
+    const root = physicalPath("/w");
     const baseline = await baselineFile(`
       INSERT INTO sessions (session_id, host, cwd, repository_id, started_at) VALUES
-        ('located', 'codex', '/w', 'repo', 1), ('audited', 'omp', '/else', 'repo', 1);
+        ('located', 'codex', '${root}', 'repo', 1), ('audited', 'omp', '/else', 'repo', 1);
       INSERT INTO audits (audit_id, session_id, workspace_root, scope, mode, revision, rule_revisions_json, rule_provenance_json,
         paths_json, started_at, finished_at, status, violations_json, failures_json)
-        SELECT session_id, session_id, '/w', 'repository', 'steer', 1, '[]', '[]', '[]', 2, 3, 'completed', '[]', '[]' FROM sessions;`);
+        SELECT session_id, session_id, '${root}', 'repository', 'steer', 1, '[]', '[]', '[]', 2, 3, 'completed', '[]', '[]' FROM sessions;`);
     const writer = openRerailDatabase(baseline).$client;
     const reader = new SqliteSessionReader(baseline);
     try {
-      expect(reader.sessionCount(0, ["repo"], "/w")).toBe(2);
+      expect(reader.sessionCount(0, ["repo"], root)).toBe(2);
       writer.exec("DELETE FROM audits");
-      expect(reader.sessionPage({ limit: 2, checkout: "/w" }, ["repo"]).sessions.map(row => row.sessionId)).toEqual(["located"]);
+      expect(reader.sessionPage({ limit: 2, checkout: root }, ["repo"]).sessions.map(row => row.sessionId)).toEqual(["located"]);
     } finally {
       reader.close();
       writer.close();

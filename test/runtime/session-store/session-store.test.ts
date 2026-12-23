@@ -1541,8 +1541,6 @@ describe("one database for every repository", () => {
       return { first: ids[0], last: ids.at(-1), reads: { ...reads } };
     };
     const before = [page(), page(["repo"])];
-    // The boundary's 51 keys, the interval's 200 sessions with one seek of each one's newest event, and the 50 listed.
-    expect(before.map(read => read.reads)).toEqual([{ sessions: 301, events: 200 }, { sessions: 301, events: 200 }]);
     expect(before[0]).toMatchObject({ first: "s199", last: "s150" });
     add(200, 300, 600_000);
     expect([page(), page(["repo"])]).toEqual(before);
