@@ -26,8 +26,10 @@
 #   of the run, so no job waits on a cache entry another job found. ci.yml builds it in the build job and, on a miss,
 #   in each Windows shard.
 # - The engine's Windows-only Rust tests, ci.yml's rust-windows job, run the list each commit's ci.yml names, at both
-#   commits, when the commit's engine tree differs from main's. The macOS tree watch job runs by the same rule: with
-#   main's engine tree it could only repeat main's result, and a macOS runner can take hours to get.
+#   commits, when the branch changes the engine's files and its engine tree differs from main's. The macOS tree watch
+#   job runs by the same rule: on a branch that changes none of them both could only repeat what main's own CI said of
+#   the commit it branched from, and a macOS runner can take hours to get. fork-ci.py reads that in its clone (the
+#   engine input), since the checkout here holds no history.
 # - The Linux Rust tests use each commit's native-test-legs.mjs to build once and run the checked partitions.
 #   The plan names the expected results up front so a missing report keeps the comparison incomplete.
 #   Windows adds --no-fail-fast so a failing test binary does not hide the binaries after it.
@@ -78,6 +80,11 @@ on:
         type: string
       reuse_base:
         description: A complete base report held by fork-ci.py, with its run ID, expected workflow commit and leg IDs
+        required: false
+        default: ""
+        type: string
+      engine:
+        description: unchanged when the branch changes no engine file since it left main, else empty
         required: false
         default: ""
         type: string
@@ -183,6 +190,7 @@ jobs:
           ROUNDS_ON: ${{ inputs.rounds_on }}
           WORKFLOW_SHA: ${{ github.workflow_sha }}
           REUSE_BASE: ${{ inputs.reuse_base }}
+          ENGINE: ${{ inputs.engine }}
         run: |
           python3 - <<'PLAN'
           import hashlib
@@ -268,13 +276,14 @@ jobs:
 
 
           engines_differ = len({s["engine"] for s in sides}) > 1
+          engine_jobs = whole and engines_differ and os.environ.get("ENGINE") != "unchanged"
           matrices = {
               "build": having("unit", "integration", "e2e") if linux else [],
               "lint": having() if whole else [], "licenses": having() if whole else [],
               "audit": having() if whole else [], "tools": having() if whole else [],
               "rust": having() if whole else [],
-              "rust-macos": list(sides) if whole and engines_differ else [],
-              "rust-windows": list(sides) if whole and engines_differ else [],
+              "rust-macos": list(sides) if engine_jobs else [],
+              "rust-windows": list(sides) if engine_jobs else [],
               "unit": having("unit") if linux else [],
               "windows": [s for s in sides if windows_side(s)] if windows else [],
               "integration": having("integration") if linux else [], "e2e": having("e2e") if linux else [],
@@ -1131,8 +1140,8 @@ jobs:
           retention-days: 14
           overwrite: true
 
-  # ci.yml's rust-macos job: the tree watch's FSEvents adapter and shared tests, when the engine tree differs from
-  # main's, at both commits. They read no pack test data.
+  # ci.yml's rust-macos job: the tree watch's FSEvents adapter and shared tests, by the rule of rust-windows
+  # below. They read no pack test data.
   rust-macos:
     name: Rust engine (macOS tree watch, ${{ matrix.side.name }})
     needs: plan
@@ -1208,8 +1217,8 @@ jobs:
           retention-days: 14
           overwrite: true
 
-  # The engine's #[cfg(windows)] tests, as ci.yml's rust-windows job runs them. Here they run when the engine tree
-  # differs from main's, at both commits. A debug build, as in ci.yml.
+  # The engine's #[cfg(windows)] tests, as ci.yml's rust-windows job runs them. Here they run when the branch
+  # changes the engine and its tree differs from main's, at both commits. A debug build, as in ci.yml.
   rust-windows:
     name: Rust engine (Windows tests, ${{ matrix.side.name }})
     needs: plan
