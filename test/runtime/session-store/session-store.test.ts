@@ -1275,6 +1275,8 @@ describe("one database for every repository", () => {
     ["an audit recorded late takes the place of a note's", "", `${auditColumns} VALUES ('late', 'claimant', '/w/sub', 'repository',
       'steer', 1, '[]', '[]', '[]', 9, 9, 'completed', '[{"ruleId":"a","path":"late.ts","code":"x"},{"ruleId":"a","path":"later.ts","code":"x"}]',
       '[]')`],
+    ["a receipt comes to a session that claimed a declined tie", tieClaim, `INSERT INTO events (session_id, event_id, kind, observed_at,
+      payload_json) VALUES ('root', 'third', 'steering-delivered', 12, '{"ruleIds":["a"]}')`],
     ["a receipt comes in its session's interval", "", `INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
       VALUES ('root', 'second', 'steering-delivered', 11, '{"ruleIds":["a"]}')`],
     ["a receipt is scrubbed", "", `UPDATE events SET payload_json = '{"ruleIds":["a","b"]}' WHERE session_id = 'root' AND kind = 'steering-delivered'`],
@@ -1298,6 +1300,55 @@ describe("one database for every repository", () => {
     expect(fresh).not.toEqual(before);
     expect(allTimeActivity(reader, audits)).toEqual(fresh);
     expect(fresh).toEqual(ranged());
+  });
+
+  // A violation found again over several refreshes counts once: Log only while every finding of it was, and
+  // unattributed while no agent's audit found it, kept or still running, as the figures from 1 count it.
+  it("joins a violation's findings across refreshes as a read of its range does", async () => {
+    const { reader, writer, path } = await activityFixture();
+    const audits = closeAfterTest(new SqliteAuditReader(path));
+    const audit = (id: string, owner: string, mode: string, file: string, status = "completed") => `INSERT INTO audits (audit_id,
+      session_id, repository_id, attribution, workspace_root, scope, mode, revision, rule_revisions_json, rule_provenance_json,
+      paths_json, started_at, finished_at, status, violations_json, failures_json) VALUES ('${id}', ${owner === "" ? "NULL" : `'${owner}'`},
+      ${owner === "" ? "'repo', 'unattributed'" : "NULL, NULL"}, '/w/sub', 'repository', '${mode}', 1, '[{"ruleId":"a","revision":1}]', '[]', '[]',
+      11, ${status === "running" ? "NULL" : "12"}, '${status}', '[{"ruleId":"a","path":"${file}","code":"x"}]', '[]')`;
+    const read = () => allTimeActivity(reader, audits);
+    const ranged = () => allTimeActivity(closeAfterTest(new SqliteSessionReader(path)), closeAfterTest(new SqliteAuditReader(path)), ACTIVITY_SCOPES, 1);
+    read();
+    for (const write of [
+      `${audit("logged", "root", "log", "x.ts")}; ${audit("checked", "", "log", "y.ts")}`,
+      `${audit("steered", "root", "steer", "x.ts", "running")}; ${audit("found", "root", "steer", "y.ts", "running")}`,
+      "UPDATE audits SET status = 'completed', finished_at = 12 WHERE audit_id IN ('steered', 'found')",
+      `${audit("again", "root", "log", "x.ts")}; ${audit("rechecked", "", "log", "y.ts")}`,
+      `${audit("last-x", "root", "steer", "x.ts", "running")}; ${audit("last-y", "root", "steer", "y.ts", "running")}`,
+    ]) {
+      writer.exec(write);
+      expect(read(), write).toEqual(ranged());
+    }
+  });
+
+  // Each session that claimed a tie while it ran is steered for it once it finishes; one of another repository counts
+  // only in its own.
+  it("counts a tie's deliveries for the sessions that claimed it while it ran", async () => {
+    const { reader, writer, path } = await activityFixture();
+    const audits = closeAfterTest(new SqliteAuditReader(path));
+    const read = () => allTimeActivity(reader, audits);
+    const ranged = () => allTimeActivity(closeAfterTest(new SqliteSessionReader(path)), closeAfterTest(new SqliteAuditReader(path)), ACTIVITY_SCOPES, 1);
+    read();
+    const tie = (id: string) => `INSERT INTO audits (audit_id, session_id, repository_id, attribution, workspace_root, scope, mode,
+      revision, rule_revisions_json, rule_provenance_json, paths_json, started_at, finished_at, status, violations_json, failures_json)
+      VALUES ('${id}', NULL, 'repo', 'tie', '/w/sub', 'repository', 'steer', 1, '[{"ruleId":"a","revision":1}]', '[]', '[]', 13, NULL,
+        'running', '[{"ruleId":"a","path":"${id}.ts","code":"x"}]', '[]')`;
+    for (const write of [
+      `${tie("shared")}; ${tie("elsewhere")};
+        INSERT INTO audit_claimants (audit_id, session_id) VALUES ('shared', 'fallback'), ('elsewhere', 'other')`,
+      `INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
+        SELECT session_id, 'shared', 'steering-delivered', 15, '{"ruleIds":["a"]}' FROM sessions WHERE session_id IN ('fallback', 'other')`,
+      "UPDATE audits SET status = 'completed', finished_at = 14 WHERE audit_id IN ('shared', 'elsewhere')",
+    ]) {
+      writer.exec(write);
+      expect(read(), write).toEqual(ranged());
+    }
   });
 
   // A VACUUM may number an audit again: one written after it can take a rowid at or under the newest a reader read.
