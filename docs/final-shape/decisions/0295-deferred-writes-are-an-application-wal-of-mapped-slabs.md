@@ -294,7 +294,8 @@ wrap, anonymous or file-backed, so the pool's own budget is what counts those.
    anymore").** Inline zstd rows (`seg` 0) had stayed for writes outside a run's waves (a standalone build, a
    publication, a snapshot, `put_source`/`put_tape`), for rows written before, and for a gather that found no room on
    disk. Now every write places its objects in a segment: outside the waves `Placing` writes one segment of the
-   write's sources and tapes before its transaction, which numbers it (`max(seg)+1`) and inserts rows pointing at it,
+   write's sources and tapes before its transaction, which numbers it (`max(seg)+1`, or one past the highest numbered
+   file where a file holds that name) and inserts rows pointing at it,
    and names the file once the rows commit (an overlay publication's pass gives its rows `seg` 0 as "this pass's
    segment", which its SQL resolves to the number the pass's transaction registered); a gather with no room is dropped
    and its files parsed again later. No source or tape is compressed (`compress_source`, `compress_tape`, the

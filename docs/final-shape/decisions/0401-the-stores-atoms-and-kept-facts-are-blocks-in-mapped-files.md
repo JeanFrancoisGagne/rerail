@@ -65,8 +65,8 @@ the ids after the one before. The newest delta is **open**: the lease holder app
 
 SQLite keeps `atom_blocks(seq, name, first, upto, tag)`: each file, the end its last commit reached, and its tag. The
 ids end at the largest `upto`. Atom 0, the empty string, is every store's and no block's. A new block is made under a
-name of its own and renamed into place, so a file left at its name (a rolled-back transaction's, a deleted store's) is
-never truncated under a process still mapping it.
+name of its own, takes a number no file holds and is moved into place, never over a file, so a file left at a name (a
+rolled-back transaction's, a deleted store's) is neither truncated nor replaced under a process still mapping it.
 
 ### A3. Writing is appending, then committing
 
