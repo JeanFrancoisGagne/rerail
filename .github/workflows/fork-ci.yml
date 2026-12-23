@@ -18,15 +18,16 @@
 #   tools job's conformance step) do not run.
 # - Jobs that need a secret do not run: installed-packs (an npm token), real-sessions and provider-smoke (model
 #   providers' keys), conformance-report (posts a comment).
-# - Every job runs whole, as ci.yml runs on a push to main: the changes job's path filters are not applied. A job a pull
-#   request would skip still runs here, and its failures are read against main's the same way.
+# - Every other job runs whole, as ci.yml runs on a push to main: the changes job's path filters are not applied. A job a
+#   pull request would skip still runs here, and its failures are read against main's the same way.
 # - The release engine is built once per engine tree and operating system (the plan job's id of native/, languages/,
 #   the Cargo files, the pinned toolchain and the napi CLI's version) and kept in the Actions cache under that id for
 #   later runs; the engine job takes it from there or builds it, and hands it to the jobs of its own run as an artifact
 #   of the run, so no job waits on a cache entry another job found. ci.yml builds it in the build job and, on a miss,
 #   in each Windows shard.
 # - The engine's Windows-only Rust tests, ci.yml's rust-windows job, run the list each commit's ci.yml names, at both
-#   commits, when the commit's engine tree differs from main's.
+#   commits, when the commit's engine tree differs from main's. The macOS tree watch job runs by the same rule: with
+#   main's engine tree it could only repeat main's result, and a macOS runner can take hours to get.
 # - The Linux Rust tests use each commit's native-test-legs.mjs to build once and run the checked partitions.
 #   The plan names the expected results up front so a missing report keeps the comparison incomplete.
 #   Windows adds --no-fail-fast so a failing test binary does not hide the binaries after it.
@@ -271,7 +272,8 @@ jobs:
               "build": having("unit", "integration", "e2e") if linux else [],
               "lint": having() if whole else [], "licenses": having() if whole else [],
               "audit": having() if whole else [], "tools": having() if whole else [],
-              "rust": having() if whole else [], "rust-macos": having() if whole else [],
+              "rust": having() if whole else [],
+              "rust-macos": list(sides) if whole and engines_differ else [],
               "rust-windows": list(sides) if whole and engines_differ else [],
               "unit": having("unit") if linux else [],
               "windows": [s for s in sides if windows_side(s)] if windows else [],
@@ -381,7 +383,7 @@ jobs:
           matrices = plan["matrices"]
           if plan["kept"] or plan["reused_base"]:
               for kind in matrices:
-                  if plan["reused_base"] or kind != "rust-windows":
+                  if plan["reused_base"] or kind not in ("rust-windows", "rust-macos"):
                       matrices[kind] = [s for s in matrices[kind] if s["name"] != "base"]
           engines = []
           for kind, runner, label in (("build", "ubuntu-24.04", "linux"), ("windows", "windows-2025", "windows")):
@@ -1129,7 +1131,8 @@ jobs:
           retention-days: 14
           overwrite: true
 
-  # ci.yml's rust-macos job: the tree watch's FSEvents adapter and shared tests. They read no pack test data.
+  # ci.yml's rust-macos job: the tree watch's FSEvents adapter and shared tests, when the engine tree differs from
+  # main's, at both commits. They read no pack test data.
   rust-macos:
     name: Rust engine (macOS tree watch, ${{ matrix.side.name }})
     needs: plan
@@ -1823,8 +1826,8 @@ jobs:
           overwrite: true
 
   # Saves main's side in the cache under the plan's key, once every check there gave a result: a check whose set-up
-  # failed or that was cancelled gave none, and then nothing is kept. The Windows Rust tests are never kept: they run
-  # at main only beside a head whose engine tree differs.
+  # failed or that was cancelled gave none, and then nothing is kept. The Windows and macOS Rust tests are never kept:
+  # they run at main only beside a head whose engine tree differs.
   keep:
     name: Keep main's results
     needs: [plan, engine, build, lint, licenses, audit, rust-compile, rust, rust-macos, rust-windows, unit, unit-windows, ui-e2e, integration, tools]
@@ -1847,6 +1850,7 @@ jobs:
           import shutil
 
           ALL, KEPT = "fork-ci-all", "fork-ci-kept"
+          NEVER_KEPT = ("rust-windows", "rust-macos")
 
 
           def is_check(step):
@@ -1873,9 +1877,9 @@ jobs:
               if os.path.isfile(path):
                   with open(path, encoding="utf-8") as handle:
                       leg = json.load(handle)
-                  if "base" in leg.get("sides", []) and leg.get("leg") != "rust-windows":
+                  if "base" in leg.get("sides", []) and leg.get("leg") not in NEVER_KEPT:
                       found[leg["leg"]] = (folder, leg)
-          want = [name for name in plan["legs"].get("base", []) if name != "rust-windows"]
+          want = [name for name in plan["legs"].get("base", []) if name not in NEVER_KEPT]
           lacking = [name for name in want if name not in found or not complete(found[name][1])]
           if lacking:
               print(f"main's results are not kept: no result from {', '.join(lacking)}")
