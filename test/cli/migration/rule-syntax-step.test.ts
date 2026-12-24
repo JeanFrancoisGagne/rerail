@@ -2,10 +2,28 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import type * as FileSystem from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, relative } from "node:path";
+import { basename, dirname, join, relative, sep } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 vi.mock("node:fs", { spy: true });
 vi.mock("../../../src/engine/rr/rr-runner.js", { spy: true });
+const tested = vi.hoisted(() => [] as string[][]);
+// The engine's class statics cannot be spied on, so the binding hands out a class whose testRr records the files it is
+// given and forwards the call.
+vi.mock("../../../src/engine/native/native.js", async () => {
+  const native = await vi.importActual<typeof import("../../../src/engine/native/native.js")>("../../../src/engine/native/native.js");
+  type Binding = ReturnType<typeof native.loadNativeBinding>;
+  const wrap = (binding: Binding): Binding => {
+    const runtime = binding.CodeRuleDslRuntime;
+    const testRr = (paths: string, filter?: string | null): string => {
+      tested.push(JSON.parse(paths) as string[]);
+      return runtime.testRr(paths, filter);
+    };
+    const counted = new Proxy(function runtimeStatics() {}, { get: (_target, key) => (key === "testRr" ? testRr : Reflect.get(runtime, key)) });
+    return new Proxy(binding, { get: (target, key) => (key === "CodeRuleDslRuntime" ? counted : Reflect.get(target, key)) });
+  };
+  let wrapped: Binding | undefined;
+  return { ...native, loadNativeBinding: () => (wrapped ??= wrap(native.loadNativeBinding())) };
+});
 import { ruleSyntaxStep } from "../../../src/cli/migration/steps/rule-syntax-step.js";
 import { runMigrateCommand } from "../../../src/cli/migration/migrate-cli.js";
 import { applyMigration, describeRerailPolicies, migrationWriter, planMigration, PORTED_ENGINE_VERSION, ruleSyntaxDiscovery, type MigrationOptions } from "../../../src/engine/index.js";
@@ -17,6 +35,7 @@ afterEach(() => {
   vi.mocked(writeFileSync).mockReset();
   vi.mocked(mkdtempSync).mockClear();
   vi.mocked(describeRerailPolicies).mockClear();
+  tested.length = 0;
   for (const root of roots.splice(0)) removeFolderSync(root);
 });
 
@@ -228,6 +247,48 @@ describe("rerail migrate's rule-syntax step", () => {
     const again = await planMigration(options(root));
     expect(again.steps[0]!.pending).toBe(false);
     expect(again.steps[0]!.items.filter(item => item.outcome !== "keep").map(item => item.id).sort()).toEqual(["syn-role", "syn-short-files"]);
+  }, 120_000);
+
+  it("tests each text of a policy once over an apply, and again only what changed after its test", async () => {
+    const root = folder("rerail-rule-once-");
+    execFileSync("git", ["init", "--quiet", "--initial-branch=main"], { cwd: root });
+    // Each loads on 0.3 and its test passes, so the port only adds `.engine`; b reads a library of the repository's.
+    const library = '.decl legacy(n: node)\nlegacy(n) :- kind(n, "import_statement"), field(n, "source", s), text(s, t), match(".*legacy.*", t).\n';
+    put(root, ".rerail/rules/lib/legacy.rerail", library);
+    const policy = (id: string): string => `${HEAD(id, "src/**/*.ts")}${[
+      ...id === "b" ? ['#include "lib/legacy.rerail"'] : [],
+      '.violation LegacyImport(at: node) "Import the client, not the legacy module."',
+      id === "b" ? "LegacyImport(n) :- legacy(n)." : 'LegacyImport(n) :- kind(n, "import_statement"), field(n, "source", s), text(s, t), match(".*legacy.*", t).',
+      ".test caught exactly",
+      `    .fixture "src/a.ts" from "../cases/${id}.ts"`,
+      '    .expect LegacyImport at "src/a.ts":1',
+      ".end",
+      "",
+    ].join("\n")}`;
+    for (const id of ["a", "b", "c", "d", "e"]) {
+      put(root, `.rerail/cases/${id}.ts`, 'import x from "./legacy";\n');
+      put(root, `.rerail/rules/${id}.rerail`, policy(id));
+    }
+    // Between the apply and the plan after it: a's fixture input, b's library and c's own text change, and e goes back
+    // to the text its first test read.
+    const changeAfterTheirTests = (): void => {
+      put(root, ".rerail/cases/a.ts", 'import x from "./legacy";\n// changed\n');
+      put(root, ".rerail/rules/lib/legacy.rerail", `${library}// changed\n`);
+      put(root, ".rerail/rules/c.rerail", `${readFileSync(join(root, ".rerail/rules/c.rerail"), "utf8")}// changed\n`);
+      put(root, ".rerail/rules/e.rerail", policy("e"));
+    };
+    const applied = await applyMigration(options(root), { afterStep: changeAfterTheirTests });
+    const named = (path: string): string => (path.startsWith(`${root}${sep}`) ? basename(path) : `port of ${basename(path)}`);
+    expect({ tested: tested.map(files => files.map(named)), converged: applied.steps[0]!.converged }).toEqual({
+      tested: [
+        ["a.rerail", "b.rerail", "c.rerail", "d.rerail", "e.rerail"],
+        ["port of a.rerail", "port of b.rerail", "port of c.rerail", "port of d.rerail", "port of e.rerail"],
+        // The plan after the apply tests what changed since its test; e's text and its port were tested, and its port is
+        // still to write.
+        ["a.rerail", "b.rerail", "c.rerail"],
+      ],
+      converged: false,
+    });
   }, 120_000);
 
   it("ports real fixture findings when file symlinks are denied", async () => {

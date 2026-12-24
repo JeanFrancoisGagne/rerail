@@ -7,14 +7,26 @@
  */
 import { readdirSync } from "node:fs";
 import { join, relative, sep } from "node:path";
-import { planRuleSyntaxPorts, ruleSyntaxDiscovery, type RuleFilePort } from "../../../engine/catalog/migration/rule-syntax-migration.js";
+import { planRuleSyntaxPorts, ruleSyntaxDiscovery, type RuleChecks, type RuleFilePort } from "../../../engine/catalog/migration/rule-syntax-migration.js";
 import { worktreeRulesDirectory } from "../../../engine/catalog/worktree-pack.js";
-import { plannedWrite, type MigrationItem, type StepPlan, type UpgradeStep } from "../../../engine/migration/upgrade-migration.js";
+import { plannedWrite, type MigrationItem, type StepPlan, type UpgradeContext, type UpgradeStep } from "../../../engine/migration/upgrade-migration.js";
 
 const NOTHING: StepPlan = { pending: false, lines: [], files: [], database: false, items: [], questions: [] };
 
 /** The texts each plan writes, by file: `apply` writes what its plan showed, nothing else. */
 const PLANNED = new WeakMap<StepPlan, readonly RuleFilePort[]>();
+
+/**
+ * Each migration's checks, by its context: `applyMigration` gives its plan, its apply and the plan after it one context,
+ * so the plan after the apply tests only what changed since the plan before it tested it.
+ */
+const CHECKS = new WeakMap<UpgradeContext, RuleChecks>();
+
+function checksOf(context: UpgradeContext): RuleChecks {
+  const checks = CHECKS.get(context) ?? new Map();
+  CHECKS.set(context, checks);
+  return checks;
+}
 
 function itemOf(port: RuleFilePort): MigrationItem {
   return {
@@ -65,7 +77,7 @@ export const ruleSyntaxStep: UpgradeStep = {
         items: jsonRuleItems(context.repository),
       };
     }
-    const ports = await planRuleSyntaxPorts(context.repository, context.coreVersion);
+    const ports = await planRuleSyntaxPorts(context.repository, context.coreVersion, checksOf(context));
     const files = ports.flatMap(port => {
       if (port.outcome !== "rewrite") return [];
       const planned = plannedWrite(port.path, port.text, port.file);

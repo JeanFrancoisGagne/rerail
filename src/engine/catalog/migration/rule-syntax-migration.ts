@@ -9,6 +9,7 @@
  * its tests pass. Nothing here writes into the repository: the port of a file is checked in a scratch copy of the
  * rule files it includes; external fixture inputs still read the repository's original files.
  */
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
@@ -50,12 +51,18 @@ export interface RuleFilePort {
 }
 
 /** What a policy's tests and loading say on this engine. */
-interface Checked {
+export interface Checked {
   readonly description: RrDescription;
   readonly failed: readonly NativeRrTestResult[];
   /** Why its `.test` blocks could not run, when they could not. */
   readonly unrun: string | undefined;
 }
+
+/**
+ * What one migration's checks said, by the digest of what each read (`checkKey`), so that its plans test each text of a
+ * policy once. It lives as long as the migration, so the engine and Rerail's own libraries are the same for every key.
+ */
+export type RuleChecks = Map<string, Checked>;
 
 const PORT_FIX = "Port it by hand with the table of changes in docs/writing-rules.md (\"Engine version header and migrating 0.2.x .rerail rules to 0.3.0\"), then run rerail rules test on it.";
 
@@ -268,6 +275,68 @@ async function check(paths: readonly string[]): Promise<Map<string, Checked>> {
   return out;
 }
 
+/** A file's bytes, or undefined when it cannot be read. */
+function bytesOrUndefined(path: string): Buffer | undefined {
+  try {
+    return readFileSync(path);
+  } catch {
+    return undefined;
+  }
+}
+
+/** The policy at `path`, then each file it includes by a path beside it, as `textOf` reads them; not Rerail's own library. */
+function policyFiles(path: string, textOf: (path: string) => string | undefined): string[] {
+  const library = coreRerailLibrary();
+  const files = [path];
+  for (let index = 0; index < files.length; index++) {
+    const from = files[index]!;
+    for (const include of rerailIncludes(textOf(from) ?? "")) {
+      const beside = resolve(dirname(from), include);
+      if (!files.includes(beside) && !existsSync(join(library, include))) files.push(beside);
+    }
+  }
+  return files;
+}
+
+/** The `.fixture … from` inputs of `text`, the file at `path`, each resolved beside it: those `scratchCopy` rebases. */
+function fixtureInputs(path: string, text: string): string[] {
+  const inputs: string[] = [];
+  rerailSourceWithFixturePaths(text, fixture => {
+    inputs.push(resolve(dirname(path), fixture));
+    return fixture;
+  });
+  return inputs;
+}
+
+/**
+ * The digest of what a check of the policy at `path` reads, `textOf` giving each rule file's text: the policy and each
+ * file it includes (`policyFiles`), and each of their fixture inputs, each by its path from `root`, or as absent.
+ */
+function checkKey(root: string, path: string, textOf: (path: string) => string | undefined): string {
+  const digest = createHash("sha256");
+  const part = (kind: string, file: string, bytes: string | Buffer | undefined): void => {
+    digest.update(`${kind} ${relative(root, file)} ${bytes === undefined ? "absent" : Buffer.byteLength(bytes)}\n`).update(bytes ?? "");
+  };
+  for (const file of policyFiles(path, textOf)) {
+    const text = textOf(file);
+    part("rule", file, text);
+    for (const input of fixtureInputs(file, text ?? "")) part("fixture", input, bytesOrUndefined(input));
+  }
+  return digest.digest("hex");
+}
+
+/**
+ * `check` of each of `paths` whose key (`keyOf`) `kept` has not seen, the engine reading it at `at(path)`; `kept`
+ * gains those, and gives every path's answer.
+ */
+async function checkOnce(paths: readonly string[], keyOf: (path: string) => string, kept: RuleChecks, at: (path: string) => string = path => path): Promise<Map<string, Checked>> {
+  const keys = new Map(paths.map(path => [path, keyOf(path)] as const));
+  const unseen = paths.filter(path => !kept.has(keys.get(path)!));
+  const checked = await check(unseen.map(at));
+  for (const path of unseen) kept.set(keys.get(path)!, checked.get(at(path))!);
+  return new Map(paths.map(path => [path, kept.get(keys.get(path)!)!] as const));
+}
+
 function failures(failed: readonly NativeRrTestResult[]): string {
   return failed.map(result => `${result.test} (line ${result.line}): ${result.failures.join("; ") || `found ${result.findings.join(", ") || "nothing"}`}`).join(" | ");
 }
@@ -295,9 +364,9 @@ function refusalReasonFor(entry: RuleFilePort, blocked: readonly RuleFilePort[],
 
 /**
  * What porting the repository at `root` to this Rerail's rule language does to each of its `.rerail` files, checked by
- * this engine; nothing is written.
+ * this engine; nothing is written. A text `kept` holds the check of is not tested again.
  */
-export async function planRuleSyntaxPorts(root: string, coreVersion: string): Promise<RuleFilePort[]> {
+export async function planRuleSyntaxPorts(root: string, coreVersion: string, kept: RuleChecks = new Map()): Promise<RuleFilePort[]> {
   const { files: paths, problems } = repositoryRerailFiles(root, coreVersion);
   const texts = new Map<string, string>();
   const unreadable: RuleFilePort[] = problems.map(problem => {
@@ -315,7 +384,7 @@ export async function planRuleSyntaxPorts(root: string, coreVersion: string): Pr
   }
   const ports = portsOf(texts);
   const policies = [...texts].filter(([, text]) => rerailPolicyId(text) !== undefined).map(([path]) => path);
-  const asIs = await check(policies);
+  const asIs = await checkOnce(policies, path => checkKey(root, path, file => texts.get(file) ?? readTextOrUndefined(file)), kept);
 
   // Check the complete proposed texts, including headers, with includes resolved from each including file.
   const ported = new Map([...ports].filter(([path, port]) => port.gaps.length === 0 && port.source !== texts.get(path)).map(([path, port]) => [path, port.source] as const));
@@ -348,8 +417,9 @@ export async function planRuleSyntaxPorts(root: string, coreVersion: string): Pr
       portTree = physicalPath(scratch);
       scratchCopy(root, portTree, new Map([...texts].map(([path, text]) => [path, ported.get(path) ?? text])));
       const tree = portTree;
-      const checked = await check(touched.map(path => join(tree, relative(root, path))));
-      afterPort = new Map(touched.map(path => [path, checked.get(join(tree, relative(root, path)))!] as const));
+      // Keyed by the texts as the repository will hold them, before the copy rebases their fixture inputs.
+      const portedKey = (path: string): string => checkKey(root, path, file => ported.get(file) ?? texts.get(file));
+      afterPort = await checkOnce(touched, portedKey, kept, path => join(tree, relative(root, path)));
     } finally {
       if (scratch !== undefined) await removeScratch(scratch);
     }
