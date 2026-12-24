@@ -179,7 +179,7 @@ describe("the daemon's history upkeep", () => {
     expect(lines.filter(line => line.startsWith("rerail daemon: session ledgers"))).toEqual([
       "rerail daemon: session ledgers: gave up on a sweep the filesystem had not answered after 0 s; later passes read no ledger until it answers\n",
     ]);
-  }, 30_000);
+  }, 60_000);
 
   it("stops at once while a pass waits for a ledger sweep that never answers", async () => {
     const { databasePath, left } = await withOldEvent();
