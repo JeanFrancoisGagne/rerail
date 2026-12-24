@@ -355,7 +355,9 @@ the next pass's, together; a turn or final boundary asks for a new whole read un
 scanning (`wholePreparing`).
 Boundaries that arrive while it prepares share that read. A boundary also asks for a pass of each other checkout
 the session works in that another session's reader reads. The checkouts no session starts in are read by the shared
-walk of the other worktrees (`WorktreeWalks`), once for each reader watching them, and never one a reader reads. No walk
+walk of the other worktrees (`WorktreeWalks`), once for each reader watching them, and never one a reader reads; a
+reader's take of that walk leaves and takes a change by the same rule as its pass, a walk begun after a boundary's ask
+counting as that boundary's. No walk
 reads Rerail's own state (the session records' folder, the database and its journal files: the runtime's
 `rerailState`), wherever it is kept. Each change is handed once, after Git's verdicts and first sight:
 `CheckoutReaders.hand` keeps, by file, the `(stamp, digest after)` last handed and who it went to, which an edit tool's
