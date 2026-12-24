@@ -710,14 +710,23 @@ export class OwedEdits {
    * steers, and a newer revision that drops it before the agent hears it checks the tie's lines again (`note`,
    * `#recoverDropped`), whether or not the record still owes the file's earlier lines. Until the runtime holds that
    * steer (`tieSteered`), a newer revision owes its lines. The same change handed again replaces its earlier claim
-   * (`sameTie`), so the tie's lines are owed once.
+   * (`retie`), so the tie's lines are owed once.
    */
   adopt(file: Gathered, run: Retry): void {
     if (file.mode === "log") return;
     const path = fileKey(file);
     const report = { base: file.base, written: file.edit.generatedText };
-    this.#keepSent(path, (this.#sent.get(path) ?? []).filter(steer => !steer.tied || !sameTie(steer.report.base, file.base)));
+    this.retie(path, file.base);
     this.#send(path, { file, report, run, discarded: false, tied: true, steered: false });
+  }
+
+  /**
+   * The session takes a tie of `path` measured from `base`: the claim of the same change taken before, handed again
+   * after its check threw or a walk put it back, leaves the record (`sameTie`). The native enforcer asks it before the
+   * event an adoption makes, which would check that claim again (`adopt` asks it too).
+   */
+  retie(path: string, base: ReportBase): void {
+    this.#keepSent(path, (this.#sent.get(path) ?? []).filter(steer => !steer.tied || !sameTie(steer.report.base, base)));
   }
 
   /** The runtime holds the steer of the tie the session took `path` from at `revision` (`adopt`): heard unless dropped. */
@@ -1089,6 +1098,11 @@ export class RerailEditRuns implements RrRunOwner {
   /** The session took `edits`, a tie's change, as its own at `revision`: its record holds that check's steer (`OwedEdits.adopt`). */
   adopt(edits: readonly CodeRuleEdit[], revision: number, scope: AuditScope, mode: AuditMode): void {
     for (const edit of edits.filter(edit => this.takes(edit.path))) this.owed.adopt({ edit, base: edit, revision, scope, mode }, this.#retry);
+  }
+
+  /** The session takes `edits`, a tie's change, again: its record lets go of the claim it took of it before (`OwedEdits.retie`). */
+  retie(edits: readonly CodeRuleEdit[]): void {
+    for (const edit of edits.filter(edit => this.takes(edit.path))) this.owed.retie(edit.path, edit);
   }
 
   /** The runtime holds the steer of `lane` a tie's check found for `paths`, taken at `revision` (`OwedEdits.tieSteered`). */

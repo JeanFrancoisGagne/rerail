@@ -145,6 +145,11 @@ export class RerailLocalChecks {
       this.#owed.session.adopt({ edit, base: edit, revision, scope, mode }, files => this.#runWritten(files, "session"));
   }
 
+  /** The session takes `edits`, a tie's change, again: its record lets go of the claim it took of it before (`OwedEdits.retie`). */
+  retie(edits: readonly CodeRuleEdit[]): void {
+    for (const edit of edits.filter(edit => this.takes(edit.path))) this.#owed.session.retie(edit.path, edit);
+  }
+
   /** The runtime holds the steer of `lane` a tie's check found for `paths`, taken at `revision` (`OwedEdits.tieSteered`). */
   tieSteered(lane: string, revision: number, paths: readonly string[]): void {
     if (lane === LOCAL_LANE) for (const path of paths) this.#owed.session.tieSteered(path, revision);

@@ -1241,8 +1241,9 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
    * steer as its own, so one dropped before the agent hears it is checked again then (`OwedEdits.adopt`).
    */
   async adoptEdits(sessionId: string, batch: Pick<CodeRuleEditBatch, "revision" | "edits">): Promise<void> {
-    this.#enterRevision(sessionId, batch);
     const own = batch.edits.filter(edit => this.#ownsEdit(edit.path));
+    this.#retie(own);
+    this.#enterRevision(sessionId, batch);
     this.#rerail?.adopt(own, batch.revision, this.#scope, this.#mode);
     for (const edit of own) {
       this.#versions.set(edit.path, batch.revision);
@@ -1256,6 +1257,15 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
       await this.#queueAdoption(edit, batch.revision);
     }
     this.#schedule();
+  }
+
+  /**
+   * Each record lets go of its claim of a tie of `edits` the session took before, a change handed again (`OwedEdits.retie`),
+   * before the event the adoption makes would check that claim again.
+   */
+  #retie(edits: readonly CodeRuleEdit[]): void {
+    for (const edit of edits) this.#owed.retie(edit.path, edit);
+    this.#rerail?.retie(edits);
   }
 
   /**

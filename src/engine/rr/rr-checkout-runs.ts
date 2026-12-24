@@ -215,6 +215,11 @@ export class CheckoutRerailRuns {
     for (const lane of [this.#local, this.#edits]) lane.adopt(edits, revision, scope, mode);
   }
 
+  /** The session takes `edits`, a tie's change, again: each record lets go of the claim it took of it before (`OwedEdits.retie`). */
+  retie(edits: readonly CodeRuleEdit[]): void {
+    for (const lane of [this.#local, this.#edits]) lane.retie(edits);
+  }
+
   /** The runtime holds the steer of `lane` a tie's check found for `paths`, taken at `revision`: that lane's record hears it. */
   tieSteered(lane: string, revision: number, paths: readonly string[]): void {
     for (const runs of [this.#local, this.#edits]) runs.tieSteered(lane, revision, paths);
