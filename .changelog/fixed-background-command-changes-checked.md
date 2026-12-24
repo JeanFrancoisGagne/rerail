@@ -1,0 +1,1 @@
+While a command Claude Code started with `run_in_background` keeps running, a change to a file the session has seen is checked at the next command result or turn end. Such changes (a shell edit, another session's command, an editor's save) waited until the command ended, and were never checked once an edit tool wrote the file first.
