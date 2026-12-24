@@ -259,14 +259,27 @@ export async function openToOthers(path: string, reader: AccessReader = {}): Pro
  * older release wrote, a copy, or a loose umask stays readable by others until this runs. The path is judged with
  * `lstat`, so a symlink is left alone, and changed by path, never through a descriptor of its own: closing any
  * descriptor of a database file drops every POSIX lock this process holds on it, SQLite's included. A path that is
- * missing, a symlink, another user's, or neither a folder nor a regular file is left alone. Windows has no such modes;
- * there the folder's ACL does this ({@link keepFolderPrivate}).
+ * missing, a symlink, another user's, or neither a folder nor a regular file is left alone, and so is one removed or
+ * renamed after its `lstat`. Windows has no such modes; there the folder's ACL does this ({@link keepFolderPrivate}).
  */
 export function keepPrivate(path: string): void {
   const stats = ownStats(path);
   if (stats === undefined || (stats.mode & 0o077) === 0) return;
-  if (stats.isDirectory()) chmodSync(path, 0o700);
-  else if (stats.isFile()) chmodSync(path, 0o600);
+  if (stats.isDirectory()) chmodUnlessGone(path, 0o700);
+  else if (stats.isFile()) chmodUnlessGone(path, 0o600);
+}
+
+/**
+ * `chmodSync`, passing over a path gone since the caller's `lstat`, as {@link ownStats} passes over one gone before it:
+ * another process may remove or rename it in between, as a hook moves the full failure log aside. Nothing is left to
+ * narrow, and the next call narrows whatever takes the name. Any other failure is thrown.
+ */
+function chmodUnlessGone(path: string, mode: number): void {
+  try {
+    chmodSync(path, mode);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
 }
 
 /**

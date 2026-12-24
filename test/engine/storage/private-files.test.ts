@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, readdirSync } from "node:fs";
+import { chmodSync, readdirSync, renameSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -8,11 +8,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { openRerailDatabase } from "../../../src/engine/storage/database.js";
 import { makeLedgerFolder } from "../../../src/engine/storage/ledger-paths.js";
 import { RERAIL_MIGRATIONS, type Migration } from "../../../src/engine/storage/migrations.js";
-import { keepFilesPrivate, keepFolderPrivate, makeRerailHome, openToOthers } from "../../../src/engine/storage/private-files.js";
+import { readHookFailures, recordHookFailure } from "../../../src/engine/storage/hook-records/hook-failures.js";
+import { keepFilesPrivate, keepFolderPrivate, keepPrivate, makeRerailHome, openToOthers } from "../../../src/engine/storage/private-files.js";
 import { removeFolder } from "../../support/platform/remove-folder.js";
 
 // Spied, each call still the real one, so a case can make `chmod` fail as a system that refuses it does.
 vi.mock("node:fs", { spy: true });
+const { chmodSync: realChmodSync } = await vi.importActual<typeof import("node:fs")>("node:fs");
 
 const temporaryDirectories: string[] = [];
 
@@ -150,6 +152,43 @@ describe.skipIf(process.platform === "win32")("what Rerail keeps private", () =>
     for (const name of privateFiles) expect(await mode(join(home, name)), name).toBe(0o600);
     // Not Rerail's to change.
     expect(await mode(join(home, "notes.txt"))).toBe(0o644);
+  });
+
+  // Another process renames the path away between keepPrivate's lstat and its chmod.
+  it.each(["file", "folder"])("passes over a %s gone between its lstat and its chmod, as one gone before", async kind => {
+    const path = join(await temporaryDirectory(), kind);
+    if (kind === "file") await writeFile(path, "");
+    else await mkdir(path);
+    await chmod(path, 0o755);
+    vi.mocked(chmodSync).mockImplementationOnce((gone, to) => {
+      renameSync(gone, `${String(gone)}.moved`);
+      realChmodSync(gone, to);
+    });
+    expect(() => keepPrivate(path)).not.toThrow();
+  });
+
+  it("still fails when the system refuses the mode change", async () => {
+    const path = join(await temporaryDirectory(), "file");
+    await writeFile(path, "");
+    await chmod(path, 0o644);
+    vi.mocked(chmodSync).mockImplementationOnce(refused => {
+      throw Object.assign(new Error(`EPERM: operation not permitted, chmod '${String(refused)}'`), { code: "EPERM" });
+    });
+    expect(() => keepPrivate(path)).toThrow(`EPERM: operation not permitted, chmod '${path}'`);
+  });
+
+  it("keeps a hook's failure when another hook moves the log aside between the home's lstat of the log and its chmod", async () => {
+    const home = await temporaryDirectory();
+    const log = join(home, "hook-failures.jsonl");
+    await writeFile(log, `${JSON.stringify({ at: 1, host: "claude-code", event: "PostToolUse", agent: null, rerail: "0.3.3", reason: "earlier" })}\n`);
+    await chmod(log, 0o644);
+    // The other hook found the log full and, holding the move's lock, moves it to `.1`.
+    vi.mocked(chmodSync).mockImplementationOnce((moved, to) => {
+      renameSync(moved, `${String(moved)}.1`);
+      realChmodSync(moved, to);
+    });
+    recordHookFailure({ host: "claude-code", event: "PostToolUse", reason: "kept" }, { home, now: 5, env: {} });
+    expect(readHookFailures(home, 0).failures.map(failure => failure.reason)).toEqual(["earlier", "kept"]);
   });
 
   it("follows no symlink in the Rerail home", async () => {

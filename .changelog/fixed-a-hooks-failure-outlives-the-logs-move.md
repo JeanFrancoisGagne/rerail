@@ -1,0 +1,1 @@
+Rerail no longer drops a hook's failure, which `rerail status` then left out, when the hook failure log could be read by other users and another hook moved it aside while Rerail was making it private.
