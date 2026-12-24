@@ -1195,22 +1195,27 @@ describe("one database for every repository", () => {
   });
 
   // A rule's History, filtered by outcome, places the repository's notes and receipts against the ties their own
-  // sessions claimed, seeks those sessions' notes, and reads a finding's session only for a violation a declined or
-  // delivered steer names. What it shows, from the fixture: each session's receipt at 9 follows both audits' finish at
-  // 8, so `own` (its owner's) and `tie` (claimed by `claimant`) were delivered; the claimant's note at 10 declines its
-  // latest audit finished by its receipt, the tie. Declined shows the tie, Steered `own`, delivered and not declined,
-  // each once; both audits ran in /w/sub, so the checkout shows the same.
+  // sessions claimed and seeks those sessions' notes. Declined reads a finding's session only for a violation a declined
+  // steer names. Steered tests a finding as main's statement does, with no list of the steers before its own terms, so
+  // its budget is main's: each finding no steer names costs its session twice in each of the page and the total (its
+  // own scope test, then its delivered steer's, which fails), 4 for each of the 300 quiet findings and `idle`'s finding
+  // in /w, and in the checkout 4 for each quiet one, since the checkout's term drops /w before a session is read. What
+  // it shows, from the fixture: each session's receipt at 9 follows both audits' finish at 8, so `own` (its owner's) and
+  // `tie` (claimed by `claimant`) were delivered; the claimant's note at 10 declines its latest audit finished by its
+  // receipt, the tie. Declined shows the tie, Steered `own`, delivered and not declined, each once; both audits ran in
+  // /w/sub, so the checkout shows the same.
   it.each([
-    ["declined", "a repository", ["tie"]], ["declined", "a checkout", ["tie"]],
-    ["steered", "a repository", ["own"]], ["steered", "a checkout", ["own"]],
+    ["declined", "a repository", ["tie"], 0], ["declined", "a checkout", ["tie"], 0],
+    ["steered", "a repository", ["own"], 4 * 301], ["steered", "a checkout", ["own"], 4 * 300],
   ] as const)(
-    "filters a rule's History by %s for %s without visiting unrelated ties, another repository's receipts and notes, or findings no steer names",
-    async (outcome, scope, shown) => {
+    "filters a rule's History by %s for %s without visiting unrelated ties or another repository's receipts and notes",
+    async (outcome, scope, shown, sessionReads) => {
       const { writer, path } = await activityFixture();
       const audits = closeAfterTest(new SqliteAuditReader(path));
       const db = readerConnection(() => audits.workspaceRoots(["own"]));
       const visits: Record<string, number> = {};
       for (const table of ["audit_claimants", "rule_violation_rollup", "events", "sessions", "steer_feedback"]) {
+        visits[table] = 0;
         db.function(`visit_${table}`, () => visits[table] = (visits[table] ?? 0) + 1);
         db.exec(`CREATE TEMP VIEW ${table} AS SELECT rowid AS rowid, * FROM main.${table} WHERE visit_${table}()`);
       }
@@ -1246,14 +1251,17 @@ describe("one database for every repository", () => {
         WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 300)
         ${auditColumns} SELECT 'quiet-' || v, 'quiet-' || v, '/w/sub', 'repository', 'steer', 1, '[]', '[]', '[]', 7, 8,
           'completed', json_array(json_object('ruleId', 'a', 'path', 'q' || v || '.ts', 'code', 'x')), '[]' FROM n`);
-      expect(counted()).toEqual(before);
+      expect(counted()).toEqual({ ...before, visits: { ...before.visits, sessions: (before.visits.sessions ?? 0) + sessionReads } });
     },
   );
 
-  // Where most of a repository's findings were steered, the steers' list drops few of them, and History reads it once
-  // for the page and once for the total. Each read reads a receipt twice, once for its session's own audits and once
-  // for the ties the session claimed (`deliveredAudits`), so 300 more steered sessions add 4 visits each.
-  it("filters a rule's History by steered where most of the repository's findings were steered, reading the steers once for the page and once for the total", async () => {
+  // Where most of a repository's findings were steered, a list of the steers' places before a finding's own terms
+  // drops few of them and reads the steers again, so Steered reads main's statement. Counted by hand over this
+  // fixture, main and this build read the same receipt rows: the page and the total each hold the delivered steers'
+  // list once, and the list reads a receipt twice, once for its session's own audits and once for the ties the session
+  // claimed (`deliveredAudits`), so 4 for each of the 300 steered sessions. A list of the steers' places in each
+  // statement read each receipt 4 times more, 8 for each.
+  it("filters a rule's History by steered where most of the repository's findings were steered, reading no more receipts than main", async () => {
     const { writer, path } = await activityFixture();
     const audits = closeAfterTest(new SqliteAuditReader(path));
     const db = readerConnection(() => audits.workspaceRoots(["own"]));
