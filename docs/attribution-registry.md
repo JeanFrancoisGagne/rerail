@@ -347,8 +347,12 @@ watermark and the tool calls of every session sharing it (each named by its sess
 takes the folder as last read and lists nothing. One that joins back from a suspension takes, for each file it held,
 the text the change the reader handed meanwhile left (`#replayHanded`): as its agents' own where their claim decided
 that change, else as another writer's, with no audit. Passes run through the first session still open
-(`#readingOf`), so one leaving hands the reading on. Asks that arrive while a pass runs are the next pass's, together;
-a turn or final boundary asks for a new whole read unless one is planned and has not begun scanning (`wholePreparing`).
+(`#readingOf`), so one leaving hands the reading on. A pass leaves a change to a file the reader has seen to a later
+pass while a shell command of a session sharing it that began by the file's stamp runs, as it may be part way through
+writing the file; a pass a boundary asked for takes it once the file has not been written since such a pass that left it
+began, so a call whose result is not coming holds nothing past two boundaries. Asks that arrive while a pass runs are
+the next pass's, together; a turn or final boundary asks for a new whole read unless one is planned and has not begun
+scanning (`wholePreparing`).
 Boundaries that arrive while it prepares share that read. A boundary also asks for a pass of each other checkout
 the session works in that another session's reader reads. The checkouts no session starts in are read by the shared
 walk of the other worktrees (`WorktreeWalks`), once for each reader watching them, and never one a reader reads. No walk

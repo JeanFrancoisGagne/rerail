@@ -1,0 +1,1 @@
+A shell command waiting at Claude Code's permission prompt no longer holds back the checks of files your sessions have seen. A change another session's command or your editor makes to such a file meanwhile is checked at the second command result or turn end after it in that folder, where it waited for that command's result.
