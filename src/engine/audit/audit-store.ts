@@ -1209,11 +1209,15 @@ const historyOutcomeHas = (query: NormalizedHistoryQuery, repositoryId: Reposito
  * names no column of the walk's row, so SQLite reads it once a statement, and a finding of no such place is dropped
  * there, before the terms that look its session up (`scopedOwner`). The `+`s keep it a test of each walked row: SQLite
  * splits a list of columns into one term a column and can seek the walk's index by them, which reads the list a
- * second time and tests the rest of the row first.
+ * second time and tests the rest of the row first. The steers are read first, as they read alone (`MATERIALIZED`), and
+ * `INDEXED BY` keeps each steer's probe by audit: the range and rule this test shares with the walk would otherwise
+ * read every finding of the rule in range for each steer.
  */
 const steeredPlace = (steers: SQL, query: NormalizedHistoryQuery, repositoryId: Repository) => sql`(+shown.rule_id, +shown.workspace_root, +shown.violation_key) IN (
-  SELECT named.rule_id, named.workspace_root, named.violation_key FROM (${steers}) steer
-  CROSS JOIN ${auditViolations} named ON named.audit_id = steer.auditId AND named.rule_id = steer.ruleId
+  WITH steer AS MATERIALIZED (${steers})
+  SELECT named.rule_id, named.workspace_root, named.violation_key
+  FROM steer CROSS JOIN ${auditViolations} named INDEXED BY audit_violations_audit_key
+    ON named.audit_id = steer.auditId AND named.rule_id = steer.ruleId
   WHERE named.logged = 0 AND ${historyMatching(query, repositoryId, "named")})`;
 
 /**
