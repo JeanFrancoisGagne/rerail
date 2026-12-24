@@ -14,11 +14,11 @@
  * every folder must be a real one, as for every session record (`ledger-paths.ts`): a committed link there could point
  * the removal anywhere. Only a session's own files go, with the two Cursor keeps for it beside its folder, then its
  * folder once that leaves it empty, so a file a person put there stays, and a folder that holds none of them is left
- * as it is: a session that opens makes its folder just before its first line. A folder that cannot be read (a disk away, a checkout removed) is passed over, and stays
- * recorded while it may be on a disk that is away, as checkout pruning keeps a checkout (`checkout-pruning.ts`). The
- * daemon's upkeep runs this on a thread of its own with the file system's synchronous calls, which take none of the
- * threads that serve the daemon's own reads and writes, and goes on without it when a share does not answer
- * (`history-upkeep.ts`).
+ * as it is: a session that opens makes its folder just before its first line. A folder that cannot be read (a disk
+ * away, a checkout removed) is passed over, and stays recorded while it may be on a disk that is away, as checkout
+ * pruning keeps a checkout (`checkout-pruning.ts`). The daemon's upkeep runs this on a thread of its own with the file
+ * system's synchronous calls, which take none of the threads that serve the daemon's own reads and writes, and goes on
+ * without it when a share does not answer (`history-upkeep.ts`).
  */
 import { existsSync, lstatSync, readdirSync, rmdirSync, type Stats, unlinkSync } from "node:fs";
 import { basename, dirname, join, sep } from "node:path";
