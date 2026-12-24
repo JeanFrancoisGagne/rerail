@@ -279,6 +279,8 @@ describe("a session record of any size", () => {
   // open still counts them, so the next sample after it takes the number it took before.
   it.each([
     { host: "claude-code" as const, texts: ["", "", ""] },
+    { host: "codex" as const, texts: ["", "", ""] },
+    { host: "cursor" as const, texts: ["", "", ""] },
     { host: "omp" as const, texts: ["Keep the guest checkout.", "Kept.", "Kept again."] },
   ])("writes a sample's text to the record only for a session that reads it back, and counts every sample at an open: $host", async ({ host, texts }) => {
     const at = await world();
