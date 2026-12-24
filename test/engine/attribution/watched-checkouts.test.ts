@@ -143,8 +143,8 @@ describe("the checkouts the engine watches", () => {
     const calls = lines.flatMap((line, index) => (line.includes(`"type":"policy-call"`) && line.includes("held.py") ? [index] : []));
     expect(calls).toHaveLength(1);
     const call = JSON.parse(lines[calls[0]!]!) as { toolCallId: string; preimagesFrom?: string };
-    const own = join(dirname(ledger), `${createHash("sha256").update(call.toolCallId).digest("hex")}.preimages.json`);
-    const preimages = JSON.parse(await readFile(own, "utf8")) as Record<string, unknown>;
+    const own = join(dirname(ledger), `${createHash("sha256").update(call.toolCallId).digest("hex")}.call.json`);
+    const { preimages } = JSON.parse(await readFile(own, "utf8")) as { preimages: Record<string, unknown> };
     expect([Object.keys(preimages), call.preimagesFrom]).toEqual([["src/held.py"], "checkout"]);
     const { preimagesFrom: _from, ...older } = { ...call, preimages: { "held.py": preimages["src/held.py"] } };
     lines[calls[0]!] = JSON.stringify(older);

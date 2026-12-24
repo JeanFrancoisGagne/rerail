@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { appendFile, mkdtemp, readdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -230,14 +230,38 @@ async function editCall(owing: Owing, toolCallId: string, name: string): Promise
   });
 }
 
-/** The name of call `toolCallId`'s preimages file in its session's folder. */
-const preimagesFile = (toolCallId: string): string => `${createHash("sha256").update(toolCallId).digest("hex")}.preimages.json`;
+/** The name of call `toolCallId`'s own file in its session's folder. */
+const callFileName = (toolCallId: string): string => `${createHash("sha256").update(toolCallId).digest("hex")}.call.json`;
 
-/** Each call preimages file in `owing`'s session folder, by its name, with what it holds. */
-async function heldPreimages(owing: Owing): Promise<Record<string, unknown>> {
+/** Each call's own file in `owing`'s session folder, by its name, with what it holds. */
+async function heldCallFiles(owing: Owing): Promise<Record<string, unknown>> {
   const folder = dirname(owing.ledger);
-  const names = (await readdir(folder)).filter(name => name.endsWith(".preimages.json"));
+  const names = (await readdir(folder)).filter(name => name.endsWith(".call.json"));
   return Object.fromEntries(await Promise.all(names.map(async name => [name, JSON.parse(await readFile(join(folder, name), "utf8")) as unknown] as const)));
+}
+
+/** Each line of `owing`'s session ledger, as written. */
+async function ledgerLines(owing: Owing): Promise<Record<string, unknown>[]> {
+  return (await readFile(owing.ledger, "utf8")).split("\n").filter(line => line !== "").map(line => JSON.parse(line) as Record<string, unknown>);
+}
+
+/** A line of the text a shell call's heredoc writes, which no other record of the session holds. */
+const HEREDOC_TEXT = "Notes the heredoc writes, line one of two";
+/** A shell call's effect whose command writes a file through a heredoc. */
+const HEREDOC = { kind: "command", command: `cat > notes.md <<'EOF'\n${HEREDOC_TEXT}\nline two\nEOF`, shell: "posix", background: false } as const;
+
+/** `owing`'s ledger as an older version wrote call `toolCallId`'s line: `effect` in it, and no file of the call's own. */
+async function asOlderLedger(owing: Owing, toolCallId: string, effect: unknown): Promise<void> {
+  const lines = (await ledgerLines(owing)).map(line => (line.type === "policy-call" && line.toolCallId === toolCallId ? { ...line, effect } : line));
+  await writeFile(owing.ledger, lines.map(line => `${JSON.stringify(line)}\n`).join(""));
+  await rm(join(dirname(owing.ledger), callFileName(toolCallId)));
+}
+
+/** The names of the files in `folder` whose text holds `text`. */
+async function filesHolding(folder: string, text: string): Promise<string[]> {
+  const files = (await readdir(folder, { withFileTypes: true })).filter(entry => entry.isFile()).map(entry => entry.name);
+  const held = await Promise.all(files.map(async name => (await readFile(join(folder, name), "utf8")).includes(text)));
+  return files.filter((_, index) => held[index]);
 }
 
 describe("what a session owes its agent while it is closed", () => {
@@ -506,13 +530,17 @@ describe("what a session owes its agent while it is closed", () => {
       await writeFile(join(owing.root, "b.ts"), small);
       await editCall(owing, "t1", "big.ts");
       await editCall(owing, "t2", "b.ts");
-      expect(await heldPreimages(owing)).toEqual({ [preimagesFile("t1")]: { "big.ts": { text: big } }, [preimagesFile("t2")]: { "b.ts": { text: small } } });
+      // A call whose effect and capture hold no text keeps all of it in its line, with no file written.
+      await owing.runtime.ingest({
+        kind: "call", eventId: "call-r1", sessionId: owing.session.sessionId, session: owing.session, toolCallId: "r1", toolName: "Read",
+        input: { file_path: join(owing.root, "b.ts") }, effect: { kind: "read" },
+      });
+      expect(await heldCallFiles(owing)).toEqual({ [callFileName("t1")]: { preimages: { "big.ts": { text: big } } }, [callFileName("t2")]: { preimages: { "b.ts": { text: small } } } });
       await writeFile(join(owing.root, "big.ts"), small);
       await owing.runtime.ingest({ kind: "result", eventId: "result-t1", sessionId: owing.session.sessionId, session: owing.session, toolCallId: "t1", toolName: "Edit", output: "ok" });
-      expect(await heldPreimages(owing)).toEqual({ [preimagesFile("t2")]: { "b.ts": { text: small } } });
-      const calls = (await readFile(owing.ledger, "utf8")).split("\n").filter(line => line !== "").map(line => JSON.parse(line) as Record<string, unknown>)
-        .filter(line => line.type === "policy-call");
-      expect(calls.map(call => [call.toolCallId, Object.hasOwn(call, "preimages")])).toEqual([["t1", false], ["t2", false]]);
+      expect(await heldCallFiles(owing)).toEqual({ [callFileName("t2")]: { preimages: { "b.ts": { text: small } } } });
+      const calls = (await ledgerLines(owing)).filter(line => line.type === "policy-call");
+      expect(calls.map(call => [call.toolCallId, Object.hasOwn(call, "preimages")])).toEqual([["t1", false], ["t2", false], ["r1", true]]);
     } finally {
       await owing.runtime.dispose();
     }
@@ -524,20 +552,20 @@ describe("what a session owes its agent while it is closed", () => {
     try {
       await writeFile(join(owing.root, "config.ts"), text);
       await editCall(owing, "t1", "config.ts");
-      expect(await heldPreimages(owing)).toEqual({
-        [preimagesFile("t1")]: { "config.ts": { withheld: { sha256: createHash("sha256").update(text).digest("hex"), bytes: Buffer.byteLength(text) } } },
+      expect(await heldCallFiles(owing)).toEqual({
+        [callFileName("t1")]: { preimages: { "config.ts": { withheld: { sha256: createHash("sha256").update(text).digest("hex"), bytes: Buffer.byteLength(text) } } } },
       });
     } finally {
       await owing.runtime.dispose();
     }
   });
 
-  it("checks an edit after a restart as one whose text before was not captured, when its call's preimages file was cut short", async () => {
+  it("checks an edit after a restart as one whose text before was not captured, when its call's own file was cut short", async () => {
     const owing = await owingSession();
     try {
       await editCall(owing, "t1", "a.ts");
       // As a power cut can leave it: the call's line is in the ledger, and its file lost its text.
-      await writeFile(join(dirname(owing.ledger), preimagesFile("t1")), "");
+      await writeFile(join(dirname(owing.ledger), callFileName("t1")), "");
       await owing.reopen();
       await writeFile(join(owing.root, "a.ts"), BAD);
       await owing.runtime.ingest({ kind: "result", eventId: "result-t1", sessionId: owing.session.sessionId, session: owing.session, toolCallId: "t1", toolName: "Edit", output: "ok" });
@@ -545,6 +573,58 @@ describe("what a session owes its agent while it is closed", () => {
       expect(owing.audited.filter(edit => edit.path === "a.ts")).toMatchObject([
         { path: "a.ts", previousReadError: "Original source was not captured for this tool call", generatedText: BAD },
       ]);
+    } finally {
+      await owing.runtime.dispose();
+    }
+  });
+
+  // A restart begins a shell call still open with its command: from the call's own file, or from its line where an
+  // older version's ledger kept it there. Once the call's result is in, no file of the session holds the command but
+  // that older line, which stays as it was written.
+  it.each([
+    { written: "in the call's own file", older: false, holding: [] },
+    { written: "in its line, as an older version's ledger keeps it", older: true, holding: ["events.jsonl"] },
+  ])("begins a shell call open across a restart with its command kept $written, and keeps it nowhere else once its result is in", async ({ older, holding }) => {
+    const owing = await owingSession();
+    const tool = { sessionId: owing.session.sessionId, session: owing.session, toolCallId: "s1", toolName: "Bash" } as const;
+    try {
+      await owing.runtime.ingest({ kind: "call", eventId: "call-s1", ...tool, input: { command: HEREDOC.command }, effect: HEREDOC });
+      expect(await heldCallFiles(owing)).toEqual({ [callFileName("s1")]: { effect: HEREDOC } });
+      if (older) await asOlderLedger(owing, "s1", HEREDOC);
+      const begin = vi.spyOn(CodeRuleBridge.prototype, "begin");
+      try {
+        await owing.reopen();
+        await owing.prompt("next");
+        await owing.runtime.codeRulesOpened(owing.session.sessionId);
+        expect(begin.mock.calls.map(([toolCallId, effect]) => [toolCallId, effect])).toEqual([["s1", HEREDOC]]);
+      } finally {
+        begin.mockRestore();
+      }
+      await owing.runtime.ingest({ kind: "result", eventId: "result-s1", ...tool, output: "ok" });
+      expect(await filesHolding(dirname(owing.ledger), HEREDOC_TEXT)).toEqual(holding);
+    } finally {
+      await owing.runtime.dispose();
+    }
+  });
+
+  // Pi's events reach the runtime in Pi's own process, never through the daemon's protocol, and one may name no call
+  // id. Such a call has no file to be named by: its line keeps what it captured, as before, and closing it ends it.
+  it.each([
+    { closed: "by a result that names no id", end: { kind: "result", eventId: "result", toolName: "Edit", output: "ok" } },
+    { closed: "at the session's end", end: { kind: "session-end", eventId: "end" } },
+  ])("closes a call whose event names no id $closed, its line keeping what it captured and no file of its own", async ({ end }) => {
+    const owing = await owingSession();
+    const { session } = owing;
+    const file = join(owing.root, "a.ts");
+    const event = (fields: Record<string, unknown>) => ({ sessionId: session.sessionId, session, ...fields }) as unknown as Parameters<RerailRuntime["ingest"]>[0];
+    try {
+      await owing.runtime.ingest(event({ kind: "call", eventId: "call", toolName: "Edit", input: { file_path: file }, effect: { kind: "edit", files: [file] } }));
+      await owing.runtime.ingest(event(end));
+      expect((await ledgerLines(owing)).filter(line => line.type === "policy-call" || line.type === "policy-result")).toEqual([
+        { type: "policy-call", toolName: "Edit", paths: [file], effect: { kind: "edit", files: [file] }, preimages: { "a.ts": { text: "export const a = 1;\n" } } },
+        { type: "policy-result" },
+      ]);
+      expect(await heldCallFiles(owing)).toEqual({});
     } finally {
       await owing.runtime.dispose();
     }

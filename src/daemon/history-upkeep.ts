@@ -3,7 +3,7 @@
  * person's limits (`history-retention.ts`), and the session ledgers in the places it records within the day limit
  * (`ledger-retention.ts`), one pass at a time, each part of it on a thread of its own, so no hook waits for it. Its own
  * thread only reads whether a pass has anything to do (`historyUpkeepDue`, or a ledger the last pass kept that is due
- * now), and starts none when not.
+ * now, or the first hourly pass after it starts), and starts none when not.
  */
 import { existsSync } from "node:fs";
 import type { Worker } from "node:worker_threads";
@@ -213,17 +213,20 @@ interface Upkeep {
   readonly pass: NonNullable<HistoryUpkeepRunOptions["pass"]>;
   /**
    * When the first ledger the last pass kept is due (`LedgerUpkeep.dueAt`), epoch ms: a pass starts then though the
-   * database has nothing due, as after a ledger it could not remove.
+   * database has nothing due, as after a ledger it could not remove. Zero until the first pass: a start knows no due time.
    */
   ledgersDue: number;
 }
 
-/** Whether a pass has anything to do: the database's history, or a ledger the last pass kept. */
-const passDue = (path: string, upkeep: Upkeep): boolean => dueAt(path) || Date.now() >= upkeep.ledgersDue;
+/**
+ * Whether a pass has anything to do: the database's history, or a ledger the last pass kept, which a start's own pass
+ * leaves to the first hourly one (`ledgersDue` zero): a start starts no thread unless the database has history due.
+ */
+const passDue = (path: string, upkeep: Upkeep, atStart: boolean): boolean => dueAt(path) || (!atStart && Date.now() >= upkeep.ledgersDue);
 
 /** One pass when one is due, on a thread of its own. A stopped pass has no final size to report. */
-async function upkeepPass(path: string, signal: AbortSignal, upkeep: Upkeep): Promise<void> {
-  const kept = passDue(path, upkeep) ? await upkeep.pass(path, signal) : undefined;
+async function upkeepPass(path: string, signal: AbortSignal, upkeep: Upkeep, atStart: boolean): Promise<void> {
+  const kept = passDue(path, upkeep, atStart) ? await upkeep.pass(path, signal) : undefined;
   if (signal.aborted) return;
   if (kept !== undefined) upkeep.ledgersDue = kept.ledgers?.dueAt ?? Number.POSITIVE_INFINITY;
   upkeep.report(kept);
@@ -236,21 +239,22 @@ async function upkeepPass(path: string, signal: AbortSignal, upkeep: Upkeep): Pr
  */
 export function startHistoryUpkeep(databasePath: string, options: HistoryUpkeepRunOptions = {}): HistoryUpkeepRun {
   const log = options.log ?? (line => process.stderr.write(line));
-  // A start with nothing due in the database starts no thread: its first pass finds the ledgers then.
-  const upkeep: Upkeep = { report: upkeepReporter(log), pass: options.pass ?? threadPasses(options, log), ledgersDue: Number.POSITIVE_INFINITY };
+  // The first hourly pass reads the ledgers whatever the database holds, so one whose session's row went before the
+  // daemon stopped, by the size limit or `rerail reset`, is found though the database never falls due again.
+  const upkeep: Upkeep = { report: upkeepReporter(log), pass: options.pass ?? threadPasses(options, log), ledgersDue: 0 };
   let stopped = false;
   let running: { readonly done: Promise<void>; readonly abort: AbortController } | undefined;
-  const run = (): void => {
+  const run = (atStart = false): void => {
     if (stopped || running !== undefined || !existsSync(databasePath)) return;
     const abort = new AbortController();
-    const done = upkeepPass(databasePath, abort.signal, upkeep)
+    const done = upkeepPass(databasePath, abort.signal, upkeep, atStart)
       .catch((error: unknown) => log(`rerail daemon: keeping history within its limits failed: ${error instanceof Error ? error.message : String(error)}\n`))
       .finally(() => { running = undefined; });
     running = { done, abort };
   };
-  const timer = setInterval(run, options.intervalMs ?? HISTORY_UPKEEP_INTERVAL_MS);
+  const timer = setInterval(() => run(), options.intervalMs ?? HISTORY_UPKEEP_INTERVAL_MS);
   timer.unref();
-  run();
+  run(true);
   return {
     async stop() {
       stopped = true;

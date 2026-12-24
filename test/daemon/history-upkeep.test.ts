@@ -1,11 +1,13 @@
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { Worker } from "node:worker_threads";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RerailDaemon } from "../../src/daemon/index.js";
 import { startHistoryUpkeep, upkeepReporter, type UpkeepPass } from "../../src/daemon/history-upkeep.js";
-import { events, historyLimits, openRerailDatabase, sessions } from "../../src/engine/index.js";
+import { events, historyLimits, ledgerFolders, openRerailDatabase, repositories, resetRepositoryHistoryIn, sessions } from "../../src/engine/index.js";
+import { keepLedgersWithinFile } from "../../src/daemon/ledger-retention.js";
 import { sessionDirectory } from "../../src/runtime/index.js";
 import { removeFolder } from "../support/platform/remove-folder.js";
 
@@ -141,6 +143,39 @@ describe("the daemon's history upkeep", () => {
       "rerail daemon: session ledgers past the day limit removed 1, 0.0 MB\n",
     ]);
   });
+
+  // `rerail reset` removed the session's row and the daemon stopped before its ledger fell due. Started again after the
+  // day limit with nothing due in the database, no pass's due time is kept: the start starts no pass, and the first
+  // hourly one reads the ledgers.
+  it("removes at the first hourly pass after a start the ledger of a session rerail reset removed, though the database has nothing due", async () => {
+    const home = await mkdtemp(join(tmpdir(), "rerail-upkeep-"));
+    cleanups.push(() => removeFolder(home));
+    const databasePath = join(home, "rerail.sqlite");
+    const database = openRerailDatabase(databasePath);
+    const ended = Date.now() - 40 * 86_400_000;
+    const folder = sessionDirectory(join(home, "packages", "web", ".rerail", "sessions"), "old");
+    database.insert(repositories).values({ repositoryKey: "repo", displayName: "repo", createdAt: 1, updatedAt: 1 }).run();
+    database.insert(sessions).values({ sessionId: "old", host: "claude-code", cwd: dirname(dirname(dirname(folder))), repositoryId: "repo", startedAt: ended - 1, endedAt: ended }).run();
+    database.insert(ledgerFolders).values({ folder }).run();
+    resetRepositoryHistoryIn(database, ["repo"]);
+    database.$client.close();
+    await mkdir(folder, { recursive: true });
+    await writeFile(join(folder, "events.jsonl"), "{\"type\":\"event\",\"eventId\":\"e\"}\n");
+    await utimes(join(folder, "events.jsonl"), ended / 1000, ended / 1000);
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    cleanups.push(() => { vi.useRealTimers(); });
+    const lines: string[] = [];
+
+    const upkeep = startHistoryUpkeep(databasePath, { intervalMs: 60_000, log: line => lines.push(line), sweep: async path => keepLedgersWithinFile(path) });
+    cleanups.push(() => upkeep.stop());
+    // The sweep runs in this thread: a pass at the start would have removed the ledger before the start returned.
+    expect([existsSync(folder), lines]).toEqual([true, []]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(() => expect(lines.filter(line => line.startsWith("rerail daemon: session ledgers"))).toEqual([
+      "rerail daemon: session ledgers past the day limit removed 1, 0.0 MB\n",
+    ]), { timeout: 20_000, interval: 50 });
+    expect(existsSync(folder)).toBe(false);
+  }, 60_000);
 
   /** A database in a folder of its own with an ended session's event past the day limit, so a pass is due; its path. */
   async function withOldEvent(): Promise<{ databasePath: string; old: (sessionId: string) => void; left: () => unknown[] }> {

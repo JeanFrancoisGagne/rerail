@@ -310,18 +310,21 @@ describe("rerail scrub", () => {
     }
   });
 
-  // An open tool call keeps what each file it edits held in a file of its own beside the ledger, in the form a
-  // preimage takes in the ledger: one holding a secret keeps only its digest and size, never a redacted text.
-  it("writes an open call's preimages file back as a session writes it, a text holding a secret as its digest and size", async () => {
+  // An open tool call keeps its command and what each file it edits held in a file of its own beside the ledger, in
+  // the forms its ledger line gave them: a command scrubbed, a preimage holding a secret as only its digest and size,
+  // never a redacted text.
+  it("writes an open call's file back as a session writes it, its command scrubbed and a text holding a secret as its digest and size", async () => {
     const { ledger, live, token } = await scrubFixture();
     const preimage = `TOKEN = "${token}"\n`;
-    const file = join(ledger, "..", `${createHash("sha256").update("w1").digest("hex")}.preimages.json`);
-    writeFileSync(file, JSON.stringify({ "src/a.py": { text: preimage } }));
+    const effect = (password: string) => ({ kind: "command", command: `PGPASSWORD="${password}" psql -h localhost -c "select 1"`, shell: "posix", background: false });
+    const file = join(ledger, "..", `${createHash("sha256").update("w1").digest("hex")}.call.json`);
+    writeFileSync(file, JSON.stringify({ effect: effect("Zk9xQ2mP7vLw8s"), preimages: { "src/a.py": { text: preimage } } }));
     try {
       expect(await runScrubCommand([], () => "usage")).toBe(0);
 
       expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
-        "src/a.py": { withheld: { sha256: createHash("sha256").update(preimage).digest("hex"), bytes: Buffer.byteLength(preimage) } },
+        effect: effect("[redacted:password]"),
+        preimages: { "src/a.py": { withheld: { sha256: createHash("sha256").update(preimage).digest("hex"), bytes: Buffer.byteLength(preimage) } } },
       });
     } finally {
       live.$client.close();

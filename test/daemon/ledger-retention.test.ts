@@ -130,8 +130,8 @@ describe("how long a session's ledger stays", () => {
   it("removes the ledgers of a checkout and of RERAIL_STORAGE_ROOT, and leaves every other file there", async () => {
     const { folder, checkout, database } = await recording();
     const root = join(folder, "records");
-    // With the preimages file of a call whose result never came.
-    const own = ledger(root, "s", { "events.jsonl": 40, "watermarks.jsonl": 40, [`${basename(sessionDirectory(root, "call"))}.preimages.json`]: 40 });
+    // With the file of a call whose result never came.
+    const own = ledger(root, "s", { "events.jsonl": 40, "watermarks.jsonl": 40, [`${basename(sessionDirectory(root, "call"))}.call.json`]: 40 });
     writeFileSync(join(own, "copy.jsonl"), LINE);
     const before = ledger(recordsOf(checkout), "s");
     // A session that opens makes its folder just before its first line.

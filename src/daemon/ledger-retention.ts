@@ -77,7 +77,7 @@ const SESSION_FOLDER = /^[0-9a-f]{64}$/u;
 const filesIn = (folder: RecordFolder): string[] => SESSION_RECORD_STORES.filter(store => store.folder === folder).map(store => store.file);
 /** The files a session's own folder holds by name. */
 const SESSION_FILES = filesIn("session");
-/** How the name of each of its calls' files there ends after the call's digest (`CALL_PREIMAGES`). */
+/** How the name of each of its calls' files there ends after the call's digest (`OPEN_CALL`). */
 const CALL_FILES = filesIn("call");
 /** How the name of each file a hook holds for a session in its host's held-steers folder ends after the session's digest. */
 const HELD_FILES = filesIn("held");

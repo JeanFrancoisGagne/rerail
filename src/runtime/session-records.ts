@@ -356,15 +356,21 @@ export const WATERMARKS: LineStore = listed({
 });
 /** The hosts whose hooks hold files for a session between hooks, each in its held-steers folder (`<records>/<host>-pending/`). */
 export const HELD_HOSTS = ["claude-code", "codex", "cursor"] as const satisfies readonly RerailHost[];
+/** What an open call's file keeps out of the walk: its effect and preimages, which take the forms its ledger line gives them. */
+// not checkout-keyed: the keys of an open call's file
+const OPEN_CALL_KEPT: ReadonlySet<string> = new Set(["effect", "preimages"]);
 /**
- * What each file an open code-rule call writes held before it (its preimages), each in its ledger form
- * (`preimageForDisk`), so a file judged to hold secrets keeps only its digest and size. Written before the call's
- * ledger line, which then holds none of them, and removed once its result's line is in the ledger: nothing reads a
- * closed call's preimages back (`runtime.ts`).
+ * What only a code-rule call's restart reads of it, while its result is not in: its effect where that is a command, as
+ * its ledger line wrote it (`effectForDisk`, secrets scrubbed), and what each file it writes held before it (its
+ * preimages), each in its ledger form (`preimageForDisk`), so a file judged to hold secrets keeps only its digest and
+ * size. Written before the call's ledger line, which then holds neither, and removed once its result's line is in the
+ * ledger: nothing reads a closed call's command or preimages back (`runtime.ts`).
  */
-export const CALL_PREIMAGES: WholeStore = listed({
-  kind: "whole", folder: "call", file: ".preimages.json", noun: "open call's preimages file",
-  form: (preimages: unknown) => valuesForDisk(preimages, preimageForDisk),
+export const OPEN_CALL: WholeStore = listed({
+  kind: "whole", folder: "call", file: ".call.json", noun: "open call's file",
+  form: (call: unknown) => (isRecord(call)
+    ? withValues(scrubValueBut(call, OPEN_CALL_KEPT), { effect: effectForDisk(call.effect), preimages: valuesForDisk(call.preimages, preimageForDisk) })
+    : scrubValue(call)),
 });
 /**
  * The steers a hook holds for its agent's next context event: each one as the ledger stores a delivery
@@ -414,7 +420,7 @@ export const RECORDS_GITIGNORE: FixedStore = listed({
  * hold (`assertListed`).
  */
 export const SESSION_RECORD_STORES: readonly RecordStore[] = [
-  SESSION_LEDGER, WATERMARKS, CALL_PREIMAGES, HELD_STEERS, CURSOR_CLOUD_START, CODEX_PATCH_CALLS, CURSOR_TOOL_CALLS, CURSOR_TRANSCRIPT_MARK,
+  SESSION_LEDGER, WATERMARKS, OPEN_CALL, HELD_STEERS, CURSOR_CLOUD_START, CODEX_PATCH_CALLS, CURSOR_TOOL_CALLS, CURSOR_TRANSCRIPT_MARK,
   CLAUDE_BACKGROUND_MARK, RECORDS_GITIGNORE,
 ];
 

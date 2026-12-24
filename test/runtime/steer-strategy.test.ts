@@ -98,10 +98,10 @@ async function strategySession(options: {
       await writeFile(join(root, path), text);
       return await result(toolCallId);
     },
-    /** What the preimages file of call `toolCallId` holds while the call is open. */
+    /** The preimages the file of call `toolCallId` holds while the call is open. */
     held: async (toolCallId: string): Promise<unknown> => {
       const folder = join(root, "sessions", createHash("sha256").update(sessionId).digest("hex"));
-      return JSON.parse(await readFile(join(folder, `${createHash("sha256").update(toolCallId).digest("hex")}.preimages.json`), "utf8"));
+      return (JSON.parse(await readFile(join(folder, `${createHash("sha256").update(toolCallId).digest("hex")}.call.json`), "utf8")) as { preimages: unknown }).preimages;
     },
     turnEnd: () => runtime.ingest({ kind: "turn-end", eventId: `turn-${++event}`, sessionId, text: "done" }),
     prompt: () => runtime.ingest({ kind: "user-prompt", eventId: `prompt-${++event}`, sessionId, text: "next" }),
