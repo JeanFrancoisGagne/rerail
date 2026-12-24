@@ -7,7 +7,8 @@
  */
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { CheckoutCodeRuleRouter } from "../../../src/engine/code-rule/checkout-code-rule-router.js";
 import { type Answer, BREAKS, CLEAN, type Scene, type SceneSession, scene } from "./support/attribution-scene.js";
 import { after } from "./support/slices.js";
 
@@ -197,5 +198,41 @@ describe("a change to a file the sessions saw, made while a command left running
     // Each claimant hears the change once, from the one audit that checked it.
     expect(heard).toEqual(Object.fromEntries(claimants.map(id => [id, [steer]])));
     expect(s.auditsOf(file).map(audit => [s.claimants(audit.auditId), audit.ruleIds.length])).toEqual([[claimants, 1]]);
+  });
+
+  it("is checked as its session's when the command and its result were answered while the session's rules opened", { timeout: 60_000 }, async () => {
+    const s = await opened();
+    const file = join(s.main, "src", "app.py");
+    // The session's rules stay opening until the gate opens, as on a cold start that outlasts the call's wait for them.
+    const gate = Promise.withResolvers<void>();
+    const openRouter = CheckoutCodeRuleRouter.prototype.openWorkspace;
+    const held = vi.spyOn(CheckoutCodeRuleRouter.prototype, "openWorkspace").mockImplementationOnce(async function (this: CheckoutCodeRuleRouter, sessionId: string) {
+      await gate.promise;
+      await openRouter.call(this, sessionId);
+    });
+    try {
+      const a = await s.session("a", s.main, { firstTurn: false, rulesOpen: false });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      // The call waits for the rules within its bound, which runs out before they open; its result then goes on at once.
+      const calling = a.shell("npm run dev", { background: true });
+      let answered = false;
+      void calling.then(() => { answered = true; });
+      await vi.waitFor(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(answered).toBe(true);
+      }, { timeout: 10_000 });
+      vi.useRealTimers();
+      await (await calling).end();
+      gate.resolve();
+      await a.rulesOpened();
+      await s.settle();
+      await s.writes(file, changed);
+      expect([...(await a.turnEnd()).steers, ...(await a.next()).steers]).toEqual([steer]);
+      expect(s.auditsOf(file).map(audit => [s.claimants(audit.auditId), audit.ruleIds.length])).toEqual([[["a"], 1]]);
+    } finally {
+      vi.useRealTimers();
+      gate.resolve();
+      held.mockRestore();
+    }
   });
 });

@@ -3224,6 +3224,8 @@ export class CodeRuleBridge {
     const claiming = await this.#claimingCall(root, effect ?? UNKNOWN_EFFECT, call.cwd);
     (this.#discovery?.toolCalls ?? this.#unwatched).begin(this.#callKey(toolCallId), at, { command: effect?.kind === "command", unwatched: true, paths: named });
     this.#beginClaim(toolCallId, at, claiming, call.agentId);
+    // As `begin` does: what a command left running in the background writes is the session's until `backgroundEnded`.
+    if (effect?.kind === "command" && effect.background) this.#background.add(toolCallId);
     if (await this.#registerWorked(root, [...(call.cwd === undefined ? [] : [call.cwd]), ...claiming.folders], claiming.named)) {
       this.#claimElsewhere(root, toolCallId, at, claiming);
     }
@@ -3517,12 +3519,15 @@ export class CodeRuleBridge {
     return (await throughLinks(root, configuredPaths)).flatMap(path => sessionRelativePath(root, path) ?? []);
   }
 
-  /** Ends the window `unwatchedCall` opened for the call, at its result. */
+  /**
+   * Ends the window `unwatchedCall` opened for the call, at its result, and its claim, but for a command left running in
+   * the background, whose claim lasts until `backgroundEnded`.
+   */
   async unwatchedResult(toolCallId: string): Promise<void> {
     const at = await this.#toolCallClock();
     (this.#discovery?.toolCalls ?? this.#unwatched).finish(this.#callKey(toolCallId), at);
     // No result checked what it wrote while the evaluator opened: it names no write (`#checkWhenOpen` checks it later).
-    this.#finishClaim(toolCallId, at, "interrupted");
+    if (!this.#background.has(toolCallId)) this.#finishClaim(toolCallId, at, "interrupted");
   }
 
   /** `toolCallId` as the reader's windows name it: the session's calls apart from the other sessions reading the folder. */

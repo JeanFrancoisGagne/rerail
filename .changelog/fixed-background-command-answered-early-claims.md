@@ -1,0 +1,1 @@
+A command Claude Code starts with `run_in_background` while the session's code rules are still opening now claims what it writes while it runs, as one started once they are open does, so its agent hears of a rule it breaks. Its later changes used to be checked as no agent's, steering no one.
