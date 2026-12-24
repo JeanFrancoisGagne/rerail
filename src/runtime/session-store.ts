@@ -458,21 +458,25 @@ const declinedDeliveredViolationCount = (session: SQL, scope: Scope, checkout?: 
 /**
  * Match receipts and notes using the same rule and session IDs the audit store uses to select findings: those of the
  * read's sessions that hold them (`outcomeOwned`), each placed against the ties its own session claimed (`requestedTies`).
+ * Only those at or after the read's `since`, of the sessions whose newest one is in or after its interval
+ * (`steer_sessions`), as a ranged rule activity reads them: a note declines an audit that started at or before it
+ * (`declinedAudit`), and an audit in range finished at or after it started, so a steer that reached the agent after
+ * it finished came at or after `since` too.
  */
 export function violationOutcomeQuery({ outcome }: {
   outcome?: ViolationHistoryOutcomeFilter["kind"] | undefined;
 }): Pick<ViolationHistoryQuery, "outcomeFilter"> {
   if (outcome === undefined) return {};
   if (outcome === "logged") return { outcomeFilter: () => ({ kind: outcome }) };
-  const outcomeFilter: NonNullable<ViolationHistoryQuery["outcomeFilter"]> = (repositoryIds, { ruleId, sessionId }) => {
-    const owned = outcomeOwned(sql`note.session_id`, repositoryIds, sessionId, sql`last_note_interval IS NOT NULL`);
-    const notes = and(owned, noteOfRule(ruleId, owned)) ?? sql`1 = 1`;
+  const outcomeFilter: NonNullable<ViolationHistoryQuery["outcomeFilter"]> = (repositoryIds, { ruleId, sessionId, since }) => {
+    const owned = outcomeOwned(sql`note.session_id`, repositoryIds, sessionId, sql`last_note_interval >= ${intervalOf(since)}`);
+    const notes = sql`note.recorded_at >= ${since} AND ${and(owned, noteOfRule(ruleId, owned)) ?? sql`1 = 1`}`;
     const declined = sql`WITH ${requestedTies(sql`SELECT note.session_id FROM ${steerFeedback} note WHERE ${notes}`)}
       SELECT ${PAGE_DECLINED_AUDIT} AS auditId, note.rule_id AS ruleId FROM ${steerFeedback} note WHERE ${notes}`;
     if (outcome === "declined") return { kind: outcome, declined };
-    const receipt = sql`last_receipt_interval IS NOT NULL`;
-    const receipts = and(eq(events.kind, "steering-delivered"), outcomeOwned(sql`${events.sessionId}`, repositoryIds, sessionId, receipt),
-      ruleId === null ? undefined : sql`rule.value = ${ruleId}`);
+    const receipt = sql`last_receipt_interval >= ${intervalOf(since)}`;
+    const receipts = and(eq(events.kind, "steering-delivered"), gte(events.observedAt, since),
+      outcomeOwned(sql`${events.sessionId}`, repositoryIds, sessionId, receipt), ruleId === null ? undefined : sql`rule.value = ${ruleId}`);
     const ties = requestedTies(steerOwners(repositoryIds, undefined, receipt));
     return { kind: outcome, declined, delivered: sql`WITH ${ties} ${deliveredAudits(receipts, sql`json_valid(${events.payloadJson})`, PAGE_TIES)}` };
   };

@@ -352,8 +352,13 @@ interface HistoryIds {
   readonly sessionId: string | null;
 }
 
+/** What a History read's receipts and notes are read for: its rule, its session and the start of its range. */
+interface HistoryRead extends HistoryIds {
+  readonly since: number;
+}
+
 export interface ViolationHistoryQuery {
-  outcomeFilter?: (repositoryId: Repository, ids: HistoryIds) => ViolationHistoryOutcomeFilter;
+  outcomeFilter?: (repositoryId: Repository, read: HistoryRead) => ViolationHistoryOutcomeFilter;
   /** Epoch milliseconds; audits started at or after this instant. `0` means every audit. */
   since: number;
   ruleId?: string;
@@ -467,8 +472,8 @@ function listedOwner(session: SQLiteColumn | SQL, repository: SQLiteColumn | SQL
 }
 
 /** History's scope test: the list for Log only (`listedOwner`), the probe for every other view. */
-function historyOwner({ outcomeFilter }: ViolationHistoryQuery, repositoryId: Repository, ids: HistoryIds): typeof scopedOwner {
-  return outcomeFilter?.(repositoryId, ids).kind === "logged" ? listedOwner : scopedOwner;
+function historyOwner({ outcomeFilter, since }: ViolationHistoryQuery, repositoryId: Repository, ids: HistoryIds): typeof scopedOwner {
+  return outcomeFilter?.(repositoryId, { ...ids, since }).kind === "logged" ? listedOwner : scopedOwner;
 }
 
 /** The column each `AuditQuery` filter matches exactly. */

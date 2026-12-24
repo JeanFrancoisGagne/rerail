@@ -1325,6 +1325,63 @@ describe("one database for every repository", () => {
     expect(after.visits - before.visits).toBeLessThanOrEqual(4 * 300);
   });
 
+  // A rule's History in a range, filtered by Steered or Declined, reads the receipts and notes of that range only: 300
+  // sessions steered and noted before it, and 300 earlier receipts and notes of two sessions in it, add no row to what
+  // it reads, and it shows what main's statement, which reads every receipt and note, shows. In the range, `recent`'s
+  // audit finished before its receipt, so it was delivered; `declining`'s note after its receipt declines its audit.
+  it.each([["steered", ["recent"]], ["declined", ["declining"]]] as const)(
+    "filters a rule's History by %s in a range without reading the receipts and notes before it", async (outcome, shown) => {
+      const { writer, path } = await activityFixture();
+      const since = 600_000;
+      writer.exec(`INSERT INTO sessions (session_id, host, repository_id, started_at, cwd, checkout_path) VALUES
+          ('recent', 'omp', 'repo', ${since + 1}, '/w/sub', '/w/sub'), ('declining', 'omp', 'repo', ${since + 1}, '/w/sub', '/w/sub');
+        ${auditColumns} SELECT session_id, session_id, '/w/sub', 'repository', 'steer', 1, '[]', '[]', '[]', ${since + 2}, ${since + 3},
+          'completed', json_array(json_object('ruleId', 'a', 'path', session_id || '.ts', 'code', 'x')), '[]' FROM sessions
+          WHERE session_id IN ('recent', 'declining');
+        INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
+          SELECT session_id, 'receipt', 'steering-delivered', ${since + 4}, '{"ruleIds":["a"]}' FROM sessions WHERE session_id IN ('recent', 'declining');
+        INSERT INTO steer_feedback (id, rule_id, session_id, repository_id, reason, rerail_version, recorded_at)
+          VALUES ('declining', 'a', 'declining', 'repo', 'wrong', '1', ${since + 5})`);
+      const audits = closeAfterTest(new SqliteAuditReader(path));
+      const db = readerConnection(() => audits.workspaceRoots(["own"]));
+      const visits: Record<string, number> = {};
+      for (const table of ["events", "steer_feedback", "steer_sessions", "audit_claimants", "sessions"]) {
+        visits[table] = 0;
+        db.function(`visit_${table}`, () => visits[table] = (visits[table] ?? 0) + 1);
+        db.exec(`CREATE TEMP VIEW ${table} AS SELECT rowid AS rowid, * FROM main.${table} WHERE visit_${table}()`);
+      }
+      const read = (query: ReturnType<typeof violationOutcomeQuery>) => {
+        for (const table of Object.keys(visits)) visits[table] = 0;
+        const page = audits.listViolationHistory({ since, ruleId: "a", ...query }, ["repo"]);
+        return { shown: page.violations.map(entry => entry.auditId), total: page.total, visits: { ...visits } };
+      };
+      const ranged = violationOutcomeQuery({ outcome });
+      const before = read(ranged);
+      expect([before.shown, before.total]).toEqual([shown, 1]);
+      writer.exec(`WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 300)
+          INSERT INTO sessions (session_id, host, repository_id, started_at, cwd, checkout_path)
+          SELECT 'old-' || v, 'omp', 'repo', 1, '/w/sub', '/w/sub' FROM n;
+        ${auditColumns} SELECT session_id, session_id, '/w/sub', 'repository', 'steer', 1, '[]', '[]', '[]', 2, 3, 'completed',
+          json_array(json_object('ruleId', 'a', 'path', session_id || '.ts', 'code', 'x')), '[]' FROM sessions WHERE session_id LIKE 'old-%';
+        INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
+          SELECT session_id, 'receipt', 'steering-delivered', 4, '{"ruleIds":["a"]}' FROM sessions WHERE session_id LIKE 'old-%';
+        INSERT INTO steer_feedback (id, rule_id, session_id, repository_id, reason, rerail_version, recorded_at)
+          SELECT session_id, 'a', session_id, 'repo', 'wrong', '1', 5 FROM sessions WHERE session_id LIKE 'old-%';
+        WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 300)
+          INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
+          SELECT 'recent', 'earlier-' || v, 'steering-delivered', 4, '{"ruleIds":["a"]}' FROM n;
+        WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 300)
+          INSERT INTO steer_feedback (id, rule_id, session_id, repository_id, reason, rerail_version, recorded_at)
+          SELECT 'earlier-' || v, 'a', 'declining', 'repo', 'wrong', '1', 5 FROM n`);
+      expect(read(ranged)).toEqual(before);
+      // Main's statement: the same filter over every receipt and note, of any time.
+      const { outcomeFilter } = ranged;
+      if (outcomeFilter === undefined) throw new Error(`no ${outcome} filter`);
+      const main = read({ outcomeFilter: (repositoryIds, query) => outcomeFilter(repositoryIds, { ...query, since: 0 }) });
+      expect([main.shown, main.total]).toEqual([shown, 1]);
+    },
+  );
+
   // A repository with many worktrees asks for one of them. Each read is a reader's first, which reads the whole history.
   it("reads a checkout's rule activity without visiting the repository's audits in its other checkouts", async () => {
     const { writer, path } = await activityFixture();
@@ -1501,6 +1558,9 @@ describe("one database for every repository", () => {
     ["a receipt is scrubbed", "", `UPDATE events SET payload_json = '{"ruleIds":["a","b"]}' WHERE session_id = 'root' AND kind = 'steering-delivered'`],
     ["a receipt is dated before its audit finished", "", "UPDATE events SET observed_at = 5 WHERE session_id = 'owner' AND kind = 'steering-delivered'"],
     ["a receipt is removed", "", "DELETE FROM events WHERE session_id = 'root' AND kind = 'steering-delivered'"],
+    // `rerail reset`'s writes for a session that steered, noted and claimed a tie: its history, then its row.
+    ["a session that steered and noted is deleted", "", `DELETE FROM events WHERE session_id = 'claimant';
+      DELETE FROM steer_feedback WHERE session_id = 'claimant'; DELETE FROM sessions WHERE session_id = 'claimant'`],
     ["a session moves to another repository", "", "UPDATE sessions SET repository_id = 'other' WHERE session_id = 'claimant'"],
     ["a session leaves the checkout", "", "UPDATE sessions SET checkout_path = '/w' WHERE session_id = 'root'"],
   ])("keeps the all-time rule activity until %s, then reads it as a fresh reader does", async (_, setup, write) => {
