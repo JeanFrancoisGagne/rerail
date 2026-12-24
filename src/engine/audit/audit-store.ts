@@ -1207,9 +1207,11 @@ const historyOutcomeHas = (query: NormalizedHistoryQuery, repositoryId: Reposito
  * are an `audit_violations_audit_key` probe, tested as `historyOutcomeHas` tests a finding. `=` finds what `samePlace`'s
  * `IS` finds: a steer's rule is never null, and a finding's checkout is its audit's, which is never null. The list
  * names no column of the walk's row, so SQLite reads it once a statement, and a finding of no such place is dropped
- * there, before the terms that look its session up (`scopedOwner`).
+ * there, before the terms that look its session up (`scopedOwner`). The `+`s keep it a test of each walked row: SQLite
+ * splits a list of columns into one term a column and can seek the walk's index by them, which reads the list a
+ * second time and tests the rest of the row first.
  */
-const steeredPlace = (steers: SQL, query: NormalizedHistoryQuery, repositoryId: Repository) => sql`(shown.rule_id, shown.workspace_root, shown.violation_key) IN (
+const steeredPlace = (steers: SQL, query: NormalizedHistoryQuery, repositoryId: Repository) => sql`(+shown.rule_id, +shown.workspace_root, +shown.violation_key) IN (
   SELECT named.rule_id, named.workspace_root, named.violation_key FROM (${steers}) steer
   CROSS JOIN ${auditViolations} named ON named.audit_id = steer.auditId AND named.rule_id = steer.ruleId
   WHERE named.logged = 0 AND ${historyMatching(query, repositoryId, "named")})`;
