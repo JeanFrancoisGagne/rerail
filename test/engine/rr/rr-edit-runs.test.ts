@@ -664,6 +664,42 @@ describe("a session's .rerail runs after its edits", () => {
     }
   });
 
+  // A tie's `assert t` is handed to this session again: the first handing's check threw (once or twice), so its steer
+  // never came, or that steer came and dropped as the change was handed again (a walk put it back). The session takes
+  // the change at each handing, the last one's steer comes, and the next event says nothing: that steer carries the line.
+  it.each([
+    { first: "check threw", handings: 2 },
+    { first: "check threw", handings: 3 },
+    { first: "steer dropped", handings: 2 },
+  ] as const)("owes a tie handed $handings times once, its first handing's $first", async ({ first, handings }) => {
+    vi.useFakeTimers();
+    const assert = rule("rr-sample-assert", [{ folder: "", mode: "steer" }]);
+    const { runs, steers, edits, runtime } = session([assert], "ai-output");
+    const path = "shop/again.py";
+    try {
+      const tied = "x = 1\nassert t\n";
+      const handed = (revision: number) => edits.adopt([written(path, tied, "x = 1\n")], revision, "ai-output", "steer");
+      onDisk(path, tied);
+      const last = 1 + handings;
+      for (let revision = 2; revision < last; revision += 1) {
+        handed(revision);
+        if (first === "steer dropped") edits.tieSteered("rr-checkout", revision, [path]);
+      }
+      if (first === "steer dropped") runtime.drops.drop({ revision: 2, scope: [path], lane: "rr-checkout:tied" }, last);
+      else runtime.drops.move(path, last);
+      handed(last);
+      edits.tieSteered("rr-checkout", last, [path]);
+      edits.rulesChanged();
+      await vi.advanceTimersByTimeAsync(1);
+      runs.at(-1)?.end(assertsIn(assert.id, path, tied));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(steers).toEqual([]);
+    } finally {
+      edits.close();
+      vi.useRealTimers();
+    }
+  });
+
   // Sessions A and B both claim two changes of the file, each a tie A checks at A's revision and B takes as its own at
   // the next: `assert t`, then `assert u`. A's steer of the first drops unheard as the second comes, and so does B's, so
   // A's check of the second says both lines. B hears of it, as the runtime hands it on (`claimantSteer`), only what the

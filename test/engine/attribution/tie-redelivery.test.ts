@@ -93,6 +93,46 @@ it.each([
   }
 });
 
+/** Runs `before` as the first check of a tie (`auditGeneratedEdits`) begins: the check goes on once it resolves. */
+function atFirstTieCheck(before: () => Promise<void>) {
+  const audit = CheckoutCodeRuleRouter.prototype.auditGeneratedEdits;
+  let reached = false;
+  return vi.spyOn(CheckoutCodeRuleRouter.prototype, "auditGeneratedEdits").mockImplementation(async function (this: CheckoutCodeRuleRouter, ...args) {
+    if (!reached && args[1].attributed?.attribution === "tie") {
+      reached = true;
+      await before();
+    }
+    return await audit.apply(this, args);
+  });
+}
+
+// A program declared both A and B write the file and adds a line that breaks the rule: a tie, found at C's turn end.
+// A's check of it throws once, so the walk hands the change to both again, and A's next check of it steers B.
+it("delivers a tie's finding once when the tie is handed again after its first check threw", { timeout: 60_000 }, async () => {
+  const s = await scene();
+  let threw = false;
+  const failing = atFirstTieCheck(async () => {
+    threw = true;
+    throw new Error("the check failed");
+  });
+  try {
+    await s.session("a", s.main);
+    const b = await s.session("b", s.main);
+    const c = await s.session("c", s.main);
+    const file = join(s.main, "src", "app.py");
+    await s.declare({ sessionId: "a", paths: [file] });
+    await s.declare({ sessionId: "b", paths: [file] });
+    await s.writes(file, `${CLEAN}print(2)\n`);
+    await c.turnEnd();
+    await s.settle();
+    const heard = [await b.next(), await b.turnEnd(), await b.next()].flatMap(reply => reply.steers);
+    expect({ threw, heard }).toEqual({ threw: true, heard: [said(2)] });
+  } finally {
+    failing.mockRestore();
+    await s.close();
+  }
+});
+
 it("delivers a tie's finding once when the writer's change moves the file on before it hears it", { timeout: 60_000 }, async () => {
   const s = await scene();
   try {

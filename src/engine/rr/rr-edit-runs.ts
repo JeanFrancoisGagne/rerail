@@ -235,6 +235,15 @@ export interface KeptBase {
 }
 
 /**
+ * Whether a tie's claim measured from `kept` is of the change a tie handed now measures from `base`: a change handed
+ * again, after its first handing's check threw, was put back or was superseded, measures from the same preimage and
+ * takes that claim's place; a second tie of the file measures from the text the first one left, and keeps its own.
+ */
+export function sameTie(kept: ReportBase, base: ReportBase): boolean {
+  return kept.previousText === base.previousText && kept.previousReadError === base.previousReadError;
+}
+
+/**
  * What a session write whose preimage is `edit` measures its lines from, where each of `kept` (the oldest first) holds
  * lines no steer brought the agent, and `newest` is the text the file's newest claim left, heard or not (the last of
  * `kept`'s where not given). One claim that left the newest text measures from its base. Several, or one a later claim
@@ -700,12 +709,15 @@ export class OwedEdits {
    * check's steer reaches the session at that revision (`steerTied`), so the record holds it beside the file's own
    * steers, and a newer revision that drops it before the agent hears it checks the tie's lines again (`note`,
    * `#recoverDropped`), whether or not the record still owes the file's earlier lines. Until the runtime holds that
-   * steer (`tieSteered`), a newer revision owes its lines.
+   * steer (`tieSteered`), a newer revision owes its lines. The same change handed again replaces its earlier claim
+   * (`sameTie`), so the tie's lines are owed once.
    */
   adopt(file: Gathered, run: Retry): void {
     if (file.mode === "log") return;
+    const path = fileKey(file);
     const report = { base: file.base, written: file.edit.generatedText };
-    this.#send(fileKey(file), { file, report, run, discarded: false, tied: true, steered: false });
+    this.#keepSent(path, (this.#sent.get(path) ?? []).filter(steer => !steer.tied || !sameTie(steer.report.base, file.base)));
+    this.#send(path, { file, report, run, discarded: false, tied: true, steered: false });
   }
 
   /** The runtime holds the steer of the tie the session took `path` from at `revision` (`adopt`): heard unless dropped. */

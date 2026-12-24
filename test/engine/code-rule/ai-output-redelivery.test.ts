@@ -320,6 +320,55 @@ it.each([
   }
 });
 
+// A tie's `t = NEEDLE` is handed to this session again: the first handing's check threw (once or twice), so its steer
+// never came, or that steer came and dropped as the change was handed again (a walk put it back). The session takes the
+// change at each handing, and the last one's steer, which carries the line, comes. The turn's end says nothing, and the
+// session's next write says only its own line.
+it.each([
+  { first: "check threw", handings: 2, next: "turn end", expected: [] },
+  { first: "check threw", handings: 3, next: "turn end", expected: [] },
+  { first: "steer dropped", handings: 2, next: "turn end", expected: [] },
+  { first: "check threw", handings: 2, next: "write", expected: [[4, [2]]] },
+])("owes a tie handed $handings times once at the $next, its first handing's $first", async ({ first, handings, next, expected }) => {
+  const root = await realpath(await temporaryDirectory());
+  const tied = { path: "a.py", language: "python", previousText: "a = 1\n", generatedText: "a = 1\nt = NEEDLE\n" } as const;
+  const queued: SteerMetadata[] = [];
+  let revision = 2;
+  let tieDropped = 0;
+  const enforcer = new NativeCodeRuleEnforcer(needleCatalog(), {
+    workspaceRoot: root, scope: "ai-output", mode: "steer",
+    steerDelivery: {
+      sourceRevision: () => revision,
+      wasUndelivered: (_session, _path, sent, lane) => lane === "native:tied" && sent <= tieDropped,
+      requestSteer: async (_session, _delivery, _content, metadata) => {
+        queued.push(metadata!);
+      },
+    },
+  });
+  try {
+    await enforcer.openWorkspace("b");
+    await writeFile(join(root, tied.path), tied.generatedText);
+    for (; revision < 1 + handings; revision += 1) {
+      await enforcer.adoptEdits("b", { revision, edits: [tied] });
+      if (first === "steer dropped") enforcer.tieSteered("native", revision, [tied.path]);
+    }
+    if (first === "steer dropped") tieDropped = 2;
+    await enforcer.adoptEdits("b", { revision, edits: [tied] });
+    enforcer.tieSteered("native", revision, [tied.path]);
+    await enforcer.settleGeneratedEdits();
+    if (next === "turn end") enforcer.turnEnded();
+    else {
+      revision += 1;
+      const appended = { ...tied, previousText: tied.generatedText, generatedText: `${tied.generatedText}z = NEEDLE\n` };
+      await enforcer.auditGeneratedEdits("b", { revision, checkpoints: ["edit"], edits: [appended] });
+    }
+    await enforcer.settleGeneratedEdits();
+    expect(queued.map(steer => [steer.revision, steer.generatedEdit?.violations.map(item => item.span?.startLine)])).toEqual(expected);
+  } finally {
+    await enforcer.close();
+  }
+});
+
 // Another session's evaluator checked a tie, `t = NEEDLE` below the session's text, that this session took as its own at
 // revision 2; that check's steer reached this session in the native lane, its drops kept under "native:tied". Another
 // program's `e = 1` above drops it before the agent hears it, or the agent hears it. An earlier steer of the session's,

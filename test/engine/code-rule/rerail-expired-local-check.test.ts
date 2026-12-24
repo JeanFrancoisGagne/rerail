@@ -267,6 +267,40 @@ it.each([
   }
 });
 
+// A tie's `assert t` is handed to this session again: the first handing's check threw (once or twice), so its steer
+// never came, or that steer came and dropped as the change was handed again (a walk put it back). The session takes the
+// change at each handing, the last one's steer comes, and the next event says nothing: that steer carries the line.
+it.each([
+  { first: "check threw", handings: 2 },
+  { first: "check threw", handings: 3 },
+  { first: "steer dropped", handings: 2 },
+] as const)("owes a tie handed $handings times once, its first handing's $first", async ({ first, handings }) => {
+  worker.gate.resolve();
+  const drops = droppedSteers();
+  const scene: TieScene = { ...await rerailEnforcer("again", drops), drops };
+  try {
+    const tied = "x = 1\nassert t\n";
+    const handed = async (revision: number) =>
+      await scene.enforcer.adoptEdits("again", { revision, edits: [{ path: "a.py", language: "python", previousText: "x = 1\n", generatedText: tied }] });
+    await writeFile(join(scene.root, "a.py"), tied);
+    const last = 1 + handings;
+    for (let revision = 2; revision < last; revision += 1) {
+      await handed(revision);
+      if (first === "steer dropped") scene.enforcer.tieSteered("rr-local", revision, ["a.py"]);
+    }
+    if (first === "steer dropped") drops.drop({ revision: 2, scope: ["a.py"], lane: "rr-local:tied" }, last);
+    else drops.move("a.py", last);
+    await handed(last);
+    scene.enforcer.tieSteered("rr-local", last, ["a.py"]);
+    await settled(scene);
+    await scene.enforcer.refreshCodeRules();
+    await settled(scene);
+    expect(scene.steers).toEqual([]);
+  } finally {
+    await scene.enforcer.close();
+  }
+});
+
 // Sessions A and B both claim two changes of a.py, each a tie A checks at A's revision and B takes as its own at the
 // next: `assert t`, then `assert u`. A's steer of the first drops unheard as the second comes, and so does B's, so A's
 // check of the second says both lines. B hears of it, as the runtime hands it on (`claimantSteer`), only what the second

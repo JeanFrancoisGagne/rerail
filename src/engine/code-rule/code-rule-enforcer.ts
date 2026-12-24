@@ -8,7 +8,7 @@ import { dirname, join, posix, relative, resolve, sep } from "node:path";
 import { setImmediate as yieldToHost, setTimeout as pause } from "node:timers/promises";
 import { editViolations, hasSurvivingGeneratedLines, type ReportBase } from "./edit-findings/generated-lines.js";
 import { deliverSteer, laneDrops, steerSourceOf, type SteerTarget, tiedLane } from "./edit-findings/steer-publication.js";
-import { type Gathered, type KeptBase, measuredBase, OwedEdits } from "../rr/rr-edit-runs.js";
+import { type Gathered, type KeptBase, measuredBase, OwedEdits, sameTie } from "../rr/rr-edit-runs.js";
 import { CheckoutRerailRuns, type StreamedAuditResults } from "../rr/rr-checkout-runs.js";
 import { z } from "zod";
 import {
@@ -1291,11 +1291,13 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
    * The runtime has already dropped any queued steer for the older write: the writer's claims it did not hear stay, and
    * the tie's own steer, which another session's check sends, is held beside them as a claim of its own, heard or dropped
    * apart from them (`#unheard`), and owed until the runtime holds it (`tieSteered`). The next edit, or check again,
-   * measures each claim's lines from its own preimage.
+   * measures each claim's lines from its own preimage. The same change handed again replaces its earlier claim
+   * (`sameTie`).
    */
   #measureFromTie(edit: CodeRuleEdit, revision: number): void {
     const tie: OwedClaim = { base: edit, written: edit.generatedText, published: false, revision, tied: true };
-    this.#unreported.set(edit.path, [...this.#unheard(edit.path, revision), tie]);
+    const others = this.#unheard(edit.path, revision).filter(claim => claim.tied !== true || !sameTie(claim.base, edit));
+    this.#unreported.set(edit.path, [...others, tie]);
   }
 
   /**
