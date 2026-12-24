@@ -369,7 +369,9 @@ tie's lines again where a newer revision dropped the tie's steer before the agen
 edit. The tie's steer reaches it through its own runtime at that revision (`steerTied`), as the steer of the findings in
 the lines the tie wrote since the text it was made from: the first claimant's own steer also carries the lines its
 session still owed of the file, which are no other claimant's (`SteerMetadata.claimants`). A claimant no reader held,
-which took no claim of the tie, is owed the first claimant's whole steer. Sessions reading the folder
+which took no claim of the tie, is owed the first claimant's whole steer; once it opened again and took that steer back,
+the next tie of the file hands it that tie's whole steer, since its return drops the kept one if the file changed.
+Sessions reading the folder
 that did not make a claimed change keep its text as another writer's, with no audit. Attribution and claimants travel
 with the edit to the audit's start (`CodeRuleEditBatch.attributed`). A change no agent claims goes to the evaluator of
 the first session

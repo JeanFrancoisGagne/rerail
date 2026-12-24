@@ -2511,6 +2511,8 @@ export class CodeRuleBridge {
   readonly #adopted = new Map<string, { readonly session: string; readonly revision: number; readonly own: number }>();
   /** Hands the session a steer a tie's audit in another session's evaluator found for it (`steerTied`). */
   readonly #onTiedSteer: ((content: string, metadata: SteerMetadata) => Promise<unknown>) | undefined;
+  /** Whether the session took back, as it opened, a steer kept for it of one of the files (`keptAway`). */
+  readonly #keptAway: ((paths: readonly string[]) => boolean) | undefined;
   /** Tells the session's agent of a change no agent made to a file it wrote, once the file is quiet (`onChangedFile`). */
   readonly #onChangedFile: ((path: string, agentId: string | undefined) => void) | undefined;
   /** The walk of the other worktrees this session shares with others (`worktreeWalks`), else its own, made on first use. */
@@ -2742,6 +2744,11 @@ export class CodeRuleBridge {
        */
       onTiedSteer?: (content: string, metadata: SteerMetadata) => Promise<unknown>;
       /**
+       * Whether the session took back as it opened a steer kept for it while no reader held it that names one of
+       * `paths` (as the session names them); each file answers once (`steerTied`).
+       */
+      keptAway?: (paths: readonly string[]) => boolean;
+      /**
        * Tells the session's agent `agentId` (its own when undefined) that `path`, a file it wrote, as the session names it,
        * was changed by no agent's call, once the file is quiet (docs/attribution-registry.md, C18).
        */
@@ -2790,6 +2797,7 @@ export class CodeRuleBridge {
     this.#sessionTextBytes = options.sessionTextBytes ?? MAX_SESSION_TEXT_BYTES;
     this.#readers = options.readers ?? new CheckoutReaders();
     this.#onTiedSteer = options.onTiedSteer;
+    this.#keptAway = options.keptAway;
     this.#onChangedFile = options.onChangedFile;
     this.#rerailStateGiven = options.rerailState ?? [];
   }
@@ -3412,7 +3420,8 @@ export class CodeRuleBridge {
    * `metadata` names this session's revision and paths, which the other session takes at its own (`#takeTiedSteer`).
    * An open session takes it as a tie's claimants hear it (`claimantSteer`): the findings of the tie's own lines, which
    * its records measure the tie from, without those this session still owed of the files; nothing where those hold no
-   * steering finding, or where it took a newer change of those paths since. For a session no reader holds (suspended,
+   * steering finding, or where it took a newer change of those paths since. One that took back as it opened a steer kept
+   * for it of those files takes the whole steer (`#heardOf`). For a session no reader holds (suspended,
    * ended, or still opening), which took no claim of the tie, the steer's files (absolute) and that session's agents the
    * audit spoke for, which its runtime may keep for it, the whole steer as before (undefined where an open session was
    * handed it).
@@ -3425,12 +3434,27 @@ export class CodeRuleBridge {
     const scope = named.map(path => resolve(root, path));
     const tied = this.#readers.session(sessionId);
     if (tied !== undefined) {
-      const heard = claimantSteer(content, metadata);
+      const heard = tied.#heardOf(scope, content, metadata);
       if (heard !== undefined) await tied.#takeTiedSteer(from, scope, heard.content, heard.metadata);
       return undefined;
     }
     const agents = named.flatMap(path => this.#agentsOfPath.get(path) ?? []).filter(agent => agent.sessionId === sessionId);
     return { files: scope, agents: [...new Set(agents.map(agent => agent.agentId))] };
+  }
+
+  /**
+   * What this session, a tie's other claimant, hears of a steer `content` with `metadata` of `scope` (absolute): what a
+   * tie's claimants hear (`claimantSteer`), or the whole steer where it took back as it opened a steer kept for it of
+   * one of those files (`keptAway`). That kept steer told it of the lines the checking session then owed, not as a claim
+   * of its own records, and the file check at its return drops it once the file changed (`#stillOwed`); the whole steer
+   * tells it of them again.
+   */
+  #heardOf(scope: readonly string[], content: string, metadata: SteerMetadata): { content: string; metadata: SteerMetadata } | undefined {
+    const root = this.#discovery?.root;
+    const named = root === undefined ? [] : scope.map(path => this.#folderPaths.toSession(sessionPath(root, path)));
+    if (this.#keptAway?.(named) !== true) return claimantSteer(content, metadata);
+    const { claimants: _claimants, ...whole } = metadata;
+    return { content, metadata: whole };
   }
 
   /**

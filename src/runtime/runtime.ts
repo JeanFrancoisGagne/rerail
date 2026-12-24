@@ -1134,6 +1134,19 @@ async function sessionScope(descriptor: AdapterSession, files: readonly string[]
   return files.map(file => relative(folder, file).split(sep).join("/"));
 }
 
+/**
+ * Whether a tie's steer of `paths` (session-relative) names a file one of `steers`, the steers a session took back from
+ * its ledger as it opened, named; each file answers once (`CodeRuleBridge`'s `keptAway`).
+ */
+function keptAwayOf(steers: readonly Kept<PendingSteer>[]): (paths: readonly string[]) => boolean {
+  const named = new Set(steers.flatMap(steer => steer.scope));
+  return paths => {
+    const kept = paths.some(path => named.has(path));
+    for (const path of paths) named.delete(path);
+    return kept;
+  };
+}
+
 /** The deliveries of `steer` to each of its agents of the session `descriptor`. */
 function unheldDeliveries(descriptor: AdapterSession, steer: UnheldSteer): AdapterDelivery[] {
   return steer.agents.map(agentId => ({
@@ -3351,6 +3364,8 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
       readers: this.#worktreeWalks.readers,
       // A tie another session's evaluator audited steers this session too, as its own audit's steer would.
       onTiedSteer: async (content, metadata) => await steerDelivery.requestSteer(session.sessionId, "steer", content, metadata),
+      // The files of the steers kept for the session while it was suspended, which it took back as it opened.
+      keptAway: keptAwayOf(opened.owed.steers),
       // A change no agent made to a file the session's agent wrote reaches it as a note once the file is quiet.
       onChangedFile: (path, agentId) => this.#queueChangedFileNote(opened, path, agentId),
       // Rerail's own records and database, wherever they are kept: no reader takes a change of them in.

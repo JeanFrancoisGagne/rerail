@@ -133,6 +133,46 @@ it("delivers a tie's finding once when the tie is handed again after its first c
   }
 });
 
+// A program declared that A wrote line 1, which A's agent has not heard yet. It declares B too and adds line 2: a tie A's
+// evaluator checks while B's session is suspended, which keeps A's warning for B. A person then adds a clean line, a
+// tie again, and B comes back: the kept warning no longer speaks for the file, and A's warning of the person's change,
+// handed to B whole, tells B of line 2, and of line 1, which only A wrote, as the warning A still owes says it.
+it("delivers a tie's finding to a session suspended as it was checked, back after a person's change", { timeout: 60_000 }, async () => {
+  const s = await scene();
+  const checking = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const holding = atFirstTieCheck(async () => {
+    checking.resolve();
+    await gate.promise;
+  });
+  try {
+    await s.session("a", s.main);
+    const b = await s.session("b", s.main);
+    const c = await s.session("c", s.main);
+    const file = join(s.main, "src", "app.py");
+    await s.declare({ sessionId: "a", paths: [file] });
+    await s.writes(file, BREAKS);
+    await c.turnEnd();
+    await s.settle();
+    await s.declare({ sessionId: "b", paths: [file] });
+    const tied = `${BREAKS}print(2)\n`;
+    await s.writes(file, tied);
+    const walked = c.turnEnd();
+    await checking.promise;
+    await b.suspend();
+    gate.resolve();
+    await walked;
+    await s.settle();
+    await s.personWrites(file, `${tied}y = 3\n`);
+    const heard = [await b.next(), await b.turnEnd(), await b.next()].flatMap(reply => reply.steers);
+    expect(heard).toEqual([said(1), said(2)]);
+  } finally {
+    gate.resolve();
+    holding.mockRestore();
+    await s.close();
+  }
+});
+
 it("delivers a tie's finding once when the writer's change moves the file on before it hears it", { timeout: 60_000 }, async () => {
   const s = await scene();
   try {
