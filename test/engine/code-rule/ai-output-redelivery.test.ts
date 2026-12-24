@@ -6,7 +6,7 @@ import type { AdapterDelivery } from "../../../src/engine/adapter-contract.js";
 import { NativeCodeRuleEnforcer } from "../../../src/engine/code-rule/code-rule-enforcer.js";
 import { SqliteAuditStore } from "../../../src/engine/audit/audit-store.js";
 import { codeRuleSchema } from "../../../src/engine/code-rule/code-rule-schema.js";
-import type { SteerMetadata } from "../../../src/engine/code-rule/code-rule.js";
+import { claimantSteer, type CodeRuleEdit, type SteerMetadata } from "../../../src/engine/code-rule/code-rule.js";
 import { loadNativeBinding } from "../../../src/engine/native/native.js";
 import { RerailRuntime } from "../../../src/runtime/index.js";
 import { temporaryDirectories, testEmbedder } from "../../support/hook-events.js";
@@ -380,28 +380,17 @@ const PAST_THE_TIE = {
     await writeFile(join(root, "a.py"), "e = 1\na = 1\nt = NEEDLE\n");
     drops.move("a.py", 3);
   },
-  // The adoption's own reading of the rules takes the older tie's lines up, but that read of the file waits for the
-  // newer tie's revision, which the adoption gives the file meanwhile, so the next event checks them.
-  "a newer tie": async (enforcer: NativeCodeRuleEnforcer, root: string, drops: ReturnType<typeof droppedSteers>) => {
-    const newer = "a = 1\nt = NEEDLE\nu = NEEDLE\n";
-    await writeFile(join(root, "a.py"), newer);
-    drops.move("a.py", 3);
-    await enforcer.adoptEdits("tied", { revision: 3, edits: [{ path: "a.py", language: "python", previousText: "a = 1\nt = NEEDLE\n", generatedText: newer }] });
-    enforcer.tieSteered("native", 3, ["a.py"]);
-    await enforcer.settleGeneratedEdits();
-  },
   "nothing": async (_enforcer: NativeCodeRuleEnforcer, _root: string, drops: ReturnType<typeof droppedSteers>) => drops.move("a.py", 2),
 };
 
 // Another session's evaluator checks a tie, `t = NEEDLE` below the session's text, that this session took as its own at
-// revision 2. Before that check's steer reaches the session, another program's `e = 1` above, or a newer tie's
-// `u = NEEDLE` below, whose steer the agent hears, takes the file to revision 3, and the session refuses the late steer.
-// The next event or turn's end says `t = NEEDLE` once, where the file holds it; a tie still at its revision is left to
-// its own steer.
+// revision 2. Before that check's steer reaches the session, another program's `e = 1` above takes the file to revision
+// 3, and the session refuses the late steer. The next event or turn's end says `t = NEEDLE` once, where the file holds
+// it; a tie still at its revision is left to its own steer. A newer tie in place of that program's change is the case
+// below.
 it.each([
   { next: "another program's change", end: "event", steered: [[3, [2]]] },
   { next: "another program's change", end: "turn end", steered: [[3, [2]]] },
-  { next: "a newer tie", end: "event", steered: [[3, [1]]] },
   { next: "nothing", end: "event", steered: [] },
 ] as const)("says a tie's native line the session refused once at the $end after $next", async ({ next, end, steered }) => {
   const root = await realpath(await temporaryDirectory());
@@ -425,6 +414,117 @@ it.each([
     expect(queued.map(steer => [steer.revision, steer.generatedEdit?.violations.map(item => item.span?.startLine)])).toEqual(steered);
   } finally {
     await enforcer.close();
+  }
+});
+
+/** Who a tie of a.py is attributed to: sessions A and B, whose first claimant A's evaluator checks it. */
+const TIE = { attribution: "tie", claimants: [{ sessionId: "a" }, { sessionId: "b" }] } as const;
+
+/**
+ * Sessions A and B in a checkout at `root`. B takes each tie A's evaluator checks (`tie`) as its own at the revision
+ * after A's, and the runtime hands B what A's steer of the tie says to its other claimants (`claimantSteer`): B hears
+ * that (`toB`) and what its own checks steer.
+ */
+async function twoClaimants(root: string) {
+  const drops = { a: droppedSteers(), b: droppedSteers() };
+  const steers = { a: [] as SteerMetadata[], b: [] as SteerMetadata[], toB: [] as SteerMetadata[] };
+  const ties = new Set<number>();
+  const b = new NativeCodeRuleEnforcer(needleCatalog(), {
+    workspaceRoot: root, scope: "ai-output", mode: "steer",
+    steerDelivery: { ...drops.b, requestSteer: async (_session, _delivery, _content, metadata) => { steers.b.push(metadata!); } },
+  });
+  const a = new NativeCodeRuleEnforcer(needleCatalog(), {
+    workspaceRoot: root, scope: "ai-output", mode: "steer",
+    steerDelivery: {
+      ...drops.a,
+      requestSteer: async (_session, _delivery, content, metadata) => {
+        steers.a.push(metadata!);
+        const heard = ties.has(metadata!.revision) ? claimantSteer(content, metadata!) : undefined;
+        if (heard === undefined) return;
+        b.tieSteered("native", metadata!.revision + 1, metadata!.scope);
+        steers.toB.push({ ...heard.metadata, revision: metadata!.revision + 1 });
+      },
+    },
+  });
+  await a.openWorkspace("a");
+  await b.openWorkspace("b");
+  const lines = (list: SteerMetadata[]) => list.map(steer => [steer.revision, steer.generatedEdit?.violations.map(item => item.span?.startLine)]);
+  return {
+    a, b, drops,
+    /** A's evaluator checks `edit`, a tie, at `revision`, and B takes it at the next. */
+    async tie(revision: number, edit: CodeRuleEdit) {
+      ties.add(revision);
+      await a.auditGeneratedEdits("a", { revision, checkpoints: ["edit"], edits: [edit], attributed: TIE });
+      await b.adoptEdits("b", { revision: revision + 1, edits: [edit] });
+    },
+    steers,
+    heard: () => ({ ownOfA: lines(steers.a), toB: lines(steers.toB), ownOfB: lines(steers.b) }),
+    close: async () => {
+      await a.close();
+      await b.close();
+    },
+  };
+}
+
+// Sessions A and B both claim two changes of a.py, each a tie A's evaluator checks at A's revision and B takes as its
+// own at the next: `t = NEEDLE`, then `u = NEEDLE`. When the second comes, A's agent had heard A's steer of the first,
+// or A had not checked the first, or A's steer of it dropped unheard; B never heard the first, its steer dropped as B
+// took the second or never sent. A's check of the second says what A still owes. B hears of it only what the second
+// tie wrote, and its own next event says the first tie's line once.
+it.each([
+  { a: "heard the first", ownOfA: [[1, [1]], [2, [2]]], toB: [[2, [1]], [3, [2]]] },
+  { a: "had not checked the first", ownOfA: [[2, [1, 2]]], toB: [[3, [2]]] },
+  { a: "dropped the first unheard", ownOfA: [[1, [1]], [2, [1, 2]]], toB: [[2, [1]], [3, [2]]] },
+] as const)("says each tie's native line once to the other claimant when A $a", async ({ a, ownOfA, toB }) => {
+  const root = await realpath(await temporaryDirectory());
+  const two = await twoClaimants(root);
+  const first = { path: "a.py", language: "python", previousText: "a = 1\n", generatedText: "a = 1\nt = NEEDLE\n" } as const;
+  const second = { ...first, previousText: first.generatedText, generatedText: `${first.generatedText}u = NEEDLE\n` };
+  try {
+    await writeFile(join(root, "a.py"), first.generatedText);
+    if (a === "had not checked the first") pump.held = Promise.withResolvers<void>();
+    await two.tie(1, first);
+    if (a !== "had not checked the first") {
+      await two.a.settleGeneratedEdits();
+      if (a === "dropped the first unheard") two.drops.a.drop(two.steers.a[0], 2);
+      two.drops.b.drop({ revision: 2, scope: ["a.py"], lane: "native:tied" }, 3);
+    }
+    await writeFile(join(root, "a.py"), second.generatedText);
+    two.drops.b.move("a.py", 3);
+    await two.tie(2, second);
+    pump.held?.resolve();
+    await two.a.settleGeneratedEdits();
+    await two.b.settleGeneratedEdits();
+    two.b.refreshCodeRules();
+    await two.b.settleGeneratedEdits();
+    expect(two.heard()).toEqual({ ownOfA, toB, ownOfB: [[3, [1]]] });
+  } finally {
+    pump.held?.resolve();
+    pump.held = undefined;
+    await two.close();
+  }
+});
+
+// A wrote `x = NEEDLE` itself, and A's steer of it dropped unheard as A's revision 2 came. A and B then tie on a clean
+// `t = 1` below it: A's check of the tie says `x = NEEDLE` again, a line B never wrote, so B is handed nothing.
+it("hands the other claimant nothing of the line its checker still owed when the tie's own lines are clean", async () => {
+  const root = await realpath(await temporaryDirectory());
+  const two = await twoClaimants(root);
+  const own = { path: "a.py", language: "python", previousText: "a = 1\n", generatedText: "a = 1\nx = NEEDLE\n" } as const;
+  const tied = { ...own, previousText: own.generatedText, generatedText: `${own.generatedText}t = 1\n` };
+  try {
+    await writeFile(join(root, "a.py"), own.generatedText);
+    await two.a.auditGeneratedEdits("a", { revision: 1, checkpoints: ["edit"], edits: [own] });
+    await two.a.settleGeneratedEdits();
+    two.drops.a.drop(two.steers.a[0], 2);
+    await writeFile(join(root, "a.py"), tied.generatedText);
+    await two.tie(2, tied);
+    await two.a.settleGeneratedEdits();
+    two.b.refreshCodeRules();
+    await two.b.settleGeneratedEdits();
+    expect(two.heard()).toEqual({ ownOfA: [[1, [1]], [2, [1]]], toB: [], ownOfB: [] });
+  } finally {
+    await two.close();
   }
 });
 

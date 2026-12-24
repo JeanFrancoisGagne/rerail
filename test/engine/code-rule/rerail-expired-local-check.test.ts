@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import type { AuditAttributed, AuditInput, AuditRecorder, AuditResult } from "../../../src/engine/audit/audit.js";
-import type { RuleSteerDelivery, SteerMetadata } from "../../../src/engine/code-rule/code-rule.js";
+import { claimantSteer, type RuleSteerDelivery, type SteerMetadata } from "../../../src/engine/code-rule/code-rule.js";
 import type { CodeRuleDslCatalog, RerailRuleEntry } from "../../../src/engine/code-rule/code-rule-dsl-catalog.js";
 import { bundledCodeRuleDslDirectory } from "../../../src/engine/code-rule/code-rule-compile.js";
 import { NativeCodeRuleEnforcer } from "../../../src/engine/code-rule/code-rule-enforcer.js";
@@ -66,12 +66,13 @@ interface WriteBatch {
 }
 
 /**
- * An enforcer of session `sessionId` in ai-output scope over a new checkout whose one `.rerail` rule is file-local, its
- * audits and steers recorded, and its writes of a file: each puts `generatedText` on disk, then reports the edit.
+ * An enforcer of session `sessionId` in ai-output scope over a new checkout, or another session's at `at`, whose one
+ * `.rerail` rule is file-local, its audits and steers recorded, and its writes of a file: each puts `generatedText` on
+ * disk, then reports the edit.
  */
-async function rerailEnforcer(sessionId: string, delivery: Omit<RuleSteerDelivery, "requestSteer"> = {}) {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "rerail-expired-local-")));
-  roots.push(root);
+async function rerailEnforcer(sessionId: string, delivery: Omit<RuleSteerDelivery, "requestSteer"> = {}, at?: string) {
+  const root = at ?? await realpath(await mkdtemp(join(tmpdir(), "rerail-expired-local-")));
+  if (at === undefined) roots.push(root);
   const capabilitiesPath = join(root, "capabilities.json");
   await writeFile(capabilitiesPath, await readFile(join(bundledCodeRuleDslDirectory(), "capabilities.json")));
   const json = testCodeRuleCatalog([], capabilitiesPath);
@@ -235,25 +236,17 @@ const PAST_THE_TIE = {
     await writeFile(join(scene.root, "a.py"), `import os\n${tied}`);
     scene.drops.move("a.py", 3);
   },
-  "a newer tie": async (scene: TieScene, tied: string) => {
-    const newer = `${tied}assert u\n`;
-    await writeFile(join(scene.root, "a.py"), newer);
-    scene.drops.move("a.py", 3);
-    await scene.enforcer.adoptEdits("refused", { revision: 3, edits: [{ path: "a.py", language: "python", previousText: tied, generatedText: newer }] });
-    scene.enforcer.tieSteered("rr-local", 3, ["a.py"]);
-  },
   "nothing": async (scene: TieScene) => scene.drops.move("a.py", 2),
 };
 
 // Another session's evaluator checks a tie, `assert t` below the session's text, that this session took as its own at
 // revision 2, its drops kept under "rr-local:tied". Before that check's steer reaches the session, another program's
-// `import os` above, or a newer tie's `assert u` below, whose steer the agent hears, takes the file to revision 3, and
-// the session refuses the late steer. The next event or turn's end says `assert t` once, where the file holds it; a tie
-// still at its revision is left to its own steer.
+// `import os` above takes the file to revision 3, and the session refuses the late steer. The next event or turn's end
+// says `assert t` once, where the file holds it; a tie still at its revision is left to its own steer. A newer tie in
+// place of that program's change is the case after this one.
 it.each([
   { next: "another program's change", end: "event", steered: [[3, [2]]] },
   { next: "another program's change", end: "turn end", steered: [[3, [2]]] },
-  { next: "a newer tie", end: "event", steered: [[3, [1]]] },
   { next: "nothing", end: "event", steered: [] },
 ] as const)("says a tie's line the session refused once at the $end after $next", async ({ next, end, steered }) => {
   worker.gate.resolve();
@@ -270,5 +263,47 @@ it.each([
     expect(scene.steers.map(steer => [steer?.revision, steer?.generatedEdit?.violations.map(item => item.span?.startLine)])).toEqual(steered);
   } finally {
     await scene.enforcer.close();
+  }
+});
+
+// Sessions A and B both claim two changes of a.py, each a tie A checks at A's revision and B takes as its own at the
+// next: `assert t`, then `assert u`. A's steer of the first drops unheard as the second comes, and so does B's, so A's
+// check of the second says both lines. B hears of it, as the runtime hands it on (`claimantSteer`), only what the second
+// tie wrote, and its own next event says `assert t` once.
+it("says a newer tie's line once and the older one's once to the other claimant when the checker still owed the older", async () => {
+  worker.gate.resolve();
+  const drops = { a: droppedSteers(), b: droppedSteers() };
+  const a: TieScene = { ...await rerailEnforcer("a", drops.a), drops: drops.a };
+  const b: TieScene = { ...await rerailEnforcer("b", drops.b, a.root), drops: drops.b };
+  const toB: SteerMetadata[] = [];
+  // B took each tie one revision after A checked it; nothing else moved B's file in between.
+  const handOn = (metadata: SteerMetadata | undefined) => {
+    const heard = claimantSteer("", metadata!);
+    if (heard === undefined) return;
+    b.enforcer.tieSteered("rr-local", metadata!.revision + 1, metadata!.scope);
+    toB.push({ ...heard.metadata, revision: metadata!.revision + 1 });
+  };
+  const attributed = { attribution: "tie", claimants: [{ sessionId: "a" }, { sessionId: "b" }] } as const;
+  const lines = (steers: readonly (SteerMetadata | undefined)[]) => steers.map(steer => [steer?.revision, steer?.generatedEdit?.violations.map(item => item.span?.startLine)]);
+  try {
+    const first = "x = 1\nassert t\n";
+    await a.write("a.py", 1, first, "x = 1\n", { attributed });
+    await b.enforcer.adoptEdits("b", { revision: 2, edits: [{ path: "a.py", language: "python", previousText: "x = 1\n", generatedText: first }] });
+    await settled(a);
+    handOn(a.steers[0]);
+    drops.a.drop(a.steers[0], 2);
+    drops.b.drop({ revision: 2, scope: ["a.py"], lane: "rr-local:tied" }, 3);
+    const second = `${first}assert u\n`;
+    await a.write("a.py", 2, second, first, { attributed });
+    await b.enforcer.adoptEdits("b", { revision: 3, edits: [{ path: "a.py", language: "python", previousText: first, generatedText: second }] });
+    await settled(a);
+    handOn(a.steers[1]);
+    b.enforcer.refreshCodeRules();
+    await settled(b);
+    expect({ ownOfA: lines(a.steers), toB: lines(toB), ownOfB: lines(b.steers) })
+      .toEqual({ ownOfA: [[1, [1]], [2, [1, 2]]], toB: [[2, [1]], [3, [2]]], ownOfB: [[3, [1]]] });
+  } finally {
+    await a.enforcer.close();
+    await b.enforcer.close();
   }
 });

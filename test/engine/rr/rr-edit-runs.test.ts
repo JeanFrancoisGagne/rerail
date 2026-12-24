@@ -7,7 +7,7 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import type { AuditInput, AuditRecorder, AuditResult, AuditScope } from "../../../src/engine/audit/audit.js";
 import type { CodeRulePlacement } from "../../../src/engine/catalog/repository-model.js";
 import { rulePackFileSchema } from "../../../src/engine/catalog/rule-packs.js";
-import type { CodeRuleEdit, RuleSteerDelivery, SteerMetadata } from "../../../src/engine/code-rule/code-rule.js";
+import { claimantSteer, type CodeRuleEdit, type RuleSteerDelivery, type SteerMetadata } from "../../../src/engine/code-rule/code-rule.js";
 import type { RerailRuleEntry, RerailRunDocument } from "../../../src/engine/code-rule/code-rule-dsl-catalog.js";
 import { RrAuditRun } from "../../../src/engine/rr/rr-audit-run.js";
 import { editRunTiming, OwedEdits, RerailEditRuns } from "../../../src/engine/rr/rr-edit-runs.js";
@@ -632,14 +632,13 @@ describe("a session's .rerail runs after its edits", () => {
   });
 
   // A tie's `assert t`, which this session took as its own at revision 2, waits for the steer of the check another
-  // session ran, its drops kept under "rr-checkout:tied". Before that steer comes, another program's `import os` above,
-  // or a newer tie's `assert u` below, whose steer the agent hears, takes the file to revision 3, and the session refuses
-  // the late steer. The next event or turn's end says `assert t` once, where the file holds it; a tie still at its
-  // revision is left to its own steer.
+  // session ran, its drops kept under "rr-checkout:tied". Before that steer comes, another program's `import os` above
+  // takes the file to revision 3, and the session refuses the late steer. The next event or turn's end says `assert t`
+  // once, where the file holds it; a tie still at its revision is left to its own steer. A newer tie in place of that
+  // program's change is the case after this one.
   it.each([
     { next: "another program's change", end: "event", now: "import os\nx = 1\nassert t\n", steered: [[3, [2]]] },
     { next: "another program's change", end: "turn end", now: "import os\nx = 1\nassert t\n", steered: [[3, [2]]] },
-    { next: "a newer tie", end: "event", now: "x = 1\nassert t\nassert u\n", steered: [[3, [1]]] },
     { next: "nothing", end: "event", now: "x = 1\nassert t\n", steered: [] },
   ] as const)("says a tie's line the session refused once at the $end after $next", async ({ next, end, now, steered }) => {
     vi.useFakeTimers();
@@ -652,10 +651,6 @@ describe("a session's .rerail runs after its edits", () => {
       edits.adopt([written(path, tied, "x = 1\n")], 2, "ai-output", "steer");
       onDisk(path, now);
       runtime.drops.move(path, next === "nothing" ? 2 : 3);
-      if (next === "a newer tie") {
-        edits.adopt([written(path, now, tied)], 3, "ai-output", "steer");
-        edits.tieSteered("rr-checkout", 3, [path]);
-      }
       if (end === "event") edits.rulesChanged();
       else edits.turnEnded();
       await vi.advanceTimersByTimeAsync(1);
@@ -664,6 +659,56 @@ describe("a session's .rerail runs after its edits", () => {
       expect(steers.map(s => [s.metadata?.revision, s.metadata?.generatedEdit?.violations.map(violation => violation.span?.startLine)])).toEqual(steered);
     } finally {
       edits.close();
+      vi.useRealTimers();
+    }
+  });
+
+  // Sessions A and B both claim two changes of the file, each a tie A checks at A's revision and B takes as its own at
+  // the next: `assert t`, then `assert u`. A's steer of the first drops unheard as the second comes, and so does B's, so
+  // A's check of the second says both lines. B hears of it, as the runtime hands it on (`claimantSteer`), only what the
+  // second tie wrote, and its own next event says `assert t` once.
+  it("says a newer tie's line once and the older one's once to the other claimant when the checker still owed the older", async () => {
+    vi.useFakeTimers();
+    const assert = rule("rr-sample-assert", [{ folder: "", mode: "steer" }]);
+    const a = session([assert], "ai-output");
+    const b = session([assert], "ai-output");
+    const path = "shop/twice-tied.py";
+    const lines = (metadata: SteerMetadata | undefined) => [metadata?.revision, metadata?.generatedEdit?.violations.map(violation => violation.span?.startLine)];
+    const toB: ReturnType<typeof lines>[] = [];
+    const checked = async (by: typeof a, text: string) => {
+      await vi.advanceTimersByTimeAsync(1);
+      by.runs.at(-1)!.end(assertsIn(assert.id, path, text));
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    // B took each tie one revision after A checked it; nothing else moved B's file in between.
+    const handOn = ({ content, metadata }: (typeof a.steers)[number]) => {
+      const heard = claimantSteer(content, metadata!);
+      if (heard === undefined) return;
+      b.edits.tieSteered("rr-checkout", metadata!.revision + 1, metadata!.scope);
+      toB.push(lines({ ...heard.metadata, revision: metadata!.revision + 1 }));
+    };
+    try {
+      const first = "x = 1\nassert t\n";
+      onDisk(path, first);
+      a.write(1, written(path, first, "x = 1\n"));
+      b.edits.adopt([written(path, first, "x = 1\n")], 2, "ai-output", "steer");
+      await checked(a, first);
+      handOn(a.steers[0]!);
+      a.runtime.drops.drop(a.steers[0]!.metadata, 2);
+      b.runtime.drops.drop({ revision: 2, scope: [path], lane: "rr-checkout:tied" }, 3);
+      const second = `${first}assert u\n`;
+      onDisk(path, second);
+      a.write(2, written(path, second, first));
+      b.edits.adopt([written(path, second, first)], 3, "ai-output", "steer");
+      await checked(a, second);
+      handOn(a.steers[1]!);
+      b.edits.rulesChanged();
+      await checked(b, second);
+      expect({ ownOfA: a.steers.map(s => lines(s.metadata)), toB, ownOfB: b.steers.map(s => lines(s.metadata)) })
+        .toEqual({ ownOfA: [[1, [1]], [2, [1, 2]]], toB: [[2, [1]], [3, [2]]], ownOfB: [[3, [1]]] });
+    } finally {
+      a.edits.close();
+      b.edits.close();
       vi.useRealTimers();
     }
   });
