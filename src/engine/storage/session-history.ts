@@ -4,6 +4,13 @@ export function receiptSize(payload: string): string {
   return `CASE WHEN json_valid(${payload}) THEN max(1, coalesce(json_array_length(${payload}, '$.ruleIds'), 0)) ELSE 0 END`;
 }
 
+// The reader counts distinct violations once per changed session. Invalidate in the writer's transaction, including
+// writes from older builds. A new stamp on insert also distinguishes a session id re-used after a reset.
+const mark = (where: string) => `UPDATE sessions SET violation_stamp = hex(randomblob(16)) WHERE ${where};`;
+const claimants = (row: string) => `session_id IN (SELECT session_id FROM audit_claimants WHERE audit_id = ${row}.audit_id)`;
+const affected = (row: string) => `${mark(`session_id = ${row}.session_id`)}
+    ${mark(`${row}.session_id IS NULL AND ${claimants(row)}`)}`;
+
 /** The all-time figure a stamp keeps: the audits' (findings, claims, rule set uses) or the steers' (receipts, notes). */
 export type StampedPart = "audits" | "steers";
 const BOTH: readonly StampedPart[] = ["audits", "steers"];
@@ -287,16 +294,12 @@ const activityHistory = [
     ${oldSteers} ${newSteers} ${stamp(bothNotes, "1", STEERS)} END`,
   // An audit's rule set uses are its count of audits per rule: a new audit's come with it.
   `CREATE TRIGGER IF NOT EXISTS \`activity_uses_delete\` AFTER DELETE ON audit_rule_set_uses BEGIN ${stamp(ownedRepositories("OLD"), "1", ["audits"])} END`,
-  // A claim of an audit no session owns shares its findings with the claimant.
-  ...(["NEW", "OLD"] as const).map(row => `CREATE TRIGGER IF NOT EXISTS \`scope_claim_${row === "NEW" ? "insert" : "delete"}\`
-    AFTER ${row === "NEW" ? "INSERT" : "DELETE"} ON audit_claimants
-    WHEN EXISTS (SELECT 1 FROM audit_violations WHERE audit_id = ${row}.audit_id AND session_id IS NULL) BEGIN
-    ${stamp(claimRepositories(row))}
-  END`),
 ];
 
-/** Activity, page total and the event and steer counts. The other session columns used in the order are part of the
- * index expression, so closing or reopening a session with no event moves it too. */
+const receipt = (row: "NEW" | "OLD") => mark(`session_id = ${row}.session_id AND ${row}.kind = 'steering-delivered'`);
+
+/** Activity, page total and the inputs to violation, delivery and decline counts. The other session columns used
+ * in the order are part of the index expression, so closing or reopening a session with no event moves it too. */
 export const SESSION_HISTORY_STATEMENTS = [
   ...checkoutHistory,
   ...activityHistory,
@@ -318,6 +321,7 @@ export const SESSION_HISTORY_STATEMENTS = [
   `CREATE TRIGGER IF NOT EXISTS \`sessions_page_insert\` AFTER INSERT ON sessions BEGIN
     INSERT INTO session_totals (id, total, first_start) VALUES (1, 1, NEW.started_at)
       ON CONFLICT(id) DO UPDATE SET total = total + 1, first_start = min(coalesce(first_start, excluded.first_start), excluded.first_start);
+    ${mark("session_id = NEW.session_id")}
   END`,
   `CREATE TRIGGER IF NOT EXISTS \`sessions_page_delete\` AFTER DELETE ON sessions BEGIN
     UPDATE session_totals SET total = total - 1 WHERE id = 1;
@@ -335,6 +339,7 @@ export const SESSION_HISTORY_STATEMENTS = [
   `CREATE TRIGGER IF NOT EXISTS \`events_page_delete\` AFTER DELETE ON events BEGIN
     ${countOne("OLD", "-")}
     ${moveInterval("OLD.session_id")}
+    ${receipt("OLD")}
   END`,
   `CREATE TRIGGER IF NOT EXISTS \`events_page_update\` AFTER UPDATE OF session_id, sequence, observed_at, kind, payload_json ON events
   WHEN OLD.kind = 'steering-delivered' OR NEW.kind = 'steering-delivered' OR OLD.session_id <> NEW.session_id
@@ -343,5 +348,34 @@ export const SESSION_HISTORY_STATEMENTS = [
     ${countOne("NEW", "+")}
     ${moveInterval("OLD.session_id")}
     ${moveInterval("NEW.session_id")}
+    ${receipt("OLD")}
+    ${receipt("NEW")}
+  END`,
+  `CREATE TRIGGER IF NOT EXISTS \`audits_page_finish\` AFTER UPDATE OF finished_at ON audits
+  WHEN OLD.finished_at IS NOT NEW.finished_at AND EXISTS (SELECT 1 FROM audit_violations WHERE audit_id = NEW.audit_id) BEGIN
+    ${affected("NEW")}
+  END`,
+  ...["INSERT", "DELETE"].flatMap(action => {
+    const row = action === "INSERT" ? "NEW" : "OLD";
+    return [
+      `CREATE TRIGGER IF NOT EXISTS \`violations_page_${action.toLowerCase()}\` AFTER ${action} ON audit_violations BEGIN
+        ${affected(row)}
+      END`,
+      // A second claimant changes the shared count of the first one. On delete include the departing session too.
+      `CREATE TRIGGER IF NOT EXISTS \`claims_page_${action.toLowerCase()}\` AFTER ${action} ON audit_claimants
+      WHEN EXISTS (SELECT 1 FROM audit_violations WHERE audit_id = ${row}.audit_id AND session_id IS NULL) BEGIN
+        ${mark(`session_id = ${row}.session_id OR ${claimants(row)}`)}
+        ${stamp(claimRepositories(row))}
+      END`,
+      `CREATE TRIGGER IF NOT EXISTS \`feedback_page_${action.toLowerCase()}\` AFTER ${action} ON steer_feedback BEGIN
+        ${mark(`session_id = ${row}.session_id`)}
+      END`,
+    ];
+  }),
+  `CREATE TRIGGER IF NOT EXISTS \`claims_page_update\` AFTER UPDATE OF session_id, audit_id ON audit_claimants BEGIN
+    ${mark(`session_id IN (OLD.session_id, NEW.session_id) OR ${claimants("OLD")} OR ${claimants("NEW")}`)}
+  END`,
+  `CREATE TRIGGER IF NOT EXISTS \`feedback_page_update\` AFTER UPDATE OF session_id, rule_id, recorded_at ON steer_feedback BEGIN
+    ${mark("session_id IN (OLD.session_id, NEW.session_id)")}
   END`,
 ];

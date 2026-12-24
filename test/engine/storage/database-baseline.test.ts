@@ -644,7 +644,7 @@ describe("the migration path", () => {
       // Twice: the first refusal must not change the file's mode so that the next reader upgrades it after all.
       for (let attempt = 0; attempt < 2; attempt += 1) {
         expect(() => listRepositoryRules(openRerailDatabase(path, { readonly: true }), loadRuleCatalog(), "repo"))
-          .toThrow(/needs this Rerail's schema steps \(rule-settings-suppressions-config, audit-history-derived-tables, repositories-follow-gitignore, rule-approvals, audit-violations-logged-by-audit-mode, audit-rule-provenance-once, repositories-merge-assist, rule-settings-origin, audits-origin, rules-title, audits-repository-owner, analysis-scope-release-retry, analysis-scope-probe-failures, rule-approvals-retired, audit-attribution, library-rules-changed-by-agent, checkouts-accepted, audit-violations-checkout, checkouts-main, sessions-checkout-path, checkouts-bare-main, sessions-canonical-cwd, session-page-activity, repository-session-totals, checkout-session-totals, scoped-rule-activity, session-violation-stamp-retired\) before it can be read, and this process cannot write it: .+\. Run a rerail command as the file's owner, or make it writable for this user\.$/u);
+          .toThrow(/needs this Rerail's schema steps \(rule-settings-suppressions-config, audit-history-derived-tables, repositories-follow-gitignore, rule-approvals, audit-violations-logged-by-audit-mode, audit-rule-provenance-once, repositories-merge-assist, rule-settings-origin, audits-origin, rules-title, audits-repository-owner, analysis-scope-release-retry, analysis-scope-probe-failures, rule-approvals-retired, audit-attribution, library-rules-changed-by-agent, checkouts-accepted, audit-violations-checkout, checkouts-main, sessions-checkout-path, checkouts-bare-main, sessions-canonical-cwd, session-page-activity, repository-session-totals, checkout-session-totals, scoped-rule-activity\) before it can be read, and this process cannot write it: .+\. Run a rerail command as the file's owner, or make it writable for this user\.$/u);
         expect(statSync(path).mode).toBe(mode);
       }
     } finally {
@@ -773,33 +773,6 @@ describe("the migration path", () => {
       reader.close();
     }
     expect(migrationState(path).recorded).toEqual(WITHOUT_NOTE);
-  });
-
-  // An unreleased build kept the session page's violation counts by a stamp that these triggers wrote on each session.
-  it("drops the triggers that wrote each session's violation stamp, and keeps its column, unread", async () => {
-    const stamped = ["sessions_page_insert", "events_page_delete", "events_page_update", "audits_page_finish", "violations_page_insert",
-      "violations_page_delete", "claims_page_insert", "claims_page_delete", "claims_page_update", "feedback_page_insert",
-      "feedback_page_delete", "feedback_page_update"];
-    const path = await temporaryDatabase();
-    stampedFile(path, `ALTER TABLE sessions ADD COLUMN violation_stamp text DEFAULT '' NOT NULL;
-      ${stamped.map(name => `DROP TRIGGER IF EXISTS ${name}; CREATE TRIGGER ${name} AFTER INSERT ON sessions BEGIN
-        UPDATE sessions SET violation_stamp = 'new' WHERE session_id = NEW.session_id; END;`).join("\n")}
-      DELETE FROM schema_migrations WHERE id = 'session-violation-stamp-retired'`);
-    openRerailDatabase(path).$client.close();
-    const fresh = await temporaryDatabase();
-    openRerailDatabase(fresh).$client.close();
-    const shape = (file: string) => {
-      const database = new Database(file, { readonly: true });
-      try {
-        return {
-          triggers: database.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name").all(),
-          stamp: database.prepare("SELECT count(*) FROM pragma_table_info('sessions') WHERE name = 'violation_stamp'").pluck().get(),
-        };
-      } finally {
-        database.close();
-      }
-    };
-    expect(shape(path)).toEqual({ ...shape(fresh), stamp: 1 });
   });
 
   it("runs a step an existing file has not run, keeps its rows, records the step, and runs nothing on reopening", async () => {

@@ -656,9 +656,10 @@ function pageFilter(since: number | undefined, after: z.infer<typeof sessionCurs
 
 type PageOrder = ReturnType<typeof pageOrder>;
 type PageRange = { low: number | undefined; high: number | undefined };
-type ListedSessionRow = Omit<StoredSessionSummary, "eventCount"> & Pick<SessionPageRow, "lastEventAt"> & { lastActiveAt: number };
+type ListedSessionRow = Omit<StoredSessionSummary, "eventCount"> & Pick<SessionPageRow, "lastEventAt"> & { lastActiveAt: number; stamp: string };
 type PagedSessionRow = ListedSessionRow & Pick<SessionPageRow, "eventCount" | "steers">;
 type ViolationCounts = Omit<SessionPageRow, keyof PagedSessionRow>;
+type PageCounts = { filter: string; rows: Map<string, { stamp: string; counts: ViolationCounts }> };
 
 const pageKey = (page: PageOrder) => (page.checkout === undefined ? ACTIVITY_KEY : sql`member.active_at`);
 
@@ -695,7 +696,7 @@ function pageBatch(database: RerailDatabase, keys: readonly string[] | undefined
     WITH candidate AS MATERIALIZED (
       SELECT ${newestEventAt(id)} AS lastEventAt, ${id} AS sessionId, host, cwd, ${sessions.repositoryId} AS repositoryId,
         ${sessions.startedAt} AS startedAt, ended_at AS endedAt, dispatched_by_session_id AS dispatchedBySessionId,
-        dispatched_by_agent_id AS dispatchedByAgentId
+        dispatched_by_agent_id AS dispatchedByAgentId, violation_stamp AS stamp
       ${pageSource(keys, page, range, true)})
     SELECT * FROM (SELECT *, coalesce(lastEventAt, endedAt, startedAt) AS lastActiveAt FROM candidate)
     WHERE ${page.filter ?? sql`1 = 1`} ORDER BY lastActiveAt DESC, sessionId LIMIT ${need}`);
@@ -732,17 +733,21 @@ function batchFloor(database: RerailDatabase, keys: readonly string[] | undefine
   return found.k === null || found.n < need ? page.floor : intervalOf(found.k);
 }
 
-/** The event and steer counts of the listed rows alone. */
+/** The event and steer counts of the listed rows alone. A receipt writes no session row, so the stamp the violation
+ * counts are kept by also names the session's newest receipt. */
 function withEventCounts(database: RerailDatabase, rows: readonly ListedSessionRow[]): PagedSessionRow[] {
   if (rows.length === 0) return [];
   const ids = JSON.stringify(rows.map(row => row.sessionId));
-  const counts = new Map(database.all<{ sessionId: string; eventCount: number; steers: number }>(sql`
-    SELECT ${sessions.sessionId} AS sessionId, ${storedEvents} AS eventCount, ${storedSteers} AS steers
+  const counts = new Map(database.all<{ sessionId: string; eventCount: number; steers: number; receipt: number }>(sql`
+    SELECT ${sessions.sessionId} AS sessionId, ${storedEvents} AS eventCount, ${storedSteers} AS steers,
+      (SELECT coalesce(max(${events.sequence}), 0) FROM ${events} WHERE ${events.sessionId} = ${sessions.sessionId}
+        AND ${events.kind} = 'steering-delivered') AS receipt
     FROM ${sessions} WHERE ${sessions.sessionId} IN (SELECT value FROM json_each(${ids}))`).map(({ sessionId, ...row }) => [sessionId, row]));
   return rows.map(row => {
     const counted = counts.get(row.sessionId);
     if (!counted) throw new Error(`Missing event counts for session ${row.sessionId}`);
-    return { ...row, ...counted };
+    const { receipt, ...count } = counted;
+    return { ...row, ...count, stamp: `${row.stamp}:${receipt}` };
   });
 }
 
@@ -761,13 +766,22 @@ function pageViolations(database: RerailDatabase, ids: string[], scope: Scope, c
     FROM requested page`);
 }
 
-/** The violation counts of the listed rows alone, read with the page. */
-function withViolationCounts(database: RerailDatabase, rows: PagedSessionRow[], scope: Scope, checkout?: string): SessionPageRow[] {
-  if (rows.length === 0) return [];
-  const counted = new Map(pageViolations(database, rows.map(row => row.sessionId), scope, checkout).map(({ sessionId, ...counts }) => [sessionId, counts]));
-  return rows.map(({ lastActiveAt: _ordered, ...row }) => {
-    const counts = counted.get(row.sessionId);
+/** Keep only the last page, and only for the same repository and checkout filter. A plain transcript event changes
+ * the order and event count, but cannot change a violation. Recounting on every finding would slow down the writer. */
+function withPageCounts(database: RerailDatabase, rows: PagedSessionRow[], cache: PageCounts, scope: Scope, checkout?: string): SessionPageRow[] {
+  const filter = JSON.stringify([scope, checkout]);
+  const previous = filter === cache.filter ? cache.rows : undefined;
+  const changed = rows.filter(row => previous?.get(row.sessionId)?.stamp !== row.stamp);
+  const fresh = new Map<string, ViolationCounts>();
+  if (changed.length > 0) {
+    for (const { sessionId, ...counts } of pageViolations(database, changed.map(row => row.sessionId), scope, checkout)) fresh.set(sessionId, counts);
+  }
+  cache.filter = filter;
+  cache.rows = new Map();
+  return rows.map(({ lastActiveAt: _ordered, stamp, ...row }) => {
+    const counts = fresh.get(row.sessionId) ?? previous?.get(row.sessionId)?.counts;
     if (!counts) throw new Error(`Missing violation counts for session ${row.sessionId}`);
+    cache.rows.set(row.sessionId, { stamp, counts });
     return { ...row, ...counts };
   });
 }
@@ -1842,6 +1856,8 @@ export class SqliteSessionReader {
   readonly #database: LazyReadonlyRerailDatabase;
   readonly #repositoryIds: string | readonly string[] | undefined;
   readonly #log: StoredListLog;
+  // not checkout-keyed: counts by session id, replaced on each page read.
+  readonly #pageCounts: PageCounts = { filter: "", rows: new Map() };
   // The all-time steer figures of a few scopes, kept below a boundary (`KeptActivity`): the four share one kept part.
   readonly #allTime = new KeptActivity();
 
@@ -2084,7 +2100,7 @@ export class SqliteSessionReader {
     return database === undefined ? [] : listWorkLinks(database, sessionId);
   }
 
-  /** Most recently active first. Count the listed sessions only after cutting off the cursor lookahead. */
+  /** Most recently active first. Count changed sessions only after cutting off the cursor lookahead. */
   sessionPage(query: SessionPageQuery, repositoryIds: readonly string[] | undefined = undefined): SessionPage {
     // A malformed cursor is refused whether or not any history exists yet.
     const page = pageOrder(query);
@@ -2095,7 +2111,7 @@ export class SqliteSessionReader {
     return database.transaction(() => {
       const rows = sessionPageRows(database, scope, page, query.limit + 1);
       return {
-        sessions: withViolationCounts(database, withEventCounts(database, rows.slice(0, query.limit)), scope, query.checkout),
+        sessions: withPageCounts(database, withEventCounts(database, rows.slice(0, query.limit)), this.#pageCounts, scope, query.checkout),
         total: sessionPageTotal(database, scope, query.since, query.checkout),
         nextCursor: nextSessionCursor(rows, query.limit),
       };
@@ -2149,6 +2165,7 @@ export class SqliteSessionReader {
   }
 
   close(): void {
+    this.#pageCounts.rows.clear();
     this.#allTime.clear();
     this.#database.close();
   }

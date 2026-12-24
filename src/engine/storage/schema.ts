@@ -458,6 +458,7 @@ export const sessions = sqliteTable(
     countedSequence: integer("counted_sequence").notNull().default(0),
     eventCount: integer("event_count").notNull().default(0),
     steerCount: integer("steer_count").notNull().default(0),
+    violationStamp: text("violation_stamp").notNull().default(""),
   },
   table => [
     index("sessions_repository_started").on(table.repositoryId, table.startedAt),
