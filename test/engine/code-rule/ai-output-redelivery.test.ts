@@ -380,12 +380,15 @@ const PAST_THE_TIE = {
     await writeFile(join(root, "a.py"), "e = 1\na = 1\nt = NEEDLE\n");
     drops.move("a.py", 3);
   },
+  // The adoption's own reading of the rules takes the older tie's lines up, but that read of the file waits for the
+  // newer tie's revision, which the adoption gives the file meanwhile, so the next event checks them.
   "a newer tie": async (enforcer: NativeCodeRuleEnforcer, root: string, drops: ReturnType<typeof droppedSteers>) => {
     const newer = "a = 1\nt = NEEDLE\nu = NEEDLE\n";
     await writeFile(join(root, "a.py"), newer);
     drops.move("a.py", 3);
     await enforcer.adoptEdits("tied", { revision: 3, edits: [{ path: "a.py", language: "python", previousText: "a = 1\nt = NEEDLE\n", generatedText: newer }] });
     enforcer.tieSteered("native", 3, ["a.py"]);
+    await enforcer.settleGeneratedEdits();
   },
   "nothing": async () => undefined,
 };

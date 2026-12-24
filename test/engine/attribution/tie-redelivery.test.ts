@@ -130,14 +130,14 @@ it("delivers a tie's finding once at the writer's turn end when another agent's 
 
     // A's command and B's claim tie on an addition that breaks the rule. Before A's check of the tie steers B, C's
     // command, which names the file, writes a clean line above it: the change is C's alone, B takes it as another
-    // writer's, and B's session refuses the tie's steer when it comes.
+    // writer's by the time C's command ends, and B's session refuses the tie's steer when it comes. Nothing waits for
+    // the scene to settle before then: A's check waits for the held steer.
     const make = await a.shell("make");
     const tied = `${CLEAN}print(2)\n`;
     await s.writes(file, tied);
     const ended = make.end();
     await Promise.all([hold.taken, hold.steering]);
     await c.run("python3 gen.py > src/app.py", () => writeFile(file, `y = 0\n${tied}`), { touches: file });
-    await s.settle();
     hold.release();
     await ended;
     const replies = [await b.turnEnd(), await b.next()];
