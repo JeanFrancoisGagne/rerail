@@ -493,7 +493,6 @@ export const RERAIL_MIGRATIONS: readonly Migration[] = [
       addColumn(database, "sessions", "counted_sequence", "integer DEFAULT 0 NOT NULL");
       addColumn(database, "sessions", "event_count", "integer DEFAULT 0 NOT NULL");
       addColumn(database, "sessions", "steer_count", "integer DEFAULT 0 NOT NULL");
-      addColumn(database, "sessions", "violation_stamp", "text DEFAULT '' NOT NULL");
       if (!database.get(sql`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions'`)) return;
       database.run(sql`CREATE TABLE IF NOT EXISTS session_totals (id integer PRIMARY KEY NOT NULL, total integer NOT NULL, first_start integer)`);
       database.run(sql`INSERT OR REPLACE INTO session_totals SELECT 1, count(*), min(started_at) FROM sessions`);
@@ -555,6 +554,21 @@ export const RERAIL_MIGRATIONS: readonly Migration[] = [
       }
       database.run(sql.raw(indexSteers("1")));
       database.run(sql.raw(indexAudits("1")));
+    },
+  },
+  {
+    // An unreleased build of `session-page-activity` kept the session page's violation counts by a stamp on each
+    // session's row, which every finding, claim, note and audit finish wrote. The page counts its own sessions'
+    // violations at each read instead, as released builds do. The triggers that wrote the stamp go; the DDL right
+    // after creates the three of them that keep the page's other counts again without it, and the claims' activity
+    // stamps as `scope_claim_*`. Where that build added `violation_stamp`, the column stays, unread, as
+    // `rule_approvals` does: SQLite drops a column by rewriting every row of its table. No floor: no released build reads it.
+    id: "session-violation-stamp-retired",
+    up(database) {
+      for (const trigger of ["sessions_page_insert", "events_page_delete", "events_page_update", "audits_page_finish",
+        "violations_page_insert", "violations_page_delete", "claims_page_insert", "claims_page_delete", "claims_page_update",
+        "feedback_page_insert", "feedback_page_delete", "feedback_page_update"])
+        database.run(sql.raw(`DROP TRIGGER IF EXISTS \`${trigger}\``));
     },
   },
 ];
