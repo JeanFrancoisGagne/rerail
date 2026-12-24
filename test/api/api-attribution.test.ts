@@ -411,7 +411,7 @@ describe("attribution over the API", () => {
     expect(siblingViolationsAfter.violations.map(entry => entry.auditId)).toContain(crossAudit);
 
     // A session opened outside any recorded checkout persists canonical physicalPath(cwd) in sessions.checkout_path
-    // (preserving symlink and drive-letter canonicalization) so sessionInCheckout matches once the checkout is recorded,
+    // (preserving symlink and drive-letter canonicalization) so a checkout recorded later takes it in,
     // while a deeper nested checkout's session is never attributed to its parent.
     const lateRoot = await mkdtemp(join(tmpdir(), "rerail-api-late-"));
     try {

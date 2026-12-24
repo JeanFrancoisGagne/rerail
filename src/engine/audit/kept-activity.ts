@@ -65,7 +65,8 @@ type Kept = { stamp: string; boundary: Boundary; value: unknown };
  * audit's findings, finish or rule set changed, an audit moved or deleted, a claim made or withdrawn on a finished audit
  * with findings, a session moved, deleted or taken into or out of a checkout while it steers, notes, claims or owns an
  * audit (both parts); a note or a receipt changed or deleted (the steers' alone); a rule set use deleted (the audits'
- * alone). An event, a receipt, a note, an audit's start, its findings and its finish move none.
+ * alone). An event, a receipt, a note, an audit's start, its findings and its finish move none, but an audit started in
+ * a checkout its session was not in, which takes the session into it.
  */
 export class KeptActivity {
   // not checkout-keyed: by a read's repositories and checkout, at most KEPT_SCOPES of them.

@@ -1013,7 +1013,7 @@ describe("checkouts-main and sessions-checkout-path migrations", () => {
       expect(sessionPaths["s-sub"]).toBe(physicalPath(mainRepo));
       expect(sessionPaths["s-sub2"]).toBe(physicalPath(mainRepo));
       expect(sessionPaths["s-wt"]).toBe(physicalPath(linkedWt));
-      // Unmatched sessions persist canonical physicalPath(cwd) so sessionInCheckout matches once their checkout is recorded.
+      // Unmatched sessions persist canonical physicalPath(cwd) so a checkout recorded later takes them in.
       expect(sessionPaths["s-unrecorded"]).toBe(physicalPath(join(workspace, "unrecorded-later")));
     } finally {
       reader.close();
