@@ -1328,11 +1328,12 @@ describe("one database for every repository", () => {
   // A rule's History in a range, filtered by Steered or Declined, reads the receipts and notes of that range only: 300
   // sessions steered and noted before it, and 300 earlier receipts and notes of two sessions in it, add no row to what
   // it reads, and it shows what main's statement, which reads every receipt and note, shows. In the range, `recent`'s
-  // audit finished before its receipt, so it was delivered; `declining`'s note after its receipt declines its audit.
+  // audit finished before its receipt, so it was delivered; `declining`'s note after its receipt declines its audit. The
+  // range starts inside one of the ten-minute intervals `steer_sessions` keeps, and both sessions' last ones are that one.
   it.each([["steered", ["recent"]], ["declined", ["declining"]]] as const)(
     "filters a rule's History by %s in a range without reading the receipts and notes before it", async (outcome, shown) => {
       const { writer, path } = await activityFixture();
-      const since = 600_000;
+      const since = 900_000;
       writer.exec(`INSERT INTO sessions (session_id, host, repository_id, started_at, cwd, checkout_path) VALUES
           ('recent', 'omp', 'repo', ${since + 1}, '/w/sub', '/w/sub'), ('declining', 'omp', 'repo', ${since + 1}, '/w/sub', '/w/sub');
         ${auditColumns} SELECT session_id, session_id, '/w/sub', 'repository', 'steer', 1, '[]', '[]', '[]', ${since + 2}, ${since + 3},
