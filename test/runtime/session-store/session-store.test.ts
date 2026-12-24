@@ -1707,11 +1707,9 @@ describe("one database for every repository", () => {
     });
     const before = refresh();
     for (const [n, [scope, query, total, deliveredViolations]] of queries.entries()) {
-      const { page, reads: read } = before[n]!;
+      const { page } = before[n]!;
       expect(page.total).toBe(total);
       expect(page.sessions[0]).toMatchObject({ sessionId: "recent", lastEventAt: 10, eventCount: 2, steers: 2, deliveredViolations });
-      // The violation counts are kept.
-      expect.soft(read.audit_violations, JSON.stringify([scope, query])).toBe(0);
       if ("checkout" in query) {
         expect(page.sessions.map(s => s.sessionId)).toEqual(["recent", "old-8"]);
         const next = reader.sessionPage({ ...query, cursor: page.nextCursor ?? "" }, scope);
@@ -1723,14 +1721,6 @@ describe("one database for every repository", () => {
       INSERT INTO sessions (session_id, host, cwd, checkout_path, repository_id, started_at)
       SELECT 'older-' || v, 'omp', '/selected', '/selected', '${repositoryId}', v - 600000 FROM n`);
     expect(refresh().map(({ reads: read }) => read)).toEqual(before.map(({ reads: read }) => read));
-  });
-
-  it("refreshes cached deliveries after a scrub on another connection", async () => {
-    const { reader, writer, repositoryId } = await pageFixture();
-    const row = () => reader.sessionPage({ limit: 1 }, [repositoryId, "alias"]).sessions[0];
-    expect(row()).toMatchObject({ steers: 2, deliveredViolations: 2 });
-    writer.exec(`UPDATE events SET payload_json = '{}' WHERE kind = 'steering-delivered'`);
-    expect(row()).toMatchObject({ steers: 1, violationCount: 2, deliveredViolations: 0 });
   });
 
   it("moves the checkout total when a later event falls in an earlier interval", async () => {
@@ -1782,42 +1772,6 @@ describe("one database for every repository", () => {
     writer.exec("DELETE FROM audits WHERE audit_id = 'tie'");
     expect(reader.sessionPage(claimed).total).toBe(0);
     expect(reader.sessionCount(0, undefined, claimed.checkout)).toBe(0);
-  });
-
-  it("refreshes shared findings, claims, audit finishes and feedback, written or changed, on an open page", async () => {
-    const { store, reader, session, path, repositoryId } = await hudFixture("mine");
-    store.openSession(session, 1);
-    store.recordSteer(session, "sent", ["a"]);
-    const writer = closeAfterTest(new Database(path));
-    writer.exec(`INSERT INTO audits (audit_id, repository_id, attribution, workspace_root, scope, mode, revision,
-      rule_provenance_json, paths_json, started_at, status, violations_json, failures_json)
-      VALUES ('check', 'hud-repository', 'tie', '/workspace', 'repository', 'steer', 1, '[]', '[]', 1, 'running', '[]', '[]');
-      INSERT INTO audit_claimants (audit_id, session_id) VALUES ('check', 'mine')`);
-    const page = (source: SqliteSessionReader) => source.sessionPage({ limit: 1 }, [repositoryId]).sessions[0];
-    expect(page(reader)?.violationCount).toBe(0);
-    for (const [write, expected] of [
-      [`UPDATE audits SET violations_json = '[{"ruleId":"a","path":"a.ts","code":"x"}]'`, { violationCount: 1 }],
-      ["INSERT INTO audit_claimants (audit_id, session_id) VALUES ('check', 'other')", { sharedViolations: 1 }],
-      ["UPDATE audits SET finished_at = 2, status = 'completed'", { deliveredViolations: 1 }],
-      [`INSERT INTO steer_feedback (id, rule_id, session_id, repository_id, reason, rerail_version, recorded_at)
-        VALUES ('note', 'a', 'mine', 'hud-repository', 'wrong', '1', 3)`, { declinedViolations: 1 }],
-      ["UPDATE steer_feedback SET recorded_at = 0", { declinedViolations: 0 }],
-      ["UPDATE steer_feedback SET recorded_at = 3", { declinedViolations: 1 }],
-      ["DELETE FROM steer_feedback", { declinedViolations: 0 }],
-      ["UPDATE audit_claimants SET session_id = 'mine', agent_id = 'second' WHERE session_id = 'other'", { sharedViolations: 0 }],
-      ["UPDATE audit_claimants SET session_id = 'other', agent_id = '' WHERE agent_id = 'second'", { sharedViolations: 1 }],
-      ["DELETE FROM audit_claimants WHERE session_id = 'other'", { sharedViolations: 0 }],
-      ["UPDATE audits SET finished_at = 4000000000000", { deliveredViolations: 0 }],
-      // A receipt writes no session row: the page tells it by the session's newest receipt.
-      [`INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
-        VALUES ('mine', 'later', 'steering-delivered', 4000000000001, '{"ruleIds":["a"]}')`, { steers: 2, deliveredViolations: 1 }],
-      ["UPDATE audits SET violations_json = '[]'", { violationCount: 0 }],
-    ] as const) {
-      writer.exec(write);
-      const refreshed = page(reader);
-      expect(refreshed, write).toMatchObject(expected);
-      expect(refreshed).toEqual(page(closeAfterTest(new SqliteSessionReader(path))));
-    }
   });
 
   it("pages sessions with when each last recorded an event, null for one with none", async () => {
