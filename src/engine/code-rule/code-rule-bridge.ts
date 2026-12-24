@@ -3540,8 +3540,8 @@ export class CodeRuleBridge {
   async finish(toolCallId: string, failed = false, options: FinishOptions = {}): Promise<readonly CodeRuleResponse[]> {
     const discovery = this.#requireDiscovery();
     const at = await this.#toolCallClock();
-    // Every call's window ends at its result, so the walks check what a command left running in the background writes
-    // from then on as any other writer's change; its claim goes on until `backgroundEnded`.
+    // Every call's window ends at its result: a walk then checks what a command left running in the background writes,
+    // as it checks an editor's save. The command's claim on its checkout lasts until `backgroundEnded`.
     discovery.toolCalls.finish(this.#callKey(toolCallId), at);
     if (!this.#background.has(toolCallId)) {
       this.#finishClaim(toolCallId, at, options.interrupted === true ? "interrupted" : failed ? "failed" : "ok");

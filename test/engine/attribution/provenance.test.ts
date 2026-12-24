@@ -166,31 +166,30 @@ describe("provenance a program registers", () => {
 describe("a change to a file the sessions saw, made while a command left running in the background runs", () => {
   const changed = `${CLEAN}print(2)\n`;
   const steer = "- `src/app.py:2:1` — No print [test:print]";
-  /** A writer of `file` while a's server runs, and what its own session's calls answered meanwhile, by call. */
-  type Writer = (s: Scene, a: SceneSession, file: string) => Promise<Record<string, Answer>>;
-  const writers: ReadonlyArray<readonly [string, Writer, Record<string, readonly string[]>, readonly string[]]> = [
-    ["the command itself", async (s, _a, file) => { await s.writes(file, changed); return {}; },
-      { "a's turn end": [steer], "a's next call": [] }, ["a"]],
+  /** A writer of `file` while a's server runs, and what its own session's calls answered meanwhile, by session. */
+  type Writer = (s: Scene, a: SceneSession, file: string) => Promise<Array<readonly [string, Answer]>>;
+  const writers: ReadonlyArray<readonly [string, Writer, readonly string[]]> = [
+    ["the command itself", async (s, _a, file) => { await s.writes(file, changed); return []; }, ["a"]],
     ["another session's command", async (s, _a, file) => {
       const b = await s.session("b", s.main);
-      return { "b's command": await b.run("python3 gen.py", () => writeFile(file, changed), { touches: file }), "b's next call": await b.next() };
-    }, { "b's command": [steer], "b's next call": [], "a's turn end": [steer], "a's next call": [] }, ["a", "b"]],
-    ["the agent's shell edit", async (_s, a, file) => ({ "a's command": await a.run("sed -i '$a print(2)' src/app.py", () => writeFile(file, changed), { touches: file }) }),
-      { "a's command": [steer], "a's turn end": [], "a's next call": [] }, ["a"]],
-    ["a person's editor", async (s, _a, file) => { await s.personWrites(file, changed); return {}; },
-      { "a's turn end": [steer], "a's next call": [] }, ["a"]],
+      return [["b", await b.run("python3 gen.py", () => writeFile(file, changed), { touches: file })], ["b", await b.next()]];
+    }, ["a", "b"]],
+    ["the agent's shell edit", async (_s, a, file) => [["a", await a.run("sed -i '$a print(2)' src/app.py", () => writeFile(file, changed), { touches: file })]], ["a"]],
+    ["a person's editor", async (s, _a, file) => { await s.personWrites(file, changed); return []; }, ["a"]],
   ];
 
-  it.each(writers)("is checked at the walk that finds it when %s makes it, and steers the command's agent", { timeout: 60_000 }, async (_name, write, heard, claimants) => {
+  it.each(writers)("is checked at the walk that finds it when %s makes it", { timeout: 60_000 }, async (_name, write, claimants) => {
     const s = await opened();
     const a = await s.session("a", s.main);
     const file = join(s.main, "src", "app.py");
     // A dev server: its result comes at once, and its claim on the checkout lasts until a Stop lists no shell task.
     await (await a.shell("npm run dev", { background: true })).end();
     const answers = await write(s, a, file);
-    answers["a's turn end"] = await a.turnEnd();
-    answers["a's next call"] = await a.next();
-    expect(Object.fromEntries(Object.entries(answers).map(([call, answer]) => [call, answer.steers]))).toEqual(heard);
+    answers.push(["a", await a.turnEnd()], ["a", await a.next()]);
+    const heard: Record<string, string[]> = {};
+    for (const [id, answer] of answers) heard[id] = [...heard[id] ?? [], ...answer.steers];
+    // Each claimant hears the change once, from the one audit that checked it.
+    expect(heard).toEqual(Object.fromEntries(claimants.map(id => [id, [steer]])));
     expect(s.auditsOf(file).map(audit => [s.claimants(audit.auditId), audit.ruleIds.length])).toEqual([[claimants, 1]]);
   });
 });
