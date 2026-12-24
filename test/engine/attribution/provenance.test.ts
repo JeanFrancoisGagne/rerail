@@ -200,7 +200,7 @@ describe("a change to a file the sessions saw, made while a command left running
     expect(s.auditsOf(file).map(audit => [s.claimants(audit.auditId), audit.ruleIds.length])).toEqual([[claimants, 1]]);
   });
 
-  it("is checked as its session's when the command and its result were answered while the session's rules opened", { timeout: 60_000 }, async () => {
+  it("is checked as its session's when the command was answered while the session's rules opened and its result came after", { timeout: 60_000 }, async () => {
     const s = await opened();
     const file = join(s.main, "src", "app.py");
     // The session's rules stay opening until the gate opens, as on a cold start that outlasts the call's wait for them.
@@ -213,7 +213,7 @@ describe("a change to a file the sessions saw, made while a command left running
     try {
       const a = await s.session("a", s.main, { firstTurn: false, rulesOpen: false });
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-      // The call waits for the rules within its bound, which runs out before they open; its result then goes on at once.
+      // The call waits for the rules within its bound, which runs out before they open.
       const calling = a.shell("npm run dev", { background: true });
       let answered = false;
       void calling.then(() => { answered = true; });
@@ -222,13 +222,15 @@ describe("a change to a file the sessions saw, made while a command left running
         expect(answered).toBe(true);
       }, { timeout: 10_000 });
       vi.useRealTimers();
-      await (await calling).end();
       gate.resolve();
       await a.rulesOpened();
       await s.settle();
+      // Its result comes once they are open: its window ends there, and its claim stays.
+      await (await calling).end();
       await s.writes(file, changed);
-      expect([...(await a.turnEnd()).steers, ...(await a.next()).steers]).toEqual([steer]);
-      expect(s.auditsOf(file).map(audit => [s.claimants(audit.auditId), audit.ruleIds.length])).toEqual([[["a"], 1]]);
+      const heard = [...(await a.turnEnd()).steers, ...(await a.next()).steers];
+      const checks = s.auditsOf(file).map(audit => [s.claimants(audit.auditId), audit.ruleIds.length]);
+      expect({ heard, checks }).toEqual({ heard: [steer], checks: [[["a"], 1]] });
     } finally {
       vi.useRealTimers();
       gate.resolve();

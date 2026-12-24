@@ -105,13 +105,20 @@ describe("the claims a session's calls are recorded in", () => {
 // #1459: a call made while the session's evaluator opened was kept out of the repository's claims until it had, so
 // another session's reader that found its write first recorded it as no agent's.
 describe("a call made while the session's evaluator still opens", () => {
-  /** A session's bridge in `folder`, its evaluator held in its open until `release`, or failing with `fail`. */
+  /**
+   * A session's bridge in `folder`, its evaluator held in its open until `release`, or failing with `fail`; `entered`
+   * settles once the open asks for it.
+   */
   function opening(folder: string, clock: { now: number }, options: ConstructorParameters<typeof CodeRuleBridge>[2]) {
     const gate = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
     // A failure set before the open asks for the evaluator is the open's, raised there.
     gate.promise.catch(() => undefined);
     const auditor: CodeRuleAuditor = {
-      openWorkspace: async () => await gate.promise,
+      openWorkspace: async () => {
+        entered.resolve();
+        await gate.promise;
+      },
       acceptsPath: () => true,
       refreshCodeRules: () => undefined,
       auditGeneratedEdits: async (_sessionId, batch) => ({ revision: batch.revision, disposition: "continue", violations: [], failures: [] }),
@@ -119,7 +126,7 @@ describe("a call made while the session's evaluator still opens", () => {
     };
     const bridge = new CodeRuleBridge(folder, auditor, { eventTime: () => clock.now, ...options });
     bridges.push(bridge);
-    return { bridge, release: () => gate.resolve(), fail: (error: Error) => gate.reject(error) };
+    return { bridge, entered: entered.promise, release: () => gate.resolve(), fail: (error: Error) => gate.reject(error) };
   }
 
   const command = (bridge: CodeRuleBridge, toolCallId: string, cwd: string) =>
@@ -153,8 +160,10 @@ describe("a call made while the session's evaluator still opens", () => {
     const { b } = await places();
     const claims = new RepositoryClaims();
     const clock = { now: 100 };
-    const { bridge, release } = opening(b, clock, { claims, ...told });
+    const { bridge, entered, release } = opening(b, clock, { claims, ...told });
     const open = bridge.openWorkspace("s");
+    // As the runtime's call comes: once the session's open has begun, while its evaluator opens.
+    await entered;
     await bridge.unwatchedCall("shell-1", { effect: effectOf("Bash", { command: "npm run dev", run_in_background: true }), cwd: b });
     clock.now = 200;
     await bridge.unwatchedResult("shell-1");
