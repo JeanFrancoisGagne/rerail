@@ -213,7 +213,8 @@ interface Upkeep {
   readonly pass: NonNullable<HistoryUpkeepRunOptions["pass"]>;
   /**
    * When the first ledger the last pass kept is due (`LedgerUpkeep.dueAt`), epoch ms: a pass starts then though the
-   * database has nothing due, as after a ledger it could not remove. Zero until the first pass: a start knows no due time.
+   * database has nothing due, as after a ledger it could not remove. Zero, due at the next hourly pass, while no due time
+   * is known: before the first pass, and after one whose sweep failed or was given up on.
    */
   ledgersDue: number;
 }
@@ -228,7 +229,7 @@ const passDue = (path: string, upkeep: Upkeep, atStart: boolean): boolean => due
 async function upkeepPass(path: string, signal: AbortSignal, upkeep: Upkeep, atStart: boolean): Promise<void> {
   const kept = passDue(path, upkeep, atStart) ? await upkeep.pass(path, signal) : undefined;
   if (signal.aborted) return;
-  if (kept !== undefined) upkeep.ledgersDue = kept.ledgers?.dueAt ?? Number.POSITIVE_INFINITY;
+  if (kept !== undefined) upkeep.ledgersDue = kept.ledgers === undefined ? 0 : kept.ledgers.dueAt ?? Number.POSITIVE_INFINITY;
   upkeep.report(kept);
 }
 

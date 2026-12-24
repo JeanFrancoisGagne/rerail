@@ -18,6 +18,13 @@ describe("StreamingSampleChunker", () => {
     });
   });
 
+  it("keeps a delta that is only a blank line in the finished message", () => {
+    const chunker = new StreamingSampleChunker({ maxCharacters: 1_000 });
+    for (const delta of ["Here is the plan:\n", "\n", "Fix the test.\n"]) chunker.append("reply", delta);
+
+    expect(chunker.finish("reply")).toEqual({ remainder: "", message: "Here is the plan:\n\nFix the test." });
+  });
+
   it("isolates streams and drops aborted state", () => {
     const chunker = new StreamingSampleChunker({ maxCharacters: 1_000 });
     chunker.append("one", "First stream");

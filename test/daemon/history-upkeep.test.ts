@@ -232,6 +232,24 @@ describe("the daemon's history upkeep", () => {
     ]);
   }, 60_000);
 
+  it("sweeps the ledgers again at the next hour after a sweep that failed, though the database has nothing due", async () => {
+    const { databasePath, left } = await withOldEvent();
+    const nothingLeft = { removed: 0, bytes: 0, failed: [] };
+    const sweep = vi.fn(async () => nothingLeft).mockRejectedValueOnce(new Error("database is locked"));
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    cleanups.push(() => { vi.useRealTimers(); });
+    const lines: string[] = [];
+
+    const upkeep = startHistoryUpkeep(databasePath, { intervalMs: 60_000, log: line => lines.push(line), sweep });
+    cleanups.push(() => upkeep.stop());
+    // The pass says what it removed once it has ended, and leaves the database with nothing due.
+    await vi.waitFor(() => expect(lines.some(line => line.startsWith("rerail daemon: history kept"))).toBe(true), { timeout: 20_000, interval: 50 });
+    expect([left(), sweep.mock.calls.length]).toEqual([[], 1]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(() => expect(sweep).toHaveBeenCalledTimes(2), { timeout: 20_000, interval: 50 });
+    await upkeep.stop();
+  }, 60_000);
+
   it("stops at once while a pass waits for a ledger sweep that never answers", async () => {
     const { databasePath, left } = await withOldEvent();
     const sweep = vi.fn(unanswered);
