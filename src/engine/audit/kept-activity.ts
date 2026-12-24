@@ -135,23 +135,27 @@ function lastAudit(database: RerailDatabase): { rowid: number; auditId: string |
     ORDER BY rowid DESC LIMIT 1`) ?? { rowid: 0, auditId: null };
 }
 
+/** Whether the `audit_scopes` row `own` (a table or its alias) is the scope's: of its repositories and its checkout. */
+export function auditScopeOf(own: string, { repositoryIds, checkout }: ActivityScope): SQL | undefined {
+  return and(
+    repositoryIds === undefined ? undefined : inRepositories(sql.raw(`${own}.repository_id`), repositoryIds),
+    checkout === undefined ? undefined : sql`${sql.raw(own)}.checkout_path = ${checkout}`,
+  );
+}
+
 /** Whether the audit `a` is in the scope: its own scope (`audit_scopes`, an ongoing audit's) is, or any for the machine. */
-function inScope({ repositoryIds, checkout }: ActivityScope): SQL {
-  if (repositoryIds === undefined && checkout === undefined) return sql`1`;
-  const repository = repositoryIds === undefined ? undefined : inRepositories(sql`own.repository_id`, repositoryIds);
-  const root = checkout === undefined ? undefined : sql`own.checkout_path = ${checkout}`;
-  return sql`EXISTS (SELECT 1 FROM audit_scopes own WHERE ${and(sql`own.audit_id = a.audit_id`, repository, root)})`;
+function inScope(scope: ActivityScope): SQL {
+  if (scope.repositoryIds === undefined && scope.checkout === undefined) return sql`1`;
+  return sql`EXISTS (SELECT 1 FROM audit_scopes own WHERE ${and(sql`own.audit_id = a.audit_id`, auditScopeOf("own", scope))})`;
 }
 
 /**
  * Whether the audit `auditId` names is of the scope's history from 0, as the readers from `since` take it: in the
  * scope's audits (`audit_scopes`), every audit for the machine; and started at or after 0 (`startedAt`).
  */
-export function ofScope({ repositoryIds, checkout }: ActivityScope, auditId: SQL, startedAt: SQL): SQL {
-  if (repositoryIds === undefined && checkout === undefined) return sql`${startedAt} >= 0`;
-  const repository = repositoryIds === undefined ? undefined : inRepositories(sql`own.repository_id`, repositoryIds);
-  const root = checkout === undefined ? undefined : sql`own.checkout_path = ${checkout}`;
-  return sql`${auditId} IN (SELECT own.audit_id FROM audit_scopes own WHERE ${and(repository, root, sql`own.started_at >= 0`)})`;
+export function ofScope(scope: ActivityScope, auditId: SQL, startedAt: SQL): SQL {
+  if (scope.repositoryIds === undefined && scope.checkout === undefined) return sql`${startedAt} >= 0`;
+  return sql`${auditId} IN (SELECT own.audit_id FROM audit_scopes own WHERE ${and(auditScopeOf("own", scope), sql`own.started_at >= 0`)})`;
 }
 
 /**
@@ -197,12 +201,20 @@ function auditsAbove(database: RerailDatabase, scope: ActivityScope, boundary: B
   };
 }
 
-/** The scope's steer owner (`steer_sessions`) of the event `e`; none for the machine, whose every receipt counts. */
-function receiptOwner({ repositoryIds, checkout }: ActivityScope): SQL | undefined {
-  if (repositoryIds === undefined && checkout === undefined) return undefined;
-  const key = sql`owner.checkout_key = ${checkout === undefined ? "" : `:${checkout}`}`;
-  const repository = repositoryIds === undefined ? undefined : inRepositories(sql`owner.repository_id`, repositoryIds);
-  return and(sql`owner.session_id = e.session_id`, key, repository);
+/**
+ * Whether the `steer_sessions` row `owner` (a table or its alias) is the scope's: a session's own row (an empty key), or
+ * its row of the checkout, which every session that belongs to the checkout has, not just those opened there; of the
+ * scope's repositories.
+ */
+export function steerOwnerOf(owner: string, { repositoryIds, checkout }: ActivityScope): SQL {
+  const key = sql`${sql.raw(owner)}.checkout_key = ${checkout === undefined ? "" : `:${checkout}`}`;
+  return repositoryIds === undefined ? key : sql`${key} AND ${inRepositories(sql.raw(`${owner}.repository_id`), repositoryIds)}`;
+}
+
+/** Whether `session` steers or notes in the scope (`steerOwnerOf`, probed by its key); any session for the machine. */
+export function ownsSteers(session: SQL, scope: ActivityScope): SQL {
+  if (scope.repositoryIds === undefined && scope.checkout === undefined) return sql`1`;
+  return sql`EXISTS (SELECT 1 FROM steer_sessions owner WHERE owner.session_id = ${session} AND ${steerOwnerOf("owner", scope)})`;
 }
 
 /**
@@ -211,8 +223,7 @@ function receiptOwner({ repositoryIds, checkout }: ActivityScope): SQL | undefin
  * indexes, which hold every receipt of the history, nor probes an owner for an ordinary event.
  */
 export function receiptsAbove(database: RerailDatabase, scope: ActivityScope, sequence: number): number[] {
-  const owner = receiptOwner(scope);
-  const scoped = owner === undefined ? sql`1` : sql`EXISTS (SELECT 1 FROM steer_sessions owner WHERE ${owner})`;
   return database.all<{ sequence: number }>(sql`SELECT e.sequence AS sequence FROM events e
-    WHERE e.sequence > ${sequence} AND CASE WHEN e.kind = 'steering-delivered' THEN ${scoped} ELSE 0 END`).map(row => row.sequence);
+    WHERE e.sequence > ${sequence} AND CASE WHEN e.kind = 'steering-delivered' THEN ${ownsSteers(sql`e.session_id`, scope)} ELSE 0 END`)
+    .map(row => row.sequence);
 }

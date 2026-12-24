@@ -23,7 +23,7 @@ import type { RuleCatalog } from "../engine/catalog/repository-model.js";
 import { auditClaimants, audits, auditViolations, checkouts, events, inRepositories, ownedByRepository, ruleViolationRollup, sessions, steerFeedback, workLinks, type WorkLinkRow } from "../engine/storage/schema.js";
 import { violationIdentity } from "../engine/storage/audit-history.js";
 import { activityKey, receiptSize, SESSION_INTERVAL } from "../engine/storage/session-history.js";
-import { KeptActivity, receiptsAbove, type Above, type KeptPart } from "../engine/audit/kept-activity.js";
+import { KeptActivity, ownsSteers, receiptsAbove, steerOwnerOf, type Above, type KeptPart } from "../engine/audit/kept-activity.js";
 import { stableJsonText } from "../engine/stable-json.js";
 import { scrubSecrets } from "../engine/secret-scrub.js";
 import type { DroppedEvents, LostEvent, LostEvents } from "./session-state.js";
@@ -253,11 +253,9 @@ const steerTotal = (where: SQL) => sql`(
   SELECT coalesce(sum(${sql.raw(receiptSize("events.payload_json"))}), 0)
   FROM ${events} WHERE ${where})`;
 
-// A checkout includes receipts from every session that belongs to it, not just those opened there.
+/** The sessions of the scope (`steerOwnerOf`) whose `steer_sessions` row holds the `evidence`. */
 function steerOwners(scope: Scope, checkout: string | undefined, evidence: SQL): SQL {
-  const key = checkout === undefined ? "" : `:${checkout}`;
-  const repository = scope === undefined ? undefined : inRepositories(sql`repository_id`, scope);
-  return sql`SELECT session_id FROM steer_sessions WHERE ${and(sql`checkout_key = ${key}`, repository, evidence)}`;
+  return sql`SELECT session_id FROM steer_sessions WHERE ${and(steerOwnerOf("steer_sessions", { repositoryIds: scope, checkout }), evidence)}`;
 }
 
 function receiptsSince(since: number, scope: Scope, checkout?: string): SQL {
@@ -1736,7 +1734,7 @@ class AllTimeSteers implements KeptPart<SteerParts, SteerFigures> {
   }
 
   /** Whether `session` steers or notes in the scope (`ownsSteers`). */
-  readonly #owns = (session: SQL): SQL => ownsSteers(session, this.#scope, this.#checkout);
+  readonly #owns = (session: SQL): SQL => ownsSteers(session, { repositoryIds: this.#scope, checkout: this.#checkout });
 
   /**
    * The receipts `receipts` selects, from 0 on as `receiptsSince(0)` takes them: their steers, and the violations they
@@ -1760,7 +1758,7 @@ class AllTimeSteers implements KeptPart<SteerParts, SteerFigures> {
     const ids = JSON.stringify([...new Set(sessions)]);
     const requested = sql`${requestedTies(sql`SELECT value FROM json_each(${ids})`)},`;
     // Each session's notes, when it notes in the scope (a probe of its owner row).
-    const noted = sql`note.session_id IN (SELECT value FROM json_each(${ids})) AND ${ownsSteers(sql`note.session_id`, this.#scope, this.#checkout)}`;
+    const noted = sql`note.session_id IN (SELECT value FROM json_each(${ids})) AND ${this.#owns(sql`note.session_id`)}`;
     for (const session of sessions) kept.declines.delete(session);
     for (const [session, rows] of this.#declinesOf(requested, noted, PAGE_TIES)) kept.declines.set(session, rows);
   }
@@ -1820,14 +1818,6 @@ function auditSessions(ids: readonly string[]): SQL {
   const named = sql`SELECT value FROM json_each(${JSON.stringify(ids)})`;
   return sql`SELECT session_id AS sessionId FROM ${audits} WHERE audit_id IN (${named}) AND session_id IS NOT NULL
     UNION SELECT session_id FROM ${auditClaimants} WHERE audit_id IN (${named})`;
-}
-
-/** Whether `session` steers in the scope (`steer_sessions`, probed by its key), as `steerOwners` selects; any for the machine. */
-function ownsSteers(session: SQL, scope: Scope, checkout: string | undefined): SQL {
-  if (scope === undefined && checkout === undefined) return sql`1 = 1`;
-  const key = sql`owner.checkout_key = ${checkout === undefined ? "" : `:${checkout}`}`;
-  const repository = scope === undefined ? undefined : inRepositories(sql`owner.repository_id`, scope);
-  return sql`EXISTS (SELECT 1 FROM steer_sessions owner WHERE ${and(sql`owner.session_id = ${session}`, key, repository)})`;
 }
 
 function addTo(sets: Map<string, Set<string>>, { ruleId, violation }: RuleViolation): void {

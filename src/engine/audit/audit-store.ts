@@ -6,7 +6,7 @@ import { LazyReadonlyRerailDatabase, openRerailDatabase, type OpenReader, type R
 import { decodeCursor, encodeCursor } from "../storage/page-cursor.js";
 import { flushRecordWrites, openRecordWriter, type RecordWriter } from "../storage/record-writes.js";
 import { holdsTable } from "../storage/table-probe.js";
-import { KeptActivity } from "./kept-activity.js";
+import { auditScopeOf, KeptActivity } from "./kept-activity.js";
 import { AllTimeAudits, allTimeRules, allTimeSessions } from "./all-time-activity.js";
 import { violationIdentity } from "../storage/audit-history.js";
 import { isStoredItem, ITEMS, nameOnce, storedList, type StoredItem, type StoredListLog } from "../storage/stored-list.js";
@@ -45,7 +45,6 @@ import {
   checkouts,
   ruleViolationRollup,
   sessions,
-  inRepositories,
   ownedByRepository,
   sessionInScope,
   sessionsOfRepository,
@@ -906,10 +905,9 @@ function listRepositoryAuditEntries(
 /** An ongoing audit belongs to its own checkout, even when its session belongs to several.
  * Probe that audit's findings and rule set by id, not every owner's findings after the cutoff. */
 function scopedAudits(since: number, repositoryId: Repository, checkout?: string): SQL {
-  const repository = repositoryId === undefined ? undefined : inRepositories(sql`repository_id`, repositoryId);
-  const root = checkout === undefined ? undefined : sql`checkout_path = ${checkout}`;
+  const scope = auditScopeOf("audit_scopes", { repositoryIds: repositoryId, checkout });
   return sql`selected AS MATERIALIZED (
-      SELECT audit_id FROM audit_scopes WHERE ${and(repository, root, sql`started_at >= ${since}`)}
+      SELECT audit_id FROM audit_scopes WHERE ${and(scope, sql`started_at >= ${since}`)}
     ),
     findings AS MATERIALIZED (
       SELECT v.* FROM selected CROSS JOIN ${auditViolations} v ON v.audit_id = selected.audit_id
