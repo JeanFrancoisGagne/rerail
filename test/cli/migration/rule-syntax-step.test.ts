@@ -6,16 +6,16 @@ import { basename, dirname, join, relative, sep } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 vi.mock("node:fs", { spy: true });
 vi.mock("../../../src/engine/rr/rr-runner.js", { spy: true });
-const tested = vi.hoisted(() => [] as string[][]);
+const tested = vi.hoisted(() => [] as Array<{ files: string[]; store: boolean }>);
 // The engine's class statics cannot be spied on, so the binding hands out a class whose testRr records the files it is
-// given and forwards the call.
+// given and whether a test store was on (`RERAIL_TAPE_CACHE`), and forwards the call.
 vi.mock("../../../src/engine/native/native.js", async () => {
   const native = await vi.importActual<typeof import("../../../src/engine/native/native.js")>("../../../src/engine/native/native.js");
   type Binding = ReturnType<typeof native.loadNativeBinding>;
   const wrap = (binding: Binding): Binding => {
     const runtime = binding.CodeRuleDslRuntime;
     const testRr = (paths: string, filter?: string | null): string => {
-      tested.push(JSON.parse(paths) as string[]);
+      tested.push({ files: JSON.parse(paths) as string[], store: process.env.RERAIL_TAPE_CACHE !== "off" });
       return runtime.testRr(paths, filter);
     };
     const counted = new Proxy(function runtimeStatics() {}, { get: (_target, key) => (key === "testRr" ? testRr : Reflect.get(runtime, key)) });
@@ -138,6 +138,33 @@ function smallRepository(): { root: string; files: string[] } {
   return { root, files: Object.keys(sources).map(path => join(root, path)) };
 }
 
+const LEGACY_LIBRARY = '.decl legacy(n: node)\nlegacy(n) :- kind(n, "import_statement"), field(n, "source", s), text(s, t), match(".*legacy.*", t).\n';
+
+/**
+ * A repository whose `.rerail/rules/` holds a 0.2 policy for each of `ids`, each with a fixture input of its own: each
+ * loads on 0.3 and its test passes, so the port only adds `.engine`; b reads a library of the repository's.
+ */
+function legacyRules(ids: readonly string[]): { root: string; policy: (id: string) => string } {
+  const root = folder("rerail-rule-once-");
+  execFileSync("git", ["init", "--quiet", "--initial-branch=main"], { cwd: root });
+  put(root, ".rerail/rules/lib/legacy.rerail", LEGACY_LIBRARY);
+  const policy = (id: string): string => `${HEAD(id, "src/**/*.ts")}${[
+    ...id === "b" ? ['#include "lib/legacy.rerail"'] : [],
+    '.violation LegacyImport(at: node) "Import the client, not the legacy module."',
+    id === "b" ? "LegacyImport(n) :- legacy(n)." : 'LegacyImport(n) :- kind(n, "import_statement"), field(n, "source", s), text(s, t), match(".*legacy.*", t).',
+    ".test caught exactly",
+    `    .fixture "src/a.ts" from "../cases/${id}.ts"`,
+    '    .expect LegacyImport at "src/a.ts":1',
+    ".end",
+    "",
+  ].join("\n")}`;
+  for (const id of ids) {
+    put(root, `.rerail/cases/${id}.ts`, 'import x from "./legacy";\n');
+    put(root, `.rerail/rules/${id}.rerail`, policy(id));
+  }
+  return { root, policy };
+}
+
 describe("rerail migrate's rule-syntax step", () => {
   it.each([undefined, false])("does no native validation in repeated machine-only plans, applies or CLI modes (consent: %s)", async repositoryFiles => {
     const { root, files } = smallRepository();
@@ -250,36 +277,18 @@ describe("rerail migrate's rule-syntax step", () => {
   }, 120_000);
 
   it("tests each text of a policy once over an apply, and again only what changed after its test", async () => {
-    const root = folder("rerail-rule-once-");
-    execFileSync("git", ["init", "--quiet", "--initial-branch=main"], { cwd: root });
-    // Each loads on 0.3 and its test passes, so the port only adds `.engine`; b reads a library of the repository's.
-    const library = '.decl legacy(n: node)\nlegacy(n) :- kind(n, "import_statement"), field(n, "source", s), text(s, t), match(".*legacy.*", t).\n';
-    put(root, ".rerail/rules/lib/legacy.rerail", library);
-    const policy = (id: string): string => `${HEAD(id, "src/**/*.ts")}${[
-      ...id === "b" ? ['#include "lib/legacy.rerail"'] : [],
-      '.violation LegacyImport(at: node) "Import the client, not the legacy module."',
-      id === "b" ? "LegacyImport(n) :- legacy(n)." : 'LegacyImport(n) :- kind(n, "import_statement"), field(n, "source", s), text(s, t), match(".*legacy.*", t).',
-      ".test caught exactly",
-      `    .fixture "src/a.ts" from "../cases/${id}.ts"`,
-      '    .expect LegacyImport at "src/a.ts":1',
-      ".end",
-      "",
-    ].join("\n")}`;
-    for (const id of ["a", "b", "c", "d", "e"]) {
-      put(root, `.rerail/cases/${id}.ts`, 'import x from "./legacy";\n');
-      put(root, `.rerail/rules/${id}.rerail`, policy(id));
-    }
+    const { root, policy } = legacyRules(["a", "b", "c", "d", "e"]);
     // Between the apply and the plan after it: a's fixture input, b's library and c's own text change, and e goes back
     // to the text its first test read.
     const changeAfterTheirTests = (): void => {
       put(root, ".rerail/cases/a.ts", 'import x from "./legacy";\n// changed\n');
-      put(root, ".rerail/rules/lib/legacy.rerail", `${library}// changed\n`);
+      put(root, ".rerail/rules/lib/legacy.rerail", `${LEGACY_LIBRARY}// changed\n`);
       put(root, ".rerail/rules/c.rerail", `${readFileSync(join(root, ".rerail/rules/c.rerail"), "utf8")}// changed\n`);
       put(root, ".rerail/rules/e.rerail", policy("e"));
     };
     const applied = await applyMigration(options(root), { afterStep: changeAfterTheirTests });
     const named = (path: string): string => (path.startsWith(`${root}${sep}`) ? basename(path) : `port of ${basename(path)}`);
-    expect({ tested: tested.map(files => files.map(named)), converged: applied.steps[0]!.converged }).toEqual({
+    expect({ tested: tested.map(call => call.files.map(named)), converged: applied.steps[0]!.converged }).toEqual({
       tested: [
         ["a.rerail", "b.rerail", "c.rerail", "d.rerail", "e.rerail"],
         ["port of a.rerail", "port of b.rerail", "port of c.rerail", "port of d.rerail", "port of e.rerail"],
@@ -288,6 +297,20 @@ describe("rerail migrate's rule-syntax step", () => {
         ["a.rerail", "b.rerail", "c.rerail"],
       ],
       converged: false,
+    });
+  }, 120_000);
+
+  it("tests each plan's ported copies over no test store", async () => {
+    const { root } = legacyRules(["a", "b"]);
+    const before = process.env.RERAIL_TAPE_CACHE;
+    await planMigration(options(root));
+    await planMigration(options(root));
+    // A test store keeps a root for each path it tests a file at (the engine's `work_name`). The files as they are keep
+    // their paths, but each plan copies the ported files to a new folder, so a store under them gains a root for each.
+    const named = (path: string): string => (path.startsWith(`${root}${sep}`) ? basename(path) : `port of ${basename(path)}`);
+    expect({ calls: tested.map(call => `${call.store ? "over a store" : "over none"}: ${call.files.map(named).join(", ")}`), after: process.env.RERAIL_TAPE_CACHE }).toEqual({
+      calls: ["over a store: a.rerail, b.rerail", "over none: port of a.rerail, port of b.rerail", "over a store: a.rerail, b.rerail", "over none: port of a.rerail, port of b.rerail"],
+      after: before,
     });
   }, 120_000);
 

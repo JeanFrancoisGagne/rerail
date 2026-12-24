@@ -235,9 +235,26 @@ function scratchCopy(root: string, scratch: string, replaced: ReadonlyMap<string
   }
 }
 
+/**
+ * `run` over the engine's test store, or over none (`RERAIL_TAPE_CACHE=off`) when not `store`. The store keeps the
+ * runs of each test by its file's path (the engine's `work_name`), and a scratch copy's path is new on every plan: its
+ * runs would never be read again, and the store would grow by them on every plan.
+ */
+function overTestStore<T>(store: boolean, run: () => T): T {
+  if (store) return run();
+  const before = process.env.RERAIL_TAPE_CACHE;
+  process.env.RERAIL_TAPE_CACHE = "off";
+  try {
+    return run();
+  } finally {
+    if (before === undefined) delete process.env.RERAIL_TAPE_CACHE;
+    else process.env.RERAIL_TAPE_CACHE = before;
+  }
+}
+
 /** The `.test` results of `paths` by this engine, by each file's real path; throws for a file whose tests cannot run. */
-function testResults(paths: readonly string[]): Map<string, NativeRrTestResult[]> {
-  const results = JSON.parse(loadNativeBinding().CodeRuleDslRuntime.testRr(JSON.stringify(paths), null)) as NativeRrTestResult[];
+function testResults(paths: readonly string[], store: boolean): Map<string, NativeRrTestResult[]> {
+  const results = JSON.parse(overTestStore(store, () => loadNativeBinding().CodeRuleDslRuntime.testRr(JSON.stringify(paths), null))) as NativeRrTestResult[];
   const out = new Map<string, NativeRrTestResult[]>(paths.map(path => [checkoutRealpath(path), []]));
   for (const result of results) out.get(checkoutRealpath(result.file))?.push(result);
   return out;
@@ -245,16 +262,17 @@ function testResults(paths: readonly string[]): Map<string, NativeRrTestResult[]
 
 /**
  * Each policy of `paths` described, and its `.test` blocks run by this engine, keyed by path: all in one run, or, when
- * a file's tests cannot run, file by file, so that file alone says why.
+ * a file's tests cannot run, file by file, so that file alone says why; over the test store when `store`.
  */
-async function check(paths: readonly string[]): Promise<Map<string, Checked>> {
+async function check(paths: readonly string[], store = true): Promise<Map<string, Checked>> {
   const out = new Map<string, Checked>();
   if (paths.length === 0) return out;
   const descriptions = await describeRerailPolicies([...paths]);
   const loaded = paths.filter((_, index) => descriptions[index]!.ok);
+  const tests = (files: readonly string[]): Map<string, NativeRrTestResult[]> => testResults(files, store);
   let together: Map<string, NativeRrTestResult[]> | undefined;
   try {
-    together = loaded.length === 0 ? new Map() : testResults(loaded);
+    together = loaded.length === 0 ? new Map() : tests(loaded);
   } catch {
     together = undefined;
   }
@@ -265,7 +283,7 @@ async function check(paths: readonly string[]): Promise<Map<string, Checked>> {
       continue;
     }
     try {
-      const results = together?.get(checkoutRealpath(path)) ?? testResults([path]).get(checkoutRealpath(path)) ?? [];
+      const results = together?.get(checkoutRealpath(path)) ?? tests([path]).get(checkoutRealpath(path)) ?? [];
       out.set(path, { description, failed: results.filter(result => result.status !== "pass"), unrun: undefined });
     } catch (error) {
       // A test whose fixture is not there (a cases folder left out of Git) stops every test of the file.
@@ -326,13 +344,14 @@ function checkKey(root: string, path: string, textOf: (path: string) => string |
 }
 
 /**
- * `check` of each of `paths` whose key (`keyOf`) `kept` has not seen, the engine reading it at `at(path)`; `kept`
- * gains those, and gives every path's answer.
+ * `check` of each of `paths` whose key (`keyOf`) `kept` has not seen; `kept` gains those, and gives every path's
+ * answer. With `copy`, the engine reads each at its scratch copy's path, over no test store (`overTestStore`).
  */
-async function checkOnce(paths: readonly string[], keyOf: (path: string) => string, kept: RuleChecks, at: (path: string) => string = path => path): Promise<Map<string, Checked>> {
+async function checkOnce(paths: readonly string[], keyOf: (path: string) => string, kept: RuleChecks, copy?: (path: string) => string): Promise<Map<string, Checked>> {
+  const at = copy ?? ((path: string): string => path);
   const keys = new Map(paths.map(path => [path, keyOf(path)] as const));
   const unseen = paths.filter(path => !kept.has(keys.get(path)!));
-  const checked = await check(unseen.map(at));
+  const checked = await check(unseen.map(at), copy === undefined);
   for (const path of unseen) kept.set(keys.get(path)!, checked.get(at(path))!);
   return new Map(paths.map(path => [path, kept.get(keys.get(path)!)!] as const));
 }
