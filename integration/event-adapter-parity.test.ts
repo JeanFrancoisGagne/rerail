@@ -1,12 +1,9 @@
 import { describe, expect, test } from "vitest";
-import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { z } from "zod";
 import { createClaudeEventHandler } from "../src/hosts/claude/index.js";
 import { createCodexEventHandler } from "../src/hosts/codex/index.js";
 import { RerailRuntime } from "../src/runtime/index.js";
-import { temporaryDirectories, testEmbedder } from "../test/support/hook-events.js";
+import { sessionDatabaseQuery, temporaryDirectories, testEmbedder } from "../test/support/hook-events.js";
 
 const temporaryDirectory = temporaryDirectories("rerail-adapter-parity-");
 
@@ -19,17 +16,10 @@ function testRuntime(root: string): RerailRuntime {
   });
 }
 
-const ledgerLineSchema = z.object({ type: z.string(), item: z.object({ text: z.string() }).passthrough().optional() }).passthrough();
-
-/**
- * The text of each sample the session's ledger holds (`<storage root>/<sha-256 of the session id>/events.jsonl`). A hook
- * host's session keeps its samples there alone, not in memory, so `select` finds none of them.
- */
-async function ledgerSamples(root: string, sessionId: string): Promise<string[]> {
-  const directory = createHash("sha256").update(sessionId).digest("hex");
-  const ledger = await readFile(join(root, "sessions", directory, "events.jsonl"), "utf8");
-  return ledger.trim().split("\n").map(line => ledgerLineSchema.parse(JSON.parse(line)))
-    .flatMap(entry => (entry.type === "sample" && entry.item !== undefined ? [entry.item.text] : []));
+/** The text of each prompt the database keeps for session `sessionId`, sorted: a hook host's ledger keeps no sample's text. */
+function promptTexts(root: string, sessionId: string): string[] {
+  const sql = `SELECT json_extract(payload_json, '$.text') AS text FROM events WHERE session_id = '${sessionId}' AND kind = 'user-prompt'`;
+  return sessionDatabaseQuery<{ text: string }>(root, sql).map(row => row.text).sort();
 }
 
 describe("event adapter parity", () => {
@@ -57,11 +47,10 @@ describe("event adapter parity", () => {
           prompt: `codex-${index}`,
         });
       }));
-
-      expect(await ledgerSamples(root, "claude")).toContain("claude-47");
-      expect(await ledgerSamples(root, "codex")).toContain("codex-47");
     } finally {
       await runtime.dispose();
     }
+    expect(promptTexts(root, "claude")).toEqual(Array.from({ length: 48 }, (_, index) => `claude-${index}`).sort());
+    expect(promptTexts(root, "codex")).toEqual(Array.from({ length: 48 }, (_, index) => `codex-${index}`).sort());
   });
 });

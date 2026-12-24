@@ -84,6 +84,15 @@ async function openOneSession(checkout: string, storageRoot: string, databasePat
   }
 }
 
+/** The id of each event the session ledger in `folder` records, in order: a hook host's ledger keeps no sample's text. */
+async function ledgerEvents(folder: string): Promise<string[]> {
+  const lines = (await readFile(join(folder, "events.jsonl"), "utf8")).split("\n").filter(Boolean);
+  return lines.flatMap(line => {
+    const entry = JSON.parse(line) as { type: string; eventId?: string };
+    return entry.type === "event" && entry.eventId !== undefined ? [entry.eventId] : [];
+  });
+}
+
 /**
  * Lets other accounts read `folder` and what is later made in it, as Git or `mkdir` leave a folder under `C:\` or with
  * a loose umask: on Windows an entry for Users that everything in it inherits, elsewhere mode 0755. The test's user home
@@ -326,8 +335,7 @@ describe("session records in a checkout", () => {
       } finally {
         await openToThisAccount(gitignore);
       }
-      const ledger = await readFile(join(storageRoot, createHash("sha256").update("gitignore").digest("hex"), "events.jsonl"), "utf8");
-      expect(ledger).toContain("Add a priority score to each todo");
+      expect(await ledgerEvents(join(storageRoot, createHash("sha256").update("gitignore").digest("hex")))).toEqual(["start", "prompt"]);
     });
 
     it("are kept where this account may make its session's folder but no file, as in a records folder another account repaired, which writes the .gitignore", async () => {
@@ -340,7 +348,7 @@ describe("session records in a checkout", () => {
       } finally {
         await letWriteAgain(storageRoot);
       }
-      expect(await readFile(join(folder, "events.jsonl"), "utf8")).toContain("Add a priority score to each todo");
+      expect(await ledgerEvents(folder)).toEqual(["start", "prompt"]);
       // The account that may list the records folder, the one whose Git could add what is in it, writes it.
       expect(existsSync(join(storageRoot, ".gitignore"))).toBe(false);
     });

@@ -1572,7 +1572,8 @@ describe("Rerail session restore", () => {
       }),
     });
     try {
-      await runtime.ingest({ kind: "session-start", eventId: "start", session: { host: "claude-code", sessionId: "keys", cwd: root } });
+      // An OMP session, whose ledger keeps each sample's text for its tools to read back: a hook host's keeps none.
+      await runtime.ingest({ kind: "session-start", eventId: "start", session: { host: "omp", sessionId: "keys", cwd: root } });
       await runtime.ingest({
         kind: "call", eventId: "cat", sessionId: "keys", toolCallId: "cat", toolName: "Bash", input: { command: "cat config.py" },
         effect: { kind: "command", command: "cat config.py", shell: "posix", background: false },

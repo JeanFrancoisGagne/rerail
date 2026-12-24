@@ -566,7 +566,7 @@ describe("Claude Code hook with a running daemon", () => {
     expect(query("SELECT event_id AS eventId FROM events WHERE session_id = 'ending-session' AND kind = 'session-end'")).toEqual([{ eventId: "ending-session:SessionEnd" }]);
   });
 
-  it("ends a reply at its empty last batch and stores the whole reply, blank line kept, as one message", { timeout: 60_000 }, async () => {
+  it("stores each batch of a reply, its blank line kept, and ends the reply at its empty last batch as one message", { timeout: 60_000 }, async () => {
     const root = await temporaryDirectory();
     startTestRepository(root);
     vi.stubEnv("RERAIL_ENGINE_SOCKET", undefined);
@@ -581,11 +581,22 @@ describe("Claude Code hook with a running daemon", () => {
       expect(await runClaudeHook({ ...reply, index, delta, final }, daemonPath)).toEqual({});
     }
 
-    // The empty last batch ends the reply: the session's record gains it whole, once, as the message every conversation
-    // rule on a whole message checks.
-    expect(await ledgerSamples(root, "reply-session", "message")).toEqual([
-      { eventId: "reply-session:message:m1:3", text: "Here is the plan:\n\nFix the test." },
-    ]);
+    // The database keeps each batch, the blank one and the empty last one included. The empty last batch ends the reply:
+    // the session's record gains it once, as the message every conversation rule on a whole message checks, and keeps
+    // no sample's text for a hook host.
+    const database = new Database(defaultRerailDatabasePath(), { readonly: true });
+    try {
+      expect(database.prepare("SELECT event_id AS eventId, json_extract(payload_json, '$.delta') AS delta FROM events WHERE session_id = ? AND kind = 'assistant-delta' ORDER BY sequence")
+        .all("reply-session")).toEqual([
+        { eventId: "reply-session:message:m1:0", delta: "Here is the plan:\n" },
+        { eventId: "reply-session:message:m1:1", delta: "\n" },
+        { eventId: "reply-session:message:m1:2", delta: "Fix the test.\n" },
+        { eventId: "reply-session:message:m1:3", delta: "" },
+      ]);
+    } finally {
+      database.close();
+    }
+    expect(await ledgerSamples(root, "reply-session", "message")).toEqual([{ eventId: "reply-session:message:m1:3", text: "" }]);
   });
 
   it("records and checks a session in a worktree whose main checkout was deleted, under the repository it was recorded in", { timeout: 60_000 }, async () => {
