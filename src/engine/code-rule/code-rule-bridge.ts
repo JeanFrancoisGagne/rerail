@@ -811,6 +811,8 @@ interface WorktreeDiscovery {
   unread: ReadonlyMap<string, { readonly stamp: string; readonly readError: string }>;
   /** Filesystem-clock reading taken as the last finished walk began; undefined until one finishes. */
   walkedFrom: number | undefined;
+  /** Whether a boundary asked for a pass of the folder since the last walk began (`#awaitDiscovery`): the next one's take is a boundary's. */
+  boundaryAsked: boolean;
   /** A mark of each of `roots`, made new each time the session walks one it did not walk before (`#syncWorktrees`). */
   readonly listed: Map<string, symbol>;
   /**
@@ -831,6 +833,7 @@ function worktreeDiscovery(): WorktreeDiscovery {
   return {
     roots: new Set(), fresh: new Set(), taking: new Set(), baselineRoots: new Set(), watch: undefined, gaps: [], unread: new Map(),
     walkedFrom: undefined,
+    boundaryAsked: false,
     probing: new Set(),
     listed: new Map(),
     unchecked: new Map(),
@@ -846,6 +849,8 @@ interface WorktreeStart {
   readonly versions: ReadonlyMap<string, number>;
   /** `ToolCallWindows.ends` as the walk began. */
   readonly callsEnded: number;
+  /** Whether a boundary asked for a pass before the walk began (`WorktreeDiscovery.boundaryAsked`). */
+  readonly boundary: boolean;
 }
 
 /** A walk of the other worktrees as this session takes it: what changed since its snapshots, read off the lane. */
@@ -1411,7 +1416,7 @@ interface WalkStart {
   readonly observedAt: number;
   /** The session folder's paths this pass read, when it read only those change notices named (`SessionNotices`). */
   readonly noticed?: ReadonlyMap<string, NoticedRead>;
-  /** A pass of the session folder a boundary asked for (`SourceDiscovery.boundaryAsked`); none for the other worktrees'. */
+  /** A pass a boundary asked for: of the session folder (`SourceDiscovery.boundaryAsked`), or of the other worktrees (`WorktreeStart.boundary`). */
   readonly boundary?: boolean;
   /**
    * The auditor's view the session folder's walk asked of what it found (`SourceWalk.view`), made as it starts, which
@@ -1590,22 +1595,23 @@ function leftToCommands(walk: WalkStart, scan: SourceScan, commandSince: number 
 function leftAgain(left: Map<string, LeftStamp>, path: string, current: Source | undefined, startedAt: number): boolean {
   const stamp = current?.stamp;
   if (stamp === undefined) return true;
-  if (stampHeld(left.get(path), stamp, current?.modifiedAt)) return false;
+  if (stampHeld(left.get(path), stamp, current?.modifiedAt, startedAt)) return false;
   left.set(path, { stamp, before: startedAt });
   return true;
 }
 /**
  * Whether `stamp` is the one an earlier pass left, and older than that pass's start (the racy rule of `staleStamp`). The
  * stamp catches a write that keeps the file's times, as a copy that keeps its source's times does where no change time
- * is kept; the time, a rewrite of the same size within the tick that pass began in.
+ * is kept; the time, a rewrite of the same size within the tick that pass began in. A note of the pass begun at
+ * `startedAt` is no earlier pass's: a take asks once as it keeps the reader's view and once as it finds the changes.
  */
-function stampHeld(earlier: LeftStamp | undefined, stamp: string, modifiedAt: number | undefined): boolean {
-  return earlier !== undefined && earlier.stamp === stamp && modifiedAt !== undefined && modifiedAt < earlier.before;
+function stampHeld(earlier: LeftStamp | undefined, stamp: string, modifiedAt: number | undefined, startedAt: number): boolean {
+  return earlier !== undefined && earlier.before < startedAt && earlier.stamp === stamp && modifiedAt !== undefined && modifiedAt < earlier.before;
 }
-/** Whether a boundary asked for the pass beginning now; the next pass counts as one only if a boundary asks again. */
-function boundaryPass(discovery: SourceDiscovery): boolean {
-  const asked = discovery.boundaryAsked;
-  discovery.boundaryAsked = false;
+/** Whether a boundary asked for the pass or walk beginning now; the next counts as one only if a boundary asks again. */
+function boundaryPass(asking: { boundaryAsked: boolean }): boolean {
+  const asked = asking.boundaryAsked;
+  asking.boundaryAsked = false;
   return asked;
 }
 /**
@@ -4157,6 +4163,7 @@ export class CodeRuleBridge {
     const timer = waitTimer(this.#discoveryWaitMs, () => budget.resolve(false));
     const asked = (reader: SourceDiscovery): Promise<void> => {
       reader.boundaryAsked = true;
+      reader.worktrees.boundaryAsked = true;
       return this.#requestDiscovery(reader, checkpoint, checkpoint !== "edit" && !reader.wholePreparing);
     };
     try {
@@ -4655,7 +4662,7 @@ export class CodeRuleBridge {
     }
     const start: WorktreeStart = {
       worktrees: new Set(discovery.worktrees.roots), listed: new Map(discovery.worktrees.listed), versions: new Map(discovery.versions),
-      callsEnded: discovery.toolCalls.ends,
+      callsEnded: discovery.toolCalls.ends, boundary: boundaryPass(discovery.worktrees),
     };
     const rules = { current: false };
     return {
@@ -5019,7 +5026,7 @@ export class CodeRuleBridge {
     const gone = await this.#lookLeftOut(discovery, start, leftOut, previous);
     const walk: WalkStart = {
       inSession: false, baseline: false, checkpoint: "edit", worktrees: new Set(snapshots.keys()), previous, versions: start.versions,
-      heads, unmerged, callsEnded: start.callsEnded, observedAt, listed: start.listed, listedAtFirstSight,
+      heads, unmerged, callsEnded: start.callsEnded, observedAt, listed: start.listed, listedAtFirstSight, boundary: start.boundary,
     };
     const views = await this.#readTakenTexts(discovery, walk, scan, found);
     // Not this take's: the reader keeps what it saw of them (`#takeSnapshots`).

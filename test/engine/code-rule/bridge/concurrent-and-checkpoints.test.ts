@@ -136,6 +136,33 @@ describe("CodeRuleBridge", () => {
     ]);
   });
 
+  // Times no older than the walk that left the file began say nothing of a write after that walk read it in the same
+  // tick, so the next walk leaves the file too. The case stamps both times an hour on, past both walks' starts.
+  it("leaves a file stamped as late as the walk that left it began to a later walk, though its stamp has not moved", async () => {
+    const root = await workspace();
+    const path = join(root, "src", "a.py");
+    await writeFile(path, "x = 1\n");
+    const auditGeneratedEdits = vi.fn(async (_sessionId: string, batch: CodeRuleEditBatch) => response(batch));
+    const bridge = createBridge(root, auditor(auditGeneratedEdits));
+    await bridge.openWorkspace("session-1");
+    await bridge.begin("write-1", effectOf("write", { path: ["src/a.py"] }), { path: ["src/a.py"] });
+    await writeFile(path, "x = 2\n");
+    await bridge.finish("write-1");
+    await bridge.checkpoint("turn");
+    await awaitClockAfter(path);
+    await bridge.begin("shell-1", effectOf("Bash", { command: "python3 generate.py" }), { command: "python3 generate.py" });
+    discovery.stamps.set(path, (await lstat(path)).mtimeMs + 3_600_000);
+    const edits = () => auditGeneratedEdits.mock.calls.flatMap(([, batch]) => batch.edits).map(({ generatedText, previousText }) => ({ generatedText, previousText }));
+    for (const [id, text] of [["shell-2", "x = 3\n"], ["shell-3", "x = 4\n"]] as const) {
+      await writeFile(path, text);
+      await bridge.begin(id, effectOf("Bash", { command: "ls" }), { command: "ls" });
+      await bridge.finish(id);
+    }
+    expect(edits()).toEqual([{ generatedText: "x = 2\n", previousText: "x = 1\n" }]);
+    await bridge.finish("shell-1");
+    expect(edits()).toEqual([{ generatedText: "x = 2\n", previousText: "x = 1\n" }, { generatedText: "x = 4\n", previousText: "x = 2\n" }]);
+  });
+
   /**
    * A session's first start opens its evaluator, for seconds on a large repository, without holding its agent up: a call
    * answered meanwhile is never begun (`unwatchedCall`), so its edit is left to the evaluator's first walk. The first

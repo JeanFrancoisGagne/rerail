@@ -226,4 +226,25 @@ describe("a change to a file the sessions saw, made while another session's comm
     expect(heard).toEqual({ a: [], b: [], [claimant]: [steer] });
     expect(checked()).toEqual([[[claimant], 1]]);
   });
+
+  // In a worktree no session starts in, the walk of the other worktrees reads the change. a's call runs in the main
+  // checkout, so a person's save in w1 is no session's (docs/reference.md).
+  it("is checked before that command's result when a person saves it in another worktree", { timeout: 60_000 }, async () => {
+    const s = await opened();
+    const a = await s.session("a", s.main);
+    const b = await s.session("b", s.main);
+    const file = join(s.worktrees[0], "src", "seen.py");
+    await b.write(file, CLEAN);
+    const waiting = await a.shell("npm test");
+    await s.personWrites(file, changed);
+    for (const boundary of [() => b.turnEnd(), async () => await (await b.shell("ls")).end()]) {
+      await boundary();
+      await s.settle();
+    }
+    const checked = () => s.auditsOf(file).map(audit => [audit.attribution, audit.ruleIds.length]);
+    expect(checked()).toEqual([["writer", 0], ["unattributed", 1]]);
+    await waiting.end();
+    await s.settle();
+    expect(checked()).toEqual([["writer", 0], ["unattributed", 1]]);
+  });
 });
