@@ -199,3 +199,31 @@ describe("a change to a file the sessions saw, made while a command left running
     expect(s.auditsOf(file).map(audit => [s.claimants(audit.auditId), audit.ruleIds.length])).toEqual([[claimants, 1]]);
   });
 });
+
+describe("a change to a file the sessions saw, made while another session's command waits for its result", () => {
+  const changed = `${CLEAN}print(2)\n`;
+  const steer = "- `src/app.py:2:1` — No print [test:print]";
+  /** A writer of `file` while a's command waits, and what b's calls answered meanwhile. */
+  type Writer = (s: Scene, b: SceneSession, file: string) => Promise<readonly Answer[]>;
+  const writers: ReadonlyArray<readonly [string, Writer, string]> = [
+    ["b's sed -i", async (_s, b, file) => [await b.run("sed -i '$a print(2)' src/app.py", () => writeFile(file, changed), { touches: file })], "b"],
+    ["a person's editor", async (s, _b, file) => { await s.personWrites(file, changed); return []; }, "a"],
+  ];
+
+  // Claude Code sends a Bash call's PreToolUse before it asks the person to allow the command, and nothing until its
+  // result: a's call may wait there for a day. Whose the change is stays as the claims say (C8, C9).
+  it.each(writers)("is checked before that command's result when %s makes it", { timeout: 60_000 }, async (_name, write, claimant) => {
+    const s = await opened();
+    const a = await s.session("a", s.main);
+    const b = await s.session("b", s.main);
+    const file = join(s.main, "src", "app.py");
+    const waiting = await a.shell("npm test");
+    const told = [...await write(s, b, file), await b.turnEnd(), await (await b.shell("ls")).end(), await b.next()];
+    await s.settle();
+    const checked = () => s.auditsOf(file).map(audit => [s.claimants(audit.auditId), audit.ruleIds.length]);
+    expect(checked()).toEqual([[[claimant], 1]]);
+    const heard = { a: (await waiting.end()).steers, b: told.flatMap(answer => answer.steers) };
+    expect(heard).toEqual({ a: [], b: [], [claimant]: [steer] });
+    expect(checked()).toEqual([[[claimant], 1]]);
+  });
+});

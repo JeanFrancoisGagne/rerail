@@ -98,6 +98,44 @@ describe("CodeRuleBridge", () => {
     ]);
   });
 
+  // A walk at another command's result takes a change it finds as the walk at an earlier result left it, whatever
+  // command runs. A command still writing the file changes its stamp, though it keeps the file's times (as a copy that
+  // keeps its source's does where no change time is kept), and a file it removed has no stamp: both stay left.
+  it.each([
+    ["empties it and writes it again with the same times", (path: string) => writeFile(path, ""), true],
+    ["removes it and writes it again", (path: string) => rm(path), false],
+  ] as const)("leaves a file a command %s to its result, though another command's result walked after each step", async (_name, first, keepsTimes) => {
+    const root = await workspace();
+    const path = join(root, "src", "a.py");
+    await writeFile(path, "x = 1\n");
+    const auditGeneratedEdits = vi.fn(async (_sessionId: string, batch: CodeRuleEditBatch) => response(batch));
+    const bridge = createBridge(root, auditor(auditGeneratedEdits));
+    await bridge.openWorkspace("session-1");
+    await bridge.begin("write-1", effectOf("write", { path: ["src/a.py"] }), { path: ["src/a.py"] });
+    await writeFile(path, "x = 2\n");
+    await bridge.finish("write-1");
+    await bridge.checkpoint("turn");
+    await awaitClockAfter(path);
+    await bridge.begin("shell-1", effectOf("Bash", { command: "python3 generate.py" }), { command: "python3 generate.py" });
+    await first(path);
+    const times = keepsTimes ? await lstat(path) : undefined;
+    await awaitClockAfter(keepsTimes ? path : join(root, "src"));
+    await bridge.begin("shell-2", effectOf("Bash", { command: "ls" }), { command: "ls" });
+    await bridge.finish("shell-2");
+    const held = times === undefined ? undefined : holdTimes(path, times);
+    await writeFile(path, "x = 3\n");
+    await awaitClockAfter(join(root, "src"), path);
+    await bridge.begin("shell-3", effectOf("Bash", { command: "ls" }), { command: "ls" });
+    await bridge.finish("shell-3");
+    held?.release();
+    await writeFile(path, "x = 3\ny = 4\n");
+    await bridge.finish("shell-1");
+    expect(auditGeneratedEdits.mock.calls.flatMap(([, batch]) => batch.edits).map(({ generatedText, previousText }) => ({ generatedText, previousText }))).toEqual([
+      { generatedText: "x = 2\n", previousText: "x = 1\n" },
+      { generatedText: "x = 3\ny = 4\n", previousText: "x = 2\n" },
+    ]);
+  });
+
   /**
    * A session's first start opens its evaluator, for seconds on a large repository, without holding its agent up: a call
    * answered meanwhile is never begun (`unwatchedCall`), so its edit is left to the evaluator's first walk. The first
