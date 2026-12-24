@@ -294,6 +294,15 @@ export function steeringFiles(files: readonly Gathered[], violations: readonly C
   return files.filter(file => file.mode === "steer" && violations.some(violation => violation.path === file.edit.path && steers(violation.mode)));
 }
 
+/**
+ * Of `found`, the findings in the lines each of `files`' changes wrote since its own preimage: what a tie's other
+ * claimants hear of a steer of them (`SteerRequest.claimants`), each of whose records measures the tie from that
+ * preimage, where the session measured a file from claims it still owed (`Gathered.base`).
+ */
+export function claimantFindings(files: readonly Gathered[], found: readonly CodeRuleViolation[]): CodeRuleViolation[] {
+  return files.flatMap(file => editViolations(reportScope(file), file.edit, found, file.edit, file.diskText));
+}
+
 /** An audit belongs to the caller. The attempt decides when it ends and which files still need checking. */
 interface AttemptHooks {
   readonly finish: (result: AuditResult) => void;
@@ -525,6 +534,8 @@ interface CheckoutReport {
   readonly steering: Gathered[];
   readonly violations: CodeRuleViolation[];
   readonly sending: CodeRuleViolation[];
+  /** What a tie's other claimants hear of `sending`: the steering files' own lines (`claimantFindings`) and what they caused elsewhere. */
+  readonly claimants: CodeRuleViolation[];
   readonly elsewhere: Set<string>;
 }
 
@@ -739,7 +750,8 @@ export class OwedEdits {
     const sending = [...own, ...other];
     const logged = files.filter(file => file.mode === "log").flatMap(findings);
     const violations = logged.length === 0 ? sending : [...new Set([...sending, ...logged])];
-    return { steering, violations, sending, elsewhere: new Set(elsewhere.map(item => item.id)) };
+    const claimants = [...claimantFindings(steering, found), ...caused];
+    return { steering, violations, sending, claimants, elsewhere: new Set(elsewhere.map(item => item.id)) };
   }
 
   /**
@@ -785,16 +797,17 @@ export class OwedEdits {
   /** Each revision owns its own delivery outcome. Findings caused elsewhere travel once, with the
    * newest sources, so a failed send cannot repeat a warning already queued at an older revision. */
   async steerCheckout(target: SteerTarget, rules: readonly RerailRuleEntry[], report: CheckoutReport, run: Retry): Promise<void> {
-    const { steering, sending: violations, elsewhere } = report;
+    const { steering, sending: violations, claimants, elsewhere } = report;
     if (steering.length === 0) return;
-    const request = { sourceOf: steerSourceOf(rules.map(rule => rule.provenance)), lane: CHECKOUT_LANE };
+    const request = { sourceOf: steerSourceOf(rules.map(rule => rule.provenance)), lane: CHECKOUT_LANE, claimants };
     const revision = newest(steering);
     const earlier = steering.filter(file => file.revision !== revision);
     if (earlier.length > 0) this.sent(earlier, await steerByRevision(target, earlier, violations, request), run);
     const latest = steering.filter(file => file.revision === revision);
     const paths = new Set(latest.map(file => file.edit.path));
-    const sending = violations.filter(item => paths.has(item.path!) || elsewhere.has(item.id));
-    const sent = await deliverEditSteer(target, { ...request, revision, sourceScope: [...paths], violations: sending });
+    const latestOf = (item: CodeRuleViolation) => paths.has(item.path!) || elsewhere.has(item.id);
+    const sending = violations.filter(latestOf);
+    const sent = await deliverEditSteer(target, { ...request, revision, sourceScope: [...paths], violations: sending, claimants: claimants.filter(latestOf) });
     if (sent !== "none") this.sent(latest, new Map([...paths].map(path => [path, sent])), run);
   }
 

@@ -794,6 +794,12 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
   readonly #readyModes = new Map<number, AuditMode>();
   readonly #readyViolations = new Map<number, Map<string, CodeRuleViolation[]>>();
   /**
+   * Per source whose check at `revision` speaks for another session's agents too and measured the source from claims
+   * this session still owed, the findings that session hears (`#claimantsOf`), read once as the revision publishes.
+   */
+  // not checkout-keyed: workspace paths as in #readyViolations.
+  readonly #readyClaimants = new Map<string, { revision: number; violations: CodeRuleViolation[] }>();
+  /**
    * The findings each source last reported in its own slot, with the revision and mode it reported them at: what a
    * repackaged source's new findings are compared with, and what steers again a source whose queued steer a revision
    * of another source dropped (`#steerAgain`).
@@ -2068,7 +2074,35 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
     this.#recordPublished(path, stored, written, own, base);
     this.#evaluation = result;
     this.#storeReadyViolations(path, stored, edit, own, reported);
+    this.#keepClaimants(path, stored.revision, this.#claimantsOf(stored, written, base, result.violations, edit.generatedText));
     await this.#steerAgainThenPublish(stored, reported);
+  }
+
+  /**
+   * What a check of `written` hands the other sessions whose agents its change's audit speaks for, where it measured
+   * the change from claims this session still owed (`#reportBase`): the findings in the lines the change wrote since its
+   * own preimage, which each of those sessions' records measures it from (`adoptEdits`). Undefined: the same as here.
+   */
+  #claimantsOf(stored: StoredEdit, written: CodeRuleEdit, base: ReportBase, violations: readonly CodeRuleViolation[], diskText: string | undefined): CodeRuleViolation[] | undefined {
+    const others = stored.attributed.claimants?.some(claimant => claimant.sessionId !== this.#sessionId);
+    if (base === written || others !== true) return undefined;
+    return editViolations(stored.scope, written, violations, written, diskText);
+  }
+
+  #keepClaimants(path: string, revision: number, violations: CodeRuleViolation[] | undefined): void {
+    if (violations === undefined) this.#readyClaimants.delete(path);
+    else this.#readyClaimants.set(path, { revision, violations });
+  }
+
+  /**
+   * What the other claimants of `path`'s change hear of its findings at `revision` (`#claimantsOf`), taken once: `found`,
+   * this session's own, where nothing else was kept.
+   */
+  #takeClaimants(path: string, revision: number, found: CodeRuleViolation[]): CodeRuleViolation[] {
+    const kept = this.#readyClaimants.get(path);
+    if (kept?.revision !== revision) return found;
+    this.#readyClaimants.delete(path);
+    return kept.violations;
   }
 
   #reportingEdit(stored: StoredEdit, edit: CodeRuleEdit): Pick<Gathered, "edit" | "base"> {
@@ -3186,7 +3220,8 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
     const mode = this.#readyModes.get(revision) ?? this.#mode;
     this.#readyModes.delete(revision);
     this.#answerWith(revision, violations, mode);
-    await this.#publish(revision, current.map(([path]) => path), violations, mode, { kind: "edit" }, true);
+    const claimants = current.flatMap(([path, found]) => this.#takeClaimants(path, revision, found));
+    await this.#publish(revision, current.map(([path]) => path), violations, mode, { kind: "edit" }, true, claimants);
   }
 
   /**
@@ -3239,6 +3274,7 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
     mode: AuditMode,
     trigger: SteerTrigger,
     generatedEdit = false,
+    claimants?: readonly CodeRuleViolation[],
   ): Promise<void> {
     const sessionId = this.#sessionId;
     if (sessionId === undefined || !this.#steersNow(mode, revision, sourceScope)) {
@@ -3246,7 +3282,7 @@ export class NativeCodeRuleEnforcer implements CodeRuleAuditor {
       return;
     }
     const sourceOf = this.#steerSourceOf();
-    const outcome = await deliverSteer(this.#steerTarget(sessionId), { revision, sourceScope, violations, trigger, sourceOf, generatedEdit, lane: NATIVE_LANE });
+    const outcome = await deliverSteer(this.#steerTarget(sessionId), { revision, sourceScope, violations, trigger, sourceOf, generatedEdit, lane: NATIVE_LANE, claimants });
     if (outcome === "discarded") this.#markAllUnreported(sourceScope, revision);
   }
 

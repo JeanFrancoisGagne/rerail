@@ -18,7 +18,7 @@ import type {
   WalkView,
 } from "./code-rule.js";
 import { type AgentRef, type CallEffect, UNKNOWN_EFFECT, writtenFiles } from "../adapter-contract.js";
-import { appendToGroup } from "./code-rule.js";
+import { appendToGroup, claimantSteer } from "./code-rule.js";
 import type { AuditAttributed, AuditMode } from "../audit/audit.js";
 import { fileStamp, stampTime } from "../file-stamp.js";
 import {
@@ -3408,21 +3408,24 @@ export class CodeRuleBridge {
   }
 
   /**
-   * Hands `sessionId`, which an audit this session's evaluator ran claims too (`tiedWith`), the steer that audit found:
-   * `metadata` names this session's revision and paths, which the other session takes at its own (`#takeTiedSteer`).
-   * Nothing where it took a newer change of those paths since. For a session no reader holds (suspended, ended, or
-   * still opening): the steer's files (absolute) and that session's agents the audit spoke for, which its runtime may
-   * keep for it (undefined where an open session was handed it).
+   * Hands `sessionId`, which an audit this session's evaluator ran claims too (`tiedWith`), the steer that audit found,
+   * as a tie's claimants hear it (`claimantSteer`): the findings of the tie's own lines, without those this session
+   * still owed of the files. `metadata` names this session's revision and paths, which the other session takes at its
+   * own (`#takeTiedSteer`). Nothing where it took a newer change of those paths since, or where the tie's own lines hold
+   * no steering finding. For a session no reader holds (suspended, ended, or still opening): the steer's files
+   * (absolute) and that session's agents the audit spoke for, which its runtime may keep for it (undefined where an open
+   * session was handed it).
    */
   async steerTied(sessionId: string, content: string, metadata: SteerMetadata): Promise<UnheldClaimant | undefined> {
     const from = this.#sessionId;
     const root = this.#discovery?.root;
-    if (from === undefined || root === undefined) return undefined;
+    const heard = claimantSteer(content, metadata);
+    if (from === undefined || root === undefined || heard === undefined) return undefined;
     const named = metadata.scope.map(path => this.#folderPaths.toReader(path));
     const scope = named.map(path => resolve(root, path));
     const tied = this.#readers.session(sessionId);
     if (tied !== undefined) {
-      await tied.#takeTiedSteer(from, scope, content, metadata);
+      await tied.#takeTiedSteer(from, scope, heard.content, heard.metadata);
       return undefined;
     }
     const agents = named.flatMap(path => this.#agentsOfPath.get(path) ?? []).filter(agent => agent.sessionId === sessionId);

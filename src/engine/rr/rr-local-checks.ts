@@ -13,7 +13,7 @@ import type { CodeRuleEdit, CodeRuleViolation } from "../code-rule/code-rule.js"
 import type { RerailRuleEntry } from "../code-rule/code-rule-dsl-catalog.js";
 import { editViolations } from "../code-rule/edit-findings/generated-lines.js";
 import { laneDrops, steerByRevision, steerSourceOf, type SteerTarget } from "../code-rule/edit-findings/steer-publication.js";
-import { asWritten, type OwedAttempt, OwedEdits, reportScope, steeringFiles, type Gathered } from "./rr-edit-runs.js";
+import { asWritten, claimantFindings, type OwedAttempt, OwedEdits, reportScope, steeringFiles, type Gathered } from "./rr-edit-runs.js";
 import type { RrLocalEdit, RrLocalOutcome, RrLocalPool } from "./rr-local-pool.js";
 import { checkoutRemoved, removedCheckoutResult } from "./rr-removed-checkout.js";
 import { unchangedRules } from "./rr-rule-files.js";
@@ -330,13 +330,13 @@ export class RerailLocalChecks {
         defer: current.filter(file => !reported.includes(file)),
       },
     );
-    if (steering.length > 0) await this.#steer(check, steering, violations);
+    if (steering.length > 0) await this.#steer(check, steering, violations, claimantFindings(steering, found));
   }
 
   /** The steering findings of `steering`, one background steer per revision; delivery outcomes feed `OwedEdits`. */
-  async #steer(check: LocalCheck, steering: readonly Gathered[], violations: readonly CodeRuleViolation[]): Promise<void> {
+  async #steer(check: LocalCheck, steering: readonly Gathered[], violations: readonly CodeRuleViolation[], claimants: readonly CodeRuleViolation[]): Promise<void> {
     const sourceOf = steerSourceOf(check.rules.map(rule => rule.provenance));
-    const delivery = await steerByRevision(this.#host.steerTarget, steering, violations, { sourceOf, lane: LOCAL_LANE });
+    const delivery = await steerByRevision(this.#host.steerTarget, steering, violations, { sourceOf, lane: LOCAL_LANE, claimants });
     this.#owed[check.owner].sent(steering, delivery, files => this.#runWritten(files, check.owner));
   }
 

@@ -1554,6 +1554,31 @@ export interface SteerMetadata {
   lane?: string;
   /** Marks a steer produced by the session's generated edits settling, with the findings it renders. */
   generatedEdit?: GeneratedEditFindings;
+  /**
+   * What a tie's other claimants hear of this steer where it carries more than the tie's own lines: the steer of the
+   * findings in the lines each file's change wrote since its own preimage, which each claimant's record measures the
+   * tie from, while this session's own steer also carries the lines it still owed of the file. Null where those lines
+   * hold no steering finding; absent where the steer carries no other lines. Read once, as the steer is handed on
+   * (`claimantSteer`), and never kept.
+   */
+  claimants?: ClaimantSteer | null;
+}
+
+/** A steer as a tie's other claimants hear it (`SteerMetadata.claimants`). */
+export interface ClaimantSteer extends Pick<SteerMetadata, "ruleIds" | "rules" | "generatedEdit"> {
+  readonly content: string;
+}
+
+/**
+ * What a tie's other claimants hear of the steer `content` with `metadata` (`SteerMetadata.claimants`), with no
+ * `claimants` of its own: the steer itself where it carries only the tie's own lines; undefined where those hold none.
+ */
+export function claimantSteer(content: string, metadata: SteerMetadata): { content: string; metadata: SteerMetadata } | undefined {
+  const { claimants, ...own } = metadata;
+  if (claimants === null) return undefined;
+  if (claimants === undefined) return { content, metadata: own };
+  const { content: heard, ...findings } = claimants;
+  return { content: heard, metadata: { ...own, ...findings } };
 }
 
 export interface RuleSteerDelivery {

@@ -36,7 +36,7 @@ import type { IgnoreRulesChange } from "../engine/code-rule/ignore-rule-files.js
 import { RepositoryWorktreeWalks } from "../engine/code-rule/worktree-walks.js";
 import { GitIgnoreMatchers } from "../engine/native/git-ignore-matchers.js";
 import {
-  buildSteer, type AuditorCloseOptions, type CodeRuleAuditor, type AuditSettings, type CodeRuleViolation, type RuleSteerDelivery,
+  buildSteer, claimantSteer, type AuditorCloseOptions, type CodeRuleAuditor, type AuditSettings, type CodeRuleViolation, type RuleSteerDelivery,
   type RepositoryAuditHooks, type SteerMetadata, type SteerSourceOf,
 } from "../engine/code-rule/code-rule.js";
 import { quarantinedRulesNote } from "../engine/code-rule/rerail-steer.js";
@@ -1134,12 +1134,17 @@ async function sessionScope(descriptor: AdapterSession, files: readonly string[]
   return files.map(file => relative(folder, file).split(sep).join("/"));
 }
 
-/** The deliveries of `steer` to each of its agents of the session `descriptor`. */
+/**
+ * The deliveries of `steer` to each of its agents of the session `descriptor`, as a claimant of the change hears it
+ * (`claimantSteer`): none where that holds nothing, which the auditing session's bridge never hands on.
+ */
 function unheldDeliveries(descriptor: AdapterSession, steer: UnheldSteer): AdapterDelivery[] {
+  const heard = claimantSteer(steer.content, steer.metadata);
+  if (heard === undefined) return [];
   return steer.agents.map(agentId => ({
     sessionId: descriptor.sessionId, ...(agentId === undefined ? {} : { agentId }), requested: "steer",
-    mechanism: ADAPTER_CAPABILITIES[descriptor.host].delivery.steer, content: steer.content,
-    ruleIds: steer.metadata.ruleIds ?? [], rules: steer.metadata.rules ?? [], strategy: "message",
+    mechanism: ADAPTER_CAPABILITIES[descriptor.host].delivery.steer, content: heard.content,
+    ruleIds: heard.metadata.ruleIds ?? [], rules: heard.metadata.rules ?? [], strategy: "message",
   }));
 }
 
@@ -2007,13 +2012,14 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     await this.#ingestLanes.run(state.descriptor.sessionId, async () => await this.#placeUnheld(state, steer));
   }
 
-  /** `#oweOpen`'s step in the session's lane. */
+  /** `#oweOpen`'s step in the session's lane: the steer as a claimant of the change hears it (`claimantSteer`). */
   async #placeUnheld(state: RuntimeSessionState, steer: UnheldSteer): Promise<void> {
-    if (state.closed || this.#sessions.get(state.descriptor.sessionId) !== state) return;
+    const heard = claimantSteer(steer.content, steer.metadata);
+    if (state.closed || this.#sessions.get(state.descriptor.sessionId) !== state || heard === undefined) return;
     const scope = await sessionScope(state.descriptor, steer.files);
-    const metadata = { ...steer.metadata, revision: state.codeRuleRevision, scope };
+    const metadata = { ...heard.metadata, revision: state.codeRuleRevision, scope };
     for (const delivery of unheldDeliveries(state.descriptor, steer))
-      await this.#placeSteer(state, { delivery, revision: state.codeRuleRevision, scope }, steer.content, metadata, () => state.closed);
+      await this.#placeSteer(state, { delivery, revision: state.codeRuleRevision, scope }, heard.content, metadata, () => state.closed);
   }
 
   /**
