@@ -1,0 +1,1 @@
+`rerail rules test` and `rerail rules add` no longer add to the engine's store of test runs in the temporary folder each time they test a rule from a copy (a rule saved without the files it includes, or one whose test reads a fixture file that is not there), so that store no longer grows with every run.
