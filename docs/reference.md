@@ -966,7 +966,8 @@ one and each worktree) share.
   read it waits for the next reading of the rules (a rule edited by hand under `created-rules/` may need a daemon
   restart). A tie's warning, which a check in another session found, is kept the same way in each session it reaches,
   beside that session's own warnings of the file: a write of the file before the warning reaches the session reports
-  its lines, and each line is said once. At turn end, the wait for checks that can steer includes the session's queued
+  its lines, another change of the file before then leaves them to the next event or turn end, and each line is said
+  once. At turn end, the wait for checks that can steer includes the session's queued
   file-local checks. What is owed is kept in the daemon's memory: a check still owed when its session or the daemon
   ends is not run.
   [Decision 0799](final-shape/decisions/0799-an-edit-whose-rerail-check-did-not-run-is-checked-again.md) has the rest.

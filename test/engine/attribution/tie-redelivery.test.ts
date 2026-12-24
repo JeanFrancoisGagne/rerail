@@ -1,3 +1,4 @@
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { CheckoutCodeRuleRouter } from "../../../src/engine/code-rule/checkout-code-rule-router.js";
@@ -117,7 +118,7 @@ it("delivers a tie's finding once when the writer writes again before the tie's 
   }
 });
 
-it("delivers a tie's finding once at the writer's turn end when another agent's write refuses the tie's steer", { timeout: 60_000 }, async () => {
+it("delivers a tie's finding once at the writer's turn end when another agent's command refuses the tie's steer", { timeout: 60_000 }, async () => {
   const s = await scene();
   const hold = holdTieSteer();
   try {
@@ -127,14 +128,15 @@ it("delivers a tie's finding once at the writer's turn end when another agent's 
     const file = join(s.main, "src", "app.py");
     await s.declare({ sessionId: "b", paths: [file] });
 
-    // A's command and B's claim tie on an addition that breaks the rule. Before A's check of the tie steers B, C's agent
-    // writes a clean line above it: B takes C's change, and B's session refuses the tie's steer when it comes.
+    // A's command and B's claim tie on an addition that breaks the rule. Before A's check of the tie steers B, C's
+    // command, which names the file, writes a clean line above it: the change is C's alone, B takes it as another
+    // writer's, and B's session refuses the tie's steer when it comes.
     const make = await a.shell("make");
     const tied = `${CLEAN}print(2)\n`;
     await s.writes(file, tied);
     const ended = make.end();
     await Promise.all([hold.taken, hold.steering]);
-    expect((await c.write(file, `y = 0\n${tied}`)).steers).toEqual([]);
+    await c.run("python3 gen.py > src/app.py", () => writeFile(file, `y = 0\n${tied}`), { touches: file });
     await s.settle();
     hold.release();
     await ended;
