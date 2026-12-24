@@ -174,7 +174,12 @@ describe("a change to a file the sessions saw, made while a command left running
       const b = await s.session("b", s.main);
       return [["b", await b.run("python3 gen.py", () => writeFile(file, changed), { touches: file })], ["b", await b.next()]];
     }, ["a", "b"]],
-    ["the agent's shell edit", async (_s, a, file) => [["a", await a.run("sed -i '$a print(2)' src/app.py", () => writeFile(file, changed), { touches: file })]], ["a"]],
+    ["the agent's shell edit", async (_s, a, file) => {
+      const told = await a.run("sed -i '$a print(2)' src/app.py", () => writeFile(file, changed), { touches: file });
+      // Heard at the command's own result, not at the turn's end.
+      expect(told.steers).toEqual([steer]);
+      return [["a", told]];
+    }, ["a"]],
     ["a person's editor", async (s, _a, file) => { await s.personWrites(file, changed); return []; }, ["a"]],
   ];
 
