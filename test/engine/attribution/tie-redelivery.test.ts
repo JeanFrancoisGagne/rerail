@@ -141,7 +141,7 @@ it("delivers a tie's finding once at the writer's turn end when another agent's 
     hold.release();
     await ended;
     const replies = [await b.turnEnd(), await b.next()];
-    expect(replies.flatMap(reply => reply.steers)).toEqual([said(3)]);
+    expect(replies.map(reply => reply.steers)).toEqual([[said(3)], []]);
   } finally {
     hold.restore();
     await s.close();
