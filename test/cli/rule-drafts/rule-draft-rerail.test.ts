@@ -4,7 +4,7 @@
  * a pack's `.rerail` rule, which keeps the files the rule includes from beside it; and a worktree's own `.rerail` rule.
  */
 import { execFileSync } from "node:child_process";
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -442,6 +442,22 @@ describe("an edited copy of a pack's .rerail rule", { timeout: CHILD_TIMEOUT }, 
     expect(tested.exit).toBe(0);
     expect(report).toMatchObject({ ok: true, valid: true, tests: [{ test: "print_is_reported", status: "pass" }] });
     expect(report.repository?.matches).toEqual([{ path: "main.py", line: 1, column: 1, text: 'print("starting")' }]);
+  });
+
+  it("tests a rule it cannot test where it is from a copy over no test store, run after run", async () => {
+    const { repo, file } = await savedCopy();
+    // No file to check in the repository, so no runner's child starts.
+    rmSync(join(repo, "main.py"));
+    // The engine keeps its test store in the temporary folder (`rerail-test-rr-stores`): here, one of this case's own.
+    const temp = folder("rerail-rr-temp-");
+    for (const name of ["TMPDIR", "TEMP", "TMP"]) vi.stubEnv(name, temp);
+
+    const runs = [await run("test", [file, "--repo", repo, "--json"]), await run("test", [file, "--repo", repo, "--json"])];
+
+    expect({
+      runs: runs.map(tested => ({ exit: tested.exit, tests: (JSON.parse(tested.stdout) as RuleDraftReport).tests?.map(test => `${test.test}: ${test.status}`) })),
+      stores: readdirSync(temp).filter(name => name.startsWith("rerail-test-rr-stores")),
+    }).toEqual({ runs: [{ exit: 0, tests: ["print_is_reported: pass"] }, { exit: 0, tests: ["print_is_reported: pass"] }], stores: [] });
   });
 
   // A test of the pack's own that reads its fixture from cases/, which npm does not publish, beside the rule's inline one.

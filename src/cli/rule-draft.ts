@@ -1,6 +1,7 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, type Dirent } from "node:fs";
 import { tmpdir } from "node:os";
 import { skippedTests, withFixturesAt, type SkippedTests } from "../engine/catalog/rerail-rules/test-blocks.js";
+import { rerailTestResults } from "../engine/catalog/rerail-rules/test-runs.js";
 import { opendir, readFile, stat } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { resolveModelPath } from "../runtime/session-paths.js";
@@ -1314,12 +1315,13 @@ function addedRuleTests(file: RerailFile, stored: RerailRule): AddedRuleTests {
 /**
  * The results of the tests in `rest`, the text of the rule `read` read without the tests it skips (`skippedTests`), run
  * from a copy of it, with the files it includes from beside it, in a folder of its own; each reported as the rule's.
+ * The copy's folder is new on every run, so its tests run over no test store ({@link rerailTestResults}).
  */
 function testsWithout(id: string, read: Pick<RerailDescription, "path" | "files">, rest: string): NativeRrTestResult[] {
   const folder = mkdtempSync(join(tmpdir(), "rerail-rr-tests-"));
   try {
     const copy = writtenRerailRule(folder, { id, source: rest, files: ownRerailFiles(read) });
-    return rrTestResults(copy).map(result => ({ ...result, file: read.path }));
+    return rerailTestResults([resolve(copy)], false).map(result => ({ ...result, file: read.path }));
   } finally {
     rmSync(folder, { recursive: true, force: true });
   }
@@ -1918,7 +1920,7 @@ async function runAdd(file: string, repo: string, stdout: CommandOutput, stderr:
 
 /** Each `.test` block of the `.rerail` rule file `file`, run by the Engine. */
 function rrTestResults(file: string): NativeRrTestResult[] {
-  return JSON.parse(loadNativeBinding().CodeRuleDslRuntime.testRr(JSON.stringify([resolve(file)]), null)) as NativeRrTestResult[];
+  return rerailTestResults([resolve(file)], true);
 }
 
 async function runTest(file: string, repo: string, json: boolean, stdout: CommandOutput): Promise<number> {

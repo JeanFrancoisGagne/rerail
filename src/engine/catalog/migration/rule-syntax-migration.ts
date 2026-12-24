@@ -14,7 +14,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFil
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { removeScratch } from "../../file-replace.js";
-import { loadNativeBinding, type NativeRrTestResult } from "../../native/native.js";
+import type { NativeRrTestResult } from "../../native/native.js";
 import { describeRerailPolicies, type RrDescription } from "../../rr/rr-runner.js";
 import { checkoutRealpath, physicalPath } from "../checkout-control.js";
 import { parseDeclaredPacks, PACKS_FILE, readPacksFile, type DeclaredPack } from "../packs-file/packs-file.js";
@@ -22,6 +22,7 @@ import { REPOSITORY_MANIFEST_FILE } from "../repository-rules/repository-manifes
 import { treeConfiguration } from "../repository-rules/tree-configuration.js";
 import { coreRerailLibrary } from "../rerail-rules/created-rerail-rule.js";
 import { RERAIL_DOCUMENT_EXTENSION } from "../rerail-rules/rerail-rule.js";
+import { rerailTestResults } from "../rerail-rules/test-runs.js";
 import { worktreeRulesDirectory } from "../worktree-pack.js";
 import {
   migrateRerailSource,
@@ -59,8 +60,9 @@ export interface Checked {
 }
 
 /**
- * What one migration's checks said, by the digest of what each read (`checkKey`), so that its plans test each text of a
- * policy once. It lives as long as the migration, so the engine and Rerail's own libraries are the same for every key.
+ * What the checks of one `rerail migrate` said, by the digest of what each read (`checkKey`), so that its plans test each
+ * text of a policy once. It lives as long as the command, so the engine and Rerail's own libraries are the same for every
+ * key.
  */
 export type RuleChecks = Map<string, Checked>;
 
@@ -235,26 +237,9 @@ function scratchCopy(root: string, scratch: string, replaced: ReadonlyMap<string
   }
 }
 
-/**
- * `run` over the engine's test store, or over none (`RERAIL_TAPE_CACHE=off`) when not `store`. The store keeps the
- * runs of each test by its file's path (the engine's `work_name`), and a scratch copy's path is new on every plan: its
- * runs would never be read again, and the store would grow by them on every plan.
- */
-function overTestStore<T>(store: boolean, run: () => T): T {
-  if (store) return run();
-  const before = process.env.RERAIL_TAPE_CACHE;
-  process.env.RERAIL_TAPE_CACHE = "off";
-  try {
-    return run();
-  } finally {
-    if (before === undefined) delete process.env.RERAIL_TAPE_CACHE;
-    else process.env.RERAIL_TAPE_CACHE = before;
-  }
-}
-
 /** The `.test` results of `paths` by this engine, by each file's real path; throws for a file whose tests cannot run. */
 function testResults(paths: readonly string[], store: boolean): Map<string, NativeRrTestResult[]> {
-  const results = JSON.parse(overTestStore(store, () => loadNativeBinding().CodeRuleDslRuntime.testRr(JSON.stringify(paths), null))) as NativeRrTestResult[];
+  const results = rerailTestResults(paths, store);
   const out = new Map<string, NativeRrTestResult[]>(paths.map(path => [checkoutRealpath(path), []]));
   for (const result of results) out.get(checkoutRealpath(result.file))?.push(result);
   return out;
@@ -347,7 +332,7 @@ function checkKey(root: string, path: string, textOf: (path: string) => string |
 
 /**
  * `check` of each of `paths` whose key (`keyOf`) `kept` has not seen; `kept` gains those, and gives every path's
- * answer. With `copy`, the engine reads each at its scratch copy's path, over no test store (`overTestStore`).
+ * answer. With `copy`, the engine reads each at its scratch copy's path, over no test store (`rerailTestResults`).
  */
 async function checkOnce(paths: readonly string[], keyOf: (path: string) => string, kept: RuleChecks, copy?: (path: string) => string): Promise<Map<string, Checked>> {
   const at = copy ?? ((path: string): string => path);
