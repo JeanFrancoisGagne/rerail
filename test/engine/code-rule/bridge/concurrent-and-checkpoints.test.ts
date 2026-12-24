@@ -163,6 +163,42 @@ describe("CodeRuleBridge", () => {
     expect(edits()).toEqual([{ generatedText: "x = 2\n", previousText: "x = 1\n" }, { generatedText: "x = 4\n", previousText: "x = 2\n" }]);
   });
 
+  // A pass no boundary asked for notes no stamp: here a look for a file a person changed, asked after a result as the
+  // runtime asks it, walks between a command's emptying write and the next result. Had it noted the empty file, the
+  // walk at that result would take it as the session's edit. The tick folder puts that walk's start past the look's.
+  it("leaves a file a command empties to its result, though a look for a quiet file walked between", async () => {
+    const root = await workspace();
+    const [path, other] = [join(root, "src", "a.py"), join(root, "src", "b.py")];
+    await Promise.all([writeFile(path, "x = 1\n"), writeFile(other, "x = 1\n")]);
+    const auditGeneratedEdits = vi.fn(async (_sessionId: string, batch: CodeRuleEditBatch) => response(batch));
+    const bridge = createBridge(root, auditor(auditGeneratedEdits));
+    await bridge.openWorkspace("session-1");
+    await bridge.settleWalk();
+    await bridge.begin("write-1", effectOf("write", { path: ["src/a.py", "src/b.py"] }), { path: ["src/a.py", "src/b.py"] });
+    await Promise.all([writeFile(path, "x = 2\n"), writeFile(other, "x = 2\n")]);
+    await bridge.finish("write-1");
+    await awaitClockAfter(other);
+    await writeFile(other, "x = 3\n");
+    await bridge.checkpoint("turn");
+    await awaitClockAfter(path, other);
+    await bridge.begin("shell-1", effectOf("Bash", { command: "python3 generate.py" }), { command: "python3 generate.py" });
+    await writeFile(path, "");
+    await awaitClockAfter(path);
+    bridge.lookAgainForQuietFiles();
+    await bridge.settleWalk();
+    const tick = await mkdtemp(join(tmpdir(), "rerail-policy-tick-"));
+    directories.push(tick);
+    await awaitClockAfter(tick);
+    await bridge.begin("shell-2", effectOf("Bash", { command: "ls" }), { command: "ls" });
+    await bridge.finish("shell-2");
+    await writeFile(path, "x = 2\ny = 3\n");
+    await bridge.finish("shell-1");
+    expect(auditGeneratedEdits.mock.calls.flatMap(([, batch]) => batch.edits).filter(edit => edit.path === "src/a.py").map(({ generatedText, previousText }) => ({ generatedText, previousText }))).toEqual([
+      { generatedText: "x = 2\n", previousText: "x = 1\n" },
+      { generatedText: "x = 2\ny = 3\n", previousText: "x = 2\n" },
+    ]);
+  });
+
   /**
    * A session's first start opens its evaluator, for seconds on a large repository, without holding its agent up: a call
    * answered meanwhile is never begun (`unwatchedCall`), so its edit is left to the evaluator's first walk. The first
