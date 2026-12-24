@@ -163,9 +163,12 @@ it("delivers a tie's finding to a session suspended as it was checked, back afte
     gate.resolve();
     await walked;
     await s.settle();
-    await s.personWrites(file, `${tied}y = 3\n`);
-    const heard = [await b.next(), await b.turnEnd(), await b.next()].flatMap(reply => reply.steers);
-    expect(heard).toEqual([said(1), said(2)]);
+    const heard = async (text: string) => {
+      await s.personWrites(file, text);
+      return [await b.next(), await b.turnEnd(), await b.next()].flatMap(reply => reply.steers);
+    };
+    // A person's second clean line is a third tie: B, back already, is handed only that tie's own lines.
+    expect({ back: await heard(`${tied}y = 3\n`), again: await heard(`${tied}y = 3\nw = 4\n`) }).toEqual({ back: [said(1), said(2)], again: [] });
   } finally {
     gate.resolve();
     holding.mockRestore();

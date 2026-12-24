@@ -3452,9 +3452,7 @@ export class CodeRuleBridge {
   #heardOf(scope: readonly string[], content: string, metadata: SteerMetadata): { content: string; metadata: SteerMetadata } | undefined {
     const root = this.#discovery?.root;
     const named = root === undefined ? [] : scope.map(path => this.#folderPaths.toSession(sessionPath(root, path)));
-    if (this.#keptAway?.(named) !== true) return claimantSteer(content, metadata);
-    const { claimants: _claimants, ...whole } = metadata;
-    return { content, metadata: whole };
+    return this.#keptAway?.(named) === true ? { content, metadata } : claimantSteer(content, metadata);
   }
 
   /**
