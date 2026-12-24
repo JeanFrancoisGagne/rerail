@@ -666,7 +666,9 @@ describe("a session's .rerail runs after its edits", () => {
 
   // A tie's `assert t` is handed to this session again: the first handing's check threw (once or twice), so its steer
   // never came, or that steer came and dropped as the change was handed again (a walk put it back). The session takes
-  // the change at each handing, the last one's steer comes, and the next event says nothing: that steer carries the line.
+  // the change at each handing as the native enforcer does: the record lets go of its claim of the same change, the
+  // adoption's event checks what is owed, the record takes the tie. The last handing's steer comes, and the next event
+  // says nothing: that steer carries the line.
   it.each([
     { first: "check threw", handings: 2 },
     { first: "check threw", handings: 3 },
@@ -677,9 +679,14 @@ describe("a session's .rerail runs after its edits", () => {
     const { runs, steers, edits, runtime } = session([assert], "ai-output");
     const path = "shop/again.py";
     try {
-      const tied = "x = 1\nassert t\n";
-      const handed = (revision: number) => edits.adopt([written(path, tied, "x = 1\n")], revision, "ai-output", "steer");
-      onDisk(path, tied);
+      const text = "x = 1\nassert t\n";
+      const tied = written(path, text, "x = 1\n");
+      const handed = (revision: number) => {
+        edits.retie([tied]);
+        edits.rulesChanged();
+        edits.adopt([tied], revision, "ai-output", "steer");
+      };
+      onDisk(path, text);
       const last = 1 + handings;
       for (let revision = 2; revision < last; revision += 1) {
         handed(revision);
@@ -691,7 +698,7 @@ describe("a session's .rerail runs after its edits", () => {
       edits.tieSteered("rr-checkout", last, [path]);
       edits.rulesChanged();
       await vi.advanceTimersByTimeAsync(1);
-      runs.at(-1)?.end(assertsIn(assert.id, path, tied));
+      runs.at(-1)?.end(assertsIn(assert.id, path, text));
       await vi.advanceTimersByTimeAsync(0);
       expect(steers).toEqual([]);
     } finally {

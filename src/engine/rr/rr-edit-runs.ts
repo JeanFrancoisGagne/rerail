@@ -709,21 +709,19 @@ export class OwedEdits {
    * check's steer reaches the session at that revision (`steerTied`), so the record holds it beside the file's own
    * steers, and a newer revision that drops it before the agent hears it checks the tie's lines again (`note`,
    * `#recoverDropped`), whether or not the record still owes the file's earlier lines. Until the runtime holds that
-   * steer (`tieSteered`), a newer revision owes its lines. The same change handed again replaces its earlier claim
-   * (`retie`), so the tie's lines are owed once.
+   * steer (`tieSteered`), a newer revision owes its lines. The same change handed again has let go of its earlier
+   * claim first (`retie`), so the tie's lines are owed once.
    */
   adopt(file: Gathered, run: Retry): void {
     if (file.mode === "log") return;
-    const path = fileKey(file);
     const report = { base: file.base, written: file.edit.generatedText };
-    this.retie(path, file.base);
-    this.#send(path, { file, report, run, discarded: false, tied: true, steered: false });
+    this.#send(fileKey(file), { file, report, run, discarded: false, tied: true, steered: false });
   }
 
   /**
-   * The session takes a tie of `path` measured from `base`: the claim of the same change taken before, handed again
-   * after its check threw or a walk put it back, leaves the record (`sameTie`). The native enforcer asks it before the
-   * event an adoption makes, which would check that claim again (`adopt` asks it too).
+   * The session takes a tie of `path` measured from `base` (`adopt` follows): the claim of the same change taken before,
+   * handed again after its check threw or a walk put it back, leaves the record (`sameTie`). The native enforcer asks it
+   * before the event the adoption makes, which would check that claim again.
    */
   retie(path: string, base: ReportBase): void {
     this.#keepSent(path, (this.#sent.get(path) ?? []).filter(steer => !steer.tied || !sameTie(steer.report.base, base)));
