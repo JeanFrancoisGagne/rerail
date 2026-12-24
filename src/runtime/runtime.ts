@@ -754,7 +754,8 @@ const LedgerEntrySchema = z.union([
     agentId: z.string().optional(),
     // The folder the call ran in, where its host said; absent too in a ledger written before calls recorded it.
     cwd: z.string().optional(),
-    // What the call did; absent in a ledger written before calls recorded it (`restoredEffect`).
+    // What the call did; absent where it is in the call's own file (a command), and in a ledger written before calls
+    // recorded it (`restoredEffect`).
     effect: CallEffectSchema.optional(),
   }),
   z.object({ type: z.literal("policy-result"), toolCallId: z.string() }),
