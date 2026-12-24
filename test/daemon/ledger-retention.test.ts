@@ -6,6 +6,7 @@ import { checkouts, ledgerFolders, openRerailDatabase, repositories, resetReposi
 import { sessionDirectory, SqliteSessionStore } from "../../src/runtime/index.js";
 import { temporaryDirectories } from "../support/hook-events.js";
 import { linkFolder } from "../support/platform/links.js";
+import { removeFolderSync } from "../support/platform/remove-folder.js";
 
 const temporaryDirectory = temporaryDirectories("rerail-ledger-retention-");
 const DAY = 86_400_000;
@@ -170,20 +171,61 @@ describe("how long a session's ledger stays", () => {
   });
 
   it("keeps the listed folder of a session that opens again as the pass removes its old ledger", async () => {
-    const { checkout, database } = await recording();
+    const { folder, checkout, database } = await recording();
     const old = ledger(recordsOf(checkout), "s");
     database.insert(ledgerFolders).values({ folder: old }).run();
-    // The session's open makes its folder again just after the pass removed it, and lists it once it is there.
+    const store = new SqliteSessionStore(join(folder, "rerail.sqlite"));
+    // The session's open makes its folder again just after the pass found it gone, and lists it once it is there.
+    let removed = false;
     const reopened: LedgerFiles = {
       ...NODE_LEDGER_FILES,
       rmdir: path => {
         NODE_LEDGER_FILES.rmdir(path);
-        mkdirSync(path);
+        removed = true;
+      },
+      lstat: path => {
+        try {
+          return NODE_LEDGER_FILES.lstat(path);
+        } finally {
+          if (path === old && removed) {
+            removed = false;
+            mkdirSync(old);
+            store.recordLedgerFolder(old);
+          }
+        }
       },
     };
 
     expect(keepLedgersWithin(database, { now: NOW, env: {}, files: reopened })).toEqual(REMOVED_ONE);
+    store.close();
     expect(database.select().from(ledgerFolders).all()).toEqual([{ folder: old }]);
+    database.$client.close();
+  });
+
+  it.each<{ what: string; away: (checkout: string, old: string) => string; answers?: string; listed: boolean }>([
+    { what: "its folder is gone from its records folder", away: (_checkout, old) => old, listed: false },
+    // The folder above the one removed holds the database.
+    { what: "its checkout is gone from a disk that answers", away: checkout => join(checkout, ".."), listed: false },
+    // An unplugged drive leaves the folder it was mounted at, empty.
+    { what: "its disk is away and left its mount point empty", away: checkout => checkout, listed: true },
+    { what: "its records folder does not answer", away: (_checkout, old) => old, answers: "EIO", listed: true },
+  ])("forgets a listed folder only once it was removed from a disk that answers: $what", async ({ away, answers, listed }) => {
+    const { folder, database } = await recording();
+    const checkout = join(folder, "drive", "checkout");
+    const old = sessionDirectory(recordsOf(checkout), "s");
+    mkdirSync(old, { recursive: true });
+    database.insert(ledgerFolders).values({ folder: old }).run();
+    removeFolderSync(away(checkout, old));
+    const files: LedgerFiles = {
+      ...NODE_LEDGER_FILES,
+      lstat: path => {
+        if (answers !== undefined && path === recordsOf(checkout)) throw Object.assign(new Error("i/o error"), { code: answers });
+        return NODE_LEDGER_FILES.lstat(path);
+      },
+    };
+
+    expect(keepLedgersWithin(database, { now: NOW, env: {}, files })).toEqual(NONE);
+    expect(database.select().from(ledgerFolders).all()).toEqual(listed ? [{ folder: old }] : []);
     database.$client.close();
   });
 

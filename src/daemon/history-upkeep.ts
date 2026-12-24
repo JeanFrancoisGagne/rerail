@@ -1,11 +1,12 @@
 /**
  * The daemon's upkeep of the history it records: when it starts and every hour after, it keeps the database within the
  * person's limits (`history-retention.ts`), and the session ledgers in the places it records within the day limit
- * (`ledger-retention.ts`), one pass at a time, each on a thread of its own, so no hook waits for it. Its own thread only
- * reads whether a pass has anything to do (`historyUpkeepDue`, or a ledger the last pass kept that is due now), and
- * starts none when not.
+ * (`ledger-retention.ts`), one pass at a time, each part of it on a thread of its own, so no hook waits for it. Its own
+ * thread only reads whether a pass has anything to do (`historyUpkeepDue`, or a ledger the last pass kept that is due
+ * now), and starts none when not.
  */
 import { existsSync } from "node:fs";
+import type { Worker } from "node:worker_threads";
 import { ENTRY_POINTS } from "../engine/package-root.js";
 import { openRerailDatabase } from "../engine/storage/database.js";
 import { historyLimitWarning, historyUpkeepDue, type HistoryUpkeep, type RebuildRoom } from "../engine/storage/retention/history-retention.js";
@@ -18,15 +19,93 @@ export const UPKEEP_STOP = "rerail-history-upkeep-stop";
 /** What one pass did: to the database, and to the session ledgers of the places it records. */
 export type UpkeepPass = HistoryUpkeep & { readonly ledgers?: LedgerUpkeep };
 
+/** The part of a pass a thread runs (`history-upkeep-worker.ts`): the session ledgers' sweep, or the database's pass. */
+export type UpkeepPart = "ledgers" | "history";
+
+/** A thread that runs `part` of a pass over the file at `path` (`history-upkeep-worker.ts`). */
+function upkeepThread(path: string, part: UpkeepPart): Worker {
+  return startThread(ENTRY_POINTS.historyUpkeepWorker, new URL("./history-upkeep-worker.ts", import.meta.url), { path, part });
+}
+
 /**
- * Runs one upkeep pass over the file at `path` on a worker thread (`history-upkeep-worker.ts`), so its batches, the
- * rebuild that gives free pages back included, never run on the calling thread, which in the daemon answers every
- * session's hooks. `signal` stops it before its next batch. Resolves to what the pass did; rejects with what the thread
- * threw.
+ * Runs the database's part of an upkeep pass over the file at `path` on a worker thread, so its batches, the rebuild
+ * that gives free pages back included, never run on the calling thread, which in the daemon answers every session's
+ * hooks. `signal` stops it before its next batch. Resolves to what the pass did; rejects with what the thread threw.
  */
-export function keepHistoryInWorker(path: string, signal?: AbortSignal): Promise<UpkeepPass | undefined> {
-  const worker = startThread(ENTRY_POINTS.historyUpkeepWorker, new URL("./history-upkeep-worker.ts", import.meta.url), { path });
-  return lastPosted<UpkeepPass>(worker, UPKEEP_STOP, signal, "keeping history within its limits");
+export function keepHistoryInWorker(path: string, signal?: AbortSignal): Promise<HistoryUpkeep | undefined> {
+  return lastPosted<HistoryUpkeep>(upkeepThread(path, "history"), UPKEEP_STOP, signal, "keeping history within its limits");
+}
+
+/**
+ * Sweeps the session ledgers past the day limit (`keepLedgersWithinFile`) on a worker thread. A stop does not end it: it
+ * makes the file system's calls one after another, with no batch to stop before. A thread left waiting on a share that
+ * never answers holds no daemon open.
+ */
+function sweepInWorker(path: string): Promise<LedgerUpkeep | undefined> {
+  const worker = upkeepThread(path, "ledgers");
+  worker.unref();
+  return lastPosted<LedgerUpkeep>(worker, UPKEEP_STOP, undefined, "removing session ledgers");
+}
+
+/**
+ * How long a pass waits for its ledger sweep before the database's part goes on without it. A stat on a hard-mounted
+ * share whose server is down never answers (`checkout-pruning.ts`): the sweep's thread waits on it, and no later pass
+ * sweeps until that thread has ended, so a share that does not answer holds one thread, never the database's upkeep or
+ * the daemon's stop.
+ */
+const LEDGER_SWEEP_LIMIT_MS = 15 * 60 * 1000;
+
+/** What a pass's wait for its sweep ends with when the sweep's time limit comes first. */
+const GAVE_UP = Symbol("gave up");
+
+/** `sweep`'s answer; undefined once `signal` aborts first, and {@link GAVE_UP} once `limitMs` passes first. */
+async function sweptWithin(sweep: Promise<LedgerUpkeep | undefined>, signal: AbortSignal, limitMs: number): Promise<LedgerUpkeep | undefined | typeof GAVE_UP> {
+  const { promise: ended, resolve } = Promise.withResolvers<undefined | typeof GAVE_UP>();
+  const limit = setTimeout(() => resolve(GAVE_UP), limitMs);
+  const stopped = (): void => resolve(undefined);
+  signal.addEventListener("abort", stopped, { once: true });
+  try {
+    return await Promise.race([sweep, ended]);
+  } finally {
+    clearTimeout(limit);
+    signal.removeEventListener("abort", stopped);
+  }
+}
+
+/**
+ * The ledger sweep of each pass of one upkeep, as `sweep` runs it. A pass sweeps nothing while an earlier one's sweep
+ * has not ended, and waits for its own at most `limitMs`, as checkout pruning waits for a pass (`checkout-pruning.ts`).
+ */
+function ledgerSweeps(
+  sweep: (path: string) => Promise<LedgerUpkeep | undefined>,
+  limitMs: number,
+  log: (line: string) => void,
+): (path: string, signal: AbortSignal) => Promise<LedgerUpkeep | undefined> {
+  let unanswered: Promise<unknown> | undefined;
+  return async (path: string, signal: AbortSignal): Promise<LedgerUpkeep | undefined> => {
+    if (unanswered !== undefined) return undefined;
+    const swept = sweep(path);
+    unanswered = swept;
+    const answered = (): void => { unanswered = undefined; };
+    void swept.then(answered, answered);
+    const answer = await sweptWithin(swept, signal, limitMs);
+    if (answer !== GAVE_UP) return answer;
+    log(`rerail daemon: session ledgers: gave up on a sweep the filesystem had not answered after ${Math.round(limitMs / 1000)} s; later passes read no ledger until it answers\n`);
+    return undefined;
+  };
+}
+
+/** Each pass of one upkeep: the session ledgers first, then the database, each on a thread of its own. */
+function threadPasses(options: HistoryUpkeepRunOptions, log: (line: string) => void): Upkeep["pass"] {
+  const ledgers = ledgerSweeps(options.sweep ?? sweepInWorker, options.sweepLimitMs ?? LEDGER_SWEEP_LIMIT_MS, log);
+  return async (path, signal) => {
+    // The ledgers go first: a database pass can wait most of an hour for a quiet spell before it gives pages back, and
+    // removes the rows of the sessions whose folders the sweep reads.
+    const swept = await ledgers(path, signal);
+    if (signal.aborted) return undefined;
+    const history = await keepHistoryInWorker(path, signal);
+    return history === undefined || swept === undefined ? history : { ...history, ledgers: swept };
+  };
 }
 
 /** How often a running daemon removes the history past its limits: history stays at most this long past them. */
@@ -40,8 +119,12 @@ export interface HistoryUpkeepRun {
 export interface HistoryUpkeepRunOptions {
   readonly intervalMs?: number;
   readonly log?: (line: string) => void;
-  /** Runs one pass ({@link keepHistoryInWorker}); tests pass their own. */
+  /** Runs one pass: the ledgers' sweep, then {@link keepHistoryInWorker}; tests pass their own. */
   readonly pass?: (path: string, signal: AbortSignal) => Promise<UpkeepPass | undefined>;
+  /** Sweeps the session ledgers ({@link sweepInWorker}); tests pass their own. */
+  readonly sweep?: (path: string) => Promise<LedgerUpkeep | undefined>;
+  /** How long a pass waits for its sweep ({@link LEDGER_SWEEP_LIMIT_MS}). */
+  readonly sweepLimitMs?: number;
 }
 
 /** Whether the file at `path` has history past its limits or pages to give back, read on a read-only connection. */
@@ -150,7 +233,7 @@ async function upkeepPass(path: string, signal: AbortSignal, upkeep: Upkeep): Pr
 export function startHistoryUpkeep(databasePath: string, options: HistoryUpkeepRunOptions = {}): HistoryUpkeepRun {
   const log = options.log ?? (line => process.stderr.write(line));
   // A start with nothing due in the database starts no thread: its first pass finds the ledgers then.
-  const upkeep: Upkeep = { report: upkeepReporter(log), pass: options.pass ?? keepHistoryInWorker, ledgersDue: Number.POSITIVE_INFINITY };
+  const upkeep: Upkeep = { report: upkeepReporter(log), pass: options.pass ?? threadPasses(options, log), ledgersDue: Number.POSITIVE_INFINITY };
   let stopped = false;
   let running: { readonly done: Promise<void>; readonly abort: AbortController } | undefined;
   const run = (): void => {

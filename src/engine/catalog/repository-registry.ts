@@ -1959,7 +1959,7 @@ async function folderPresent(path: string, cloneId: string, pass: Pass): Promise
  * The folders drives mount in by default: `/Volumes` on macOS; `/mnt`, `/media`, a folder in `/media` and a user's
  * folder in `/run/media` on Linux. Windows mounts a drive at a letter of its own.
  */
-const MOUNT_FOLDERS: Partial<Record<NodeJS.Platform, RegExp>> = {
+export const MOUNT_FOLDERS: Partial<Record<NodeJS.Platform, RegExp>> = {
   darwin: /^\/Volumes$/u,
   linux: /^\/(?:mnt|media|media\/[^/]+|run\/media\/[^/]+)$/u,
 };

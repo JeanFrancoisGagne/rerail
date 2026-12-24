@@ -207,15 +207,19 @@ describe("a session record of any size", () => {
     }
   });
 
-  // The day limit took the session's record and then its ledger: the id the upkeep keeps for Since install still tells
-  // its resume from a new session's start.
-  it("never takes a session the history upkeep removed for a new one when it resumes with no ledger, so the HUD gives no steered count", async () => {
+  // The day limit took a session's record and then its ledger: the id the upkeep keeps for Since install still tells
+  // its resume from a new session's start, and a new session from one it removed. `other-19` is kept in the same part of
+  // `kept_sessions` as the session's id (`kept-history.ts`: the id's CRC-32 modulo 32).
+  it.each([
+    { what: "resumes with no ledger, so the HUD gives no steered count", removed: SESSION.sessionId, count: null },
+    { what: "starts while the upkeep keeps another one's id, so the HUD counts its steers", removed: "other-19", count: 0 },
+  ])("never takes a session the history upkeep removed for a new one, nor a new one for it: $what", async ({ removed, count }) => {
     const at = await world();
     const databasePath = join(at.root, "rerail.sqlite");
     const database = openRerailDatabase(databasePath);
     try {
       const ended = Date.now() - 40 * 86_400_000;
-      database.insert(sessionRows).values({ sessionId: SESSION.sessionId, host: SESSION.host, cwd: at.root, startedAt: ended - 1, endedAt: ended }).run();
+      database.insert(sessionRows).values({ sessionId: removed, host: SESSION.host, cwd: at.root, startedAt: ended - 1, endedAt: ended }).run();
       await keepHistoryWithin(database, { keeper: historyKeeper, pause: async () => {}, quietSpell: async () => {} });
     } finally {
       database.$client.close();
@@ -223,7 +227,7 @@ describe("a session record of any size", () => {
     await openedRules(at);
     const reader = new SqliteSessionReader(databasePath);
     try {
-      expect(reader.hud(SESSION.sessionId).steeringCount).toBeNull();
+      expect(reader.hud(SESSION.sessionId).steeringCount).toBe(count);
     } finally {
       reader.close();
     }

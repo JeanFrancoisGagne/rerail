@@ -952,11 +952,12 @@ export class SqliteSessionStore {
 
   /**
    * Records a session's ledger folder, once it is there, so the history upkeep finds the ledger after the session's row
-   * is gone (`ledger-retention.ts`), which removes the folder's row once the folder is gone.
+   * is gone (`ledger-retention.ts`), which removes the folder's row once the folder was removed. The row is written
+   * again under a new rowid, so an upkeep pass that read the folder gone before this open forgets no row.
    */
   recordLedgerFolder(folder: string): void {
     this.#records.write(database => {
-      database.insert(ledgerFolders).values({ folder }).onConflictDoNothing().run();
+      database.run(sql`REPLACE INTO ${ledgerFolders} (folder) VALUES (${folder})`);
     });
   }
 

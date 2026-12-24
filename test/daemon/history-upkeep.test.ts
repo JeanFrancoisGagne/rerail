@@ -142,6 +142,56 @@ describe("the daemon's history upkeep", () => {
     ]);
   });
 
+  /** A database in a folder of its own with an ended session's event past the day limit, so a pass is due; its path. */
+  async function withOldEvent(): Promise<{ databasePath: string; old: (sessionId: string) => void; left: () => unknown[] }> {
+    const home = await mkdtemp(join(tmpdir(), "rerail-upkeep-"));
+    cleanups.push(() => removeFolder(home));
+    const databasePath = join(home, "rerail.sqlite");
+    const database = openRerailDatabase(databasePath);
+    cleanups.push(() => { database.$client.close(); });
+    const ended = Date.now() - 40 * 86_400_000;
+    const old = (sessionId: string): void => {
+      database.insert(sessions).values({ sessionId, host: "claude-code", cwd: home, startedAt: ended - 1, endedAt: ended }).run();
+      database.insert(events).values({ sessionId, eventId: "e", kind: "tool-call", observedAt: ended, payloadJson: "{}" }).run();
+    };
+    old("first");
+    return { databasePath, old, left: () => database.select({ sessionId: events.sessionId }).from(events).all() };
+  }
+
+  // The sweep's thread waits on a stat that a share whose server is down never answers.
+  const unanswered = () => new Promise<undefined>(() => {});
+
+  it("removes the database's old events at each pass though a place the ledger sweep reads never answers, which it reads once", async () => {
+    const { databasePath, old, left } = await withOldEvent();
+    const sweep = vi.fn(unanswered);
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    cleanups.push(() => { vi.useRealTimers(); });
+    const lines: string[] = [];
+
+    const upkeep = startHistoryUpkeep(databasePath, { intervalMs: 60_000, log: line => lines.push(line), sweep, sweepLimitMs: 0 });
+    await vi.waitFor(() => expect(left()).toEqual([]), { timeout: 20_000, interval: 50 });
+    old("second");
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(() => expect(left()).toEqual([]), { timeout: 20_000, interval: 50 });
+    await upkeep.stop();
+
+    expect(sweep).toHaveBeenCalledTimes(1);
+    expect(lines.filter(line => line.startsWith("rerail daemon: session ledgers"))).toEqual([
+      "rerail daemon: session ledgers: gave up on a sweep the filesystem had not answered after 0 s; later passes read no ledger until it answers\n",
+    ]);
+  }, 30_000);
+
+  it("stops at once while a pass waits for a ledger sweep that never answers", async () => {
+    const { databasePath, left } = await withOldEvent();
+    const sweep = vi.fn(unanswered);
+    const upkeep = startHistoryUpkeep(databasePath, { log: () => {}, sweep });
+    await vi.waitFor(() => expect(sweep).toHaveBeenCalledTimes(1));
+
+    await upkeep.stop();
+
+    expect(left()).toEqual([{ sessionId: "first" }]);
+  });
+
   it("says how many events a pass removed by their age, though the file kept its size", () => {
     const lines: string[] = [];
 

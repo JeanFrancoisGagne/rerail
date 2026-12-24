@@ -9,17 +9,20 @@
  *
  * Only the session folders the database records are read: each one a session's open recorded (`ledger_folders`), and
  * those in each checkout's and each session folder's `.rerail/sessions` and in the root `RERAIL_STORAGE_ROOT` names for
- * them in this process. A pass records each folder it finds there and forgets each recorded one that is gone, so a
+ * them in this process. A pass records each folder it finds there and forgets each recorded one that was removed, so a
  * ledger stays found after the size limit or `rerail reset` removed its session's row. Below the innermost `.rerail`
  * every folder must be a real one, as for every session record (`ledger-paths.ts`): a committed link there could point
  * the removal anywhere. Only a session's own files go, then its folder once that leaves it empty, so a file a person
  * put there stays, and a folder that holds none of them is left as it is: a session that opens makes its folder just
- * before its first line. A folder that cannot be read (a disk away, a checkout removed) is passed over. The daemon's
- * upkeep runs this on its own thread with the file system's synchronous calls, which take none of the threads that
- * serve the daemon's own reads and writes.
+ * before its first line. A folder that cannot be read (a disk away, a checkout removed) is passed over, and stays
+ * recorded while it may be on a disk that is away, as checkout pruning keeps a checkout (`checkout-pruning.ts`). The
+ * daemon's upkeep runs this on a thread of its own with the file system's synchronous calls, which take none of the
+ * threads that serve the daemon's own reads and writes, and goes on without it when a share does not answer
+ * (`history-upkeep.ts`).
  */
 import { existsSync, lstatSync, readdirSync, rmdirSync, type Stats, unlinkSync } from "node:fs";
 import { basename, dirname, join, sep } from "node:path";
+import { MOUNT_FOLDERS } from "../engine/catalog/repository-registry.js";
 import { openRerailDatabase, type RerailDatabase } from "../engine/storage/database.js";
 import { historyCutoff, readHistoryLimits } from "../engine/storage/retention/history-retention.js";
 import { defaultStorageRoot, resolveSessionPaths, sessionDirectory } from "../runtime/session-paths.js";
@@ -77,8 +80,8 @@ interface Recorded {
   /** The folder names of the sessions open, or ended within the day limit. */
   readonly kept: ReadonlySet<string>;
   readonly places: readonly string[];
-  /** The session folders recorded in `ledger_folders`. */
-  readonly folders: readonly string[];
+  /** The session folders recorded in `ledger_folders`, each with the rowid of its row. */
+  readonly folders: ReadonlyMap<string, number>;
   readonly cutoff: number;
   readonly now: number;
 }
@@ -89,9 +92,10 @@ function recorded(database: RerailDatabase, now: number): Recorded {
   // An id is a string column of the session table, as is a checkout's path, a session's folder and a ledger's folder.
   const kept = client.prepare("SELECT session_id FROM sessions WHERE ended_at IS NULL OR ended_at >= ?").pluck().all(cutoff) as string[];
   const places = client.prepare("SELECT checkout_path FROM checkouts UNION SELECT cwd FROM sessions").pluck().all() as string[];
-  const folders = client.prepare("SELECT folder FROM ledger_folders").pluck().all() as string[];
+  const folders = client.prepare("SELECT folder, rowid AS row FROM ledger_folders").all() as Array<{ folder: string; row: number }>;
+  const byFolder = new Map(folders.map(({ folder, row }) => [folder, row]));
   // A session's records folder in an empty root is its folder's name.
-  return { kept: new Set(kept.map(id => sessionDirectory("", id))), places, folders, cutoff, now };
+  return { kept: new Set(kept.map(id => sessionDirectory("", id))), places, folders: byFolder, cutoff, now };
 }
 
 /** The records folders of `places`: each one's own, and the one `RERAIL_STORAGE_ROOT` names for it in `env`. */
@@ -228,31 +232,63 @@ function sweepFolder(folder: string, known: Recorded, files: LedgerFiles, sweep:
  */
 function sweepAll(known: Recorded, env: NodeJS.ProcessEnv, files: LedgerFiles, sweep: Sweep): string[] {
   const seen = recordsFolders(known.places, env).flatMap(root => sessionFolders(root, files));
-  const folders = new Set([...seen, ...known.folders.filter(folder => realBelowRerail(dirname(folder), files))]);
+  const folders = new Set([...seen, ...[...known.folders.keys()].filter(folder => realBelowRerail(dirname(folder), files))]);
   for (const folder of folders) {
     if (!known.kept.has(basename(folder))) sweepFolder(folder, known, files, sweep);
   }
   return seen;
 }
 
+/** The codes of an `lstat` that found nothing at its path: ENOTDIR where a part of the path is a file. */
+// not checkout-keyed: the error codes of a file system call
+const NOTHING_THERE: ReadonlySet<string | undefined> = new Set(["ENOENT", "ENOTDIR"]);
+
+/** The nearest folder above `folder` that `lstat` finds; undefined where one on the way does not answer, or none is there. */
+function nearestAbove(folder: string, files: LedgerFiles): string | undefined {
+  for (let above = dirname(folder); above !== dirname(above); above = dirname(above)) {
+    const code = failure(() => files.lstat(above));
+    if (code === undefined) return above;
+    if (!NOTHING_THERE.has(code)) return undefined;
+  }
+  return undefined;
+}
+
+/** Whether `folder` may be where a drive was mounted: a folder drives mount in, or an empty one, as an unplugged drive leaves. */
+function mountPoint(folder: string, files: LedgerFiles): boolean {
+  return MOUNT_FOLDERS[process.platform]?.test(folder) === true || listed(files, folder).length === 0;
+}
+
+/**
+ * Whether listed `folder` was removed, as checkout pruning tells a removed checkout (`checkout-pruning.ts`): it is not
+ * there, and its disk answers. Where its records folder is gone too, the nearest folder above that is there decides,
+ * unless a drive may have been mounted there. A folder whose disk does not answer, or with no folder above it there, as
+ * a Windows drive letter nothing is mounted at, stays listed.
+ */
+function removedFolder(folder: string, files: LedgerFiles): boolean {
+  if (!NOTHING_THERE.has(failure(() => files.lstat(folder)))) return false;
+  const above = nearestAbove(folder, files);
+  if (above === undefined) return false;
+  if (above === dirname(folder)) return true;
+  return !mountPoint(above, files);
+}
+
 /**
  * Records each folder of `seen` still there that the database does not list, and forgets each listed folder of a
- * session it keeps no longer that is gone. Whether a listed folder is gone is read under the write lock: a session that
- * opens meanwhile records its folder once the folder is there (`recordLedgerFolder`), so its row stays. A kept
- * session's folder is not read; nothing takes the lock when nothing can change.
+ * session it keeps no longer that was removed. The folders are read before the write lock is taken, so a share that is
+ * slow to answer holds no lock. A session that opens meanwhile records its folder again under a new rowid
+ * (`recordLedgerFolder`), and a row is forgotten only under the rowid the pass read, so its row stays. A kept session's
+ * folder is not read; nothing takes the lock when nothing changes.
  */
 function recordFolders(database: RerailDatabase, known: Recorded, seen: readonly string[], files: LedgerFiles): void {
-  const recordedFolders = new Set(known.folders);
-  const there = (folder: string): boolean => found(files, folder)?.isDirectory() === true;
-  const added = seen.filter(folder => !recordedFolders.has(folder) && there(folder));
-  const unkept = known.folders.filter(folder => !known.kept.has(basename(folder)));
-  if (added.length === 0 && unkept.length === 0) return;
+  const added = seen.filter(folder => !known.folders.has(folder) && found(files, folder)?.isDirectory() === true);
+  const removed = [...known.folders].filter(([folder]) => !known.kept.has(basename(folder)) && removedFolder(folder, files));
+  if (added.length === 0 && removed.length === 0) return;
   const client = database.$client;
   const add = client.prepare("INSERT INTO ledger_folders (folder) VALUES (?) ON CONFLICT DO NOTHING");
-  const forget = client.prepare("DELETE FROM ledger_folders WHERE folder = ?");
+  const forget = client.prepare("DELETE FROM ledger_folders WHERE folder = ? AND rowid = ?");
   client.transaction(() => {
     for (const folder of added) add.run(folder);
-    for (const folder of unkept.filter(folder => !there(folder))) forget.run(folder);
+    for (const [folder, row] of removed) forget.run(folder, row);
   }).immediate();
 }
 
