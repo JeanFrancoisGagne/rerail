@@ -366,7 +366,9 @@ its evaluator too (`CodeRuleAuditor.adoptEdits`, routed by the checkout router t
 checkout): the tied text goes into its native workspace, in turn with the edits it queued and with no audit, so a rule
 that reads other files reads it; the file's next edit measures what it generated from the tied text, and brings the
 tie's lines again where a newer revision dropped the tie's steer before the agent heard it, as for the session's own
-edit. The tie's steer reaches it through its own runtime at that revision (`steerTied`). Sessions reading the folder
+edit. The tie's steer reaches it through its own runtime at that revision (`steerTied`), as the steer of the findings in
+the lines the tie wrote since the text it was made from: the first claimant's own steer also carries the lines its
+session still owed of the file, which are no other claimant's (`SteerMetadata.claimants`). Sessions reading the folder
 that did not make a claimed change keep its text as another writer's, with no audit. Attribution and claimants travel
 with the edit to the audit's start (`CodeRuleEditBatch.attributed`). A change no agent claims goes to the evaluator of
 the first session

@@ -91,7 +91,9 @@ With eight agent sessions editing at once on an 8-core machine, seeded findings 
    record. When a tie between two sessions drops the writer's queued steer (#1820), the writer's claim stays. The
    tie's own steer, which the check in another claimant's evaluator found, reaches each session that took the change
    at that session's revision and joins the claims of each of its lanes, whether or not they still owe the file's
-   earlier lines; the runtime keeps its drop under the lane's tied name (`tiedLane`), apart from the session's own
+   earlier lines. That check measures the tie from what its own session still owes of the file, so each other
+   claimant is handed the steer of the findings in the lines the tie wrote since its own preimage, as that claimant's
+   claim measures them (`SteerMetadata.claimants`), and nothing where those lines hold none; the runtime keeps its drop under the lane's tied name (`tiedLane`), apart from the session's own
    steers of the file at the same revision. Until the bridge hands the session's runtime that steer, and tells each
    lane so (`CodeRuleAuditor.tieSteered`), the tie's claim counts as not heard: a write of the file reports its
    lines, and the late steer, then older than the file, drops. Where another program's change or a newer tie moves the

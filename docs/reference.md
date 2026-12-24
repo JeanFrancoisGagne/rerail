@@ -964,8 +964,9 @@ one and each worktree) share.
   keeps failing. A check stopped at its own time or memory limit is not run again; native checks retry alone, once,
   each edit of a batch that reached its 60 s deadline. A check one of whose `.rerail` rule files changed since Rerail
   read it waits for the next reading of the rules (a rule edited by hand under `created-rules/` may need a daemon
-  restart). A tie's warning, which a check in another session found, is kept the same way in each session it reaches,
-  beside that session's own warnings of the file: a write of the file before the warning reaches the session reports
+  restart). A tie's warning, which a check in another session found, tells each session it reaches of the lines the
+  tie wrote, not of those the checking session still owed, and is kept the same way there, beside that session's own
+  warnings of the file: a write of the file before the warning reaches the session reports
   its lines, another change of the file before then leaves them to the next event or turn end, and each line is said
   once. At turn end, the wait for checks that can steer includes the session's queued
   file-local checks. What is owed is kept in the daemon's memory: a check still owed when its session or the daemon
