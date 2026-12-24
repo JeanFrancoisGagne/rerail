@@ -19,6 +19,7 @@ import { createTwoFilesPatch } from "diff";
 import { replaceFileSync, sidecarWriter } from "../file-replace.js";
 import { processState } from "../process-liveness.js";
 import { withHomeLock } from "../native/file-lock.js";
+import type { RuleChecks } from "../catalog/migration/rule-syntax-migration.js";
 import { runningCoreVersion } from "../catalog/rule-catalog.js";
 import { openObservedSqlite } from "../storage/damage/observed-sqlite.js";
 import { RERAIL_DATABASE_FILE, type RerailDatabase } from "../storage/database.js";
@@ -170,6 +171,8 @@ export interface UpgradeContext {
   /** Default machine planning discovers repository work; an explicit repository preview validates it. Direct step callers default to validation. */
   readonly repositoryPlanning?: "discover" | "validate";
   readonly writer: MigrationWriter;
+  /** What the rule checks of this migration, or of the command that runs it, said ({@link MigrationOptions.ruleChecks}). */
+  readonly ruleChecks?: RuleChecks;
 }
 
 /** A file a step writes or removes, with the unified diff of the change. */
@@ -298,6 +301,16 @@ export interface MigrationOptions {
   readonly only?: readonly UpgradeStepId[];
   /** Apply the steps of the repository's too (`--repository-files`); without it they are planned and shown only. */
   readonly repositoryFiles?: boolean;
+  /**
+   * What the rule checks said, by the digest of what each read: a command that plans and then applies passes one to
+   * both, so each text is tested once in the command. A migration given none keeps its own.
+   */
+  readonly ruleChecks?: RuleChecks;
+}
+
+/** The command's rule checks, or a migration's own. */
+function ruleChecksOf(options: MigrationOptions): RuleChecks {
+  return options.ruleChecks ?? new Map();
 }
 
 /** How an applied migration writes. */
@@ -322,6 +335,7 @@ function contextOf(options: MigrationOptions, writer: MigrationWriter): UpgradeC
     allRepositories: options.allRepositories ?? false,
     repositoryPlanning: options.repositoryFiles === true || options.only !== undefined ? "validate" : "discover",
     writer,
+    ruleChecks: ruleChecksOf(options),
   };
 }
 

@@ -8,6 +8,7 @@ import { relative, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { parseArguments } from "../../daemon/daemon.js";
 import { agentSession } from "../../engine/agent-session.js";
+import type { RuleChecks } from "../../engine/catalog/migration/rule-syntax-migration.js";
 import { repositoryAt } from "../../engine/migration/pending-migrations.js";
 import { defaultRerailHome } from "../../engine/storage/rerail-home.js";
 import { clean } from "../../harness/setup-screens.js";
@@ -148,6 +149,8 @@ export async function runMigrateCommand(args: readonly string[], place: MigrateP
   if (unknown.length > 0) throw new Error(`Unknown step ${unknown.join(", ")}: the steps are ${UPGRADE_STEP_ORDER.join(", ")}.`);
   const repository = repositoryAt(resolve(place.cwd, options.get("--repo") ?? "."));
   if (options.has("--repo") && repository === undefined) throw new Error(`${options.get("--repo")} is not in a Git repository.`);
+  // The command's plans and its apply share one record of what the rule checks said: each text is tested once.
+  const ruleChecks: RuleChecks = new Map();
   const migration = {
     home: defaultRerailHome(place.env),
     repository,
@@ -156,6 +159,7 @@ export async function runMigrateCommand(args: readonly string[], place: MigrateP
     allRepositories: flags.has("--all-repositories"),
     repositoryFiles: flags.has("--repository-files"),
     steps: place.steps ?? UPGRADE_STEPS,
+    ruleChecks,
     ...only === undefined ? {} : { only },
   };
   const check = flags.has("--check");

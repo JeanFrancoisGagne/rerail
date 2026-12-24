@@ -165,6 +165,11 @@ function legacyRules(ids: readonly string[]): { root: string; policy: (id: strin
   return { root, policy };
 }
 
+/** A file the engine tested, by its name, or as the port of one when it was tested at a scratch copy outside `root`. */
+function testedName(root: string, path: string): string {
+  return path.startsWith(`${root}${sep}`) ? basename(path) : `port of ${basename(path)}`;
+}
+
 describe("rerail migrate's rule-syntax step", () => {
   it.each([undefined, false])("does no native validation in repeated machine-only plans, applies or CLI modes (consent: %s)", async repositoryFiles => {
     const { root, files } = smallRepository();
@@ -278,40 +283,69 @@ describe("rerail migrate's rule-syntax step", () => {
 
   it("tests each text of a policy once over an apply, and again only what changed after its test", async () => {
     const { root, policy } = legacyRules(["a", "b", "c", "d", "e"]);
-    // Between the apply and the plan after it: a's fixture input, b's library and c's own text change, and e goes back
-    // to the text its first test read.
+    // Between the apply and the plan after it: a's fixture input, b's library and c's own text change, each keeping its
+    // verdict, and d goes back to the text its first test read, with a fixture input its test now fails on.
     const changeAfterTheirTests = (): void => {
       put(root, ".rerail/cases/a.ts", 'import x from "./legacy";\n// changed\n');
       put(root, ".rerail/rules/lib/legacy.rerail", `${LEGACY_LIBRARY}// changed\n`);
       put(root, ".rerail/rules/c.rerail", `${readFileSync(join(root, ".rerail/rules/c.rerail"), "utf8")}// changed\n`);
-      put(root, ".rerail/rules/e.rerail", policy("e"));
+      put(root, ".rerail/rules/d.rerail", policy("d"));
+      put(root, ".rerail/cases/d.ts", 'import x from "./client";\n');
     };
     const applied = await applyMigration(options(root), { afterStep: changeAfterTheirTests });
-    const named = (path: string): string => (path.startsWith(`${root}${sep}`) ? basename(path) : `port of ${basename(path)}`);
-    expect({ tested: tested.map(call => call.files.map(named)), converged: applied.steps[0]!.converged }).toEqual({
-      tested: [
+    const calls = tested.map(call => call.files.map(path => testedName(root, path)));
+    const fresh = await planMigration(options(root));
+    expect({ calls, converged: applied.steps[0]!.converged }).toEqual({
+      calls: [
         ["a.rerail", "b.rerail", "c.rerail", "d.rerail", "e.rerail"],
         ["port of a.rerail", "port of b.rerail", "port of c.rerail", "port of d.rerail", "port of e.rerail"],
-        // The plan after the apply tests what changed since its test; e's text and its port were tested, and its port is
-        // still to write.
-        ["a.rerail", "b.rerail", "c.rerail"],
+        // The plan after the apply tests what changed since its test, and the port of d over its new fixture input.
+        ["a.rerail", "b.rerail", "c.rerail", "d.rerail"],
+        ["port of d.rerail"],
       ],
-      converged: false,
+      converged: !fresh.steps[0]!.pending,
+    });
+  }, 120_000);
+
+  it("tests each text of a policy once in a command that plans, asks and applies", async () => {
+    const { root } = legacyRules(["a", "b"]);
+    const asked: string[] = [];
+    const ask = async (question: string): Promise<string> => {
+      asked.push(question);
+      return "y";
+    };
+    const place = { cwd: root, env: { RERAIL_HOME: folder("rerail-rule-once-home-") }, steps: [ruleSyntaxStep], out: { write: () => true }, ask };
+    const code = await runMigrateCommand(["--repository-files"], place);
+    expect({
+      code,
+      asked,
+      calls: tested.map(call => call.files.map(path => testedName(root, path))),
+      ported: ["a", "b"].map(id => readFileSync(join(root, `.rerail/rules/${id}.rerail`), "utf8").includes(`.engine "${PORTED_ENGINE_VERSION}"`)),
+    }).toEqual({
+      code: 0,
+      asked: ["Apply these changes? [y/N] "],
+      calls: [["a.rerail", "b.rerail"], ["port of a.rerail", "port of b.rerail"]],
+      ported: [true, true],
     });
   }, 120_000);
 
   it("tests each plan's ported copies over no test store", async () => {
     const { root } = legacyRules(["a", "b"]);
-    const before = process.env.RERAIL_TAPE_CACHE;
-    await planMigration(options(root));
-    await planMigration(options(root));
-    // A test store keeps a root for each path it tests a file at (the engine's `work_name`). The files as they are keep
-    // their paths, but each plan copies the ported files to a new folder, so a store under them gains a root for each.
-    const named = (path: string): string => (path.startsWith(`${root}${sep}`) ? basename(path) : `port of ${basename(path)}`);
-    expect({ calls: tested.map(call => `${call.store ? "over a store" : "over none"}: ${call.files.map(named).join(", ")}`), after: process.env.RERAIL_TAPE_CACHE }).toEqual({
-      calls: ["over a store: a.rerail, b.rerail", "over none: port of a.rerail, port of b.rerail", "over a store: a.rerail, b.rerail", "over none: port of a.rerail, port of b.rerail"],
-      after: before,
-    });
+    // The person's own RERAIL_TAPE_CACHE would choose the store of every call: the case runs with none.
+    const own = process.env.RERAIL_TAPE_CACHE;
+    delete process.env.RERAIL_TAPE_CACHE;
+    try {
+      await planMigration(options(root));
+      await planMigration(options(root));
+      // A test store keeps a root for each path it tests a file at (the engine's `work_name`). The files as they are keep
+      // their paths, but each plan copies the ported files to a new folder, so a store under them gains a root for each.
+      expect({ calls: tested.map(call => `${call.store ? "over a store" : "over none"}: ${call.files.map(path => testedName(root, path)).join(", ")}`), after: process.env.RERAIL_TAPE_CACHE }).toEqual({
+        calls: ["over a store: a.rerail, b.rerail", "over none: port of a.rerail, port of b.rerail", "over a store: a.rerail, b.rerail", "over none: port of a.rerail, port of b.rerail"],
+        after: undefined,
+      });
+    } finally {
+      if (own !== undefined) process.env.RERAIL_TAPE_CACHE = own;
+    }
   }, 120_000);
 
   it("ports real fixture findings when file symlinks are denied", async () => {
