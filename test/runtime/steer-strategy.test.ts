@@ -227,7 +227,7 @@ describe("The rewind steer strategy", () => {
   // ordinary file with the same text is edited first, and its open call keeps that one's text: no secret pattern
   // withholds it, so only the judgment by where `conf/config.py` really is keeps it out. The session keeps the text, so
   // the edit is put back, as one of a file whose text holds a secret is.
-  it("puts back a file a link to a secret-like folder leads to, while its session ledger keeps only the file's digest", async () => {
+  it("puts back a file a link to a secret-like folder leads to, while its session's records keep only the file's digest", async () => {
     const before = "REGION = 'eu-west-1'\n";
     const session = await strategySession({ strategy: "rewind", host: "omp", files: { ".aws/config.py": before, "region.py": before } });
     linkFolder(".aws", join(session.root, "conf"));
@@ -236,14 +236,12 @@ describe("The rewind steer strategy", () => {
       expect(await session.held("w0")).toEqual({ "region.py": { text: before } });
       await writeFile(join(session.root, "region.py"), "REGION = 'eu-north-1'\n");
       await session.result("w0");
-      const deliveries = await session.edit("w1", "conf/config.py", "NEEDLE = 1\n");
-      const directory = createHash("sha256").update("strategy").digest("hex");
-      const ledger = (await readFile(join(session.root, "sessions", directory, "events.jsonl"), "utf8")).split("\n").filter(Boolean);
-      const calls = ledger.map(line => JSON.parse(line) as { type: string; toolCallId?: string; preimages?: unknown })
-        .filter(entry => entry.type === "policy-call" && entry.toolCallId === "w1");
-      expect(calls.map(call => call.preimages)).toEqual([
-        { "conf/config.py": { withheld: { sha256: createHash("sha256").update(before).digest("hex"), bytes: Buffer.byteLength(before) } } },
-      ]);
+      await session.call("w1", "conf/config.py");
+      expect(await session.held("w1")).toEqual({
+        "conf/config.py": { withheld: { sha256: createHash("sha256").update(before).digest("hex"), bytes: Buffer.byteLength(before) } },
+      });
+      await writeFile(join(session.root, "conf", "config.py"), "NEEDLE = 1\n");
+      const deliveries = await session.result("w1");
       expect(deliveries).toEqual(expect.arrayContaining([expect.objectContaining({ strategy: "rewind", toolCallId: "w1", rewound: ["conf/config.py"] })]));
       // The file is secret-like where it really is, so every steer withholds the finding's message, fix and line.
       for (const delivery of deliveries) expect(delivery.content).toContain("A finding in this file; its message, fix and line are withheld");
