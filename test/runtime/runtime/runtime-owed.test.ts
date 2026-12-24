@@ -532,6 +532,24 @@ describe("what a session owes its agent while it is closed", () => {
     }
   });
 
+  it("checks an edit after a restart as one whose text before was not captured, when its call's preimages file was cut short", async () => {
+    const owing = await owingSession();
+    try {
+      await editCall(owing, "t1", "a.ts");
+      // As a power cut can leave it: the call's line is in the ledger, and its file lost its text.
+      await writeFile(join(dirname(owing.ledger), preimagesFile("t1")), "");
+      await owing.reopen();
+      await writeFile(join(owing.root, "a.ts"), BAD);
+      await owing.runtime.ingest({ kind: "result", eventId: "result-t1", sessionId: owing.session.sessionId, session: owing.session, toolCallId: "t1", toolName: "Edit", output: "ok" });
+      await waitForCheck(owing, () => expect(owing.checked).toContain("a.ts"));
+      expect(owing.audited.filter(edit => edit.path === "a.ts")).toMatchObject([
+        { path: "a.ts", previousReadError: "Original source was not captured for this tool call", generatedText: BAD },
+      ]);
+    } finally {
+      await owing.runtime.dispose();
+    }
+  });
+
   it("checks an edit after a restart against the original text of the file whose name looks like a token", async () => {
     const owing = await owingSession();
     const { session } = owing;

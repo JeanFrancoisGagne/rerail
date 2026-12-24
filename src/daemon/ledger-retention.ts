@@ -208,7 +208,7 @@ function failure(call: () => void): string | undefined {
 function folderLeft(folder: string, files: LedgerFiles): string | undefined {
   const code = failure(() => files.rmdir(folder));
   if (code !== "ENOTEMPTY") return code === "ENOENT" ? undefined : code;
-  return listed(files, folder).some(name => SESSION_FILES.includes(name) || isCallFile(name)) ? code : undefined;
+  return listed(files, folder).some(name => SESSION_FILES.includes(name)) ? code : undefined;
 }
 
 /**
