@@ -1255,6 +1255,40 @@ describe("one database for every repository", () => {
     },
   );
 
+  // A rule's History beside another repository's 300 sessions, each with a Log mode finding of the rule newer than the
+  // repository's. Log only tests each finding against one list of the repository's 5 sessions, as main does, read once
+  // by each term that reaches one: counted by hand, the page's own, its findings' outcome test's and its members' lists,
+  // and the shown finding's session, 16; the total's own and its outcome test's lists, 10; 26 before and after. Every
+  // other view probes each finding's session by key, the other repository's 300 included, once in the page and once in
+  // the total: 8 before, the shown findings' 2 probes and members' and sessions' 2 each in the page and 2 probes in the
+  // total, and 600 more after.
+  it.each([["Log only", "logged", ["logged"], [26, 26]], ["every outcome", undefined, ["tie", "own", "logged"], [8, 8 + 2 * 300]]] as const)(
+    "reads the sessions of a rule's History by %s beside another repository's many sessions", async (_, outcome, shown, sessionReads) => {
+      const { writer, path } = await activityFixture();
+      writer.exec(`${auditColumns} VALUES ('logged', 'root', '/w/sub', 'repository', 'log', 1, '[]', '[]', '[]', 7, 8, 'completed',
+        '[{"ruleId":"a","path":"l.ts","code":"x"}]', '[]')`);
+      const audits = closeAfterTest(new SqliteAuditReader(path));
+      const db = readerConnection(() => audits.workspaceRoots(["own"]));
+      let visits = 0;
+      db.function("visit_sessions", () => ++visits);
+      db.exec("CREATE TEMP VIEW sessions AS SELECT rowid AS rowid, * FROM main.sessions WHERE visit_sessions()");
+      const counted = () => {
+        visits = 0;
+        const page = audits.listViolationHistory({ since: 0, ruleId: "a", ...violationOutcomeQuery({ outcome }) }, ["repo"]);
+        return { shown: page.violations.map(entry => entry.auditId), total: page.total, visits };
+      };
+      const before = counted();
+      writer.exec(`WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 300)
+        INSERT INTO sessions (session_id, host, repository_id, started_at, cwd, checkout_path)
+          SELECT 'beside-' || v, 'omp', 'beside', 9, '/b', '/b' FROM n;
+        ${auditColumns} SELECT session_id, session_id, '/b', 'repository', 'log', 1, '[]', '[]', '[]', 11, 12, 'completed',
+          json_array(json_object('ruleId', 'a', 'path', session_id || '.ts', 'code', 'x')), '[]' FROM sessions WHERE session_id LIKE 'beside-%'`);
+      const after = counted();
+      expect([before.shown, before.total, after.shown, after.total]).toEqual([shown, shown.length, shown, shown.length]);
+      expect([before.visits, after.visits]).toEqual(sessionReads);
+    },
+  );
+
   // Where most of a repository's findings were steered, a list of the steers' places before a finding's own terms
   // drops few of them and reads the steers again, so Steered reads main's statement. Counted by hand over this
   // fixture, main and this build read the same receipt rows: the page and the total each hold the delivered steers'

@@ -48,6 +48,7 @@ import {
   inRepositories,
   ownedByRepository,
   sessionInScope,
+  sessionsOfRepository,
   type AuditRow,
 } from "../storage/schema.js";
 
@@ -370,7 +371,10 @@ export interface ViolationHistoryQuery {
   cursor?: string;
 }
 
-type NormalizedHistoryQuery = Omit<ViolationHistoryQuery, keyof HistoryIds> & HistoryIds;
+type NormalizedHistoryQuery = Omit<ViolationHistoryQuery, keyof HistoryIds> & HistoryIds & {
+  /** The scope test of each finding the read tests (`historyOwner`). */
+  readonly owner: typeof scopedOwner;
+};
 
 const normalizeHistoryId = (id: string | undefined) => id?.trim() || null;
 
@@ -447,6 +451,24 @@ type Repository = string | readonly string[] | undefined;
 function scopedOwner(session: SQLiteColumn | SQL, repository: SQLiteColumn | SQL, repositoryId: Repository): SQL {
   if (repositoryId === undefined) return sql`1 = 1`;
   return sql`(${sessionInScope(session, repositoryId)} OR ${ownedByRepository(session, repository, repositoryId)})`;
+}
+
+/**
+ * `scopedOwner` as one list of the repository's sessions, which each term that tests a finding reads once, where
+ * `scopedOwner` reads one session row for each finding it tests. The list reads fewer rows when a read tests more
+ * findings than its terms' lists hold sessions, the probe when it tests fewer. Log only reads many findings to keep a
+ * few (session rows at 2 GB, the list against the probe: a repository of 120 sessions among 21,000, 600 against
+ * 43,680; one of 21,000, 105,000 against 84,840). Every other view keeps the probe (All in that repository of 21,000:
+ * 32,132 against 84,101).
+ */
+function listedOwner(session: SQLiteColumn | SQL, repository: SQLiteColumn | SQL, repositoryId: Repository): SQL {
+  if (repositoryId === undefined) return sql`1 = 1`;
+  return sql`(${session} IN (${sessionsOfRepository(repositoryId)}) OR ${ownedByRepository(session, repository, repositoryId)})`;
+}
+
+/** History's scope test: the list for Log only (`listedOwner`), the probe for every other view. */
+function historyOwner({ outcomeFilter }: ViolationHistoryQuery, repositoryId: Repository, ids: HistoryIds): typeof scopedOwner {
+  return outcomeFilter?.(repositoryId, ids).kind === "logged" ? listedOwner : scopedOwner;
 }
 
 /** The column each `AuditQuery` filter matches exactly. */
@@ -1160,7 +1182,7 @@ function historyMatching(query: NormalizedHistoryQuery, repositoryId: Repository
     SELECT ${auditClaimants.auditId} FROM ${auditClaimants} WHERE ${auditClaimants.sessionId} = ${sessionId}))`;
   return and(
     since ? sql`${column("started_at")} >= ${query.since}` : undefined,
-    scopedOwner(column("session_id"), column("repository_id"), repositoryId),
+    query.owner(column("session_id"), column("repository_id"), repositoryId),
     ruleId === null ? undefined : sql`${column("rule_id")} = ${ruleId}`,
     checkout === null ? undefined : sql`${column("workspace_root")} = ${checkout}`,
     sessionId === null ? undefined : sql`(${column("session_id")} = ${sessionId} OR ${claimed})`,
@@ -1303,9 +1325,8 @@ function historyPage(source: AuditSource, rows: readonly HistoryRow[], limit: nu
  * readable.
  */
 function listViolationHistory(source: AuditSource, input: ViolationHistoryQuery, repositoryId?: Repository): ViolationHistoryPage {
-  const query: NormalizedHistoryQuery = {
-    ...input, ruleId: normalizeHistoryId(input.ruleId), sessionId: normalizeHistoryId(input.sessionId),
-  };
+  const ids: HistoryIds = { ruleId: normalizeHistoryId(input.ruleId), sessionId: normalizeHistoryId(input.sessionId) };
+  const query: NormalizedHistoryQuery = { ...input, ...ids, owner: historyOwner(input, repositoryId, ids) };
   const { database } = source;
   const { limit } = paging(query);
   const attribution = query.attribution === undefined ? sql`1 = 1` : sql`shown.attribution = ${query.attribution}`;
