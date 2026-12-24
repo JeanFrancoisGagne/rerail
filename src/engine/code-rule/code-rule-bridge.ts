@@ -1200,7 +1200,10 @@ interface SourceDiscovery {
    * (`leftToCommands`).
    */
   commandDuringPass: boolean;
-  /** By path, the stamp a walk found on a source it left to a shell command, and when that walk began (`leftAgain`). */
+  /**
+   * By path, the stamp a walk found on a source it left to a shell command, and when that walk began (`leftAgain`);
+   * none once a walk finds that no command ran through it (`#toolChanges`).
+   */
   readonly leftStamps: Map<string, LeftStamp>;
   /** Whether a boundary (a command's result, a turn's end, a subagent's stop) asked for the next pass (`#awaitDiscovery`). */
   boundaryAsked: boolean;
@@ -5082,9 +5085,10 @@ export class CodeRuleBridge {
 
   /**
    * Asks one `lstat` through the thread pool of each source of `leftOut`, the sources the session saw that the read left
-   * out, in waves as the walk reads files, until the walk is abandoned; none while a shell command of the session runs
-   * through the walk, which leaves every source to the next walk (`#toolChanges`). A regular file there stays as the
-   * session saw it, out of the walk; one the `lstat` cannot judge (`entryAt`) goes into `previous`, for the read
+   * out, in waves as the walk reads files, until the walk is abandoned; none while a shell command runs through the
+   * walk: a source with no stamp stays left to a later walk however many boundaries pass (`leftAgain`), so one removed
+   * meanwhile is found gone at the first walk no command runs through (`#toolChanges`). A regular file there stays as
+   * the session saw it, out of the walk; one the `lstat` cannot judge (`entryAt`) goes into `previous`, for the read
    * `#keepSeenStill` makes of each source the snapshot lacks. Returns those found gone.
    */
   async #lookLeftOut(
@@ -5139,8 +5143,9 @@ export class CodeRuleBridge {
     found: ReadonlyMap<string, WorktreeFindings>,
   ): Promise<Map<string, ObservedSource | undefined>> {
     const kept = new Map<string, ObservedSource | undefined>();
-    // A shell command of the session that ran through the walk leaves each source to the next walk whatever a read finds
-    // (`#toolChanges`): asking would cost an owner lookup of each on the daemon's thread at every walk it spans.
+    // While a shell command runs through the walk, a source the snapshot lacks has no stamp a later walk could take it
+    // by (`leftAgain`), so it stays left whatever a read finds (`#toolChanges`): asking would cost an owner lookup of
+    // each on the daemon's thread at every walk the command spans.
     const unasked = discovery.toolCalls.commandSince(walk.callsEnded) !== undefined;
     if (!await this.#keepSeenStill(discovery, { walk, scan, unasked }, kept) || !await this.#rereadMissingTexts(discovery, walk, scan, kept)) return kept;
     const listed = await this.#firstSeenInWorktrees(discovery, walk, scan, found);
@@ -5810,6 +5815,8 @@ export class CodeRuleBridge {
   #toolChanges(discovery: SourceDiscovery, walk: WalkStart): (path: string, current: Source | undefined) => boolean {
     const pendingPaths = this.#pendingPaths();
     const commandSince = discovery.toolCalls.commandSince(walk.callsEnded);
+    // No command ran through the walk, so it leaves no source to one, and no note of an earlier walk is asked again.
+    if (commandSince === undefined) discovery.leftStamps.clear();
     const commandWriting = (current: Source | undefined) =>
       commandSince !== undefined && (current?.modifiedAt === undefined || commandSince <= current.modifiedAt);
     const leftToCommand = (path: string, current: Source | undefined) => walk.previous.has(path) && commandWriting(current)

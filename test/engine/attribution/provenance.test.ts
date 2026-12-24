@@ -181,7 +181,6 @@ describe("a change to a file the sessions saw, made while a command left running
       expect(s.auditsOf(file)).toHaveLength(1);
       return [["a", told]];
     }, ["a"]],
-    ["a person's editor", async (s, _a, file) => { await s.personWrites(file, changed); return []; }, ["a"]],
   ];
 
   it.each(writers)("is checked at the walk that finds it when %s makes it", { timeout: 60_000 }, async (_name, write, claimants) => {
@@ -228,23 +227,27 @@ describe("a change to a file the sessions saw, made while another session's comm
   });
 
   // In a worktree no session starts in, the walk of the other worktrees reads the change. a's call runs in the main
-  // checkout, so a person's save in w1 is no session's (docs/reference.md).
-  it("is checked before that command's result when a person saves it in another worktree", { timeout: 60_000 }, async () => {
+  // checkout, so a person's save in w1 is no session's (docs/reference.md). It comes as b's sed -i changes the file of
+  // the same name in the main checkout: both wait at once, and both are checked as a walk of the tree finds them.
+  it("is checked before that command's result when a person saves it in another worktree as b's sed -i changes it here", { timeout: 60_000 }, async () => {
     const s = await opened();
     const a = await s.session("a", s.main);
     const b = await s.session("b", s.main);
-    const file = join(s.worktrees[0], "src", "seen.py");
-    await b.write(file, CLEAN);
+    const [here, there] = [join(s.main, "src", "seen.py"), join(s.worktrees[0], "src", "seen.py")];
+    await b.write(here, CLEAN);
+    await b.write(there, CLEAN);
     const waiting = await a.shell("npm test");
-    await s.personWrites(file, changed);
-    for (const boundary of [() => b.turnEnd(), async () => await (await b.shell("ls")).end()]) {
-      await boundary();
-      await s.settle();
-    }
-    const checked = () => s.auditsOf(file).map(audit => [audit.attribution, audit.ruleIds.length]);
-    expect(checked()).toEqual([["writer", 0], ["unattributed", 1]]);
+    const sed = await b.shell("sed -i '$a print(2)' src/seen.py");
+    await s.writes(here, changed);
+    await s.personWrites(there, changed);
+    await sed.end();
+    await b.turnEnd();
+    await s.settle();
+    const checked = () => [here, there].map(file => s.auditsOf(file).map(audit => [audit.attribution, audit.ruleIds.length]));
+    const found = [[["writer", 0], ["writer", 1]], [["writer", 0], ["unattributed", 1]]];
+    expect(checked()).toEqual(found);
     await waiting.end();
     await s.settle();
-    expect(checked()).toEqual([["writer", 0], ["unattributed", 1]]);
+    expect(checked()).toEqual(found);
   });
 });

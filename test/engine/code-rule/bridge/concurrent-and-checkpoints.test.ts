@@ -166,17 +166,21 @@ describe("CodeRuleBridge", () => {
   // A pass no boundary asked for notes no stamp: here a look for a file a person changed, asked after a result as the
   // runtime asks it, walks between a command's emptying write and the next result. Had it noted the empty file, the
   // walk at that result would take it as the session's edit. The tick folder puts that walk's start past the look's.
+  // With no watch every pass reads the whole folder, and the look's pass is the one that tells the session b.py is
+  // quiet, so it walked after the emptying write: no pass between the turn's and it may tell it first.
   it("leaves a file a command empties to its result, though a look for a quiet file walked between", async () => {
     const root = await workspace();
     const [path, other] = [join(root, "src", "a.py"), join(root, "src", "b.py")];
     await Promise.all([writeFile(path, "x = 1\n"), writeFile(other, "x = 1\n")]);
     const auditGeneratedEdits = vi.fn(async (_sessionId: string, batch: CodeRuleEditBatch) => response(batch));
-    const bridge = createBridge(root, auditor(auditGeneratedEdits));
+    const quiet = vi.fn<(path: string, agentId: string | undefined) => void>();
+    const bridge = createBridge(root, auditor(auditGeneratedEdits), { onChangedFile: quiet });
     await bridge.openWorkspace("session-1");
     await bridge.settleWalk();
     await bridge.begin("write-1", effectOf("write", { path: ["src/a.py", "src/b.py"] }), { path: ["src/a.py", "src/b.py"] });
     await Promise.all([writeFile(path, "x = 2\n"), writeFile(other, "x = 2\n")]);
     await bridge.finish("write-1");
+    await bridge.settleWalk();
     await awaitClockAfter(other);
     await writeFile(other, "x = 3\n");
     await bridge.checkpoint("turn");
@@ -184,8 +188,10 @@ describe("CodeRuleBridge", () => {
     await bridge.begin("shell-1", effectOf("Bash", { command: "python3 generate.py" }), { command: "python3 generate.py" });
     await writeFile(path, "");
     await awaitClockAfter(path);
+    expect(quiet).not.toHaveBeenCalled();
     bridge.lookAgainForQuietFiles();
     await bridge.settleWalk();
+    expect(quiet.mock.calls).toEqual([["src/b.py", undefined]]);
     const tick = await mkdtemp(join(tmpdir(), "rerail-policy-tick-"));
     directories.push(tick);
     await awaitClockAfter(tick);
@@ -197,6 +203,46 @@ describe("CodeRuleBridge", () => {
       { generatedText: "x = 2\n", previousText: "x = 1\n" },
       { generatedText: "x = 2\ny = 3\n", previousText: "x = 2\n" },
     ]);
+  });
+
+  // A command waiting for its result (one at its permission prompt) holds each file it may be writing on a stamp of its
+  // own: two files saved one after the other before a result and a third after it are each taken at the second result
+  // that finds them unwritten, none at the first. One stamp kept for the folder would take none of them.
+  it("takes each of several files a waiting command holds at the second result that finds it unwritten", async () => {
+    const root = await workspace();
+    const [a, b, c] = [join(root, "src", "a.py"), join(root, "src", "b.py"), join(root, "src", "c.py")];
+    await Promise.all([a, b, c].map(path => writeFile(path, "x = 1\n")));
+    const auditGeneratedEdits = vi.fn(async (_sessionId: string, batch: CodeRuleEditBatch) => response(batch));
+    const bridge = createBridge(root, auditor(auditGeneratedEdits));
+    await bridge.openWorkspace("session-1");
+    const sources = ["src/a.py", "src/b.py", "src/c.py"];
+    await bridge.begin("write-1", effectOf("write", { path: sources }), { path: sources });
+    await Promise.all([a, b, c].map(path => writeFile(path, "x = 2\n")));
+    await bridge.finish("write-1");
+    await awaitClockAfter(a, b, c);
+    await bridge.begin("shell-1", effectOf("Bash", { command: "npm test" }), { command: "npm test" });
+    const saves: string[][] = [];
+    const result = async (id: string) => {
+      await bridge.begin(id, effectOf("Bash", { command: "ls" }), { command: "ls" });
+      await bridge.finish(id);
+      const edits = auditGeneratedEdits.mock.calls.flatMap(([, batch]) => batch.edits);
+      saves.push(edits.filter(edit => edit.generatedText === "x = 3\n" && edit.previousText === "x = 2\n").map(edit => edit.path).sort());
+    };
+    for (const path of [a, b]) {
+      await writeFile(path, "x = 3\n");
+      await awaitClockAfter(path);
+    }
+    await result("shell-2");
+    await writeFile(c, "x = 3\n");
+    await awaitClockAfter(c);
+    await result("shell-3");
+    const tick = await mkdtemp(join(tmpdir(), "rerail-policy-tick-"));
+    directories.push(tick);
+    await awaitClockAfter(tick);
+    await result("shell-4");
+    await bridge.finish("shell-1");
+    expect(auditGeneratedEdits.mock.calls.flatMap(([, batch]) => batch.edits)).toHaveLength(6);
+    expect(saves).toEqual([[], ["src/a.py", "src/b.py"], sources, sources]);
   });
 
   /**
