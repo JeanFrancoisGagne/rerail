@@ -366,9 +366,10 @@ move, not go; the message says so.
 ### `rerail-walk-limits`
 
 Flags TypeScript that restates a repository walk's skipped folders (a list of `node_modules`, `.git`, `target` and the
-like) or its file and byte limits. It runs on `src/**/*.ts` and `src/**/*.tsx`, leaving out the owner
-`src/engine/code-rule/code-rule-enforcer.ts`, tests and generated files. Import `IGNORED_DIRECTORIES`, `AUDIT_MAX_FILES`,
-`MAX_SOURCE_BYTES` and `AUDIT_MAX_SOURCE_BYTES` from that module; budgets for other inputs may differ.
+like) or its file and byte limits. It runs on `src/**/*.ts` and `src/**/*.tsx`, leaving out the owners
+`src/engine/code-rule/code-rule-enforcer.ts` and `src/engine/code-rule/edit-findings/source-bytes.ts`, tests and generated
+files. Import `IGNORED_DIRECTORIES`, `AUDIT_MAX_FILES` and `AUDIT_MAX_SOURCE_BYTES` from the first and `MAX_SOURCE_BYTES`
+from the second; budgets for other inputs may differ.
 
 History: Built on the walk copy that reached main in #1 and the first draft of #19's bound copies, both now replaced; quiet
 on #26's moves and on 20 recent merged PRs from #140 to #354.
