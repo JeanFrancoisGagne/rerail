@@ -9,7 +9,8 @@ import { ApiError, defineOperation, writtenWhenFree, type Operation } from "./op
 /** A day to ten years; 64 MB, about a busy morning of agent work, to 1 TB. */
 const historyLimitsSchema = z.object({
   keepDays: z.number().int().min(1).max(3_650)
-    .describe("Days to keep each event, and each audit after it finishes, whatever its session's state: ended, resumed, suspended or open."),
+    .describe("Days to keep each event, and each audit after it finishes, whatever its session's state: ended, resumed, suspended or open. "
+      + "Each checkout's first repository audit and an audit an open request names stay."),
   keepMegabytes: z.number().int().min(64).max(1_048_576)
     .describe("Above this many megabytes in use, the daemon removes more, oldest first: sessions their agent ended, finished "
       + "repository-owned audits, events older than 7 days, then feedback without a session. The last 7 days of events, "
@@ -32,7 +33,8 @@ export const historyLimitsOperations: readonly Operation[] = [
     path: "/api/history/limits",
     summary: "Change how much history this computer keeps. At startup and every hour the daemon removes each event older than the "
       + "day limit and each audit that finished that long ago, whatever its session's state, and each session that ended before "
-      + "then with its feedback; above the size limit, more. People only.",
+      + "then with its feedback; above the size limit, more. Each checkout's first repository audit and an audit an open "
+      + "request names stay. People only.",
     body: historyLimitsSchema,
     output: historyLimitsSchema,
     handler: async (stores, input, caller) => {

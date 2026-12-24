@@ -807,9 +807,11 @@ the history, and one more for each audit whose damaged rule provenance the move 
 finds nothing left to move that way and takes no write lock.
 
 The pages that held each audit's own copy are zeroed, as every delete's are, and stay in the file: new history fills
-them before the file grows again. The daemon runs no `VACUUM`, since one holds the write lock until it commits, seconds
-on a large file, and another process's write fails once it has waited 5 s. `rerail scrub` gives the space back to the
-disk when you run it. To copy the database while the daemon runs, copy `rerail.sqlite-wal` with it, or stop the daemon
+them before the file grows again. The move runs no `VACUUM`, since one holds the write lock until it commits, seconds
+on a large file, and another process's write fails once it has waited 5 s. The daemon's hourly upkeep runs one once half
+the file's pages are free and no hook event came for 5 minutes
+([How much history is kept](reference.md#how-much-history-is-kept)), and `rerail scrub` gives the space back to the disk
+when you run it. To copy the database while the daemon runs, copy `rerail.sqlite-wal` with it, or stop the daemon
 first: during the move it writes every few hundred milliseconds, and a copy of `rerail.sqlite` alone can come out
 damaged.
 
