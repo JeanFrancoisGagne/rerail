@@ -1223,8 +1223,9 @@ describe("one database for every repository", () => {
       const before = counted();
       expect([before.shown, before.total]).toEqual([shown, 1]);
       expect(before.visits.audit_claimants).toBeGreaterThan(0);
-      // Ties a session with no note or receipt claimed, receipts and a note in another repository's session, and 300
-      // findings of the rule in the checkout, each in a session of the repository that no steer reached.
+      // Ties a session with no note or receipt claimed, and that session's finding of `own`'s file in the repository's
+      // other checkout; receipts and a note in another repository's session; and 300 findings of the rule in the
+      // checkout, each in a session of the repository that no steer reached.
       writer.exec(`WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 5)
         INSERT INTO audits (audit_id, session_id, repository_id, attribution, workspace_root, scope, mode, revision,
           rule_provenance_json, paths_json, started_at, finished_at, status, violations_json, failures_json)
@@ -1232,6 +1233,8 @@ describe("one database for every repository", () => {
           json_array(json_object('ruleId', 'a', 'path', v || '.ts', 'code', 'x')), '[]' FROM n;
         INSERT INTO sessions (session_id, host, repository_id, started_at, cwd, checkout_path) VALUES ('idle', 'omp', 'repo', 6, '/w', '/w');
         INSERT INTO audit_claimants (audit_id, session_id) SELECT audit_id, 'idle' FROM audits WHERE audit_id LIKE 'unrelated-%';
+        ${auditColumns} VALUES ('idle-a', 'idle', '/w', 'repository', 'steer', 1, '[]', '[]', '[]', 7, 8, 'completed',
+          '[{"ruleId":"a","path":"a.ts","code":"x"}]', '[]');
         WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 5)
         INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
         SELECT 'other', 'more-' || v, 'steering-delivered', 9, '{"ruleIds":["a"]}' FROM n;
