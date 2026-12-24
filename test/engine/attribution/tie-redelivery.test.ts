@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { CheckoutCodeRuleRouter } from "../../../src/engine/code-rule/checkout-code-rule-router.js";
 import { CodeRuleBridge } from "../../../src/engine/code-rule/code-rule-bridge.js";
-import { BREAKS, CLEAN, RULE, scene } from "./support/attribution-scene.js";
+import { BREAKS, CLEAN, RULE, scene, type SceneSession } from "./support/attribution-scene.js";
 
 /** The steer line for line `line` of `src/app.py`. */
 const said = (line: number): string => `- \`src/app.py:${line}:1\` — No print [test:print]`;
@@ -62,35 +62,30 @@ it("delivers a writer's earlier finding and a tie's own once after the tie", { t
   }
 });
 
-it("delivers each line once when a second tie comes before either session hears the first one's warning", { timeout: 60_000 }, async () => {
+it("delivers each tie's finding once to both sessions when a second tie comes before either hears the first one's", { timeout: 60_000 }, async () => {
   const s = await scene();
   try {
     const a = await s.session("a", s.main);
     const b = await s.session("b", s.main);
     const c = await s.session("c", s.main);
     const file = join(s.main, "src", "app.py");
+    await s.declare({ sessionId: "a", paths: [file] });
     await s.declare({ sessionId: "b", paths: [file] });
-    await s.writes(file, BREAKS);
-    await a.turnEnd();
-    await s.settle();
 
-    // While A's command runs, C's turn ends find two changes of the file, each one A's command and B's claim tie on and
-    // each adding a line that breaks the rule. Neither A nor B makes a call in between, so neither agent hears the first
-    // tie's warning before the second tie takes the file on.
-    const make = await a.shell("make");
-    const first = `${BREAKS}print(2)\n`;
+    // A program declared both A and B write the file. C's turn ends find two of its changes, each a tie that adds a line
+    // breaking the rule, checked by one claimant's evaluator. Neither A nor B makes a call between them, so neither agent
+    // hears the first tie's finding before the second tie takes the file on.
+    const first = `${CLEAN}print(2)\n`;
     await s.writes(file, first);
     await c.turnEnd();
     await s.settle();
-    await s.declare({ sessionId: "b", paths: [file] });
     await s.writes(file, `${first}print(3)\n`);
     await c.turnEnd();
     await s.settle();
-    expect(s.auditsOf(file)).toMatchObject([{ sessionId: "b" }, { sessionId: "a", attribution: "tie" }, { sessionId: "a", attribution: "tie" }]);
-    await make.end();
+    expect(s.auditsOf(file)).toMatchObject([{ attribution: "tie" }, { attribution: "tie" }]);
 
-    const replies = [await b.next(), await b.turnEnd(), await b.next()];
-    expect(replies.flatMap(reply => reply.steers).sort()).toEqual([said(1), said(2), said(3)]);
+    const heard = async (session: SceneSession) => [await session.next(), await session.turnEnd(), await session.next()].flatMap(reply => reply.steers).sort();
+    expect({ a: await heard(a), b: await heard(b) }).toEqual({ a: [said(2), said(3)], b: [said(2), said(3)] });
   } finally {
     await s.close();
   }
