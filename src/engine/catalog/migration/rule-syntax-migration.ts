@@ -302,15 +302,17 @@ function bytesOrUndefined(path: string): Buffer | undefined {
   }
 }
 
-/** The policy at `path`, then each file it includes by a path beside it, as `textOf` reads them; not Rerail's own library. */
+/**
+ * The policy at `path`, then, for each include of each file listed, the path beside that file, in the order met. An
+ * include Rerail's own library answers adds its path too, which `textOf` reads the same way in every plan.
+ */
 function policyFiles(path: string, textOf: (path: string) => string | undefined): string[] {
-  const library = coreRerailLibrary();
   const files = [path];
   for (let index = 0; index < files.length; index++) {
     const from = files[index]!;
     for (const include of rerailIncludes(textOf(from) ?? "")) {
       const beside = resolve(dirname(from), include);
-      if (!files.includes(beside) && !existsSync(join(library, include))) files.push(beside);
+      if (!files.includes(beside)) files.push(beside);
     }
   }
   return files;
@@ -403,7 +405,7 @@ export async function planRuleSyntaxPorts(root: string, coreVersion: string, kep
   }
   const ports = portsOf(texts);
   const policies = [...texts].filter(([, text]) => rerailPolicyId(text) !== undefined).map(([path]) => path);
-  const asIs = await checkOnce(policies, path => checkKey(root, path, file => texts.get(file) ?? readTextOrUndefined(file)), kept);
+  const asIs = await checkOnce(policies, path => checkKey(root, path, file => texts.get(file)), kept);
 
   // Check the complete proposed texts, including headers, with includes resolved from each including file.
   const ported = new Map([...ports].filter(([path, port]) => port.gaps.length === 0 && port.source !== texts.get(path)).map(([path, port]) => [path, port.source] as const));
