@@ -4,9 +4,10 @@
  * a call ran by the folder its hook names, where an edit tool named a file. The session lets go of a reached checkout
  * a walk finds gone, or of all its checkouts at suspension or session end. The last release stops the watch.
  */
+import { createHash } from "node:crypto";
 import type * as FsPromises from "node:fs/promises";
-import { opendir, readFile, writeFile } from "node:fs/promises";
-import { join, sep } from "node:path";
+import { opendir, readFile, rm, writeFile } from "node:fs/promises";
+import { dirname, join, sep } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BREAKS, CLEAN, type Scene, type SceneOptions, scene } from "./support/attribution-scene.js";
 import { after } from "./support/slices.js";
@@ -135,16 +136,20 @@ describe("the checkouts the engine watches", () => {
     const b = await s.session("b", src);
     const write = await b.beginWrite(file, `${BREAKS}y = 2\n`);
     await s.restart();
-    // The call as a ledger written before kept it: its preimage named from the session's folder, with no mark.
+    // The call as a ledger written before kept it: its preimage in its line, named from the session's folder, with no
+    // mark, and no file of the call's own.
     const ledger = join(sessionDirectory(join(s.root, "sessions"), "b"), "events.jsonl");
     const lines = (await readFile(ledger, "utf8")).split("\n");
     const calls = lines.flatMap((line, index) => (line.includes(`"type":"policy-call"`) && line.includes("held.py") ? [index] : []));
     expect(calls).toHaveLength(1);
-    const call = JSON.parse(lines[calls[0]!]!) as { preimages: Record<string, unknown>; preimagesFrom?: string };
-    expect([Object.keys(call.preimages), call.preimagesFrom]).toEqual([["src/held.py"], "checkout"]);
-    const { preimagesFrom: _from, ...older } = { ...call, preimages: { "held.py": call.preimages["src/held.py"] } };
+    const call = JSON.parse(lines[calls[0]!]!) as { toolCallId: string; preimagesFrom?: string };
+    const own = join(dirname(ledger), `${createHash("sha256").update(call.toolCallId).digest("hex")}.preimages.json`);
+    const preimages = JSON.parse(await readFile(own, "utf8")) as Record<string, unknown>;
+    expect([Object.keys(preimages), call.preimagesFrom]).toEqual([["src/held.py"], "checkout"]);
+    const { preimagesFrom: _from, ...older } = { ...call, preimages: { "held.py": preimages["src/held.py"] } };
     lines[calls[0]!] = JSON.stringify(older);
     await writeFile(ledger, lines.join("\n"));
+    await rm(own);
     expect([...(await write.end()).steers, ...(await b.next()).steers]).toEqual([]);
     expect(s.auditsOf(file)).toEqual([expect.objectContaining({ sessionId: "b", ruleIds: [] })]);
   });

@@ -130,7 +130,8 @@ describe("how long a session's ledger stays", () => {
   it("removes the ledgers of a checkout and of RERAIL_STORAGE_ROOT, and leaves every other file there", async () => {
     const { folder, checkout, database } = await recording();
     const root = join(folder, "records");
-    const own = ledger(root, "s", { "events.jsonl": 40, "watermarks.jsonl": 40 });
+    // With the preimages file of a call whose result never came.
+    const own = ledger(root, "s", { "events.jsonl": 40, "watermarks.jsonl": 40, [`${basename(sessionDirectory(root, "call"))}.preimages.json`]: 40 });
     writeFileSync(join(own, "copy.jsonl"), LINE);
     const before = ledger(recordsOf(checkout), "s");
     // A session that opens makes its folder just before its first line.
@@ -144,29 +145,29 @@ describe("how long a session's ledger stays", () => {
 
     const swept = sweptOnce(database, { env: { RERAIL_STORAGE_ROOT: root } });
 
-    expect(swept).toEqual({ removed: 2, bytes: 2 * Buffer.byteLength(LINE) + 3, failed: [] });
+    expect(swept).toEqual({ removed: 2, bytes: 3 * Buffer.byteLength(LINE) + 3, failed: [] });
     expect(existsSync(before)).toBe(false);
     expect(readdirSync(own)).toEqual(["copy.jsonl"]);
     expect(readdirSync(root).sort()).toEqual([basename(own), basename(opening), "mine", "notes.txt"].sort());
     expect(readdirSync(join(root, "mine"))).toEqual(["events.jsonl"]);
   });
 
-  it("removes the transcript mark and cloud start file a Cursor session keeps beside its ledger, and keeps an open session's", async () => {
+  // Codex sends no end, so nothing else removes the steers its hook held at the session's last stop, nor its patch calls.
+  it("removes the files a hook holds for a session not kept once unwritten for the day limit, its folder gone, and keeps the others", async () => {
     const { checkout, database } = await recording();
-    database.insert(sessions).values({ sessionId: "open", host: "cursor", cwd: checkout, startedAt: NOW - 50 * DAY, endedAt: null }).run();
-    const pending = join(recordsOf(checkout), "cursor-pending");
+    database.insert(sessions).values({ sessionId: "open", host: "codex", cwd: checkout, startedAt: NOW - 50 * DAY, endedAt: null }).run();
+    const pending = join(recordsOf(checkout), "codex-pending");
     mkdirSync(pending, { recursive: true });
-    const held = (sessionId: string): string[] => [".json.transcript", ".json.cloud-start"].map(file => `${basename(sessionDirectory(pending, sessionId))}${file}`);
-    for (const sessionId of ["s", "open"]) {
-      ledger(recordsOf(checkout), sessionId);
+    const held = (sessionId: string): string[] => [".json", ".patches"].map(file => `${basename(sessionDirectory(pending, sessionId))}${file}`);
+    for (const [sessionId, days] of [["s", 40], ["within", 10], ["open", 40]] as const) {
       for (const name of held(sessionId)) {
-        writeFileSync(join(pending, name), "{}");
-        utimesSync(join(pending, name), (NOW - 40 * DAY) / 1000, (NOW - 40 * DAY) / 1000);
+        writeFileSync(join(pending, name), "[]");
+        utimesSync(join(pending, name), (NOW - days * DAY) / 1000, (NOW - days * DAY) / 1000);
       }
     }
 
-    expect(sweptOnce(database)).toEqual({ removed: 1, bytes: Buffer.byteLength(LINE) + 4, failed: [] });
-    expect(readdirSync(pending).sort()).toEqual(held("open").sort());
+    expect(sweptOnce(database)).toEqual({ removed: 1, bytes: 4, failed: [], dueAt: NOW + 20 * DAY });
+    expect(readdirSync(pending).sort()).toEqual([...held("within"), ...held("open")].sort());
   });
 
   it("follows no link at cursor-pending, which a repository can commit", async () => {
@@ -182,22 +183,29 @@ describe("how long a session's ledger stays", () => {
     expect(existsSync(mark)).toBe(true);
   });
 
-  it.each<{ code: string; held: Partial<LedgerFiles> }>([
-    // As Windows answers while another program holds the file open without sharing its deletion.
-    { code: "EBUSY", held: { unlink: () => { throw Object.assign(new Error("resource busy or locked"), { code: "EBUSY" }); } } },
-    // As Windows answers where that program shares the file's deletion: the folder lists the file until it lets go.
+  it.each<{ code: string; held: Partial<LedgerFiles>; letGo?: (old: string) => void; then: LedgerUpkeep }>([
+    // As Windows answers while another program holds the file open without sharing its deletion: the file stays.
+    { code: "EBUSY", held: { unlink: () => { throw Object.assign(new Error("resource busy or locked"), { code: "EBUSY" }); } }, then: REMOVED_ONE },
+    // As Windows answers where that program shares the file's deletion: the folder lists the removed file until the
+    // program lets go, then holds nothing, here for the day limit.
     {
       code: "ENOTEMPTY",
       held: { unlink: () => undefined, rmdir: () => { throw Object.assign(new Error("directory not empty"), { code: "ENOTEMPTY" }); } },
+      letGo: old => {
+        NODE_LEDGER_FILES.unlink(join(old, "events.jsonl"));
+        utimesSync(old, (NOW - 31 * DAY) / 1000, (NOW - 31 * DAY) / 1000);
+      },
+      then: NONE,
     },
-  ])("says a ledger it cannot remove ($code) and leaves it for the next pass", async ({ code, held }) => {
+  ])("says a ledger it cannot remove ($code) and leaves it for the next pass", async ({ code, held, letGo, then }) => {
     const { checkout, database } = await recording();
     const old = ledger(recordsOf(checkout), "s");
 
     const failed = keepLedgersWithin(database, { now: NOW, env: {}, files: { ...NODE_LEDGER_FILES, ...held } });
 
     expect(failed).toEqual({ ...NONE, failed: [{ folder: old, code }], dueAt: NOW });
-    expect(sweptOnce(database)).toEqual(REMOVED_ONE);
+    letGo?.(old);
+    expect(sweptOnce(database)).toEqual(then);
     expect(existsSync(old)).toBe(false);
   });
 

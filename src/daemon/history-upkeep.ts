@@ -88,7 +88,11 @@ function ledgerSweeps(
     unanswered = swept;
     const answered = (): void => { unanswered = undefined; };
     void swept.then(answered, answered);
-    const answer = await sweptWithin(swept, signal, limitMs);
+    // A sweep that fails, as one whose write lock stays busy does, leaves the database's part of the pass to go on.
+    const answer = await sweptWithin(swept, signal, limitMs).catch((error: unknown) => {
+      log(`rerail daemon: session ledgers: the sweep failed: ${error instanceof Error ? error.message : String(error)}; the next hourly upkeep sweeps again\n`);
+      return undefined;
+    });
     if (answer !== GAVE_UP) return answer;
     log(`rerail daemon: session ledgers: gave up on a sweep the filesystem had not answered after ${Math.round(limitMs / 1000)} s; later passes read no ledger until it answers\n`);
     return undefined;

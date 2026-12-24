@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { appendFile, mkdtemp, readFile, realpath, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, readdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CodeRuleBridge, RepositoryWorktreeWalks, renderSteer, SqliteAuditControlStore, type CodeRuleAuditor, type CodeRuleViolation, type RuleSteerDelivery, type SteerRuleSource,
@@ -217,6 +217,27 @@ const WAITS_FOR_RULES = [
 async function waitForCheck(owing: { runtime: RerailRuntime; session: { sessionId: string } }, checked: () => void): Promise<void> {
   await owing.runtime.codeRulesOpened(owing.session.sessionId);
   await vi.waitFor(checked, { timeout: 10_000, interval: 20 });
+}
+
+type Owing = Awaited<ReturnType<typeof owingSession>>;
+
+/** A call of `owing`'s session, `toolCallId`, that edits `name` in its folder. */
+async function editCall(owing: Owing, toolCallId: string, name: string): Promise<void> {
+  const file = join(owing.root, name);
+  await owing.runtime.ingest({
+    kind: "call", eventId: `call-${toolCallId}`, sessionId: owing.session.sessionId, session: owing.session, toolCallId, toolName: "Edit",
+    input: { file_path: file }, effect: { kind: "edit", files: [file] },
+  });
+}
+
+/** The name of call `toolCallId`'s preimages file in its session's folder. */
+const preimagesFile = (toolCallId: string): string => `${createHash("sha256").update(toolCallId).digest("hex")}.preimages.json`;
+
+/** Each call preimages file in `owing`'s session folder, by its name, with what it holds. */
+async function heldPreimages(owing: Owing): Promise<Record<string, unknown>> {
+  const folder = dirname(owing.ledger);
+  const names = (await readdir(folder)).filter(name => name.endsWith(".preimages.json"));
+  return Object.fromEntries(await Promise.all(names.map(async name => [name, JSON.parse(await readFile(join(folder, name), "utf8")) as unknown] as const)));
 }
 
 describe("what a session owes its agent while it is closed", () => {
@@ -469,6 +490,43 @@ describe("what a session owes its agent while it is closed", () => {
       const lines = ledger.split("\n").filter(line => line !== "").map(line => JSON.parse(line) as LedgerLine);
       const owed = lines.flatMap(line => (line.type === "owed" ? (line.findings ?? []).map(each => each.violation) : []));
       expect(owed).toContainEqual(expect.objectContaining({ id, ruleId, clauseId, code, mode, path, span }));
+    } finally {
+      await owing.runtime.dispose();
+    }
+  });
+
+  // A restart begins an open call again with what its files held before it (the case below); once its result is in
+  // the ledger nothing reads that text again.
+  it("keeps each open call's text before its edit in a file of its own, and none of it once the call's result is in the ledger", async () => {
+    const owing = await owingSession();
+    const big = Array.from({ length: 4096 }, (_, line) => `export const v${String(line).padStart(5, "0")} = ${line};\n`).join("");
+    const small = "export const b = 1;\n";
+    try {
+      await writeFile(join(owing.root, "big.ts"), big);
+      await writeFile(join(owing.root, "b.ts"), small);
+      await editCall(owing, "t1", "big.ts");
+      await editCall(owing, "t2", "b.ts");
+      expect(await heldPreimages(owing)).toEqual({ [preimagesFile("t1")]: { "big.ts": { text: big } }, [preimagesFile("t2")]: { "b.ts": { text: small } } });
+      await writeFile(join(owing.root, "big.ts"), small);
+      await owing.runtime.ingest({ kind: "result", eventId: "result-t1", sessionId: owing.session.sessionId, session: owing.session, toolCallId: "t1", toolName: "Edit", output: "ok" });
+      expect(await heldPreimages(owing)).toEqual({ [preimagesFile("t2")]: { "b.ts": { text: small } } });
+      const calls = (await readFile(owing.ledger, "utf8")).split("\n").filter(line => line !== "").map(line => JSON.parse(line) as Record<string, unknown>)
+        .filter(line => line.type === "policy-call");
+      expect(calls.map(call => [call.toolCallId, Object.hasOwn(call, "preimages")])).toEqual([["t1", false], ["t2", false]]);
+    } finally {
+      await owing.runtime.dispose();
+    }
+  });
+
+  it("keeps of an open call's file whose text holds a secret only that text's digest and size", async () => {
+    const owing = await owingSession();
+    const text = `export const key = "${SECRET}";\n`;
+    try {
+      await writeFile(join(owing.root, "config.ts"), text);
+      await editCall(owing, "t1", "config.ts");
+      expect(await heldPreimages(owing)).toEqual({
+        [preimagesFile("t1")]: { "config.ts": { withheld: { sha256: createHash("sha256").update(text).digest("hex"), bytes: Buffer.byteLength(text) } } },
+      });
     } finally {
       await owing.runtime.dispose();
     }

@@ -184,6 +184,19 @@ describe("the daemon's history upkeep", () => {
     ]);
   }, 60_000);
 
+  it("removes the database's old events in a pass whose ledger sweep fails, and says the sweep failed", async () => {
+    const { databasePath, left } = await withOldEvent();
+    const busy = Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+    const lines: string[] = [];
+    const upkeep = startHistoryUpkeep(databasePath, { log: line => lines.push(line), sweep: () => Promise.reject(busy) });
+    await vi.waitFor(() => expect(left()).toEqual([]), { timeout: 20_000, interval: 50 });
+    await upkeep.stop();
+
+    expect(lines.filter(line => line.startsWith("rerail daemon: session ledgers"))).toEqual([
+      "rerail daemon: session ledgers: the sweep failed: database is locked; the next hourly upkeep sweeps again\n",
+    ]);
+  }, 60_000);
+
   it("stops at once while a pass waits for a ledger sweep that never answers", async () => {
     const { databasePath, left } = await withOldEvent();
     const sweep = vi.fn(unanswered);

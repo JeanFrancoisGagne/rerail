@@ -23,7 +23,7 @@ import { type HookHost, withPendingFileLock } from "../harness/hook-adapter.js";
 import { eraseFreedHistory, type EraseResult, preUpdateSnapshotPath } from "./project-cli.js";
 import { hasHelpFlag, writeCommandUsage } from "./usage/usage.js";
 import {
-  heldCopyStore, isRecordLine, openRecordLines, type LineStore, type RecordFolder, type RecordStore, scrubbedRecordLine,
+  heldCopyStore, HELD_HOSTS, isRecordLine, openRecordLines, type LineStore, type RecordFolder, type RecordStore, scrubbedRecordLine,
   SESSION_RECORD_STORES, type WholeStore, writeRecord,
 } from "../runtime/session-records.js";
 import { defaultStorageRoot, sessionDirectory } from "../runtime/session-paths.js";
@@ -37,7 +37,7 @@ const MID_LINE_WAIT_MS = 50;
 /** Only this form reserves room. Other lines go through the file's scrubber. */
 const RESERVE_LINE = { start: '{"rerail-scrub-reserve":"', fill: " ", end: '"}' } as const;
 /** The hosts whose hooks hold steers between hooks (`<storageRoot>/<host>-pending`). */
-const PENDING_HOSTS = Object.keys({ "claude-code": true, codex: true, cursor: true } satisfies Record<HookHost, true>) as HookHost[];
+const PENDING_HOSTS: readonly HookHost[] = HELD_HOSTS;
 /** Written once the hint to run `rerail scrub` was shown (or had nothing to scrub), so it is shown once. */
 export const SCRUB_HINT_FILE = "scrub-hint.json";
 
@@ -726,10 +726,15 @@ const storesIn = (folder: RecordFolder): readonly RecordStore[] => SESSION_RECOR
 
 /** Only a path a writer opens can receive appends or need a hook lock. A copy can have the original's basename. */
 function originalStore(folder: string, name: string): RecordStore | undefined {
-  if (/^[0-9a-f]{64}$/iu.test(folder)) return storesIn("session").find(store => store.file === name);
+  if (/^[0-9a-f]{64}$/iu.test(folder)) return storesIn("session").find(store => store.file === name) ?? digestStore("call", name);
   if (!PENDING_HOSTS.some(host => folder === `${host}-pending`)) return undefined;
+  return digestStore("held", name);
+}
+
+/** The store of `folder` whose files are named as `name` is: a digest, then the store's file. */
+function digestStore(folder: RecordFolder, name: string): RecordStore | undefined {
   const suffix = /^[0-9a-f]{64}(\..+)$/iu.exec(name)?.[1];
-  return storesIn("held").find(store => store.file === suffix);
+  return storesIn(folder).find(store => store.file === suffix);
 }
 
 async function scrubListedFile(sessions: string, path: string, report: SessionFilesReport): Promise<void> {

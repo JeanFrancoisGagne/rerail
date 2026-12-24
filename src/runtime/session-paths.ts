@@ -18,6 +18,11 @@ export function sessionDirectory(storageRoot: string, sessionId: string): string
   return join(storageRoot, createHash("sha256").update(sessionId).digest("hex"));
 }
 
+/** The file `file` of a call in its session's folder `directory`, named by the call id's SHA-256 and `file` after it. */
+export function callFile(directory: string, toolCallId: string, file: string): string {
+  return `${sessionDirectory(directory, toolCallId)}${file}`;
+}
+
 /**
  * Whether `storageRoot` is `workspaceRoot`'s default, so the folder is Rerail's alone. A custom root may hold the
  * person's own files.

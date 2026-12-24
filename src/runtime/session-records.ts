@@ -1,25 +1,26 @@
 import { constants } from "node:fs";
-import { type FileHandle } from "node:fs/promises";
+import { type FileHandle, unlink } from "node:fs/promises";
 import { basename, dirname } from "node:path";
 import { z } from "zod/v4";
-import type { AdapterDelivery, CallEffect, ConflictNotice, SteerRule } from "../engine/adapter-contract.js";
+import type { AdapterDelivery, CallEffect, ConflictNotice, RerailHost, SteerRule } from "../engine/adapter-contract.js";
 import { VIOLATION_IDENTITY } from "../engine/audit/audit.js";
 import { ledgerPreimage, type Preimage } from "../engine/code-rule/tool-result/ledger-preimage.js";
 import type { SteerRuleSource } from "../engine/code-rule/steer-origin.js";
 import type { ContentItem, ContentMetadata, ContentRef, Watermark, WatermarkAssignment } from "../engine/native/semantic-types.js";
 import { scrubValue, scrubValueBut } from "../engine/secret-scrub.js";
 import { linePrefix, type LastLine } from "../engine/storage/file-lines.js";
-import { makeLedgerFolder, openLedgerFile, writeLedgerFile } from "../engine/storage/ledger-paths.js";
+import { makeLedgerFolder, openLedgerFile, readLedgerFile, writeLedgerFile } from "../engine/storage/ledger-paths.js";
 import type { OwedEntry, OwedFinding, OwedSteer } from "./owed-ledger.js";
 import type { LedgerEntry } from "./runtime.js";
 
 /**
  * The folder of a checkout's session records (`<checkout>/.rerail/sessions`, or `RERAIL_STORAGE_ROOT`) a store's files
- * lie in: the records folder itself, a session's own folder (`<records>/<SHA-256 of its id>/`), or a host's held-steers
- * folder (`<records>/<host>-pending/`), where each file is named by the SHA-256 of its session's id and the store's
- * `file` after it.
+ * lie in: the records folder itself, a session's own folder (`<records>/<SHA-256 of its id>/`), the same folder with a
+ * file for each of the session's calls (`call`), named by the SHA-256 of the call's id and the store's `file` after it,
+ * or a host's held-steers folder (`<records>/<host>-pending/`), where each file is named by the SHA-256 of its
+ * session's id and the store's `file` after it.
  */
-export type RecordFolder = "records" | "session" | "held";
+export type RecordFolder = "records" | "session" | "call" | "held";
 
 /** A store's disk form: the value as every writer of the store and `rerail scrub` write it; `value` itself when nothing changes. */
 type DiskForm = (value: unknown) => unknown;
@@ -353,6 +354,18 @@ export const SESSION_LEDGER: LineStore = listed({
 export const WATERMARKS: LineStore = listed({
   kind: "lines", folder: "session", file: "watermarks.jsonl", noun: "watermarks file", form: watermarksLineForDisk,
 });
+/** The hosts whose hooks hold files for a session between hooks, each in its held-steers folder (`<records>/<host>-pending/`). */
+export const HELD_HOSTS = ["claude-code", "codex", "cursor"] as const satisfies readonly RerailHost[];
+/**
+ * What each file an open code-rule call writes held before it (its preimages), each in its ledger form
+ * (`preimageForDisk`), so a file judged to hold secrets keeps only its digest and size. Written before the call's
+ * ledger line, which then holds none of them, and removed once its result's line is in the ledger: nothing reads a
+ * closed call's preimages back (`runtime.ts`).
+ */
+export const CALL_PREIMAGES: WholeStore = listed({
+  kind: "whole", folder: "call", file: ".preimages.json", noun: "open call's preimages file",
+  form: (preimages: unknown) => valuesForDisk(preimages, preimageForDisk),
+});
 /**
  * The steers a hook holds for its agent's next context event: each one as the ledger stores a delivery
  * (`deliveryForDisk`), every other string scrubbed. The hook keeps the original, so a steer delivered now carries its
@@ -401,7 +414,7 @@ export const RECORDS_GITIGNORE: FixedStore = listed({
  * hold (`assertListed`).
  */
 export const SESSION_RECORD_STORES: readonly RecordStore[] = [
-  SESSION_LEDGER, WATERMARKS, HELD_STEERS, CURSOR_CLOUD_START, CODEX_PATCH_CALLS, CURSOR_TOOL_CALLS, CURSOR_TRANSCRIPT_MARK,
+  SESSION_LEDGER, WATERMARKS, CALL_PREIMAGES, HELD_STEERS, CURSOR_CLOUD_START, CODEX_PATCH_CALLS, CURSOR_TOOL_CALLS, CURSOR_TRANSCRIPT_MARK,
   CLAUDE_BACKGROUND_MARK, RECORDS_GITIGNORE,
 ];
 
@@ -480,6 +493,35 @@ async function trimUnfinishedLine(path: string, cut: Cut): Promise<void> {
 export async function writeRecord(store: WholeStore, path: string, value: unknown): Promise<void> {
   assertListed(store);
   await writeLedgerFile(path, dirname(path), JSON.stringify(store.form(value)));
+}
+
+/**
+ * Writes a call's file of `store` at `path` whole, in place and unsynced, as a ledger line is written: the call's
+ * ledger line comes after it, so a process that dies while writing it leaves no line that reads it.
+ */
+export async function writeCallRecord(store: WholeStore, path: string, value: unknown): Promise<void> {
+  assertListed(store);
+  const handle = await openLedgerFile(path, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC);
+  try {
+    await handle.writeFile(JSON.stringify(store.form(value)), "utf8");
+  } finally {
+    await handle.close();
+  }
+}
+
+/** What a call's file at `path` holds; undefined when it is not there, cannot be read or holds no whole JSON value. */
+export async function readCallRecord(path: string): Promise<unknown> {
+  try {
+    const text = await readLedgerFile(path, dirname(path));
+    return text === undefined ? undefined : JSON.parse(text) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Removes a call's file at `path`; one not there, or that cannot go now, goes with its session's ledger. */
+export async function removeCallRecord(path: string): Promise<void> {
+  await unlink(path).catch(() => undefined);
 }
 
 /** Writes the file of `store` at `path` whole with the store's own text (`writeLedgerFile`). */

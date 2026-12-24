@@ -12,13 +12,14 @@
  * them in this process. A pass records each folder it finds there and forgets each recorded one that was removed, so a
  * ledger stays found after the size limit or `rerail reset` removed its session's row. Below the innermost `.rerail`
  * every folder must be a real one, as for every session record (`ledger-paths.ts`): a committed link there could point
- * the removal anywhere. Only a session's own files go, with the two Cursor keeps for it beside its folder, then its
- * folder once that leaves it empty, so a file a person put there stays, and a folder that holds none of them is left
- * as it is: a session that opens makes its folder just before its first line. A folder that cannot be read (a disk
- * away, a checkout removed) is passed over, and stays recorded while it may be on a disk that is away, as checkout
- * pruning keeps a checkout (`checkout-pruning.ts`). The daemon's upkeep runs this on a thread of its own with the file
- * system's synchronous calls, which take none of the threads that serve the daemon's own reads and writes, and goes on
- * without it when a share does not answer (`history-upkeep.ts`).
+ * the removal anywhere. Only a session's own files go, its calls' files and those each hook holds for it beside its
+ * folder included, then its folder once that leaves it empty, so a file a person put there stays; a session folder that
+ * has held nothing for the day limit goes too, while a younger one stays: a session that opens makes its folder just
+ * before its first line. A folder that cannot be read (a disk away, a checkout removed) is passed over, and stays
+ * recorded while it may be on a disk that is away, as checkout pruning keeps a checkout (`checkout-pruning.ts`). The
+ * daemon's upkeep runs this on a thread of its own with the file system's synchronous calls, which take none of the
+ * threads that serve the daemon's own reads and writes, and goes on without it when a share does not answer
+ * (`history-upkeep.ts`).
  */
 import { existsSync, lstatSync, readdirSync, rmdirSync, type Stats, unlinkSync } from "node:fs";
 import { basename, dirname, join, sep } from "node:path";
@@ -26,7 +27,7 @@ import { MOUNT_FOLDERS } from "../engine/catalog/repository-registry.js";
 import { openRerailDatabase, type RerailDatabase } from "../engine/storage/database.js";
 import { historyCutoff, readHistoryLimits } from "../engine/storage/retention/history-retention.js";
 import { defaultStorageRoot, resolveSessionPaths, sessionDirectory } from "../runtime/session-paths.js";
-import { CURSOR_CLOUD_START, CURSOR_TRANSCRIPT_MARK, SESSION_RECORD_STORES } from "../runtime/session-records.js";
+import { HELD_HOSTS, type RecordFolder, SESSION_RECORD_STORES } from "../runtime/session-records.js";
 
 /** The synchronous file calls a sweep makes; tests pass their own. */
 export interface LedgerFiles {
@@ -72,19 +73,28 @@ export interface LedgerUpkeepOptions {
 
 /** A session's folder is named by its id's SHA-256 (`sessionDirectory`). */
 const SESSION_FOLDER = /^[0-9a-f]{64}$/u;
-/** The files a session's own folder holds: all a removal takes there. */
-const SESSION_FILES = SESSION_RECORD_STORES.filter(store => store.folder === "session").map(store => store.file);
-/**
- * The files Cursor keeps for a session beside its folder, `<records folder>/cursor-pending/<session folder's name><file>`
- * (`pendingPath`), that nothing else removes once the session ends: its transcript mark and its cloud start file.
- */
-const CURSOR_FILES = [CURSOR_TRANSCRIPT_MARK.file, CURSOR_CLOUD_START.file];
+/** How the files of the stores in `folder` are named: whole, or after the digest of their session or call. */
+const filesIn = (folder: RecordFolder): string[] => SESSION_RECORD_STORES.filter(store => store.folder === folder).map(store => store.file);
+/** The files a session's own folder holds by name. */
+const SESSION_FILES = filesIn("session");
+/** How the name of each of its calls' files there ends after the call's digest (`CALL_PREIMAGES`). */
+const CALL_FILES = filesIn("call");
+/** How the name of each file a hook holds for a session in its host's held-steers folder ends after the session's digest. */
+const HELD_FILES = filesIn("held");
 
-/** The paths of a session's own files: in `folder`, and Cursor's beside it while the folder that holds them is a real one. */
+/** Whether `name` names a file of a session's call: the call's digest, then a call store's file. */
+const isCallFile = (name: string): boolean => CALL_FILES.some(file => name.endsWith(file) && SESSION_FOLDER.test(name.slice(0, -file.length)));
+
+/**
+ * The paths of a session's own files: what its folder holds of each store and of each call's, and the files each
+ * host's held-steers folder beside it holds for it, while that folder is a real one. Nothing else removes them once
+ * the session ends without its host's end, as a Codex session always does.
+ */
 function ownPaths(folder: string, files: LedgerFiles): string[] {
-  const pending = join(dirname(folder), "cursor-pending");
-  const cursor = found(files, pending)?.isDirectory() === true ? CURSOR_FILES.map(file => join(pending, `${basename(folder)}${file}`)) : [];
-  return [...SESSION_FILES.map(name => join(folder, name)), ...cursor];
+  const calls = listed(files, folder).filter(isCallFile);
+  const pending = HELD_HOSTS.map(host => join(dirname(folder), `${host}-pending`)).filter(held => found(files, held)?.isDirectory() === true);
+  const held = pending.flatMap(folderOfHost => HELD_FILES.map(file => join(folderOfHost, `${basename(folder)}${file}`)));
+  return [...[...SESSION_FILES, ...calls].map(name => join(folder, name)), ...held];
 }
 
 /** What the database says of the ledgers: the sessions that keep theirs, the places and folders it records, and the window. */
@@ -149,10 +159,14 @@ function listed(files: LedgerFiles, path: string): string[] {
   }
 }
 
-/** The session folders in `root`; none when `root` cannot be read. */
+/**
+ * The session folders in `root`, and those its held-steers folders hold files for, so a session's held files stay found
+ * once its folder is gone; none when `root` cannot be read.
+ */
 function sessionFolders(root: string, files: LedgerFiles): string[] {
   if (!realBelowRerail(root, files)) return [];
-  return listed(files, root).filter(name => SESSION_FOLDER.test(name)).map(name => join(root, name));
+  const held = HELD_HOSTS.flatMap(host => listed(files, join(root, `${host}-pending`)).map(name => name.slice(0, 64)));
+  return [...new Set([...listed(files, root), ...held])].filter(name => SESSION_FOLDER.test(name)).map(name => join(root, name));
 }
 
 /** A session's own file in its folder. */
@@ -163,10 +177,11 @@ interface LedgerFile {
 
 /**
  * The session's own files ({@link ownPaths}), and when its session last wrote them: their newest change. Undefined when
- * `folder` is no real folder or none of them is there.
+ * something other than a real folder is at `folder`'s name, or none of them is there.
  */
 function ledgerIn(folder: string, files: LedgerFiles): { files: LedgerFile[]; lastWrite: number } | undefined {
-  if (found(files, folder)?.isDirectory() !== true) return undefined;
+  const at = found(files, folder);
+  if (at !== undefined && !at.isDirectory()) return undefined;
   const own = ownPaths(folder, files).flatMap(path => {
     const stats = found(files, path);
     return stats === undefined ? [] : [{ path, stats }];
@@ -193,7 +208,17 @@ function failure(call: () => void): string | undefined {
 function folderLeft(folder: string, files: LedgerFiles): string | undefined {
   const code = failure(() => files.rmdir(folder));
   if (code !== "ENOTEMPTY") return code === "ENOENT" ? undefined : code;
-  return listed(files, folder).some(name => SESSION_FILES.includes(name)) ? code : undefined;
+  return listed(files, folder).some(name => SESSION_FILES.includes(name) || isCallFile(name)) ? code : undefined;
+}
+
+/**
+ * Removes `folder` where it is a real folder that has held nothing since `cutoff`, as a removal leaves one on Windows
+ * once the last program holding one of its files lets go. A session that opens makes its folder just before its first
+ * line, so a younger empty one stays.
+ */
+function removeEmptied(folder: string, cutoff: number, files: LedgerFiles): void {
+  const stats = found(files, folder);
+  if (stats?.isDirectory() === true && stats.mtimeMs < cutoff && listed(files, folder).length === 0) failure(() => files.rmdir(folder));
 }
 
 /**
@@ -222,7 +247,7 @@ interface Sweep {
 /** Keeps or removes the ledger in `folder`, of a session the database keeps no longer, as its last write decides. */
 function sweepFolder(folder: string, known: Recorded, files: LedgerFiles, sweep: Sweep): void {
   const ledger = ledgerIn(folder, files);
-  if (ledger === undefined) return;
+  if (ledger === undefined) return removeEmptied(folder, known.cutoff, files);
   if (ledger.lastWrite >= known.cutoff) {
     sweep.dueAt = Math.min(sweep.dueAt ?? Number.POSITIVE_INFINITY, ledger.lastWrite + known.now - known.cutoff);
     return;

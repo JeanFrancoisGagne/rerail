@@ -310,6 +310,24 @@ describe("rerail scrub", () => {
     }
   });
 
+  // An open tool call keeps what each file it edits held in a file of its own beside the ledger, in the form a
+  // preimage takes in the ledger: one holding a secret keeps only its digest and size, never a redacted text.
+  it("writes an open call's preimages file back as a session writes it, a text holding a secret as its digest and size", async () => {
+    const { ledger, live, token } = await scrubFixture();
+    const preimage = `TOKEN = "${token}"\n`;
+    const file = join(ledger, "..", `${createHash("sha256").update("w1").digest("hex")}.preimages.json`);
+    writeFileSync(file, JSON.stringify({ "src/a.py": { text: preimage } }));
+    try {
+      expect(await runScrubCommand([], () => "usage")).toBe(0);
+
+      expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+        "src/a.py": { withheld: { sha256: createHash("sha256").update(preimage).digest("hex"), bytes: Buffer.byteLength(preimage) } },
+      });
+    } finally {
+      live.$client.close();
+    }
+  });
+
   it("keeps a tool call's text and a daemon.log line JSON when it redacts a private key cut off before a quote", async () => {
     const { home, ledger, live } = await scrubFixture();
     const keyLines = ["MIIEvQIBADANBgkqhkiG9w0B", "Zq8Lm2Vx9Rt4Kp7Wn1Xc5Ty3"];

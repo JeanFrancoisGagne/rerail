@@ -78,8 +78,11 @@ import { asLateSteer, rewoundSteer, steerBlock, steerRules, steerShell, subagent
 import { steerOrigin, steerTitle } from "../engine/code-rule/steer-origin.js";
 import { checkoutPathBoundary } from "../engine/path-boundary.js";
 import { openRuntimeDatabase, SqliteSessionStore, type RuleCoverage, type SessionAttribution } from "./session-store.js";
-import { isDefaultStorageRoot, sessionDirectory } from "./session-paths.js";
-import { appendRecordLine, RECORDS_GITIGNORE, SESSION_LEDGER, WATERMARKS, writeFixedRecord, type JsonlAppendState } from "./session-records.js";
+import { callFile, isDefaultStorageRoot, sessionDirectory } from "./session-paths.js";
+import {
+  appendRecordLine, CALL_PREIMAGES, readCallRecord, RECORDS_GITIGNORE, removeCallRecord, SESSION_LEDGER, WATERMARKS, writeCallRecord, writeFixedRecord,
+  type JsonlAppendState,
+} from "./session-records.js";
 import type {
   ContentItem,
   ContentSnapshot,
@@ -550,13 +553,33 @@ function answeringAgent(pending: readonly PendingCodeRuleCall[], event: AdapterE
  * bridge names files (`withCheckoutPreimages`).
  */
 function unresolvedCodeRuleCalls(ledger: readonly LedgerEntry[], checkout: StartingCheckout): Extract<LedgerEntry, { type: "policy-call" }>[] {
+  const folder = folderBelowCheckout(checkout);
+  return openCalls(ledger).map(call => withCheckoutPreimages(call, folder));
+}
+
+/** The code-rule calls `ledger` records without a matching result, in ledger order. */
+function openCalls(ledger: readonly LedgerEntry[]): Extract<LedgerEntry, { type: "policy-call" }>[] {
   const pending = new Map<string, Extract<LedgerEntry, { type: "policy-call" }>>();
   for (const entry of ledger) {
     if (entry.type === "policy-call") pending.set(entry.toolCallId, entry);
     else if (entry.type === "policy-result") pending.delete(entry.toolCallId);
   }
-  const folder = folderBelowCheckout(checkout);
-  return [...pending.values()].map(call => withCheckoutPreimages(call, folder));
+  return [...pending.values()];
+}
+
+/**
+ * `ledger` with each open code-rule call's preimages from the call's own file (`CALL_PREIMAGES`) where its line holds
+ * none, as a line written since they left the ledger does. A file not there, or not whole, leaves the call with none:
+ * it is begun again with nothing captured, and its check says the text before the edit is not known.
+ */
+async function withOpenCallPreimages(directory: string, ledger: readonly LedgerEntry[]): Promise<LedgerEntry[]> {
+  const entries = [...ledger];
+  for (const call of openCalls(ledger)) {
+    if (call.preimages !== undefined) continue;
+    const kept = PreimagesSchema.safeParse(await readCallRecord(callFile(directory, call.toolCallId, CALL_PREIMAGES.file)));
+    if (kept.success) entries[ledger.indexOf(call)] = { ...call, preimages: compactValidated<Readonly<Record<string, Preimage>>>(kept.data) };
+  }
+  return entries;
 }
 
 /** The session's folder below the top of its checkout (`/`-separated); empty at the top, or outside it. */
@@ -675,6 +698,12 @@ const ContentItemSchema = z.object({
     fields: z.record(z.string(), PrimitiveSchema).optional(),
   }),
 });
+/** A code-rule call's preimages, in its ledger line or its own file (`CALL_PREIMAGES`), by the path of each file. */
+const PreimagesSchema = z.record(z.string(), z.object({
+  text: z.string().optional(),
+  readError: z.string().optional(),
+  withheld: z.object({ sha256: z.string(), bytes: z.number().int().nonnegative() }).optional(),
+}));
 const LedgerEntrySchema = z.union([
   // `kind` and `observedAt` are the event's row's own, which a ledger written before they were added lacks.
   z.object({ type: z.literal("event"), eventId: z.string(), kind: z.string().optional(), observedAt: z.number().int().optional() }),
@@ -686,11 +715,8 @@ const LedgerEntrySchema = z.union([
   z.object({ type: z.literal("rule-match"), ruleId: z.string(), turn: z.number().int().nonnegative() }),
   z.object({
     type: z.literal("policy-call"), toolCallId: z.string(), toolName: z.string(), paths: z.array(z.string()),
-    preimages: z.record(z.string(), z.object({
-      text: z.string().optional(),
-      readError: z.string().optional(),
-      withheld: z.object({ sha256: z.string(), bytes: z.number().int().nonnegative() }).optional(),
-    })).optional(),
+    // Absent where they are in the call's own file, and where the call captured none.
+    preimages: PreimagesSchema.optional(),
     // The folder the preimages' paths are relative to: the top of the session's checkout. Absent in a ledger written
     // before, where they are relative to the session's folder (`withCheckoutPreimages`).
     preimagesFrom: z.literal("checkout").optional(),
@@ -2197,7 +2223,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
         // From the finish on, which may check the edit before it returns, to the end of the wait.
         await this.#waitingForEditChecks(state, false, async () => {
           await this.#finishCall(state, bridge, event);
-          await this.#append(state, { type: "policy-result", toolCallId: call!.id });
+          await this.#closeCall(state, call!.id);
           // The call's own edit may steer; a walk's `log` edits queued around it steer no one, so the result waits for none.
           await this.#awaitEditChecks(state, bridge, editCheckWaitMs(state.descriptor.host), "steering");
         });
@@ -2229,8 +2255,14 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     await state.codeRuleBridge?.finishUnanswered(calls.map(call => call.id));
     for (const call of calls) {
       state.mergeAssistEdits.delete(call.id);
-      await this.#append(state, { type: "policy-result", toolCallId: call.id });
+      await this.#closeCall(state, call.id);
     }
+  }
+
+  /** Records a code-rule call's result in the ledger, then removes the call's preimages file, which nothing reads after. */
+  async #closeCall(state: RuntimeSessionState, toolCallId: string): Promise<void> {
+    await this.#append(state, { type: "policy-result", toolCallId });
+    await removeCallRecord(callFile(dirname(state.ledgerPath), toolCallId, CALL_PREIMAGES.file));
   }
 
   /**
@@ -2342,14 +2374,26 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     const preimages = await this.#beginCall(state, bridge, event, effect, signal, since);
     const paths = [...writtenFiles(effect)];
     await this.#append(state, {
-      type: "policy-call", toolCallId: id, toolName: event.toolName, paths, effect,
-      // Keyed from the checkout's top, which a session opened at its top shares with ledgers written before it was.
-      ...(preimages === undefined ? {} : { preimages, ...(folderBelowCheckout(state.checkout) === "" ? {} : { preimagesFrom: "checkout" as const }) }),
+      type: "policy-call", toolCallId: id, toolName: event.toolName, paths, effect, ...(await this.#keptPreimages(state, id, preimages)),
       ...agent, ...(event.cwd === undefined ? {} : { cwd: event.cwd }),
     });
     const checked = checkAtResult(effect) !== undefined;
     state.pendingCodeRuleCalls.push({ id, checked, ...agent });
     if (paths.length > 0) state.mergeAssistEdits.add(id);
+  }
+
+  /**
+   * What a call's ledger line says of its preimages, keyed from the checkout's top, which a session opened at its top
+   * shares with ledgers written before it was. Where one holds a text, they go to the call's own file
+   * (`CALL_PREIMAGES`), written before that line, and the line holds none: an open reads them back only for a call
+   * still open (`withOpenCallPreimages`), and the call's result removes the file (`#closeCall`).
+   */
+  async #keptPreimages(state: RuntimeSessionState, toolCallId: string, preimages: Readonly<Record<string, Preimage>> | undefined) {
+    if (preimages === undefined) return {};
+    const from = folderBelowCheckout(state.checkout) === "" ? {} : { preimagesFrom: "checkout" as const };
+    if (Object.values(preimages).every(preimage => preimage.text === undefined)) return { preimages, ...from };
+    await writeCallRecord(CALL_PREIMAGES, callFile(dirname(state.ledgerPath), toolCallId, CALL_PREIMAGES.file), preimages);
+    return from;
   }
 
   /**
@@ -3464,7 +3508,8 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     await makeLedgerFolder(directory, { repair: this.#storageRootIsDefault });
     keepFolderPrivate(directory);
     const path = join(directory, SESSION_LEDGER.file);
-    const { entries, lines, appendState } = await readSessionLedger(path, { sampleText: keepsSamples(session.host) });
+    const { entries: read, lines, appendState } = await readSessionLedger(path, { sampleText: keepsSamples(session.host) });
+    const entries = await withOpenCallPreimages(directory, read);
     // The ledger marker survives a database reset. Never mistake resumed or reset history for a fresh session.
     // With no DB, ledger, or native replay history, this is the session's first observed Rerail participation.
     const completeTracking = unrecorded && lines === 0 && (this.#nativeSession?.turn ?? 0) === 0;

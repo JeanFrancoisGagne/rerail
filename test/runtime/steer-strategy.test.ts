@@ -98,6 +98,11 @@ async function strategySession(options: {
       await writeFile(join(root, path), text);
       return await result(toolCallId);
     },
+    /** What the preimages file of call `toolCallId` holds while the call is open. */
+    held: async (toolCallId: string): Promise<unknown> => {
+      const folder = join(root, "sessions", createHash("sha256").update(sessionId).digest("hex"));
+      return JSON.parse(await readFile(join(folder, `${createHash("sha256").update(toolCallId).digest("hex")}.preimages.json`), "utf8"));
+    },
     turnEnd: () => runtime.ingest({ kind: "turn-end", eventId: `turn-${++event}`, sessionId, text: "done" }),
     prompt: () => runtime.ingest({ kind: "user-prompt", eventId: `prompt-${++event}`, sessionId, text: "next" }),
     /** The deliveries the session's ledger recorded. */
@@ -218,21 +223,22 @@ describe("The rewind steer strategy", () => {
   });
 
   // `conf/config.py`, with `conf` a link (a junction on Windows) to `.aws`, is `.aws/config.py`: a file in a folder
-  // named like one holding secrets, whose text the session ledger never holds however the edit spells it. An ordinary
-  // file with the same text is edited first, and the ledger keeps that one's text: no secret pattern withholds it, so
-  // only the judgment by where `conf/config.py` really is keeps it out. The session keeps the text, so the edit is put
-  // back, as one of a file whose text holds a secret is.
+  // named like one holding secrets, whose text the session's records never hold however the edit spells it. An
+  // ordinary file with the same text is edited first, and its open call keeps that one's text: no secret pattern
+  // withholds it, so only the judgment by where `conf/config.py` really is keeps it out. The session keeps the text, so
+  // the edit is put back, as one of a file whose text holds a secret is.
   it("puts back a file a link to a secret-like folder leads to, while its session ledger keeps only the file's digest", async () => {
     const before = "REGION = 'eu-west-1'\n";
     const session = await strategySession({ strategy: "rewind", host: "omp", files: { ".aws/config.py": before, "region.py": before } });
     linkFolder(".aws", join(session.root, "conf"));
     try {
-      await session.edit("w0", "region.py", "REGION = 'eu-north-1'\n");
+      await session.call("w0", "region.py");
+      expect(await session.held("w0")).toEqual({ "region.py": { text: before } });
+      await writeFile(join(session.root, "region.py"), "REGION = 'eu-north-1'\n");
+      await session.result("w0");
       const deliveries = await session.edit("w1", "conf/config.py", "NEEDLE = 1\n");
       const directory = createHash("sha256").update("strategy").digest("hex");
       const ledger = (await readFile(join(session.root, "sessions", directory, "events.jsonl"), "utf8")).split("\n").filter(Boolean);
-      const holding = ledger.filter(line => line.includes("eu-west-1")).map(line => JSON.parse(line) as unknown);
-      expect(holding).toEqual([expect.objectContaining({ type: "policy-call", toolCallId: "w0", preimages: { "region.py": { text: before } } })]);
       const calls = ledger.map(line => JSON.parse(line) as { type: string; toolCallId?: string; preimages?: unknown })
         .filter(entry => entry.type === "policy-call" && entry.toolCallId === "w1");
       expect(calls.map(call => call.preimages)).toEqual([
@@ -247,7 +253,7 @@ describe("The rewind steer strategy", () => {
     }
   });
 
-  it("puts back a file whose text holds a secret, while its session ledger keeps only the file's digest", async () => {
+  it("puts back a file whose text holds a secret, while its session ledger keeps none of that text", async () => {
     // Assembled from parts so no key-shaped literal sits in the file for secret scanners to refuse.
     const key = ["sk-", "proj-", "Q7f2LmZ9xV4pR8tK1wN6bH3cJ5dS0gYa"].join("");
     const before = `API_KEY = "${key}"\n`;
@@ -259,7 +265,6 @@ describe("The rewind steer strategy", () => {
       const directory = createHash("sha256").update("strategy").digest("hex");
       const ledger = await readFile(join(session.root, "sessions", directory, "events.jsonl"), "utf8");
       expect(ledger).not.toContain(key);
-      expect(ledger).toContain(createHash("sha256").update(before).digest("hex"));
     } finally {
       await session.runtime.dispose();
     }
