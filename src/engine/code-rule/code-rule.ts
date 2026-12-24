@@ -1569,18 +1569,6 @@ export interface ClaimantSteer extends Pick<SteerMetadata, "ruleIds" | "rules" |
   readonly content: string;
 }
 
-/**
- * What a tie's other claimants hear of the steer `content` with `metadata` (`SteerMetadata.claimants`), with no
- * `claimants` of its own: the steer itself where it carries only the tie's own lines; undefined where those hold none.
- */
-export function claimantSteer(content: string, metadata: SteerMetadata): { content: string; metadata: SteerMetadata } | undefined {
-  const { claimants, ...own } = metadata;
-  if (claimants === null) return undefined;
-  if (claimants === undefined) return { content, metadata: own };
-  const { content: heard, ...findings } = claimants;
-  return { content: heard, metadata: { ...own, ...findings } };
-}
-
 export interface RuleSteerDelivery {
   requestSteer(
     sessionId: string,

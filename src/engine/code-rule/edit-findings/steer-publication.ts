@@ -95,6 +95,18 @@ export function tiedLane(lane: string): string {
 }
 
 /**
+ * What a tie's other claimants hear of the steer `content` with `metadata` (`SteerMetadata.claimants`), with no
+ * `claimants` of its own: the steer itself where it carries only the tie's own lines; undefined where those hold none.
+ */
+export function claimantSteer(content: string, metadata: SteerMetadata): { content: string; metadata: SteerMetadata } | undefined {
+  const { claimants, ...own } = metadata;
+  if (claimants === null) return undefined;
+  if (claimants === undefined) return { content, metadata: own };
+  const { content: heard, ...findings } = claimants;
+  return { content: heard, metadata: { ...own, ...findings } };
+}
+
+/**
  * Where a steer of a file at a revision went unheard (`OwedEdits`): the revision the session holds the file at now; a
  * tie's steer is `tied`, and one the runtime does not hold yet is not `held`.
  */

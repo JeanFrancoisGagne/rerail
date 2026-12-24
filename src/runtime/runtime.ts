@@ -36,10 +36,11 @@ import type { IgnoreRulesChange } from "../engine/code-rule/ignore-rule-files.js
 import { RepositoryWorktreeWalks } from "../engine/code-rule/worktree-walks.js";
 import { GitIgnoreMatchers } from "../engine/native/git-ignore-matchers.js";
 import {
-  buildSteer, claimantSteer, type AuditorCloseOptions, type CodeRuleAuditor, type AuditSettings, type CodeRuleViolation, type RuleSteerDelivery,
+  buildSteer, type AuditorCloseOptions, type CodeRuleAuditor, type AuditSettings, type CodeRuleViolation, type RuleSteerDelivery,
   type RepositoryAuditHooks, type SteerMetadata, type SteerSourceOf,
 } from "../engine/code-rule/code-rule.js";
 import { quarantinedRulesNote } from "../engine/code-rule/rerail-steer.js";
+import { claimantSteer } from "../engine/code-rule/edit-findings/steer-publication.js";
 import type { AuditSettings as CheckoutAuditSettings } from "../engine/audit/audit-control-schema.js";
 import { conversationRulesEnabled, firstRepositoryAuditEnabled, missedSteerDigestEnabled, requireExperiment, steerStrategiesEnabled } from "../engine/experimental-features.js";
 import type { AuditRecorder, AuditRecord } from "../engine/audit/audit.js";

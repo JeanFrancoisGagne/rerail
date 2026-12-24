@@ -18,7 +18,7 @@ import type {
   WalkView,
 } from "./code-rule.js";
 import { type AgentRef, type CallEffect, UNKNOWN_EFFECT, writtenFiles } from "../adapter-contract.js";
-import { appendToGroup, claimantSteer } from "./code-rule.js";
+import { appendToGroup } from "./code-rule.js";
 import type { AuditAttributed, AuditMode } from "../audit/audit.js";
 import { fileStamp, stampTime } from "../file-stamp.js";
 import {
@@ -48,7 +48,7 @@ import { openNoFollow } from "../no-follow.js";
 import { sourceLanguageOfPath, UNLISTED_TEXT_LANGUAGE } from "./code-rule-languages.js";
 import { IGNORED_DIRECTORIES } from "./ignored-directories.js";
 import { binaryPrefix } from "./binary-prefix.js";
-import { tiedLane } from "./edit-findings/steer-publication.js";
+import { claimantSteer, tiedLane } from "./edit-findings/steer-publication.js";
 import { sensitiveByName } from "../path-boundary.js";
 import { ledgerPreimage, type Preimage } from "./tool-result/ledger-preimage.js";
 export { ledgerPreimage, type Preimage };
