@@ -62,7 +62,13 @@ it("delivers a writer's earlier finding and a tie's own once after the tie", { t
   }
 });
 
-it("delivers each tie's finding once to both sessions when a second tie comes before either hears the first one's", { timeout: 60_000 }, async () => {
+// A program declared both A and B write the file. C's turn ends find two of its changes, each a tie checked by one
+// claimant's evaluator: the first adds a line that breaks the rule, the second another, or a clean one. Neither A nor B
+// makes a call between them, so neither agent hears the first tie's finding before the second tie takes the file on.
+it.each([
+  { second: "print(3)", lines: [2, 3] },
+  { second: "y = 3", lines: [2] },
+])("delivers each tie's finding once to both sessions when a second tie, $second, comes before either hears the first one's", { timeout: 60_000 }, async ({ second, lines }) => {
   const s = await scene();
   try {
     const a = await s.session("a", s.main);
@@ -71,21 +77,17 @@ it("delivers each tie's finding once to both sessions when a second tie comes be
     const file = join(s.main, "src", "app.py");
     await s.declare({ sessionId: "a", paths: [file] });
     await s.declare({ sessionId: "b", paths: [file] });
-
-    // A program declared both A and B write the file. C's turn ends find two of its changes, each a tie that adds a line
-    // breaking the rule, checked by one claimant's evaluator. Neither A nor B makes a call between them, so neither agent
-    // hears the first tie's finding before the second tie takes the file on.
     const first = `${CLEAN}print(2)\n`;
     await s.writes(file, first);
     await c.turnEnd();
     await s.settle();
-    await s.writes(file, `${first}print(3)\n`);
+    await s.writes(file, `${first}${second}\n`);
     await c.turnEnd();
     await s.settle();
     expect(s.auditsOf(file)).toMatchObject([{ attribution: "tie" }, { attribution: "tie" }]);
 
     const heard = async (session: SceneSession) => [await session.next(), await session.turnEnd(), await session.next()].flatMap(reply => reply.steers).sort();
-    expect({ a: await heard(a), b: await heard(b) }).toEqual({ a: [said(2), said(3)], b: [said(2), said(3)] });
+    expect({ a: await heard(a), b: await heard(b) }).toEqual({ a: lines.map(said), b: lines.map(said) });
   } finally {
     await s.close();
   }

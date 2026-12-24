@@ -92,12 +92,13 @@ With eight agent sessions editing at once on an 8-core machine, seeded findings 
    tie's own steer, which the check in another claimant's evaluator found, reaches each session that took the change
    at that session's revision and joins the claims of each of its lanes, whether or not they still owe the file's
    earlier lines. That check measures the tie from what its own session still owes of the file, so each other
-   claimant is handed the steer of the findings in the lines the tie wrote since its own preimage, as that claimant's
-   claim measures them (`SteerMetadata.claimants`), and nothing where those lines hold none; the runtime keeps its drop under the lane's tied name (`tiedLane`), apart from the session's own
-   steers of the file at the same revision. Until the bridge hands the session's runtime that steer, and tells each
-   lane so (`CodeRuleAuditor.tieSteered`), the tie's claim counts as not heard: a write of the file reports its
-   lines, and the late steer, then older than the file, drops. Where another program's change or a newer tie moves the
-   file past the tie's revision first, the session refuses that steer, and the next event or the turn's end checks the
+   claimant whose session is open is handed the steer of the findings in the lines the tie wrote since its own
+   preimage, as that claimant's claim measures them (`SteerMetadata.claimants`), and nothing where those lines hold
+   none; a suspended or opening one, which took no claim, keeps the whole steer as before. The runtime keeps its drop
+   under the lane's tied name (`tiedLane`), apart from the session's own steers of the file at the same revision.
+   Until the bridge hands the session's runtime that steer, and tells each lane so (`CodeRuleAuditor.tieSteered`),
+   the tie's claim counts as not heard: a write of the file reports its lines, and the late steer, then older than the
+   file, drops. Where another program's change or a newer tie moves the file past the tie's revision first, the session refuses that steer, and the next event or the turn's end checks the
    claim again as one the runtime dropped, on the file as it stands: a line the later change removed or replaced is
    not said. A check at the tie's own revision leaves its lines to that steer, which can still reach the agent there.
    A check that runs again, at a write, an event or the turn's end, takes every claim still owed into one check,
