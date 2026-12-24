@@ -167,14 +167,17 @@ describe("the daemon's history upkeep", () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     cleanups.push(() => { vi.useRealTimers(); });
     const lines: string[] = [];
+    // A pass that removed something says so once it has ended.
+    const passes = (): number => lines.filter(line => line.startsWith("rerail daemon: history kept")).length;
 
     const upkeep = startHistoryUpkeep(databasePath, { intervalMs: 60_000, log: line => lines.push(line), sweep, sweepLimitMs: 0 });
-    await vi.waitFor(() => expect(left()).toEqual([]), { timeout: 20_000, interval: 50 });
+    await vi.waitFor(() => expect(passes()).toBe(1), { timeout: 20_000, interval: 50 });
     old("second");
     await vi.advanceTimersByTimeAsync(60_000);
-    await vi.waitFor(() => expect(left()).toEqual([]), { timeout: 20_000, interval: 50 });
+    await vi.waitFor(() => expect(passes()).toBe(2), { timeout: 20_000, interval: 50 });
     await upkeep.stop();
 
+    expect(left()).toEqual([]);
     expect(sweep).toHaveBeenCalledTimes(1);
     expect(lines.filter(line => line.startsWith("rerail daemon: session ledgers"))).toEqual([
       "rerail daemon: session ledgers: gave up on a sweep the filesystem had not answered after 0 s; later passes read no ledger until it answers\n",
