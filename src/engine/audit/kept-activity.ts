@@ -202,7 +202,7 @@ function auditsAbove(database: RerailDatabase, scope: ActivityScope, boundary: B
 }
 
 /**
- * Whether the `steer_sessions` row `owner` (a table or its alias) is the scope's: a session's own row (an empty key), or
+ * Whether the `steer_sessions` row `owner` (a table or its alias) is the scope's: a session's own row (its key is ''), or
  * its row of the checkout, which every session that belongs to the checkout has, not just those opened there; of the
  * scope's repositories.
  */
