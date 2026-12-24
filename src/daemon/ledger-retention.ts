@@ -12,9 +12,9 @@
  * them in this process. A pass records each folder it finds there and forgets each recorded one that was removed, so a
  * ledger stays found after the size limit or `rerail reset` removed its session's row. Below the innermost `.rerail`
  * every folder must be a real one, as for every session record (`ledger-paths.ts`): a committed link there could point
- * the removal anywhere. Only a session's own files go, then its folder once that leaves it empty, so a file a person
- * put there stays, and a folder that holds none of them is left as it is: a session that opens makes its folder just
- * before its first line. A folder that cannot be read (a disk away, a checkout removed) is passed over, and stays
+ * the removal anywhere. Only a session's own files go, with the two Cursor keeps for it beside its folder, then its
+ * folder once that leaves it empty, so a file a person put there stays, and a folder that holds none of them is left
+ * as it is: a session that opens makes its folder just before its first line. A folder that cannot be read (a disk away, a checkout removed) is passed over, and stays
  * recorded while it may be on a disk that is away, as checkout pruning keeps a checkout (`checkout-pruning.ts`). The
  * daemon's upkeep runs this on a thread of its own with the file system's synchronous calls, which take none of the
  * threads that serve the daemon's own reads and writes, and goes on without it when a share does not answer
@@ -26,7 +26,7 @@ import { MOUNT_FOLDERS } from "../engine/catalog/repository-registry.js";
 import { openRerailDatabase, type RerailDatabase } from "../engine/storage/database.js";
 import { historyCutoff, readHistoryLimits } from "../engine/storage/retention/history-retention.js";
 import { defaultStorageRoot, resolveSessionPaths, sessionDirectory } from "../runtime/session-paths.js";
-import { SESSION_RECORD_STORES } from "../runtime/session-records.js";
+import { CURSOR_CLOUD_START, CURSOR_TRANSCRIPT_MARK, SESSION_RECORD_STORES } from "../runtime/session-records.js";
 
 /** The synchronous file calls a sweep makes; tests pass their own. */
 export interface LedgerFiles {
@@ -72,8 +72,20 @@ export interface LedgerUpkeepOptions {
 
 /** A session's folder is named by its id's SHA-256 (`sessionDirectory`). */
 const SESSION_FOLDER = /^[0-9a-f]{64}$/u;
-/** The files a session's own folder holds: all a removal takes. */
+/** The files a session's own folder holds: all a removal takes there. */
 const SESSION_FILES = SESSION_RECORD_STORES.filter(store => store.folder === "session").map(store => store.file);
+/**
+ * The files Cursor keeps for a session beside its folder, `<records folder>/cursor-pending/<session folder's name><file>`
+ * (`pendingPath`), that nothing else removes once the session ends: its transcript mark and its cloud start file.
+ */
+const CURSOR_FILES = [CURSOR_TRANSCRIPT_MARK.file, CURSOR_CLOUD_START.file];
+
+/** The paths of a session's own files: in `folder`, and Cursor's beside it while the folder that holds them is a real one. */
+function ownPaths(folder: string, files: LedgerFiles): string[] {
+  const pending = join(dirname(folder), "cursor-pending");
+  const cursor = found(files, pending)?.isDirectory() === true ? CURSOR_FILES.map(file => join(pending, `${basename(folder)}${file}`)) : [];
+  return [...SESSION_FILES.map(name => join(folder, name)), ...cursor];
+}
 
 /** What the database says of the ledgers: the sessions that keep theirs, the places and folders it records, and the window. */
 interface Recorded {
@@ -150,14 +162,14 @@ interface LedgerFile {
 }
 
 /**
- * The session's own files in `folder`, and when its session last wrote them: their newest change. Undefined when
- * `folder` is no real folder or holds none of them.
+ * The session's own files ({@link ownPaths}), and when its session last wrote them: their newest change. Undefined when
+ * `folder` is no real folder or none of them is there.
  */
 function ledgerIn(folder: string, files: LedgerFiles): { files: LedgerFile[]; lastWrite: number } | undefined {
   if (found(files, folder)?.isDirectory() !== true) return undefined;
-  const own = SESSION_FILES.flatMap(name => {
-    const stats = found(files, join(folder, name));
-    return stats === undefined ? [] : [{ path: join(folder, name), stats }];
+  const own = ownPaths(folder, files).flatMap(path => {
+    const stats = found(files, path);
+    return stats === undefined ? [] : [{ path, stats }];
   });
   if (own.length === 0) return undefined;
   return { files: own, lastWrite: Math.max(...own.map(file => file.stats.mtimeMs)) };

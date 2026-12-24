@@ -151,6 +151,37 @@ describe("how long a session's ledger stays", () => {
     expect(readdirSync(join(root, "mine"))).toEqual(["events.jsonl"]);
   });
 
+  it("removes the transcript mark and cloud start file a Cursor session keeps beside its ledger, and keeps an open session's", async () => {
+    const { checkout, database } = await recording();
+    database.insert(sessions).values({ sessionId: "open", host: "cursor", cwd: checkout, startedAt: NOW - 50 * DAY, endedAt: null }).run();
+    const pending = join(recordsOf(checkout), "cursor-pending");
+    mkdirSync(pending, { recursive: true });
+    const held = (sessionId: string): string[] => [".json.transcript", ".json.cloud-start"].map(file => `${basename(sessionDirectory(pending, sessionId))}${file}`);
+    for (const sessionId of ["s", "open"]) {
+      ledger(recordsOf(checkout), sessionId);
+      for (const name of held(sessionId)) {
+        writeFileSync(join(pending, name), "{}");
+        utimesSync(join(pending, name), (NOW - 40 * DAY) / 1000, (NOW - 40 * DAY) / 1000);
+      }
+    }
+
+    expect(sweptOnce(database)).toEqual({ removed: 1, bytes: Buffer.byteLength(LINE) + 4, failed: [] });
+    expect(readdirSync(pending).sort()).toEqual(held("open").sort());
+  });
+
+  it("follows no link at cursor-pending, which a repository can commit", async () => {
+    const { folder, checkout, database } = await recording();
+    const elsewhere = join(folder, "elsewhere");
+    mkdirSync(elsewhere);
+    const mark = join(elsewhere, `${basename(sessionDirectory(elsewhere, "s"))}.json.transcript`);
+    writeFileSync(mark, "{}");
+    ledger(recordsOf(checkout), "s");
+    linkFolder(elsewhere, join(recordsOf(checkout), "cursor-pending"));
+
+    expect(sweptOnce(database)).toEqual(REMOVED_ONE);
+    expect(existsSync(mark)).toBe(true);
+  });
+
   it.each<{ code: string; held: Partial<LedgerFiles> }>([
     // As Windows answers while another program holds the file open without sharing its deletion.
     { code: "EBUSY", held: { unlink: () => { throw Object.assign(new Error("resource busy or locked"), { code: "EBUSY" }); } } },
