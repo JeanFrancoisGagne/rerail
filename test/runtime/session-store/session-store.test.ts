@@ -1196,14 +1196,14 @@ describe("one database for every repository", () => {
 
   // A rule's History, filtered by outcome, places the repository's notes and receipts against the ties their own
   // sessions claimed and seeks those sessions' notes. Declined reads a finding's session only for a violation a declined
-  // steer names. Steered tests a finding as main's statement does, with no list of the steers before its own terms, so
-  // its budget is main's: each finding no steer names costs its session twice in each of the page and the total (its
-  // own scope test, then its delivered steer's, which fails), 4 for each of the 300 quiet findings and `idle`'s finding
-  // in /w, and in the checkout 4 for each quiet one, since the checkout's term drops /w before a session is read. What
-  // it shows, from the fixture: each session's receipt at 9 follows both audits' finish at 8, so `own` (its owner's) and
-  // `tie` (claimed by `claimant`) were delivered; the claimant's note at 10 declines its latest audit finished by its
-  // receipt, the tie. Declined shows the tie, Steered `own`, delivered and not declined, each once; both audits ran in
-  // /w/sub, so the checkout shows the same.
+  // steer names. Steered takes no list of the steers before a finding's own terms, as on main, so its budget is that of
+  // main's statement over this build's scope test: each finding no steer names costs its session twice in each of the
+  // page and the total (its own scope test, then its delivered steer's, which fails), 4 for each of the 300 quiet
+  // findings and `idle`'s finding in /w, and in the checkout 4 for each quiet one, since the checkout's term drops /w
+  // before a session is read. What it shows, from the fixture: each session's receipt at 9 follows both audits' finish
+  // at 8, so `own` (its owner's) and `tie` (claimed by `claimant`) were delivered; the claimant's note at 10 declines its
+  // latest audit finished by its receipt, the tie. Declined shows the tie, Steered `own`, delivered and not declined,
+  // each once; both audits ran in /w/sub, so the checkout shows the same.
   it.each([
     ["declined", "a repository", ["tie"], 0], ["declined", "a checkout", ["tie"], 0],
     ["steered", "a repository", ["own"], 4 * 301], ["steered", "a checkout", ["own"], 4 * 300],
