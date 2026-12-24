@@ -1256,13 +1256,14 @@ describe("one database for every repository", () => {
   );
 
   // A rule's History beside another repository's 300 sessions, each with a Log mode finding of the rule newer than the
-  // repository's. Log only tests each finding against one list of the repository's 5 sessions, as main does, read once
-  // by each term that reaches one: counted by hand, the page's own, its findings' outcome test's and its members' lists,
-  // and the shown finding's session, 16; the total's own and its outcome test's lists, 10; 26 before and after. Every
-  // other view probes each finding's session by key, the other repository's 300 included, once in the page and once in
-  // the total: 8 before, the shown findings' 2 probes and members' and sessions' 2 each in the page and 2 probes in the
-  // total, and 600 more after.
-  it.each([["Log only", "logged", ["logged"], [26, 26]], ["every outcome", undefined, ["tie", "own", "logged"], [8, 8 + 2 * 300]]] as const)(
+  // repository's. Log only tests each finding against one list of the repository's 5 sessions, as main does, which each
+  // term that reaches a finding reads once. Counted by hand: in the page, the walk's list, the newer-finding test's (the
+  // place index holds the scope term's columns, so SQLite tests it first, on the shown finding itself), the outcome
+  // test's and the members' lists, and the shown finding's session, 21; in the total, the walk's and the outcome test's
+  // lists, 10; 31 before and after. Every other view probes each finding's session by key, the other repository's 300
+  // included, once in the page and once in the total: before, `own` and `logged` probed in the page, in their members
+  // and in the total, and their sessions read, 8; 600 more after.
+  it.each([["Log only", "logged", ["logged"], [31, 31]], ["every outcome", undefined, ["tie", "own", "logged"], [8, 8 + 2 * 300]]] as const)(
     "reads the sessions of a rule's History by %s beside another repository's many sessions", async (_, outcome, shown, sessionReads) => {
       const { writer, path } = await activityFixture();
       writer.exec(`${auditColumns} VALUES ('logged', 'root', '/w/sub', 'repository', 'log', 1, '[]', '[]', '[]', 7, 8, 'completed',
