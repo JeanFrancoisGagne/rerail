@@ -1196,10 +1196,16 @@ describe("one database for every repository", () => {
 
   // A rule's History, filtered by outcome, places the repository's notes and receipts against the ties their own
   // sessions claimed, seeks those sessions' notes, and reads a finding's session only for a violation a declined or
-  // delivered steer names.
-  it.each([["declined", "a repository"], ["declined", "a checkout"], ["steered", "a repository"], ["steered", "a checkout"]] as const)(
+  // delivered steer names. What it shows, from the fixture: each session's receipt at 9 follows both audits' finish at
+  // 8, so `own` (its owner's) and `tie` (claimed by `claimant`) were delivered; the claimant's note at 10 declines its
+  // latest audit finished by its receipt, the tie. Declined shows the tie, Steered `own`, delivered and not declined,
+  // each once; both audits ran in /w/sub, so the checkout shows the same.
+  it.each([
+    ["declined", "a repository", ["tie"]], ["declined", "a checkout", ["tie"]],
+    ["steered", "a repository", ["own"]], ["steered", "a checkout", ["own"]],
+  ] as const)(
     "filters a rule's History by %s for %s without visiting unrelated ties, another repository's receipts and notes, or findings no steer names",
-    async (outcome, scope) => {
+    async (outcome, scope, shown) => {
       const { writer, path } = await activityFixture();
       const audits = closeAfterTest(new SqliteAuditReader(path));
       const db = readerConnection(() => audits.workspaceRoots(["own"]));
@@ -1215,6 +1221,7 @@ describe("one database for every repository", () => {
         return { shown: page.violations.map(entry => entry.auditId), total: page.total, visits: { ...visits } };
       };
       const before = counted();
+      expect([before.shown, before.total]).toEqual([shown, 1]);
       expect(before.visits.audit_claimants).toBeGreaterThan(0);
       // Ties a session with no note or receipt claimed, receipts and a note in another repository's session, and 300
       // findings of the rule in the checkout, each in a session of the repository that no steer reached.
@@ -1239,6 +1246,37 @@ describe("one database for every repository", () => {
       expect(counted()).toEqual(before);
     },
   );
+
+  // Where most of a repository's findings were steered, the steers' list drops few of them, and History reads it once
+  // for the page and once for the total. Each read reads a receipt twice, once for its session's own audits and once
+  // for the ties the session claimed (`deliveredAudits`), so 300 more steered sessions add 4 visits each.
+  it("filters a rule's History by steered where most of the repository's findings were steered, reading the steers once for the page and once for the total", async () => {
+    const { writer, path } = await activityFixture();
+    const audits = closeAfterTest(new SqliteAuditReader(path));
+    const db = readerConnection(() => audits.workspaceRoots(["own"]));
+    let visits = 0;
+    db.function("visit_events", () => ++visits);
+    db.exec("CREATE TEMP VIEW events AS SELECT rowid AS rowid, * FROM main.events WHERE visit_events()");
+    const steered = () => {
+      visits = 0;
+      const page = audits.listViolationHistory({ since: 0, ruleId: "a", limit: 1, ...violationOutcomeQuery({ outcome: "steered" }) }, ["repo"]);
+      return { shown: page.violations.map(entry => entry.auditId), total: page.total, visits };
+    };
+    const before = steered();
+    // 300 sessions of the repository, each with an audit in the checkout that found rule a at 11 and finished at 12,
+    // and its steer's receipt at 13: `own` and those 300 are delivered and none is declined, 301 in all, and the newest
+    // is the last of the 300 by audit id.
+    writer.exec(`WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 300)
+      INSERT INTO sessions (session_id, host, repository_id, started_at, cwd, checkout_path)
+        SELECT printf('steered-%03d', v), 'omp', 'repo', 7, '/w/sub', '/w/sub' FROM n;
+      ${auditColumns} SELECT session_id, session_id, '/w/sub', 'repository', 'steer', 1, '[]', '[]', '[]', 11, 12, 'completed',
+        json_array(json_object('ruleId', 'a', 'path', session_id || '.ts', 'code', 'x')), '[]' FROM sessions WHERE session_id LIKE 'steered-%';
+      INSERT INTO events (session_id, event_id, kind, observed_at, payload_json)
+        SELECT session_id, 'receipt', 'steering-delivered', 13, '{"ruleIds":["a"]}' FROM sessions WHERE session_id LIKE 'steered-%'`);
+    const after = steered();
+    expect([before.shown, before.total, after.shown, after.total]).toEqual([["own"], 1, ["steered-300"], 301]);
+    expect(after.visits - before.visits).toBe(4 * 300);
+  });
 
   // A repository with many worktrees asks for one of them. Each read is a reader's first, which reads the whole history.
   it("reads a checkout's rule activity without visiting the repository's audits in its other checkouts", async () => {

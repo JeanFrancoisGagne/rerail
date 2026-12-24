@@ -1202,32 +1202,34 @@ const historyOutcomeHas = (query: NormalizedHistoryQuery, repositoryId: Reposito
     AND outcome_member.logged = 0 AND ${condition})`;
 
 /**
- * In one repository's history, whether the shown finding's rule and key are those of a finding of one of `steers` (its
- * `auditId`, `ruleId`), each steer's findings an `audit_violations_audit_key` probe. A finding `historyOutcomeHas` takes
- * for a steer passes it. Its list names no column of the walk's row, so SQLite reads it once; a finding no such steer
- * could name is dropped there, before the terms that look its session up (`scopedOwner`). The machine's history looks
- * no session up, and reads its steers once.
+ * Whether the shown violation has an in-range finding of one of `steers` (its `auditId`, `ruleId`) on Steer, as
+ * `historyOutcomeHas` would find it: its place (`samePlace`) is one of those findings' places. Each steer's findings
+ * are an `audit_violations_audit_key` probe, tested as `historyOutcomeHas` tests a finding. `=` finds what `samePlace`'s
+ * `IS` finds: a steer's rule is never null, and a finding's checkout is its audit's, which is never null. The list
+ * names no column of the walk's row, so SQLite reads it once a statement, and a finding of no such place is dropped
+ * there, before the terms that look its session up (`scopedOwner`).
  */
-const namedBySteers = (steers: SQL, repositoryId: Repository) => (repositoryId === undefined ? sql`1 = 1` : sql`(shown.rule_id, shown.violation_key) IN (
-  SELECT named.rule_id, named.violation_key FROM (${steers}) steer
-  CROSS JOIN ${auditViolations} named ON named.audit_id = steer.auditId AND named.rule_id = steer.ruleId)`);
+const steeredPlace = (steers: SQL, query: NormalizedHistoryQuery, repositoryId: Repository) => sql`(shown.rule_id, shown.workspace_root, shown.violation_key) IN (
+  SELECT named.rule_id, named.workspace_root, named.violation_key FROM (${steers}) steer
+  CROSS JOIN ${auditViolations} named ON named.audit_id = steer.auditId AND named.rule_id = steer.ruleId
+  WHERE named.logged = 0 AND ${historyMatching(query, repositoryId, "named")})`;
 
 /**
  * Test the violation's outcome without changing which finding shows it or dropping any of its findings, as two terms:
- * `named` (`namedBySteers`) goes before the finding's own terms (`historyMatching`), `test` after the others. SQLite
- * tests a term that holds a correlated subquery, anywhere inside it, after the other terms and in the order written, and
- * the declined steers hold one (the audit a note declined): written first, their list still comes before the session's.
+ * `first` goes before the finding's own terms (`historyMatching`), `last` after the others. SQLite tests a term that
+ * holds a correlated subquery, anywhere inside it, after the other terms and in the order written, and the steers'
+ * places hold one (the session a finding's scope looks up, the audit a note declined): written first, they still come
+ * before the shown finding's session.
  */
-function historyOutcomeMatching(query: NormalizedHistoryQuery, repositoryId: Repository): { named: SQL; test: SQL } {
+function historyOutcomeMatching(query: NormalizedHistoryQuery, repositoryId: Repository): { first: SQL; last: SQL } {
   const filter = query.outcomeFilter?.(repositoryId, query);
-  if (filter === undefined) return { named: sql`1 = 1`, test: sql`1 = 1` };
+  if (filter === undefined) return { first: sql`1 = 1`, last: sql`1 = 1` };
   const attributed = sql.raw(byAgent("shown"));
-  if (filter.kind === "logged") return { named: sql`1 = 1`, test: sql`${attributed} AND NOT ${historyOutcomeHas(query, repositoryId, sql`1 = 1`)}` };
-  const pair = sql`(outcome_member.audit_id, outcome_member.rule_id)`;
-  const declined = historyOutcomeHas(query, repositoryId, sql`${pair} IN (${filter.declined})`);
-  if (filter.kind === "declined") return { named: namedBySteers(filter.declined, repositoryId), test: sql`${attributed} AND ${declined}` };
-  const delivered = historyOutcomeHas(query, repositoryId, sql`${pair} IN (${filter.delivered})`);
-  return { named: namedBySteers(filter.delivered, repositoryId), test: sql`${attributed} AND ${delivered} AND NOT ${declined}` };
+  if (filter.kind === "logged") return { first: sql`1 = 1`, last: sql`${attributed} AND NOT ${historyOutcomeHas(query, repositoryId, sql`1 = 1`)}` };
+  const declined = steeredPlace(filter.declined, query, repositoryId);
+  if (filter.kind === "declined") return { first: sql`${attributed} AND ${declined}`, last: sql`1 = 1` };
+  const delivered = steeredPlace(filter.delivered, query, repositoryId);
+  return { first: sql`${attributed} AND ${delivered} AND NOT ${declined}`, last: sql`1 = 1` };
 }
 
 /**
@@ -1237,7 +1239,7 @@ function historyOutcomeMatching(query: NormalizedHistoryQuery, repositoryId: Rep
  */
 function historyTotal(query: NormalizedHistoryQuery, repositoryId: Repository): SQL {
   const outcome = historyOutcomeMatching(query, repositoryId);
-  const matching = sql`${outcome.named} AND ${historyMatching(query, repositoryId, "shown")} AND ${outcome.test}`;
+  const matching = sql`${outcome.first} AND ${historyMatching(query, repositoryId, "shown")} AND ${outcome.last}`;
   const walk = query.sessionId !== null ? sql`` : sql.raw("INDEXED BY audit_violations_place");
   if (query.attribution === undefined) {
     return sql`SELECT count(*) AS total FROM (SELECT DISTINCT shown.rule_id, shown.workspace_root, shown.violation_key
@@ -1318,8 +1320,8 @@ function listViolationHistory(source: AuditSource, input: ViolationHistoryQuery,
       SELECT shown.audit_id, shown.ordinal, shown.session_id, shown.started_at, shown.attribution,
         shown.rule_id, shown.workspace_root, shown.violation_key
       FROM ${auditViolations} shown ${historyWalk(query)}
-      WHERE ${outcome.named} AND ${historyMatching(query, repositoryId, "shown")} AND ${attribution} AND ${historyContinuing(query.cursor)}
-        AND ${shownFinding(query, repositoryId)} AND ${outcome.test}
+      WHERE ${outcome.first} AND ${historyMatching(query, repositoryId, "shown")} AND ${attribution} AND ${historyContinuing(query.cursor)}
+        AND ${shownFinding(query, repositoryId)} AND ${outcome.last}
       ORDER BY shown.started_at DESC, shown.audit_id DESC, shown.ordinal
       LIMIT ${limit + 1}
     ),
