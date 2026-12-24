@@ -264,7 +264,7 @@ function testResults(paths: readonly string[], store: boolean): Map<string, Nati
  * Each policy of `paths` described, and its `.test` blocks run by this engine, keyed by path: all in one run, or, when
  * a file's tests cannot run, file by file, so that file alone says why; over the test store when `store`.
  */
-async function check(paths: readonly string[], store = true): Promise<Map<string, Checked>> {
+async function check(paths: readonly string[], store: boolean): Promise<Map<string, Checked>> {
   const out = new Map<string, Checked>();
   if (paths.length === 0) return out;
   const descriptions = await describeRerailPolicies([...paths]);
