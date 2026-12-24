@@ -1563,6 +1563,11 @@ describe("one database for every repository", () => {
       DELETE FROM steer_feedback WHERE session_id = 'claimant'; DELETE FROM sessions WHERE session_id = 'claimant'`],
     ["a session moves to another repository", "", "UPDATE sessions SET repository_id = 'other' WHERE session_id = 'claimant'"],
     ["a session leaves the checkout", "", "UPDATE sessions SET checkout_path = '/w' WHERE session_id = 'root'"],
+    // A session with no recorded root belongs to every checkout its folder is in, down to the deepest one registered.
+    ["a checkout is registered inside the checkout, where a session with no recorded root works", `INSERT INTO sessions (session_id,
+      host, repository_id, started_at, cwd) VALUES ('nested', 'omp', 'repo', 11, '/w/sub/deep');
+      INSERT INTO events (session_id, event_id, kind, observed_at, payload_json) VALUES ('nested', 'receipt', 'steering-delivered', 11,
+        '{"ruleIds":["a"]}')`, "INSERT INTO checkouts (checkout_path, repository_key, clone_id, created_at, last_seen_at) VALUES ('/w/sub/deep', 'repo', 'd', 0, 0)"],
   ])("keeps the all-time rule activity until %s, then reads it as a fresh reader does", async (_, setup, write) => {
     const { reader, writer, path } = await activityFixture();
     writer.exec(`${setup}; ${RUNNING_AUDIT}`);
