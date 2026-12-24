@@ -390,7 +390,7 @@ const PAST_THE_TIE = {
     enforcer.tieSteered("native", 3, ["a.py"]);
     await enforcer.settleGeneratedEdits();
   },
-  "nothing": async () => undefined,
+  "nothing": async (_enforcer: NativeCodeRuleEnforcer, _root: string, drops: ReturnType<typeof droppedSteers>) => drops.move("a.py", 2),
 };
 
 // Another session's evaluator checks a tie, `t = NEEDLE` below the session's text, that this session took as its own at

@@ -242,7 +242,7 @@ const PAST_THE_TIE = {
     await scene.enforcer.adoptEdits("refused", { revision: 3, edits: [{ path: "a.py", language: "python", previousText: tied, generatedText: newer }] });
     scene.enforcer.tieSteered("rr-local", 3, ["a.py"]);
   },
-  "nothing": async () => undefined,
+  "nothing": async (scene: TieScene) => scene.drops.move("a.py", 2),
 };
 
 // Another session's evaluator checks a tie, `assert t` below the session's text, that this session took as its own at

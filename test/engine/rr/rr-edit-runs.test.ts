@@ -651,7 +651,7 @@ describe("a session's .rerail runs after its edits", () => {
       onDisk(path, tied);
       edits.adopt([written(path, tied, "x = 1\n")], 2, "ai-output", "steer");
       onDisk(path, now);
-      if (next !== "nothing") runtime.drops.move(path, 3);
+      runtime.drops.move(path, next === "nothing" ? 2 : 3);
       if (next === "a newer tie") {
         edits.adopt([written(path, now, tied)], 3, "ai-output", "steer");
         edits.tieSteered("rr-checkout", 3, [path]);
