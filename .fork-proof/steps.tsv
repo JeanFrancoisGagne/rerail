@@ -1,0 +1,5 @@
+build	900	-	bash "$STEP_FILES/verify-source.sh" HEAD && npm run build:js
+green1	900	build	npx vitest run --maxWorkers=2 test/engine/attribution/provenance.test.ts test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts
+m-clear-always	1500	green1	bash "$STEP_FILES/judge-mutant.sh" m-clear-always.patch test/engine/attribution/provenance.test.ts test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts
+m-size-ignored	1500	green1	bash "$STEP_FILES/judge-mutant.sh" m-size-ignored.patch test/engine/attribution/provenance.test.ts test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts
+verify-end	120	build	bash "$STEP_FILES/verify-source.sh" HEAD

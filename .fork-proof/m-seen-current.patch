@@ -1,0 +1,13 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index 378c46d701d2..b7843158c0b4 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -1596,7 +1596,7 @@ function leftToCommands(walk: WalkStart, scan: SourceScan, commandSince: number
+  * (`WalkStart.boundary`). One with no stamp, or smaller than the session saw it, stays left (`growingStamp`).
+  */
+ function leftAgain(left: Map<string, LeftStamp>, path: string, current: Source | undefined, walk: WalkStart): boolean {
+-  const stamp = growingStamp(walk.previous.get(path)?.stamp, current);
++  const stamp = growingStamp(current?.stamp, current);
+   if (stamp === undefined) return true;
+   if (stampHeld(left.get(path), stamp, current?.modifiedAt, walk.observedAt)) return false;
+   left.set(path, { stamp, before: walk.observedAt });

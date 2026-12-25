@@ -1,0 +1,13 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index 378c46d701d2..126c557b28b0 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -5827,7 +5827,7 @@ export class CodeRuleBridge {
+     const pendingPaths = this.#pendingPaths();
+     const commandSince = discovery.toolCalls.commandSince(walk.callsEnded);
+     // No command ran through the walk, so it leaves no source to one, and no note of an earlier walk is asked again.
+-    if (commandSince === undefined) discovery.leftStamps.clear();
++    discovery.leftStamps.clear();
+     const commandWriting = (current: Source | undefined) =>
+       commandSince !== undefined && (current?.modifiedAt === undefined || commandSince <= current.modifiedAt);
+     const leftToCommand = (path: string, current: Source | undefined) => walk.previous.has(path) && commandWriting(current)
