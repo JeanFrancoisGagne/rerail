@@ -1,0 +1,2 @@
+old	900	-	git apply "$STEP_FILES/cases.patch" && npm run build:js && ! npx vitest run --maxWorkers=2 test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts test/engine/code-rule/bridge/unreadable-walks.test.ts
+new	900	old	git checkout -q -- test && git apply "$STEP_FILES/change.patch" && npx tsc --noEmit && npm run build:js && npx vitest run --maxWorkers=2 test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts test/engine/code-rule/bridge/unreadable-walks.test.ts

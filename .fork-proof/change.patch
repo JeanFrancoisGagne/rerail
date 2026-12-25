@@ -1,0 +1,110 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -534,13 +534,16 @@
+   return info.size > MAX_SOURCE_BYTES ? { readError: OVERSIZE_ERROR } : undefined;
+ }
+ /**
+- * What a walk observes, unread, of a file a shell command may be writing (`LeftToCommand`): the digest the session saw,
+- * or the read error of a listed file too large to be a source, which its size alone tells and a session hears of at
+- * once (`recordReadError`). An unlisted file's size tells nothing alone: only its first bytes say whether it is a source
+- * at all (`unreadFile`), and the pass after the command reads them.
++ * What a walk observes, unread, of a file a shell command may be writing (`LeftToCommand`): the digest or the read
++ * error the session last saw, so a place no walk could read stays one while the command runs. A listed file too large
++ * to be a source has that error by its size alone, and a session hears of it at once (`recordReadError`). An unlisted
++ * one has it only if it had it before: its first bytes say whether it is a source at all (`unreadFile`), and the pass
++ * after the command reads them. A file no longer too large loses it.
+  */
+ function leftUnread(location: SourceLocation, info: FoundEntry, previous: ObservedSource | undefined): Pick<Source, "digest" | "readError"> {
+-  return !location.unlisted && info.size > MAX_SOURCE_BYTES ? { readError: OVERSIZE_ERROR } : knownDigest(previous);
++  const known = previous?.readError;
++  if (info.size > MAX_SOURCE_BYTES && (!location.unlisted || known === OVERSIZE_ERROR)) return { readError: OVERSIZE_ERROR };
++  return known === undefined || known === OVERSIZE_ERROR ? knownDigest(previous) : { ...knownDigest(previous), readError: known };
+ }
+ /** A read file that is no source text: nothing, for an unlisted binary one, else a read error. Undefined for text. */
+ function nonText(location: SourceLocation, source: Buffer): Pick<Source, "readError"> | undefined {
+--- a/test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts
++++ b/test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts
+@@ -272,9 +272,9 @@
+     const root = await workspace();
+     const path = join(root, "src", "a.py");
+     await writeFile(path, "x = 1\n");
+-    const audited: string[] = [];
+-    const audit = vi.fn(async (_sessionId: string, batch: CodeRuleEditBatch) => {
+-      for (const edit of batch.edits) audited.push(edit.generatedText ?? "");
++    const audited: Array<readonly [session: string, text: string | undefined]> = [];
++    const audit = vi.fn(async (sessionId: string, batch: CodeRuleEditBatch) => {
++      for (const edit of batch.edits) audited.push([sessionId, edit.generatedText]);
+       return response(batch);
+     });
+     const readers: SessionReaders = new CheckoutReaders();
+@@ -287,6 +287,7 @@
+     await awaitClockAfter(path);
+ 
+     const [opening, entered] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
++    releases.push(opening.resolve);
+     const joining = createBridge(root, {
+       ...auditor(audit),
+       openWorkspace: async () => {
+@@ -315,7 +316,7 @@
+     await joining.checkpoint("turn");
+     await first.finish("shell-1");
+     await first.checkpoint("turn");
+-    expect([...new Set(audited)]).toEqual(["x = 2\n", "x = 2\ny = 3\n"]);
++    expect(audited).toEqual([["session-1", "x = 2\n"], ["session-2", "x = 2\ny = 3\n"], ["session-1", "x = 2\ny = 3\n"]]);
+   });
+ 
+   /** Each of the next `times` opens of `path` fails as Windows fails one while another program holds the file with no sharing. */
+--- a/test/engine/code-rule/bridge/unreadable-walks.test.ts
++++ b/test/engine/code-rule/bridge/unreadable-walks.test.ts
+@@ -118,6 +118,46 @@
+       await writeFile(join(root, "src", "openapi.py"), "x = 1\n".repeat(200_000));
+       await expect(bridge.checkpoint("turn")).resolves.toEqual(failedWith(`src/openapi.py: ${OVERSIZE}`));
+       expect(gaps).toEqual([toldGap("src/openapi.py", OVERSIZE, OVERSIZE)]);
++      await bridge.backgroundEnded("shell-1");
++    });
++
++    // The walk leaves the file to the command unread, so what the session last met there stands until the command ends.
++    it("still says a source no walk could read, without another read, while a command that writes it runs", async () => {
++      const root = await workspace();
++      const path = join(root, "src", "held.py");
++      await writeFile(path, "x = 1\n");
++      const message = `EBUSY: resource busy or locked, open '${path}'`;
++      const held = Array.from({ length: 50 }, () => async (): Promise<void> => { throw Object.assign(new Error(message), { code: "EBUSY" }); });
++      discovery.opens.set(path, held);
++      const bridge = gapBridge(root, auditor(vi.fn(async (_sessionId: string, batch: CodeRuleEditBatch) => response(batch))));
++      await bridge.openWorkspace("session-1");
++      await expect(bridge.checkpoint("turn")).resolves.toEqual(failedWith(`src/held.py: ${message}`));
++
++      const command = "python3 generate.py";
++      await bridge.begin("shell-1", { kind: "command", command, shell: "posix", background: true }, { command });
++      await writeFile(path, "x = 2\n");
++      const unused = held.length;
++      await expect(bridge.checkpoint("turn")).resolves.toEqual(failedWith(`src/held.py: ${message}`));
++      expect(held).toHaveLength(unused);
++      discovery.opens.delete(path);
++      await bridge.backgroundEnded("shell-1");
++      await expect(bridge.checkpoint("turn")).resolves.toEqual(expect.objectContaining({ failures: [] }));
++    });
++
++    it("says an unlisted file past the byte limit again at each stamp a running command gives it, until it fits", async () => {
++      const root = await workspace();
++      const path = join(root, "dump.raw");
++      await writeFile(path, "x\n".repeat(500_001));
++      const bridge = gapBridge(root, auditor(vi.fn(async (_sessionId: string, batch: CodeRuleEditBatch) => response(batch))));
++      await bridge.openWorkspace("session-1");
++      await expect(bridge.checkpoint("turn")).resolves.toEqual(failedWith(`dump.raw: ${OVERSIZE}`));
++
++      const command = "python3 dump.py";
++      await bridge.begin("shell-1", { kind: "command", command, shell: "posix", background: true }, { command });
++      await writeFile(path, "x\n".repeat(500_002));
++      await expect(bridge.checkpoint("turn")).resolves.toEqual(failedWith(`dump.raw: ${OVERSIZE}`));
++      await writeFile(path, "x\n");
++      await expect(bridge.checkpoint("turn")).resolves.toEqual(expect.objectContaining({ failures: [] }));
+       await bridge.backgroundEnded("shell-1");
+     });
+ 
+--- a/.changelog/fixed-session-folder-read-once-during-a-command.md
++++ b/.changelog/fixed-session-folder-read-once-during-a-command.md
+@@ -1 +1 @@
+-While a session's shell command ran, Rerail read each file changed in that session's folder since the command began again at every tool call and turn there, on the thread that answers hooks. A check that begins while the command runs now leaves those files unread, and the first check after the command reads each once.
++While a session's shell command ran, Rerail read again, at every tool call and turn there, each file in that session's folder changed since the command began, on the thread that answers hooks. A check that begins while the command runs now leaves those files unread, and the first check after the command reads each once.
