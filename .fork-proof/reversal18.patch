@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index f26f8f7a2979..10a5512f2c82 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -658,7 +658,6 @@ async function lendInRoom(
+ }
+ /** What a walk keeps of a file it leaves to the next walk for room (`lendInRoom`): what it saw before, none for a new file. */
+ function leftForRoom(walk: SourceWalk, previous: ObservedSource | undefined): ObservedSource | undefined {
+-  walk.scan.partial = true;
+   return previous;
+ }
+ /**

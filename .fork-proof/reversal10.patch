@@ -1,0 +1,11 @@
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -1283,7 +1283,6 @@
+       observedAt: read.observedAt,
+       skip: begun.skip,
+       firstListing: this.#firstListing(own, begun, read.head, watchers),
+-      textRoom: begun.room,
+     };
+     for (const walk of watchers) {
+       const scan = await walk.scan(request);

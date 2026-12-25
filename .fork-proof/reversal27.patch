@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -564,7 +564,7 @@
+ async function takenWithin(takes: ReadonlyArray<Promise<void> | undefined>, ms: number): Promise<void> {
+   // Its timer keeps no process alive, and firing after the takes ended resolves a promise no one waits for.
+   const late = AbortSignal.timeout(ms);
+-  await Promise.race([Promise.all(takes), new Promise<void>(done => late.addEventListener("abort", () => done()))]);
++  await new Promise<void>(done => late.addEventListener("abort", () => done()));
+ }
+ 
+ /** What a walk's Git lists of a worktree's checkouts for a session's first sight of it (`WorktreeFindings`). */

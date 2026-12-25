@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -1228,7 +1228,7 @@
+       });
+       this.#owed.delete(root);
+     }
+-    return { ...findings, texts, partial: scan.partial, ...listings };
++    return { ...findings, texts, ...listings };
+   }
+ 
+   /** Observations still held for other linked checkouts of the same repository. */

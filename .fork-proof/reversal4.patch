@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -551,7 +551,7 @@
+ 
+ /** Whether the next walk reads a worktree again: the read left files for room (`SourceScan.partial`), or must be tried again (`retried`). */
+ function readAgain(scan: SourceScan): boolean {
+-  return scan.partial === true || retried(scan);
++  return retried(scan);
+ }
+ 
+ /** The worktrees a walk left files of to the next walk, for room (`WorktreeFindings.partial`). */
