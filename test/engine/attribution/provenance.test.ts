@@ -227,6 +227,8 @@ describe("a change to a file the sessions saw, made while a command left running
       await s.settle();
       // Its result comes once they are open: its window ends there, and its claim stays.
       await (await calling).end();
+      // The turn's end walks the checkout after the result, so the server's later write is one the result cannot cover.
+      expect((await a.turnEnd()).steers).toEqual([]);
       await s.writes(file, changed);
       const heard = [...(await a.turnEnd()).steers, ...(await a.next()).steers];
       const checks = s.auditsOf(file).map(audit => [s.claimants(audit.auditId), audit.ruleIds.length]);
