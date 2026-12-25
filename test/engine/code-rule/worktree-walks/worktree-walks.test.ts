@@ -1,7 +1,7 @@
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { mkdir, writeFile } from "node:fs/promises";
 import { setImmediate as immediate } from "node:timers/promises";
-import { dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { CodeRuleBridge, type SourceObservationCache } from "../../../../src/engine/code-rule/code-rule-bridge.js";
 import { WorktreeNotices } from "../../../../src/engine/code-rule/worktree-notices.js";
@@ -29,6 +29,8 @@ const COMMAND_FILES = ["h0.py", "h1.py", "h2.py", "h3.py", "h4.py", "h5.py"];
 const OTHER_FILES = ["g0.py", "g1.py", "g2.py", "g3.py", "g4.py", "g5.py"];
 /** A wait for a take no case reaches (the file's `testTimeout`): a walk that left files to the next waits for every take. */
 const TAKES_AWAITED_MS = 60_000;
+/** Files under `src/` a walk reads one after another: each in a folder of its own, below the one before. */
+const CHAIN_FILES = ["c0/f6.py", "c0/c1/f7.py", "c0/c1/c2/f8.py"];
 
 describe("WorktreeWalks", () => {
   it("holds one observation of each file of the worktrees its sessions watch, however many sessions watch them", async () => {
@@ -237,6 +239,29 @@ describe("WorktreeWalks", () => {
   ])("holds two files' text at once with room for two after a command $command, and judges each file as one walk would", async command => {
     const whole = await commandLook(command);
     expect(await commandLook(command, 2 * TWO_BRANCH_FILE_BYTES)).toEqual({ ...whole, held: 2 * TWO_BRANCH_FILE_BYTES });
+  });
+
+  // Room is taken only for a text a walk may keep, and given back once a read kept none, so a walk that keeps no text
+  // reads a worktree whole however small its room. The second session's takes are held and the walks wait for every
+  // take, so a walk that left a file to the next would never end and the first session's look with it: the first walk of
+  // a worktree the sessions' commands make them watch reads files older than both at once, and a later one reads files a
+  // command rewrote with the text they had, one after another.
+  it("reads a worktree whole in each walk that keeps no text, with room for two files' text", async () => {
+    const { main, checkouts, worktrees: [worktree, other] } = await repository(["w", "v"]);
+    const files = [...TWO_BRANCH_FILES, ...CHAIN_FILES].map(name => join(worktree!, "src", name));
+    await writeSame(files);
+    const walks = new WorktreeWalks({ gapMs: 0, textBytes: 2 * TWO_BRANCH_FILE_BYTES, takeWaitMs: TAKES_AWAITED_MS });
+    const takes = heldTakes(walks);
+    const first = await session(main, checkouts, walks, { works: [main] });
+    const second = await session(other!, checkouts, takes.walks, { works: [other!] });
+    takes.hold();
+    await shell(second.bridge, "shell-1", () => undefined, worktree);
+    await shell(first.bridge, "shell-2", () => undefined, worktree);
+    await turn(first);
+    const firstSight = files.map(file => reads.get(file));
+    await shell(first.bridge, "shell-3", async () => await writeSame(files.slice(TWO_BRANCH_FILES.length)), worktree);
+    await turn(first);
+    expect({ firstSight, audits: audited(first) }).toEqual({ firstSight: files.map(() => 1), audits: [] });
   });
 
   // A read takes room before it reads a file whose text it may keep, and gives back what it kept no text in, as for a
@@ -887,6 +912,15 @@ async function commandWrites(session: Session, worktree: string, names: readonly
     await awaitClockAfter(paths.at(-1)!);
   }, worktree);
   return paths;
+}
+
+/** Writes each of `paths` with `twoBranchText` of its name's first two characters, then waits for the clock past the last. */
+async function writeSame(paths: readonly string[]): Promise<void> {
+  for (const path of paths) {
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, twoBranchText(basename(path).slice(0, 2), 0));
+  }
+  await awaitClockAfter(paths.at(-1)!);
 }
 
 /** Each edit `session` audited, as its path, who the change is attributed to, and its text, in path order. */
