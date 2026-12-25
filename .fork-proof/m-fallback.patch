@@ -1,0 +1,12 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -1595,8 +1595,7 @@
+  */
+ function commandSinceApplied(discovery: SourceDiscovery, walk: WalkStart): number | undefined {
+   const now = discovery.toolCalls.commandSince(walk.callsEnded);
+-  if (walk.commandSince === undefined || now === undefined) return walk.commandSince ?? now;
+-  return Math.min(walk.commandSince, now);
++  return now === undefined ? undefined : walk.commandSince;
+ }
+ /**
+  * The paths a pass left to the pass after because a shell command of the session that began by `commandSince` ran

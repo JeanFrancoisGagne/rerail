@@ -1,0 +1,8 @@
+build	900	-	npm run build:js
+green-1	900	build	npx vitest run --maxWorkers=2 test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts test/engine/code-rule/many-worktrees/seen-sources-walk-cost.test.ts test/engine/code-rule/bridge/unreadable-walks.test.ts
+green-2	900	build	npx vitest run --maxWorkers=2 test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts test/engine/code-rule/many-worktrees/seen-sources-walk-cost.test.ts test/engine/code-rule/bridge/unreadable-walks.test.ts
+green-3	900	build	npx vitest run --maxWorkers=2 test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts test/engine/code-rule/many-worktrees/seen-sources-walk-cost.test.ts test/engine/code-rule/bridge/unreadable-walks.test.ts
+m-join	900	green-1	bash "$STEP_FILES/judge-mutant.sh" m-join.patch test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts test/engine/code-rule/many-worktrees/seen-sources-walk-cost.test.ts
+m-applied	900	green-1	bash "$STEP_FILES/judge-mutant.sh" m-applied.patch test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts test/engine/code-rule/many-worktrees/seen-sources-walk-cost.test.ts
+m-fallback	900	green-1	bash "$STEP_FILES/judge-mutant.sh" m-fallback.patch test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts test/engine/code-rule/many-worktrees/seen-sources-walk-cost.test.ts
+folders	1800	build	npx vitest run --maxWorkers=3 test/engine/code-rule/bridge test/engine/attribution test/engine/code-rule/worktree-walks
