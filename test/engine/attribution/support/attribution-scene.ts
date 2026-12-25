@@ -147,6 +147,8 @@ export interface SceneSession extends SceneAgent {
   spawn(childId: string, options?: { cwd?: string }): Promise<{ child: SceneSession; done(): Promise<Answer> }>;
   /** The turn's end (`Stop`). */
   turnEnd(): Promise<Answer>;
+  /** What Claude Code's hook sends at a Stop that lists no background task (`background-ended`): every command left running ended. */
+  backgroundEnded(): Promise<Answer>;
   /** The engine service's idle suspension (30 minutes quiet, here at once); the session's next event resumes it. */
   suspend(): Promise<void>;
   /** Settles once the session's code rules have opened, or failed to: what a session opened with `rulesOpen: false` did not wait for. */
@@ -403,6 +405,7 @@ export async function scene({ recordsIn, servicePerFolder = false }: SceneOption
         return { child, done: () => ingest({ kind: "result", eventId: nextId("result"), sessionId: id, session: descriptor, toolCallId, toolName: "task", output: "done" }) };
       },
       turnEnd,
+      backgroundEnded: () => ingest({ kind: "background-ended", eventId: nextId("background-ended"), sessionId: id, session: descriptor }),
       async suspend() {
         await runtimeFor(folder).closeIdleSession(id, { evenIfOwing: true });
       },

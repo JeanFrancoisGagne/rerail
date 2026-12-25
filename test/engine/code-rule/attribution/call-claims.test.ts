@@ -176,6 +176,25 @@ describe("a call made while the session's evaluator still opens", () => {
     expect(at(350).covering).toEqual([]);
   });
 
+  it("keeps the claim of a command left running in the background that came before the open began, until it ends", async () => {
+    const { b } = await places();
+    const claims = new RepositoryClaims();
+    const clock = { now: 100 };
+    const { bridge, release } = opening(b, clock, { claims, sessionId: "s" });
+    // Nothing orders a call the runtime answers without rules before the open's queued work: here it comes first.
+    await bridge.unwatchedCall("shell-1", { effect: effectOf("Bash", { command: "npm run dev", run_in_background: true }), cwd: b });
+    clock.now = 200;
+    await bridge.unwatchedResult("shell-1");
+    const open = bridge.openWorkspace("s");
+    release();
+    await open;
+    const at = (stamp: number) => claims.claimsOn({ path: join(b, "pkg", "made.py"), checkout: b, stamp });
+    expect(at(250).agents).toEqual([{ sessionId: "s" }]);
+    clock.now = 300;
+    await bridge.backgroundEnded();
+    expect(at(350).covering).toEqual([]);
+  });
+
   it("waits for the open to be claimed where the bridge was not told its session", async () => {
     const { b } = await places();
     const claims = new RepositoryClaims();

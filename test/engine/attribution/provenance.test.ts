@@ -9,7 +9,7 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CheckoutCodeRuleRouter } from "../../../src/engine/code-rule/checkout-code-rule-router.js";
-import { type Answer, BREAKS, CLEAN, type Scene, type SceneSession, scene } from "./support/attribution-scene.js";
+import { type Answer, BREAKS, CLEAN, type RunningCall, type Scene, type SceneSession, scene } from "./support/attribution-scene.js";
 import { after } from "./support/slices.js";
 
 let open: Scene | undefined;
@@ -200,10 +200,11 @@ describe("a change to a file the sessions saw, made while a command left running
     expect(s.auditsOf(file).map(audit => [s.claimants(audit.auditId), audit.ruleIds.length])).toEqual([[claimants, 1]]);
   });
 
-  it("is checked as its session's when the command was answered while the session's rules opened and its result came after", { timeout: 60_000 }, async () => {
-    const s = await opened();
-    const file = join(s.main, "src", "app.py");
-    // The session's rules stay opening until the gate opens, as on a cold start that outlasts the call's wait for them.
+  /**
+   * Session a's dev server, its call answered while the session's rules stay opening, as on a cold start that outlasts
+   * the call's wait for them; `then` goes on from there, and its `openRules` lets them open.
+   */
+  async function answeredWhileRulesOpen(s: Scene, then: (a: SceneSession, dev: RunningCall, openRules: () => Promise<void>) => Promise<void>): Promise<void> {
     const gate = Promise.withResolvers<void>();
     const openRouter = CheckoutCodeRuleRouter.prototype.openWorkspace;
     const held = vi.spyOn(CheckoutCodeRuleRouter.prototype, "openWorkspace").mockImplementationOnce(async function (this: CheckoutCodeRuleRouter, sessionId: string) {
@@ -222,21 +223,49 @@ describe("a change to a file the sessions saw, made while a command left running
         expect(answered).toBe(true);
       }, { timeout: 10_000 });
       vi.useRealTimers();
+      await then(a, await calling, async () => {
+        gate.resolve();
+        await a.rulesOpened();
+        await s.settle();
+      });
+    } finally {
+      vi.useRealTimers();
       gate.resolve();
-      await a.rulesOpened();
-      await s.settle();
+      held.mockRestore();
+    }
+  }
+
+  it("is checked as its session's when the command was answered while the session's rules opened and its result came after", { timeout: 60_000 }, async () => {
+    const s = await opened();
+    const file = join(s.main, "src", "app.py");
+    await answeredWhileRulesOpen(s, async (a, dev, openRules) => {
+      await openRules();
       // Its result comes once they are open: its window ends there, and its claim stays.
-      await (await calling).end();
+      await dev.end();
       // The turn's end walks the checkout after the result, so the server's later write is one the result cannot cover.
       expect((await a.turnEnd()).steers).toEqual([]);
       await s.writes(file, changed);
       const heard = [...(await a.turnEnd()).steers, ...(await a.next()).steers];
       const checks = s.auditsOf(file).map(audit => [s.claimants(audit.auditId), audit.ruleIds.length]);
       expect({ heard, checks }).toEqual({ heard: [steer], checks: [[["a"], 1]] });
-    } finally {
-      vi.useRealTimers();
-      gate.resolve();
-      held.mockRestore();
-    }
+    });
+  });
+
+  // Its result comes while the rules still open; then a Stop lists no shell task, and a person changes the file.
+  it.each<[string, (a: SceneSession, openRules: () => Promise<void>) => Promise<void>]>([
+    ["while the session's rules still open", async (a, openRules) => { await a.backgroundEnded(); await openRules(); }],
+    ["once they opened", async (a, openRules) => { await openRules(); await a.backgroundEnded(); }],
+  ])("is no agent's once the command answered while the session's rules opened has ended %s", { timeout: 60_000 }, async (_when, ends) => {
+    const s = await opened();
+    const file = join(s.main, "src", "app.py");
+    await answeredWhileRulesOpen(s, async (a, dev, openRules) => {
+      await dev.end();
+      await ends(a, openRules);
+      expect((await a.turnEnd()).steers).toEqual([]);
+      await s.personWrites(file, changed);
+      const heard = [...(await a.turnEnd()).steers, ...(await a.next()).steers];
+      const checks = s.auditsOf(file).map(audit => [s.claimants(audit.auditId), audit.ruleIds.length]);
+      expect({ heard, checks }).toEqual({ heard: [], checks: [[[], 1]] });
+    });
   });
 });

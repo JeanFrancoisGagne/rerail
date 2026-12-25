@@ -2084,7 +2084,8 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
   ): Promise<void> {
     if (event.kind === "call") await this.#recordCall(state, bridge, event, signal, since);
     if (event.kind === "agent-start" && state.codeRuleReady) await state.codeRuleBridge?.agentStarted(event.agentId, event.cwd);
-    if (event.kind === "background-ended" && state.codeRuleReady) await state.codeRuleBridge?.backgroundEnded(event.toolCallId);
+    // While the rules still open too: a command answered meanwhile claims what it writes until it ends.
+    if (event.kind === "background-ended") await state.codeRuleBridge?.backgroundEnded(event.toolCallId);
     if (event.kind === "session-end") await this.#settleUnresolvedCalls(state, true);
     await this.#router(state.descriptor.host).ingest(event);
     noteCallsAwaitingResult(state.callsAwaitingResult, event);

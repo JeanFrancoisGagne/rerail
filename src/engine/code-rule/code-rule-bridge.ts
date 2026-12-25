@@ -2807,8 +2807,10 @@ export class CodeRuleBridge {
         this.#sessionId = undefined;
         this.#forgetClaims();
         await this.#auditor.close();
+        // Only an open session's: a closed one was forgotten as it closed, and what a call answered before this open
+        // noted (a command it left running in the background) is the session's that opens now.
+        this.#forgetSession();
       }
-      this.#forgetSession();
       await left;
       const { root, folder, held, from } = await this.#openEvaluator(sessionId, startedAt);
       this.#sessionId = sessionId;
@@ -3864,15 +3866,14 @@ export class CodeRuleBridge {
 
   /**
    * A command the session left running in the background ended, or with no `toolCallId` every one it left running did:
-   * from now on its writes are no longer the session's own.
+   * from now on its writes are no longer the session's own. One answered while the evaluator opened ends there too: its
+   * window ended at its result (`unwatchedResult`), and its claim ends now.
    */
   async backgroundEnded(toolCallId?: string): Promise<void> {
-    const discovery = this.#discovery;
-    if (discovery === undefined) return;
     const at = await this.#toolCallClock();
     for (const id of toolCallId === undefined ? [...this.#background] : this.#background.has(toolCallId) ? [toolCallId] : []) {
       this.#background.delete(id);
-      discovery.toolCalls.finish(this.#callKey(id), at);
+      this.#discovery?.toolCalls.finish(this.#callKey(id), at);
       this.#finishClaim(id, at, "ok");
     }
   }
