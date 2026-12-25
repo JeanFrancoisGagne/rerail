@@ -1,0 +1,3 @@
+build	900	-	cp "$STEP_FILES/rro-probe.test.ts" "$STEP_FILES/rro-preload.cjs" integration/ && npm run build:js
+count-1	1500	build	RRO_OUT="$STEP_OUT" RRO_CASES="cm:30:1200:1000:5:1:cmd:120" npx vitest run integration/rro-probe.test.ts
+count-2	1500	build	RRO_OUT="$STEP_OUT" RRO_CASES="cm:30:1200:1000:5:1:cmd:120" npx vitest run integration/rro-probe.test.ts
