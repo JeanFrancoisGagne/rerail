@@ -1,0 +1,3 @@
+build	900	-	npm run build:js
+back-guard	1500	build	bash "$STEP_FILES/judge-mutant.sh" guard.patch test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts test/engine/code-rule/bridge/unreadable-walks.test.ts test/engine/code-rule/many-worktrees/seen-sources-walk-cost.test.ts
+back-guard-folder	1700	build	bash "$STEP_FILES/judge-mutant.sh" guard.patch test/engine/code-rule/bridge
