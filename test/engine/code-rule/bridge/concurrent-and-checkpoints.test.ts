@@ -12,7 +12,7 @@ import { codeRuleDialectForPath } from "../../../../src/engine/code-rule/code-ru
 import { removeFolder, runningIn } from "../../../support/platform/remove-folder.js";
 import { effectOf } from "../../../support/engine/tool-effects.js";
 import { discovery, heldGit } from "./support/bridge-mocks.js";
-import { auditor, awaitClockAfter, bridges, commitAll, createBridge, directories, git, heapInUse, holdDiscovery, holdTimes, opened, passes, registerBridgeCleanup, releases, requestDiscovery, response, settled, shell, workspace, writtenBy } from "./support/bridge-harness.js";
+import { auditor, awaitClockAfter, bridges, commitAll, createBridge, directories, git, heapInUse, holdDiscovery, holdTimes, opened, passes, registerBridgeCleanup, releases, repositoryPath, requestDiscovery, response, settled, shell, twoBranches, withWorktree, workspace, writtenBy } from "./support/bridge-harness.js";
 
 vi.mock("../../../../src/engine/git-head-reader.js", async importOriginal => (await import("./support/bridge-mocks.js")).mockGitHeadReader(await importOriginal()));
 vi.mock("../../../../src/engine/git-crlf-reader.js", async importOriginal => (await import("./support/bridge-mocks.js")).mockGitCrlfReader(await importOriginal()));
@@ -100,11 +100,12 @@ describe("CodeRuleBridge", () => {
 
   // A walk at another command's result takes a change it finds as the walk at an earlier result left it, whatever
   // command runs. A command still writing the file changes its stamp, though it keeps the file's times (as a copy that
-  // keeps its source's does where no change time is kept), and a file it removed has no stamp: both stay left.
+  // keeps its source's does where no change time is kept), and a file it removed has no stamp: both stay left, the
+  // removed one through both results, so its result measures the file written again from what the session saw.
   it.each([
-    ["writes in part and again with the same times", (path: string) => writeFile(path, "x = 3\n# part\n"), true],
-    ["removes it and writes it again", (path: string) => rm(path), false],
-  ] as const)("leaves a file a command %s to its result, though another command's result walked after each step", async (_name, first, keepsTimes) => {
+    ["writes in part and again with the same times", (path: string) => writeFile(path, "x = 3\n# part\n"), "x = 3\n"],
+    ["removes it and writes it again as it ends", (path: string) => rm(path), undefined],
+  ] as const)("leaves a file a command %s to its result, though another command's result walked after each step", async (_name, first, again) => {
     const root = await workspace();
     const path = join(root, "src", "a.py");
     await writeFile(path, "x = 1\n");
@@ -118,13 +119,15 @@ describe("CodeRuleBridge", () => {
     await awaitClockAfter(path);
     await bridge.begin("shell-1", effectOf("Bash", { command: "python3 generate.py" }), { command: "python3 generate.py" });
     await first(path);
-    const times = keepsTimes ? await lstat(path) : undefined;
-    await awaitClockAfter(keepsTimes ? path : join(root, "src"));
+    const times = again === undefined ? undefined : await lstat(path);
+    await awaitClockAfter(again === undefined ? join(root, "src") : path);
     await bridge.begin("shell-2", effectOf("Bash", { command: "ls" }), { command: "ls" });
     await bridge.finish("shell-2");
     const held = times === undefined ? undefined : holdTimes(path, times);
-    await writeFile(path, "x = 3\n");
-    await awaitClockAfter(join(root, "src"), path);
+    if (again !== undefined) await writeFile(path, again);
+    const tick = await mkdtemp(join(tmpdir(), "rerail-policy-tick-"));
+    directories.push(tick);
+    await awaitClockAfter(tick, ...(again === undefined ? [] : [path]));
     await bridge.begin("shell-3", effectOf("Bash", { command: "ls" }), { command: "ls" });
     await bridge.finish("shell-3");
     held?.release();
@@ -249,6 +252,29 @@ describe("CodeRuleBridge", () => {
     noteSaves();
     expect(auditGeneratedEdits.mock.calls.flatMap(([, batch]) => batch.edits)).toHaveLength(6);
     expect(saves).toEqual([[], ["src/a.py", "src/b.py"], sources, sources]);
+  });
+
+  // The walk of the other worktrees asks with one start whether to leave a change there to a waiting command twice: as
+  // it keeps the session's view, then as it finds the changes. The second asking finds the note the first made, which
+  // is no earlier walk's: the change, made where no session works, is taken at the second result that walks it.
+  it("takes a change in another worktree a waiting command holds at the second result that walks it, not the first", async () => {
+    const root = await twoBranches();
+    const { worktree, extra, checkouts } = await withWorktree(root, join(await workspace(), "w"));
+    const { bridge, auditGeneratedEdits } = await opened(root, extra, { checkouts });
+    const file = join(worktree, "src", "a.py");
+    await bridge.begin("shell-1", effectOf("Bash", { command: "npm test" }), { command: "npm test" }, undefined, root);
+    await writeFile(file, "old\nviolation\nother\n");
+    const recorded: unknown[] = [];
+    for (const id of ["shell-2", "shell-3"]) {
+      const tick = await mkdtemp(join(tmpdir(), "rerail-policy-tick-"));
+      directories.push(tick);
+      await awaitClockAfter(tick, file);
+      await bridge.begin(id, effectOf("Bash", { command: "ls" }), { command: "ls" }, undefined, root);
+      await bridge.finish(id);
+      await bridge.settleWorktreeWalk();
+      recorded.push(auditGeneratedEdits.mock.calls.map(([, batch]) => [batch.edits.map(edit => edit.path), batch.mode, batch.attributed?.attribution]));
+    }
+    expect(recorded).toEqual([[], [[[repositoryPath(root, file)], "log", "unattributed"]]]);
   });
 
   // A command whose program buffers its output (`python3 generate.py > src/a.py`) empties the file as it starts and
