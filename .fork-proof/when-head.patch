@@ -1,0 +1,16 @@
+--- a/test/engine/code-rule/worktree-walks/worktree-walks-notices.test.ts
++++ b/test/engine/code-rule/worktree-walks/worktree-walks-notices.test.ts
+@@ -136,8 +136,13 @@
+     await turn(other);
+     seer.checkouts.register(added);
+     counted.aroundListing.set(added, { before: () => writeFileSync(file, "old\n"), after: () => writeFileSync(file, "old\nmine\n") });
++    const said = (when: string) => { process.stderr.write(`PROBE ${when} ${JSON.stringify(seer.auditGeneratedEdits.mock.calls.map(([, batch]) => ({ mode: batch.mode, by: batch.attributed, edits: batch.edits.map(edit => [edit.path, edit.previousText, edit.generatedText]) })))}\n`); };
+     await seer.bridge.finish("shell-1");
++    said("after the result");
++    await seer.bridge.settleWorktreeWalk();
++    said("after its walk");
+     await turn(seer);
++    said("after the turn");
+     expect(audited(seer).flatMap(([paths]) => paths)).toContain("written ../w2/src/a.py");
+   });
+ 
