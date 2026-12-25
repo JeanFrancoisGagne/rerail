@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1963,7 +1963,7 @@
+   const held = new Set<FileAtTips>();
+   // `<tree>:./` names the tree at the checkout's folder, where `<tip>:./<path>` starts. A tip listed with no tree (a
+   // stash's commit, a ref to a tag) is read through itself, which Git peels to a tree as it did for that question.
+-  const roots = [...new Set(tips.map(({ commit, tree }) => `${tree ?? commit}:./`))];
++  const roots = [...new Set(tips.map(({ commit, tree }) => `${tree ?? commit}:`))];
+   await readTrees(cwd, heldInTrees(roots, foldersOf(files), held, options.treesAtOnce ?? TREES_AT_ONCE), options);
+   return files.filter(file => held.has(file));
+ }
