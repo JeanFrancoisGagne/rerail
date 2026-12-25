@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -1593,7 +1593,7 @@
+  * `MAX_FINISHED_CALLS` calls that ended, and it may have ended since); with none then, one that began later.
+  */
+ function commandSinceApplied(discovery: SourceDiscovery, walk: WalkStart): number | undefined {
+-  return walk.commandSince ?? discovery.toolCalls.commandSince(walk.callsEnded);
++  return discovery.toolCalls.commandSince(walk.callsEnded);
+ }
+ /**
+  * The paths a pass left to the pass after because a shell command of the session that began by `commandSince` ran
