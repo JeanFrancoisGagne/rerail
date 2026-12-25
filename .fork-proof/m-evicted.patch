@@ -1,0 +1,10 @@
+--- a/src/engine/rr/programs/rr-program-image.ts
++++ b/src/engine/rr/programs/rr-program-image.ts
+@@ -240,5 +240,5 @@
+ 
+ /** Whether a walk stopped at the store's damage: neither at a file an eviction removed nor at the worker's copy. */
+ function storeDamage(error: unknown): boolean {
+-  return !(error instanceof CopyFailed) && (error as NodeJS.ErrnoException).code !== "ENOENT";
+-}
++  return !(error instanceof CopyFailed);
++}
