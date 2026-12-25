@@ -98,6 +98,11 @@ on:
         required: false
         default: ""
         type: string
+      proof_os:
+        description: Where the proof script runs, linux or macos
+        required: false
+        default: macos
+        type: string
 
 permissions:
   contents: read
@@ -1777,13 +1782,14 @@ jobs:
           overwrite: true
 
   # A proof script needs no engine, baseline or comparison jobs.
-  proof-macos:
-    name: proof-macos
+  proof:
+    name: proof-${{ inputs.proof_os }}
     if: inputs.proof_script != ''
     # The Intel image: on 9 December 2026 GitHub gave the arm64 image no runner three times in a row ("capacity
-    # constraints"). The pipe code a proof exercises is the same on both.
-    runs-on: macos-15-intel
-    timeout-minutes: 20
+    # constraints"). The pipe code a proof exercises is the same on both. A Linux proof runs a table of reversals one
+    # after another, some twenty at two to four minutes each.
+    runs-on: ${{ inputs.proof_os == 'linux' && 'ubuntu-24.04' || 'macos-15-intel' }}
+    timeout-minutes: ${{ inputs.proof_os == 'linux' && 180 || 20 }}
     steps:
       - id: checkout
         name: Checkout repository
@@ -1806,6 +1812,48 @@ jobs:
           esac
           test ! -L .fork-proof && test ! -L ".fork-proof/$PROOF_SCRIPT" && test -f ".fork-proof/$PROOF_SCRIPT"
 
+      - id: lfs
+        if: inputs.proof_os == 'linux'
+        uses: ./.github/actions/lfs
+
+      # The engine tree's id as the plan reckons it: the key the engine job saved this tree's engine under.
+      - id: tree
+        name: Name the engine tree
+        if: inputs.proof_os == 'linux'
+        run: |
+          python3 - <<'TREE' >> "$GITHUB_OUTPUT"
+          import hashlib
+          import json
+          import subprocess
+
+          ENGINE_INPUTS = ("native", "languages", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml")
+
+
+          def git(*args):
+              return subprocess.run(["git", *args], capture_output=True, text=True, check=True).stdout.strip()
+
+
+          def engine_id(sha):
+              parts = [f"{p} {git('rev-parse', f'{sha}:{p}')}" for p in ENGINE_INPUTS]
+              napi = json.loads(git("show", f"{sha}:package.json"))["devDependencies"]["@napi-rs/cli"]
+              return hashlib.sha256("\n".join(parts + [f"napi {napi}"]).encode()).hexdigest()[:20]
+
+
+          print(f"id={engine_id('HEAD')}")
+          TREE
+
+      - id: engine
+        name: Take the engine a CI run of this tree built
+        if: inputs.proof_os == 'linux'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            native/*.node
+            native/index.js
+            native/index.d.ts
+          key: fork-ci-engine-${{ runner.os }}-${{ runner.arch }}-${{ steps.tree.outputs.id }}
+          fail-on-cache-miss: true
+
       - id: deps
         uses: ./.github/actions/node-deps
 
@@ -1821,7 +1869,7 @@ jobs:
       - name: Record the result
         if: always()
         env:
-          LEG: proof-macos
+          LEG: proof-${{ inputs.proof_os }}
           SIDES: head
           SHA: ${{ steps.checkout.outputs.commit }}
           STEPS: ${{ toJSON(steps) }}
@@ -1831,7 +1879,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: fork-ci--proof-macos--head
+          name: fork-ci--proof-${{ inputs.proof_os }}--head
           path: ${{ runner.temp }}/fork-ci/
           if-no-files-found: error
           retention-days: 14
