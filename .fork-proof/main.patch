@@ -1,0 +1,282 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index 666c05c382e4..4f0e6d56f443 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -20,7 +20,7 @@ import type {
+ import { type AgentRef, type CallEffect, UNKNOWN_EFFECT, writtenFiles } from "../adapter-contract.js";
+ import { appendToGroup } from "./code-rule.js";
+ import type { AuditAttributed, AuditMode } from "../audit/audit.js";
+-import { fileStamp, stampSize, stampTime } from "../file-stamp.js";
++import { fileStamp, stampTime } from "../file-stamp.js";
+ import {
+   gitBranchTips,
+   gitStashCommits,
+@@ -811,8 +811,6 @@ interface WorktreeDiscovery {
+   unread: ReadonlyMap<string, { readonly stamp: string; readonly readError: string }>;
+   /** Filesystem-clock reading taken as the last finished walk began; undefined until one finishes. */
+   walkedFrom: number | undefined;
+-  /** Whether a boundary asked for a pass of the folder since the last walk began (`#awaitDiscovery`): the next one's take is a boundary's. */
+-  boundaryAsked: boolean;
+   /** A mark of each of `roots`, made new each time the session walks one it did not walk before (`#syncWorktrees`). */
+   readonly listed: Map<string, symbol>;
+   /**
+@@ -833,7 +831,6 @@ function worktreeDiscovery(): WorktreeDiscovery {
+   return {
+     roots: new Set(), fresh: new Set(), taking: new Set(), baselineRoots: new Set(), watch: undefined, gaps: [], unread: new Map(),
+     walkedFrom: undefined,
+-    boundaryAsked: false,
+     probing: new Set(),
+     listed: new Map(),
+     unchecked: new Map(),
+@@ -849,8 +846,6 @@ interface WorktreeStart {
+   readonly versions: ReadonlyMap<string, number>;
+   /** `ToolCallWindows.ends` as the walk began. */
+   readonly callsEnded: number;
+-  /** Whether a boundary asked for a pass before the walk began (`WorktreeDiscovery.boundaryAsked`). */
+-  readonly boundary: boolean;
+ }
+ 
+ /** A walk of the other worktrees as this session takes it: what changed since its snapshots, read off the lane. */
+@@ -1210,13 +1205,6 @@ interface SourceDiscovery {
+    * (`leftToCommands`).
+    */
+   commandDuringPass: boolean;
+-  /**
+-   * By path, the stamp a walk found on a source it left to a shell command, and when that walk began (`leftAgain`);
+-   * none once a walk finds that no command ran through it (`#toolChanges`).
+-   */
+-  readonly leftStamps: Map<string, LeftStamp>;
+-  /** Whether a boundary (a command's result, a turn's end, a subagent's stop) asked for the next pass (`#awaitDiscovery`). */
+-  boundaryAsked: boolean;
+   /** By path (relative to the folder), the notes waiting for their file to be quiet (`QuietNote`). */
+   readonly quiet: Map<string, QuietNote>;
+   /** How many passes of the reader's folder have begun: a quiet note waits for one begun after it (`QuietNote.afterPass`). */
+@@ -1392,11 +1380,6 @@ interface SourceWalk {
+    */
+   readonly withdrawn: Set<string>;
+ }
+-/** The stamp a walk found on a source it left to a shell command, and the filesystem-clock reading taken as it began. */
+-interface LeftStamp {
+-  readonly stamp: string;
+-  readonly before: number;
+-}
+ /** What a walk of `SourceDiscovery` compares its scan with, all read before it started. */
+ interface WalkStart {
+   /** The session folder's walk, else the walk of the other worktrees. */
+@@ -1429,8 +1412,6 @@ interface WalkStart {
+   readonly observedAt: number;
+   /** The session folder's paths this pass read, when it read only those change notices named (`SessionNotices`). */
+   readonly noticed?: ReadonlyMap<string, NoticedRead>;
+-  /** A pass a boundary asked for: of the session folder (`SourceDiscovery.boundaryAsked`), or of the other worktrees (`WorktreeStart.boundary`). */
+-  readonly boundary?: boolean;
+   /**
+    * The auditor's view the session folder's walk asked of what it found (`SourceWalk.view`), made as it starts, which
+    * groups the walk's paths by checkout too (`#byOwningCheckout`). None for the walk of the other worktrees, which one
+@@ -1597,57 +1578,6 @@ function leftToCommands(walk: WalkStart, scan: SourceScan, commandSince: number
+   };
+   return [...walkedPaths(walk, scan.sources)].filter(path => walk.previous.has(path) && writtenSince(path));
+ }
+-/**
+- * Whether `walk`, a pass a boundary asked for, leaves `current`, a source a shell command may be writing, to a later walk
+- * again, noting the stamp it found. A source whose stamp has not moved since such a pass left it, and is older than that
+- * pass's start, is taken whatever command runs: a command still writing it moves its stamp, and a call whose result is
+- * not coming (one at its permission prompt) holds no change past two boundaries. A pass no boundary asked for (the
+- * reader's first, the one after a baseline) may run with no write between it and the next, so it notes nothing
+- * (`WalkStart.boundary`). One with no stamp, or smaller than the session saw it, stays left (`growingStamp`).
+- */
+-function leftAgain(left: Map<string, LeftStamp>, path: string, current: Source | undefined, walk: WalkStart): boolean {
+-  const stamp = growingStamp(walk.previous.get(path)?.stamp, current);
+-  if (stamp === undefined) return true;
+-  if (stampHeld(left.get(path), stamp, current?.modifiedAt, walk.observedAt)) return false;
+-  left.set(path, { stamp, before: walk.observedAt });
+-  return true;
+-}
+-/**
+- * The stamp of `current`, unless it holds fewer bytes than `seen`, the stamp of what the session saw of it before, or
+- * either is missing. A command that empties a file and writes it whole as it ends (a program whose buffered output is
+- * sent to the file) leaves it empty, its stamp still, for as long as it runs; one that writes a file in parts leaves the
+- * first part still between them. Neither is an edit to take before the command's result.
+- */
+-function growingStamp(seen: string | undefined, current: Source | undefined): string | undefined {
+-  const stamp = current?.stamp;
+-  return stamp !== undefined && seen !== undefined && stampSize(seen) <= stampSize(stamp) ? stamp : undefined;
+-}
+-/**
+- * Whether `stamp` is the one an earlier pass left, and older than that pass's start (the racy rule of `staleStamp`). The
+- * stamp catches a write that keeps the file's times, as a copy that keeps its source's times does where no change time
+- * is kept; the time, a rewrite of the same size within the tick that pass began in. A note of the pass begun at
+- * `startedAt` is no earlier pass's: a take asks once as it keeps the reader's view and once as it finds the changes.
+- */
+-function stampHeld(earlier: LeftStamp | undefined, stamp: string, modifiedAt: number | undefined, startedAt: number): boolean {
+-  return earlier !== undefined && earlier.before < startedAt && earlier.stamp === stamp && modifiedAt !== undefined && modifiedAt < earlier.before;
+-}
+-/**
+- * Whether `walk` leaves a source, `current` as it found it, to a shell command that may still be writing it
+- * (`commandWriting`): in a pass a boundary asked for, only while `leftAgain` does. No command ran through a walk with
+- * none since, so no note of an earlier walk is asked again.
+- */
+-function commandHolds(discovery: SourceDiscovery, walk: WalkStart): (path: string, current: Source | undefined) => boolean {
+-  const commandSince = discovery.toolCalls.commandSince(walk.callsEnded);
+-  if (commandSince === undefined) discovery.leftStamps.clear();
+-  const written = commandWriting(commandSince, walk);
+-  return (path, current) => written(path, current) && (walk.boundary !== true || leftAgain(discovery.leftStamps, path, current, walk));
+-}
+-/** Whether a boundary asked for the pass or walk beginning now; the next counts as one only if a boundary asks again. */
+-function boundaryPass(asking: { boundaryAsked: boolean }): boolean {
+-  const asked = asking.boundaryAsked;
+-  asking.boundaryAsked = false;
+-  return asked;
+-}
+ /**
+  * `unread` with each of `noticed` as a pass of those paths found it (`found`); the rest as the last walk found them. A
+  * path the pass read is taken out, so one the last walk left unread for its size and the pass found readable or gone is
+@@ -2977,8 +2907,6 @@ export class CodeRuleBridge {
+       notices: new SessionNotices(root, { fullWalkMs: WORKTREE_FULL_WALK_MS }),
+       ignoreFiles: new WorktreeLooks(),
+       commandDuringPass: false,
+-      leftStamps: new Map(),
+-      boundaryAsked: false,
+       quiet: new Map(),
+       passes: 0,
+       stopFollowingRemovals: onCheckoutRemoval((removed, reason) => {
+@@ -3622,10 +3550,9 @@ export class CodeRuleBridge {
+   async finish(toolCallId: string, failed = false, options: FinishOptions = {}): Promise<readonly CodeRuleResponse[]> {
+     const discovery = this.#requireDiscovery();
+     const at = await this.#toolCallClock();
+-    // Every call's window ends at its result: a walk then checks what a command left running in the background writes,
+-    // as it checks an editor's save. The command's claim on its checkout lasts until `backgroundEnded`.
+-    discovery.toolCalls.finish(this.#callKey(toolCallId), at);
++    // A command left running in the background goes on after its result: it ends at `backgroundEnded`.
+     if (!this.#background.has(toolCallId)) {
++      discovery.toolCalls.finish(this.#callKey(toolCallId), at);
+       this.#finishClaim(toolCallId, at, options.interrupted === true ? "interrupted" : failed ? "failed" : "ok");
+     }
+     if (this.#commands.delete(toolCallId)) {
+@@ -4195,11 +4122,8 @@ export class CodeRuleBridge {
+   ): Promise<void> {
+     const budget = Promise.withResolvers<boolean>();
+     const timer = waitTimer(this.#discoveryWaitMs, () => budget.resolve(false));
+-    const asked = (reader: SourceDiscovery): Promise<void> => {
+-      reader.boundaryAsked = true;
+-      reader.worktrees.boundaryAsked = true;
+-      return this.#requestDiscovery(reader, checkpoint, checkpoint !== "edit" && !reader.wholePreparing);
+-    };
++    const asked = (reader: SourceDiscovery): Promise<void> =>
++      this.#requestDiscovery(reader, checkpoint, checkpoint !== "edit" && !reader.wholePreparing);
+     try {
+       const walks = Promise.all([discovery, ...this.#otherReaders(discovery)].map(asked));
+       const walked = await Promise.race([walks.then(() => true), budget.promise]);
+@@ -4696,7 +4620,7 @@ export class CodeRuleBridge {
+     }
+     const start: WorktreeStart = {
+       worktrees: new Set(discovery.worktrees.roots), listed: new Map(discovery.worktrees.listed), versions: new Map(discovery.versions),
+-      callsEnded: discovery.toolCalls.ends, boundary: boundaryPass(discovery.worktrees),
++      callsEnded: discovery.toolCalls.ends,
+     };
+     const rules = { current: false };
+     return {
+@@ -4747,8 +4671,6 @@ export class CodeRuleBridge {
+    * pass a turn's end asked whole (`wholeAsked`), and every one the notices cannot vouch for, reads the whole folder.
+    */
+   async #walkSources(discovery: SourceDiscovery, checkpoint: DiscoveryCheckpoint, wholeAsked: boolean): Promise<void> {
+-    // Taken as the pass takes what was asked of it (`#discoveryPass`), before anything here waits.
+-    const boundary = boundaryPass(discovery);
+     const whole = readsWholeFolder(discovery, wholeAsked);
+     // Start the watch with the baseline so its follow-up pass can confirm the Linux folder watches before a command result needs them.
+     this.#watchSessionFolder(discovery);
+@@ -4766,7 +4688,6 @@ export class CodeRuleBridge {
+       ...await this.#readCheckouts(discovery),
+       callsEnded: discovery.toolCalls.ends,
+       observedAt: await filesystemClock(),
+-      boundary,
+     };
+     discovery.wholePreparing = false;
+     const { walk, scan, seen } = await this.#scanPass(discovery, start, worktrees, reads);
+@@ -5060,7 +4981,7 @@ export class CodeRuleBridge {
+     const gone = await this.#lookLeftOut(discovery, start, leftOut, previous);
+     const walk: WalkStart = {
+       inSession: false, baseline: false, checkpoint: "edit", worktrees: new Set(snapshots.keys()), previous, versions: start.versions,
+-      heads, unmerged, callsEnded: start.callsEnded, observedAt, listed: start.listed, listedAtFirstSight, boundary: start.boundary,
++      heads, unmerged, callsEnded: start.callsEnded, observedAt, listed: start.listed, listedAtFirstSight,
+     };
+     const views = await this.#readTakenTexts(discovery, walk, scan, found);
+     // Not this take's: the reader keeps what it saw of them (`#takeSnapshots`).
+@@ -5116,10 +5037,9 @@ export class CodeRuleBridge {
+ 
+   /**
+    * Asks one `lstat` through the thread pool of each source of `leftOut`, the sources the session saw that the read left
+-   * out, in waves as the walk reads files, until the walk is abandoned; none while a shell command runs through the
+-   * walk: a source with no stamp stays left to a later walk however many boundaries pass (`leftAgain`), so one removed
+-   * meanwhile is found gone at the first walk no command runs through (`#toolChanges`). A regular file there stays as
+-   * the session saw it, out of the walk; one the `lstat` cannot judge (`entryAt`) goes into `previous`, for the read
++   * out, in waves as the walk reads files, until the walk is abandoned; none while a shell command of the session runs
++   * through the walk, which leaves every source to the next walk (`#toolChanges`). A regular file there stays as the
++   * session saw it, out of the walk; one the `lstat` cannot judge (`entryAt`) goes into `previous`, for the read
+    * `#keepSeenStill` makes of each source the snapshot lacks. Returns those found gone.
+    */
+   async #lookLeftOut(
+@@ -5174,9 +5094,8 @@ export class CodeRuleBridge {
+     found: ReadonlyMap<string, WorktreeFindings>,
+   ): Promise<Map<string, ObservedSource | undefined>> {
+     const kept = new Map<string, ObservedSource | undefined>();
+-    // While a shell command runs through the walk, a source the snapshot lacks has no stamp a later walk could take it
+-    // by (`leftAgain`), so it stays left whatever a read finds (`#toolChanges`): asking would cost an owner lookup of
+-    // each on the daemon's thread at every walk the command spans.
++    // A shell command of the session that ran through the walk leaves each source to the next walk whatever a read finds
++    // (`#toolChanges`): asking would cost an owner lookup of each on the daemon's thread at every walk it spans.
+     const unasked = discovery.toolCalls.commandSince(walk.callsEnded) !== undefined;
+     if (!await this.#keepSeenStill(discovery, { walk, scan, unasked }, kept) || !await this.#rereadMissingTexts(discovery, walk, scan, kept)) return kept;
+     const listed = await this.#firstSeenInWorktrees(discovery, walk, scan, found);
+@@ -5217,14 +5136,13 @@ export class CodeRuleBridge {
+ 
+   /**
+    * Rereads each source of `scan` the walk kept no text of (`#textMissing`) as the session reads it now (`takeReread`).
+-   * One the take leaves to a shell command of the session that may still be writing it (`commandHolds`) goes into
+-   * `kept` unread, with what the session saw of it: the take would leave it to the next walk whatever a read found
+-   * (`#toolChanges`), and the read would cost two owner lookups on the daemon's thread at every walk the command spans.
+-   * One whose stamp a walk a boundary asked for finds as an earlier such walk noted it is read: the take takes it now.
+-   * Returns false once the discovery is abandoned.
++   * One a shell command of the session may still be writing (`commandWriting`) goes into `kept` unread, with what the
++   * session saw of it: the take would leave it to the next walk whatever a read found (`#toolChanges`), and the read
++   * would cost two owner lookups on the daemon's thread at every walk the command spans. Returns false once the
++   * discovery is abandoned.
+    */
+   async #rereadMissingTexts(discovery: SourceDiscovery, walk: WalkStart, scan: SourceScan, kept: Map<string, ObservedSource | undefined>): Promise<boolean> {
+-    const written = commandHolds(discovery, walk);
++    const written = commandWriting(discovery.toolCalls.commandSince(walk.callsEnded), walk);
+     for (const [path, after] of scan.sources) {
+       if (this.#abandoned(discovery)) return false;
+       if (!this.#textMissing(discovery, walk, after)) continue;
+@@ -5847,15 +5765,14 @@ export class CodeRuleBridge {
+    * any time, for a source with no stamp: one gone, or one the walk failed to stat or read): it may have been part way
+    * through writing the source as the walk read it. A walk that took it would audit a half-written file as the
+    * session's edit, and the command's result would measure the rest of its change from that. That holds only of a
+-   * source the session has observed, and only while its stamp moves or it is smaller than the session saw it
+-   * (`leftAgain`); the walk at the command's result, or the next one, takes the change whole, from what the session saw
+-   * before.
++   * source the session has observed; the walk at the command's result, or the next one, takes the change whole, from
++   * what the session saw before.
+    */
+   #toolChanges(discovery: SourceDiscovery, walk: WalkStart): (path: string, current: Source | undefined) => boolean {
+     const pendingPaths = this.#pendingPaths();
+-    const leftToCommand = commandHolds(discovery, walk);
++    const written = commandWriting(discovery.toolCalls.commandSince(walk.callsEnded), walk);
+     return (path, current) => discovery.versions.get(path) !== walk.versions.get(path) || pendingPaths.has(path)
+-      || discovery.rewinding.has(path) || leftToCommand(path, current);
++      || discovery.rewinding.has(path) || written(path, current);
+   }
+ 
+   /** The paths a tool call in progress has captured: its finish, not a walk, reports them (a rollback's are `rewinding`). */
+diff --git a/src/engine/file-stamp.ts b/src/engine/file-stamp.ts
+index a4ecb1ddc84c..30ba6c358804 100644
+--- a/src/engine/file-stamp.ts
++++ b/src/engine/file-stamp.ts
+@@ -15,8 +15,3 @@ export function stampTime(stamp: string): number {
+   const [, , , mtimeMs, ctimeMs] = stamp.split(":");
+   return Math.max(Number(mtimeMs), Number(ctimeMs));
+ }
+-
+-/** The size in bytes `stamp` (`fileStamp`) holds. */
+-export function stampSize(stamp: string): number {
+-  return Number(stamp.split(":")[2]);
+-}

@@ -1,0 +1,13 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index 666c05c382e4..2df00efc2fb8 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -1629,7 +1629,7 @@ function growingStamp(seen: string | undefined, current: Source | undefined): st
+  * `startedAt` is no earlier pass's: a take asks once as it keeps the reader's view and once as it finds the changes.
+  */
+ function stampHeld(earlier: LeftStamp | undefined, stamp: string, modifiedAt: number | undefined, startedAt: number): boolean {
+-  return earlier !== undefined && earlier.before < startedAt && earlier.stamp === stamp && modifiedAt !== undefined && modifiedAt < earlier.before;
++  return earlier !== undefined && earlier.stamp === stamp && modifiedAt !== undefined && modifiedAt < earlier.before;
+ }
+ /**
+  * Whether `walk` leaves a source, `current` as it found it, to a shell command that may still be writing it
