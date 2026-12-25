@@ -343,7 +343,7 @@ jobs:
               scope += "-no-rust"
           plan = {"head": head, "base": base, "whole": whole, "files": files, "scope": scope,
                   "base_engine": next(s["engine"] for s in sides if s["name"] == "base"),
-                  "workflow_sha": os.environ["WORKFLOW_SHA"], "reused_base": reused,
+                  "workflow_sha": os.environ["WORKFLOW_SHA"], "reused_base": reused, "repeats": repeating and head != base,
                   "kept_key": f"fork-ci-base-{base}-{scope}-{os.environ['WORKFLOW_SHA'][:12]}",
                   "sides": names, "matrices": matrices, "unit_shards": unit_shards,
                   "windows_shards": windows_shards, "legs": legs}
@@ -398,9 +398,11 @@ jobs:
               plan = json.load(handle)
           plan["kept"] = os.environ["KEPT"] == "true"
           matrices = plan["matrices"]
-          if plan["kept"] or plan["reused_base"]:
+          # Repeats run at the head alone: main's side would take as many runners again, 3 hours each, and is read only for
+          # a round that failed, whose result then says main gave none (one narrow run at main answers that).
+          if plan["kept"] or plan["reused_base"] or plan["repeats"]:
               for kind in matrices:
-                  if plan["reused_base"] or kind not in ("rust-windows", "rust-macos"):
+                  if plan["reused_base"] or plan["repeats"] or kind not in ("rust-windows", "rust-macos"):
                       matrices[kind] = [s for s in matrices[kind] if s["name"] != "base"]
           engines = []
           for kind, runner, label in (("build", "ubuntu-24.04", "linux"), ("windows", "windows-2025", "windows")):
