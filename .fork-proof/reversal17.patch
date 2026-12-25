@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -1191,7 +1191,7 @@
+    */
+   #firstListing(own: OwnListing, begun: WalkBegun, head: string | undefined, watchers: readonly WatcherWalk[]): FirstListing | undefined {
+     const since = begun.firstSeen.get(own.root);
+-    if (since === undefined || head === undefined || this.#kept.has(own.root)) return undefined;
++    if (since === undefined || head === undefined) return undefined;
+     return firstListing(own, { head, since, watchers });
+   }
+ 
