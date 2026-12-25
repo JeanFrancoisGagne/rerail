@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -5145,7 +5145,7 @@
+       // Only what the session saw itself: one its last snapshot held and this one lacks, a later read found gone.
+       if (scan.sources.has(path) || !this.#observed.has(path)) continue;
+       if (this.#abandoned(discovery)) return false;
+-      if (await this.#stillThere(discovery.root, path, left(before))) kept.set(path, before);
++      if (await this.#stillThere(discovery.root, path, left(undefined))) kept.set(path, before);
+     }
+     return true;
+   }

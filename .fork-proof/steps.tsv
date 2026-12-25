@@ -1,0 +1,18 @@
+build	900	-	npm run build:js
+verify-head	300	build	bash "$STEP_FILES/verify-source.sh" HEAD
+green-1	1200	build	npx vitest run --maxWorkers=2 test/engine/code-rule/many-worktrees/seen-sources-walk-cost.test.ts test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts test/engine/code-rule/bridge/unreadable-walks.test.ts
+m-left-size	900	green-1	bash "$STEP_FILES/judge-mutant.sh" m-left-size.patch test/engine/code-rule/bridge/unreadable-walks.test.ts
+m-applied-b	900	green-1	bash "$STEP_FILES/judge-mutant.sh" m-applied.patch test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts
+m-applied	900	green-1	bash "$STEP_FILES/probe-patch.sh" m-applied.patch bash "$STEP_FILES/judge.sh" 'the reader kept nothing' failed 1
+red-b6db9	900	green-1	bash "$STEP_FILES/probe-patch.sh" red-b6db9.patch bash "$STEP_FILES/judge.sh" 'ran through its passes ends' failed 3
+m-pass-read	900	green-1	bash "$STEP_FILES/probe-patch.sh" m-pass-read.patch bash "$STEP_FILES/judge.sh" 'ran through its passes ends' failed 3
+m-pass-decides	900	green-1	bash "$STEP_FILES/probe-patch.sh" m-pass-decision.patch bash "$STEP_FILES/judge.sh" 'ran through its passes ends' failed 3
+m-take-decides	900	green-1	bash "$STEP_FILES/probe-patch.sh" m-take-decision.patch bash "$STEP_FILES/judge.sh" 'asks the disk nothing of the files gone there|ran through its walks ends' failed 2
+m-look-left-out	900	green-1	bash "$STEP_FILES/probe-patch.sh" m-look-left-out.patch bash "$STEP_FILES/judge.sh" 'asks the disk nothing of the files gone there' failed 1
+m-keep-seen-still	900	green-1	bash "$STEP_FILES/probe-patch.sh" m-keep-seen-still.patch bash "$STEP_FILES/judge.sh" 'asks the disk nothing of the files gone there' failed 1
+m-reread	900	green-1	bash "$STEP_FILES/probe-patch.sh" m-reread.patch bash "$STEP_FILES/judge.sh" 'ran through its walks ends' failed 1
+green-2	1200	build	npx vitest run --maxWorkers=2 test/engine/code-rule/many-worktrees/seen-sources-walk-cost.test.ts test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts test/engine/code-rule/bridge/unreadable-walks.test.ts
+green-3	1200	build	npx vitest run --maxWorkers=2 test/engine/code-rule/many-worktrees/seen-sources-walk-cost.test.ts test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts test/engine/code-rule/bridge/unreadable-walks.test.ts
+verify-restored	300	-	bash "$STEP_FILES/verify-source.sh" HEAD
+walks	2400	verify-restored	npx vitest run --maxWorkers=2 test/engine/attribution test/engine/code-rule/worktree-walks test/engine/code-rule/bridge/worktrees-walks.test.ts
+bridge	2400	verify-restored	npx vitest run --maxWorkers=2 test/engine/code-rule/bridge

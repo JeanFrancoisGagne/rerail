@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -5082,7 +5082,7 @@
+     previous: Map<string, ObservedSource>,
+   ): Promise<Map<string, ObservedSource>> {
+     const gone = new Map<string, ObservedSource>();
+-    const asked = [...leftOut].filter(([, before]) => !left(before));
++    const asked = [...leftOut].filter(() => !left(undefined));
+     while (asked.length > 0 && !this.#abandoned(discovery)) {
+       const wave = asked.splice(0, OBSERVATION_CONCURRENCY);
+       const entries = await Promise.all(wave.map(([path]) => entryAt(join(discovery.root, path))));

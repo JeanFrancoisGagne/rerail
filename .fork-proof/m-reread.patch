@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -5172,7 +5172,7 @@
+       if (this.#abandoned(discovery)) return false;
+       if (!this.#textMissing(discovery, walk, after)) continue;
+       const before = walk.previous.get(path);
+-      if (left(before, after)) kept.set(path, before);
++      if (left(undefined, after)) kept.set(path, before);
+       else takeReread(path, await this.#reread(discovery, after), walk, scan, kept);
+     }
+     return true;

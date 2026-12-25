@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -539,7 +539,7 @@
+  * at all (`unreadFile`), and the pass after the command reads them.
+  */
+ function leftUnread(location: SourceLocation, info: FoundEntry, previous: ObservedSource | undefined): Pick<Source, "digest" | "readError"> {
+-  return !location.unlisted && info.size > MAX_SOURCE_BYTES ? { readError: OVERSIZE_ERROR } : knownDigest(previous);
++  return knownDigest(previous);
+ }
+ /** A read file that is no source text: nothing, for an unlisted binary one, else a read error. Undefined for text. */
+ function nonText(location: SourceLocation, source: Buffer): Pick<Source, "readError"> | undefined {

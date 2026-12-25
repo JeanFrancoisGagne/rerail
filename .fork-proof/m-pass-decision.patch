@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -4715,7 +4715,7 @@
+       // Read before the walk, so a move or conflict the walk only partly saw is still one to the next.
+       ...await this.#readCheckouts(discovery),
+       callsEnded: discovery.toolCalls.ends,
+-      commandSince: discovery.baselineComplete ? discovery.toolCalls.commandSince(discovery.toolCalls.ends) : undefined,
++      commandSince: undefined,
+       observedAt: await filesystemClock(),
+     };
+     discovery.wholePreparing = false;

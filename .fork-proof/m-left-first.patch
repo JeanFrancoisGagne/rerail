@@ -1,0 +1,14 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -6327,9 +6327,9 @@
+     if (!walk.view.acceptsPath(location.path)) return { ...stamped, ...knownDigest(previous) };
+     // Set aside unread, as the apply would set aside whatever a read found: by its stamp, the pass after reads it by name
+     // (`leftToCommands`).
+-    if (walk.leftToCommand(previous, { modifiedAt })) return { ...stamped, modifiedAt, ...leftUnread(location, info, previous) };
+     const unread = await unreadFile(location, info);
+     if (unread !== undefined) return { ...stamped, modifiedAt, ...unread };
++    if (walk.leftToCommand(previous, { modifiedAt })) return { ...stamped, modifiedAt, ...leftUnread(location, info, previous) };
+     return await walk.buffers.lend(
+       location.absolute, info.size, async read => await this.#readObservedFile(walk, location, { ...stamped, modifiedAt }, previous, read),
+     );
