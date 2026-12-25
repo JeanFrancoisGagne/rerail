@@ -302,15 +302,17 @@ function recordedChecks(): () => Check[] {
 
 /**
  * Four sources in `folder`'s `src`, each named `m<n>.<extension>`, committed, and a branch `landed` that changes each,
- * with `folder` at the commit before it: checking `landed` out moves all four.
+ * with `folder` at the commit before it: checking `landed` out moves all four. Each grows by a byte (`m = 0` to
+ * `m = 10`), or with `shorter` loses one (`m = 10` to `m = 0`).
  */
-async function landedBranch(folder: string, extension = "py"): Promise<string[]> {
+async function landedBranch(folder: string, extension = "py", shorter = false): Promise<string[]> {
   const moved = [0, 1, 2, 3].map(index => join(folder, "src", `m${index}.${extension}`));
-  for (const [index, path] of moved.entries()) await writeFile(path, `m = ${index}\n`);
+  const [base, landed] = shorter ? [10, 0] : [0, 10];
+  for (const [index, path] of moved.entries()) await writeFile(path, `m = ${index + base}\n`);
   git(folder, "add", "src");
   git(folder, "commit", "--quiet", "-m", "base");
   git(folder, "switch", "--quiet", "-c", "landed");
-  for (const [index, path] of moved.entries()) await writeFile(path, `m = ${index + 10}\n`);
+  for (const [index, path] of moved.entries()) await writeFile(path, `m = ${index + landed}\n`);
   git(folder, "commit", "--quiet", "-am", "landed");
   git(folder, "checkout", "--quiet", "--detach", "HEAD~1");
   return moved;
@@ -503,6 +505,48 @@ describe("a walk of the other worktrees, about the files a session saw there", (
     }
   });
 
+  it("reads each file Git made shorter there once, after a shell command of the session that ran through its walks ends, and measures a later write from what Git wrote", { timeout: 120_000 }, async () => {
+    const session = await sessionBesideWorktree();
+    try {
+      const moved = await landedBranch(session.w1, "py", true);
+      await turn(session);
+      const checks = recordedChecks();
+      await commandStarts(session, "long-command");
+      git(session.w1, "checkout", "--quiet", "--detach", "landed");
+
+      const first = await askedAbout(session, moved, async () => await shellCall(session));
+      const during = await askedAbout(session, moved, async () => {
+        await shellCall(session);
+        await shellCall(session);
+      });
+      const ended = await askedAbout(session, moved, async () => {
+        await commandEnds(session, "long-command");
+        await session.bridge.settleWorktreeWalk();
+      });
+      await commandStarts(session, "write-m0");
+      await writeFile(moved[0]!, "m = 0\nprint(m)\n");
+      await commandEnds(session, "write-m0");
+      await session.bridge.settleWorktreeWalk();
+
+      expect({ opens: { first: first.opens, ended: ended.opens }, during, checks: checks() }).toEqual({
+        // The command may be writing each file, so the walk after the move reads it and leaves it to a later walk. Each
+        // holds fewer bytes than the session saw, so no result's walk takes it while the command runs (`growingStamp`),
+        // and the next two walks leave it unread. The walk after the command ends reads each once.
+        opens: { first: 4, ended: 4 },
+        // Of each file, only each walk's own lstat (`lookAt`).
+        during: { ...NOTHING, promised: 8 },
+        // Git's writes are no one's edit to check; the next write, a call's that ran elsewhere, is checked as no one's,
+        // from what Git wrote.
+        checks: [{
+          attributed: { attribution: "unattributed", logReason: "unattributed" },
+          edits: [{ path: named(session, moved[0]!), previousText: "m = 0\n", generatedText: "m = 0\nprint(m)\n" }],
+        }],
+      });
+    } finally {
+      await session.runtime.dispose();
+    }
+  });
+
   it("forgets a file no rule reads once a walk no command runs through finds it gone, and asks after it no more", { timeout: 120_000 }, async () => {
     const session = await sessionBesideWorktree();
     try {
@@ -622,10 +666,10 @@ function outlivedAt(paths: readonly string[], windows: ToolCallWindows, key: str
 
 describe("a pass of the session folder, about the files a session saw there", () => {
   it.each([
-    { name: "a pass of the whole folder", rules: [printRule], extension: "py", watched: false, lastPassWhole: true, ended: 4 },
-    { name: "a pass of the paths notices named", rules: [printRule], extension: "py", watched: true, lastPassWhole: false, ended: 4 },
-    { name: "a file no language lists, under a rule that reads text", rules: [printTextRule], extension: "cfg", watched: false, lastPassWhole: true, ended: 8 },
-  ])("reads each file Git moved there once, after a shell command of the session that ran through its passes ends, and measures a later write from what Git wrote: $name", { timeout: 120_000 }, async ({ rules, extension, watched, lastPassWhole, ended }) => {
+    { name: "a pass of the whole folder", rules: [printRule], extension: "py", watched: false, lastPassWhole: true, read: 4 },
+    { name: "a pass of the paths notices named", rules: [printRule], extension: "py", watched: true, lastPassWhole: false, read: 4 },
+    { name: "a file no language lists, under a rule that reads text", rules: [printTextRule], extension: "cfg", watched: false, lastPassWhole: true, read: 8 },
+  ])("reads each file Git moved there once, at a later result that finds it unmoved while a shell command of the session runs, and measures a later write from what Git wrote: $name", { timeout: 120_000 }, async ({ rules, extension, watched, lastPassWhole, read }) => {
     const watch = watched ? toldWatch() : undefined;
     const session = await sessionBesideWorktree(rules, watch);
     try {
@@ -633,29 +677,30 @@ describe("a pass of the session folder, about the files a session saw there", ()
       const checks = recordedChecks();
       const passes = vi.spyOn(SessionNotices.prototype, "begin");
 
-      const during = await askedAbout(session, moved, async () => {
-        await shellCall(session);
-        await shellCall(session);
-      });
+      const first = await askedAbout(session, moved, async () => await shellCall(session));
+      const second = await askedAbout(session, moved, async () => await shellCall(session));
       const last = passes.mock.results.at(-1);
       const after = await askedAbout(session, moved, async () => await commandEnds(session, "long-command"));
       await commandWrites(session, moved[0]!, watch);
 
       expect({
-        during: { ...during, promised: during.promised > 0 },
+        first: { ...first, promised: first.promised > 0 },
+        second: second.opens,
         lastPassWhole: last?.type === "return" && last.value.whole,
         ended: after.opens,
         checks: checks(),
       }).toEqual({
-        // Each pass at a call's result while the command runs looks at each file and opens none, a file no language
-        // lists included: it leaves each to the pass after, as the command may be writing it. A pass of the whole
-        // folder looks at a file once (`lookAt`), one of the paths notices named twice (`noticedEntry`): with no watch
-        // every pass reads whole, and with one the pass after the first reads the paths the first left
-        // (`lastPassWhole`).
-        during: { ...NOTHING, promised: true },
+        // The pass at the first result while the command runs looks at each file and opens none, a file no language
+        // lists included: it leaves each to a later pass, as the command may be writing it, and notes its stamp. A pass
+        // of the whole folder looks at a file once (`lookAt`), one of the paths notices named twice (`noticedEntry`).
+        first: { ...NOTHING, promised: true },
+        // The pass at the next result finds each stamp as the first noted it and reads each once, to take it; a file no
+        // language lists, its first bytes then all of it. With no watch every pass reads whole, and with one the second
+        // reads the paths the first left (`lastPassWhole`).
+        second: read,
         lastPassWhole,
-        // The pass after the command reads each file once; a file no language lists, its first bytes then all of it.
-        ended,
+        // The pass after the command reads none of them again.
+        ended: 0,
         checks: writeFromGit(session, moved[0]!),
       });
     } finally {
