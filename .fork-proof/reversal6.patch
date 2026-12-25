@@ -1,0 +1,11 @@
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -1054,7 +1054,6 @@
+    */
+   async #readOnOnceTaken(partial: ReadonlySet<string>, walking: ReadonlyMap<Watching, WatcherWalk>): Promise<void> {
+     if (partial.size === 0) return;
+-    for (const watching of this.#watching) if ([...watching.worktrees].some(root => partial.has(root))) this.#request(watching);
+     await takenWithin([...walking.keys()].map(watching => watching.taking), this.#takeWaitMs);
+   }
+ 
