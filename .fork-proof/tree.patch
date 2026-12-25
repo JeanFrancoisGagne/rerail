@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -2181,7 +2181,7 @@
+     if (header === undefined || this.#length < header.bytes) return false;
+     this.#header = undefined;
+     const object = this.#bytes(header.bytes);
+-    part[this.#answered]!.take(object.subarray(0, header.tree ? -1 : 0), header.idBytes);
++    part[this.#answered]!.take(object.subarray(0, -1), header.idBytes);
+     this.#answered += 1;
+     if (this.#answered === part.length) this.#next();
+     return true;
