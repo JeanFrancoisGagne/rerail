@@ -165,9 +165,9 @@ describe("CodeRuleBridge", () => {
 
   // A pass no boundary asked for notes no stamp: here a look for a file a person changed, asked after a result as the
   // runtime asks it, walks between a command's emptying write and the next result. Had it noted the empty file, the
-  // walk at that result would take it as the session's edit. The tick folder puts that walk's start past the look's.
-  // With no watch every pass reads the whole folder, and the look's pass is the one that tells the session b.py is
-  // quiet, so it walked after the emptying write: no pass between the turn's and it may tell it first.
+  // walk at that result would take it as the session's edit. Each tick folder puts the next stamp past what came
+  // before: b.py's change past the write call's end, which would claim one stamped at it, so the look has a note to
+  // tell of, and the result's walk past the look's. The look's pass is the one that tells it, after the emptying write.
   it("leaves a file a command empties to its result, though a look for a quiet file walked between", async () => {
     const root = await workspace();
     const [path, other] = [join(root, "src", "a.py"), join(root, "src", "b.py")];
@@ -180,8 +180,9 @@ describe("CodeRuleBridge", () => {
     await bridge.begin("write-1", effectOf("write", { path: ["src/a.py", "src/b.py"] }), { path: ["src/a.py", "src/b.py"] });
     await Promise.all([writeFile(path, "x = 2\n"), writeFile(other, "x = 2\n")]);
     await bridge.finish("write-1");
-    await bridge.settleWalk();
-    await awaitClockAfter(other);
+    const ended = await mkdtemp(join(tmpdir(), "rerail-policy-tick-"));
+    directories.push(ended);
+    await awaitClockAfter(ended);
     await writeFile(other, "x = 3\n");
     await bridge.checkpoint("turn");
     await awaitClockAfter(path, other);
