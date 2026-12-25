@@ -1,0 +1,13 @@
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+index 059a2cfc28bb..3d51f23f7c90 100644
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -1191,7 +1191,7 @@ export class WorktreeWalks {
+       });
+       this.#owed.delete(root);
+     }
+-    return { ...findings, texts, partial: scan.partial, ...listings };
++    return { ...findings, texts, ...listings };
+   }
+ 
+   /** Observations still held for other linked checkouts of the same repository. */

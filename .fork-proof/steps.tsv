@@ -1,0 +1,36 @@
+build	900	-	npm run build:js
+src	300	build	bash "$STEP_FILES/verify-source.sh" HEAD
+green-1	900	build	npx vitest run --maxWorkers=2 test/engine/code-rule/worktree-walks/worktree-walks.test.ts
+red-start	1200	green-1	bash "$STEP_FILES/case.sh" red-start.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts red-case.txt failed 2
+walks	2400	build	npx vitest run --maxWorkers=2 test/engine/code-rule/worktree-walks
+bridge	2400	build	npx vitest run --maxWorkers=2 test/engine/code-rule/bridge
+attribution	1800	build	npx vitest run --maxWorkers=2 test/engine/code-rule/attribution
+green-2	900	build	npx vitest run --maxWorkers=2 test/engine/code-rule/worktree-walks/worktree-walks.test.ts
+green-3	900	build	npx vitest run --maxWorkers=2 test/engine/code-rule/worktree-walks/worktree-walks.test.ts
+reversal1	900	green-1	bash "$STEP_FILES/judge.sh" reversal1.patch
+reversal2	900	green-1	bash "$STEP_FILES/judge.sh" reversal2.patch
+reversal3	900	green-1	bash "$STEP_FILES/judge.sh" reversal3.patch
+reversal4	900	green-1	bash "$STEP_FILES/judge.sh" reversal4.patch
+reversal5	900	green-1	bash "$STEP_FILES/judge.sh" reversal5.patch
+reversal6	900	green-1	bash "$STEP_FILES/judge.sh" reversal6.patch
+reversal7	900	green-1	bash "$STEP_FILES/judge.sh" reversal7.patch
+reversal8	900	green-1	bash "$STEP_FILES/judge.sh" reversal8.patch
+reversal9	900	green-1	bash "$STEP_FILES/judge.sh" reversal9.patch
+reversal10	900	green-1	bash "$STEP_FILES/judge.sh" reversal10.patch
+reversal11	900	green-1	bash "$STEP_FILES/judge.sh" reversal11.patch
+reversal12	900	green-1	bash "$STEP_FILES/judge.sh" reversal12.patch
+reversal13	900	green-1	bash "$STEP_FILES/judge.sh" reversal13.patch
+reversal14	900	green-1	bash "$STEP_FILES/judge.sh" reversal14.patch
+reversal15	900	green-1	bash "$STEP_FILES/judge.sh" reversal15.patch
+reversal16	900	green-1	bash "$STEP_FILES/judge.sh" reversal16.patch
+reversal17	900	green-1	bash "$STEP_FILES/judge.sh" reversal17.patch
+reversal18	900	green-1	bash "$STEP_FILES/judge.sh" reversal18.patch
+reversal19	900	green-1	bash "$STEP_FILES/judge.sh" reversal19.patch
+reversal20	900	green-1	bash "$STEP_FILES/judge.sh" reversal20.patch
+reversal21	900	green-1	bash "$STEP_FILES/judge.sh" reversal21.patch
+reversal22	900	green-1	bash "$STEP_FILES/judge.sh" reversal22.patch
+reversal23	900	green-1	bash "$STEP_FILES/judge.sh" reversal23.patch
+reversal24	900	green-1	bash "$STEP_FILES/judge.sh" reversal24.patch
+b-putback	1200	bridge	bash "$STEP_FILES/case.sh" b-take-rereads.patch test/engine/code-rule/bridge/worktrees-walks.test.ts putback.txt failed 1
+a-committed	1200	bridge	bash "$STEP_FILES/case.sh" a-part-reads-git.patch test/engine/code-rule/bridge/worktrees-walks.test.ts committed.txt failed 1
+src-after	300	build	bash "$STEP_FILES/verify-source.sh" HEAD

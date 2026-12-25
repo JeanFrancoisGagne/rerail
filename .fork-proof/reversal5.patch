@@ -1,0 +1,13 @@
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+index 059a2cfc28bb..85a5294064e5 100644
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -533,7 +533,7 @@ function readAgain(scan: SourceScan): boolean {
+ /** The worktrees a walk left files of to the next walk, for room (`WorktreeFindings.partial`). */
+ function partialRoots(walk: WorktreeWalk): Set<string> {
+   if ("error" in walk) return new Set();
+-  return new Set([...walk.found].filter(([, findings]) => findings.partial === true).map(([root]) => root));
++  return new Set();
+ }
+ 
+ /** What a walk's Git lists of a worktree's checkouts for a session's first sight of it (`WorktreeFindings`). */

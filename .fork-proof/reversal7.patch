@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+index 059a2cfc28bb..93d4033d4fb3 100644
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -1018,7 +1018,6 @@ export class WorktreeWalks {
+     const partial = partialRoots(found);
+     if (partial.size === 0) return;
+     for (const watching of this.#watching) if ([...watching.worktrees].some(root => partial.has(root))) this.#request(watching);
+-    await Promise.all([...walking.keys()].map(async watching => await watching.taking));
+   }
+ 
+   /** Each open session's part in the walk beginning now; one that cannot say has its request dropped. */

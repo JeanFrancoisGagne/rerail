@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+index 059a2cfc28bb..dbe885559e48 100644
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -68,7 +68,6 @@ export class TextRoom {
+ 
+   /** Gives back room a read took (`take`) and kept no text in. */
+   give(bytes: number): void {
+-    this.#left += bytes;
+   }
+ }
+ 

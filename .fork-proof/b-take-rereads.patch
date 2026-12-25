@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index 763080c7d9f4..f6e7ffde8054 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -633,6 +633,7 @@ function observedText(walk: SourceWalk, stamped: StampedSource, previous: Observ
+  * worktree before the walk read the file, so it judged the text the walk read.
+  */
+ function readText(walk: SourceWalk, stamped: StampedSource, previous: ObservedSource | undefined, read: LentBytes): Source {
++  if (walk.firstListing !== undefined) return { ...stamped, digest: sha256(read.bytes) };
+   if (walk.firstListing?.leaves(stamped.path) === true && unwrittenSinceWalk(stamped)) return { ...stamped, digest: sha256(read.bytes) };
+   return observedText(walk, stamped, previous, read);
+ }

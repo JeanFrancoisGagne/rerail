@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+index 059a2cfc28bb..44848d541615 100644
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -1004,7 +1004,6 @@ export class WorktreeWalks {
+     if (walking.size === 0) return askers;
+     const found = await this.#read(walking);
+     for (const [watching, walk] of walking) this.#deliver(watching, { walk, found, answers: answers.get(watching)! });
+-    await this.#readOnOnceTaken(found, walking);
+     return askers;
+   }
+ 

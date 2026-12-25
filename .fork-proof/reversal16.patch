@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index f26f8f7a2979..7b90d1e3ff20 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -650,7 +650,6 @@ async function lendInRoom(
+   let kept = false;
+   try {
+     const source = await lend();
+-    kept = source?.text !== undefined;
+     return source;
+   } finally {
+     if (!kept) room.give(size);

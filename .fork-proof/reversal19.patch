@@ -1,0 +1,13 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index f26f8f7a2979..6d722524efaa 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -2268,7 +2268,7 @@ function walkKeeps(discovery: SourceDiscovery, walk: WalkStart, root: string): b
+  * holds `HEAD`'s blob, for Git's.
+  */
+ function heldWhole(discovery: SourceDiscovery, walk: WalkStart, worktree: string): boolean {
+-  return walk.partial?.has(worktree) !== true && walkHeld(discovery, walk, worktree);
++  return walkHeld(discovery, walk, worktree);
+ }
+ /** The worktrees whose first sight the take of `walk` ends: each the session walked for the whole walk, read whole (`WalkStart.partial`). */
+ function firstSightsEnded(walk: WalkStart, gone: ReadonlySet<string>): string[] {

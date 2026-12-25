@@ -1,0 +1,13 @@
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+index 059a2cfc28bb..7c7446d14c47 100644
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -1187,7 +1187,7 @@ export class WorktreeWalks {
+     };
+     if (this.#watched(root)) {
+       this.#kept.set(root, {
+-        commonGit: scan.strings?.commonGit, findings, retry: readAgain(scan), skipped: state.skipped, look: state.look, readAt, trackedIgnored: state.trackedIgnored,
++        commonGit: scan.strings?.commonGit, findings, retry: retried(scan), skipped: state.skipped, look: state.look, readAt, trackedIgnored: state.trackedIgnored,
+       });
+       this.#owed.delete(root);
+     }

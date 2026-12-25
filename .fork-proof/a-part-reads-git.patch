@@ -1,0 +1,13 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index 763080c7d9f4..0889182a2221 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -380,7 +380,7 @@ async function readGitState(discovery: SourceDiscovery, checkout: string): Promi
+   const { git } = discovery;
+   const head = await git.run(signal => readGitHead(checkout, { signal }));
+   if (head === undefined) return undefined;
+-  const from = discovery.heads.get(checkout);
++  const from = discovery.heads.get(checkout) ?? head;
+   const unmerged = await readUnmergedView(discovery, checkout);
+   const moved = from !== head;
+   const committed = moved && await git.run(signal => headMovedOnlyByCommits(checkout, from, { signal }));

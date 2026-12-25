@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+index 059a2cfc28bb..ea0cc4429174 100644
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -1017,7 +1017,6 @@ export class WorktreeWalks {
+   async #readOnOnceTaken(found: WorktreeWalk, walking: ReadonlyMap<Watching, WatcherWalk>): Promise<void> {
+     const partial = partialRoots(found);
+     if (partial.size === 0) return;
+-    for (const watching of this.#watching) if ([...watching.worktrees].some(root => partial.has(root))) this.#request(watching);
+     await Promise.all([...walking.keys()].map(async watching => await watching.taking));
+   }
+ 

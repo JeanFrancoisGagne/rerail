@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+index 059a2cfc28bb..6e473fa1b2a4 100644
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -61,7 +61,6 @@ export class TextRoom {
+ 
+   /** Takes room for a text of at most `bytes`; false, taking none, when they do not fit beside the text already kept. */
+   take(bytes: number): boolean {
+-    if (bytes > this.#left && this.#left < this.#bytes) return false;
+     this.#left -= bytes;
+     return true;
+   }
