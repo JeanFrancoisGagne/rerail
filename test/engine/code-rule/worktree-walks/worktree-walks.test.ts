@@ -1,10 +1,12 @@
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { mkdir, writeFile } from "node:fs/promises";
 import { setImmediate as immediate } from "node:timers/promises";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { CodeRuleBridge, type SourceObservationCache } from "../../../../src/engine/code-rule/code-rule-bridge.js";
-import { WorktreeWalks, type ReadTurn, type WatcherWalk, type WorktreeWatcher } from "../../../../src/engine/code-rule/worktree-walks.js";
+import { WorktreeNotices } from "../../../../src/engine/code-rule/worktree-notices.js";
+import { TextRoom, WorktreeWalks, type ReadTurn, type WatcherWalk, type WorktreeWatcher } from "../../../../src/engine/code-rule/worktree-walks.js";
+import { StampTreeWatch } from "./support/stamp-tree-watch.js";
 import { counted } from "./support/worktree-walks-mocks.js";
 import { effectOf } from "../../../support/engine/tool-effects.js";
 import { attributed, audited, audits, awaitClockAfter, daemonOf, daemons, declaring, edits, git, holdListing, holdOpening, listings, opened, reads, registerWorktreeWalksCleanup, releases, repository, session, shell, texts, turn, within, type Rules, type Session } from "./support/worktree-walks-harness.js";
@@ -17,6 +19,14 @@ vi.mock("../../../../src/engine/git.js", async importOriginal => (await import("
 vi.setConfig({ testTimeout: 60_000 });
 
 registerWorktreeWalksCleanup();
+
+/** The files `twoBranches` commits in `src/`, each `TWO_BRANCH_FILE_BYTES` long on both branches. */
+const TWO_BRANCH_FILES = ["f0.py", "f1.py", "f2.py", "f3.py", "f4.py", "f5.py"];
+const TWO_BRANCH_FILE_BYTES = 23;
+/** The files a command of `commandLook` writes in the worktree's `src/`, each `TWO_BRANCH_FILE_BYTES` long. */
+const COMMAND_FILES = ["h0.py", "h1.py", "h2.py", "h3.py", "h4.py", "h5.py"];
+/** Files of the same size another writer leaves in the worktree's `src/` before the command (`CommandLook.others`). */
+const OTHER_FILES = ["g0.py", "g1.py", "g2.py", "g3.py", "g4.py", "g5.py"];
 
 describe("WorktreeWalks", () => {
   it("holds one observation of each file of the worktrees its sessions watch, however many sessions watch them", async () => {
@@ -201,6 +211,40 @@ describe("WorktreeWalks", () => {
     const unwritten = names.filter(name => !written.includes(name)).map(name => join(worktree, name));
     expect({ reads: unwritten.map(file => reads.get(file)), kept: files.reduce((bytes, file) => bytes + (texts.get(file) ?? 0), 0) })
       .toEqual({ reads: unwritten.map(() => 1), kept });
+  });
+
+  // A walk keeps each text a session may take until every session has taken it, and a session takes every file of a
+  // worktree Git added since it opened once a command commits there, and every file a branch switch rewrote. With room
+  // for two files' text, the walk reads two, leaves the rest unread for the next walk, which begins once the session has
+  // taken this one, and the session judges each part from the HEAD it judged the first from, its first sight of a new
+  // worktree open until the last: each file is read once and judged as one walk with room for all judges it, the files
+  // the command wrote and committed as its own, those another writer wrote before it as that writer's first sight.
+  it.each<CommandLook>([
+    {
+      command: "writes and commits in a worktree Git added since the session opened", known: false, others: OTHER_FILES,
+      read: ["a.py", ...TWO_BRANCH_FILES, ...OTHER_FILES, ...COMMAND_FILES],
+      run: worktree => {
+        git(worktree, "add", ...COMMAND_FILES.map(name => `src/${name}`));
+        git(worktree, "commit", "--quiet", "-m", "written");
+      },
+    },
+    {
+      command: "writes and switches the branch of a worktree the session knows", known: true, others: [], read: [...TWO_BRANCH_FILES, ...COMMAND_FILES],
+      run: worktree => git(worktree, "switch", "--quiet", "two"),
+    },
+  ])("holds two files' text at once with room for two after a command $command, and judges each file as one walk would", async command => {
+    const whole = await commandLook(command);
+    expect(await commandLook(command, 2 * TWO_BRANCH_FILE_BYTES)).toEqual({ ...whole, held: 2 * TWO_BRANCH_FILE_BYTES });
+  });
+
+  // A read takes room before it reads a file whose text it may keep, and gives back what it kept no text in, as for a
+  // file Git's listing names at HEAD; the first text always fits, so each walk reads on.
+  it("fits a text in a walk's room beside the texts taken and not given back, and always the first", () => {
+    const room = new TextRoom(2 * TWO_BRANCH_FILE_BYTES);
+    const fits = [room.take(TWO_BRANCH_FILE_BYTES), room.take(TWO_BRANCH_FILE_BYTES), room.take(TWO_BRANCH_FILE_BYTES)];
+    room.give(TWO_BRANCH_FILE_BYTES);
+    fits.push(room.take(TWO_BRANCH_FILE_BYTES), new TextRoom(TWO_BRANCH_FILE_BYTES).take(2 * TWO_BRANCH_FILE_BYTES));
+    expect(fits).toEqual([true, true, false, true, true]);
   });
 
   // The evaluator still holds the text a session's edit left of a file in a worktree Git removed and added again at its
@@ -698,6 +742,101 @@ function takeTurns(): { take: () => number[]; stop: () => void } {
   };
   subscribe("rerail:worktree-walks", listener);
   return { take: () => turns.splice(0), stop: () => unsubscribe("rerail:worktree-walks", listener) };
+}
+
+/** A Python file defining `name` to return `value`: `TWO_BRANCH_FILE_BYTES` long for a name of two characters and a digit. */
+function twoBranchText(name: string, value: number): string {
+  return `def ${name}():\n    return ${value}\n`;
+}
+
+/** Commits `TWO_BRANCH_FILES` on the branch checked out at `main`, and on a new branch `two` each with other text of the same size. */
+async function twoBranches(main: string): Promise<void> {
+  const commit = async (value: number): Promise<void> => {
+    for (const name of TWO_BRANCH_FILES) await writeFile(join(main, "src", name), twoBranchText(name.slice(0, 2), value));
+    git(main, "add", ".");
+    git(main, "commit", "--quiet", "-m", `files ${value}`);
+  };
+  await commit(0);
+  git(main, "switch", "--quiet", "-c", "two");
+  await commit(1);
+  git(main, "switch", "--quiet", "-");
+}
+
+/**
+ * A command of a session in the main checkout of a repository of `twoBranches`, run in the worktree `w` of its branch:
+ * it writes `COMMAND_FILES`, then runs `run`. The session knew the worktree before (`known`), else Git added it after the
+ * session opened. Another writer, no command of the session, wrote `others` there before. `read` names the files under
+ * the worktree's `src/` written since or that Git wrote.
+ */
+interface CommandLook {
+  readonly command: string;
+  readonly known: boolean;
+  readonly others: readonly string[];
+  readonly read: readonly string[];
+  readonly run: (worktree: string) => void;
+}
+
+/**
+ * What the session meets after `command`, with walks that take change notices as the daemon's do and whose room for text
+ * is `textBytes` (the default when none): the most text the walks held at once (`heldTexts`), how many times each file
+ * of `read` was read, and each edit the session audited, by path.
+ */
+async function commandLook({ known, others, read, run }: CommandLook, textBytes?: number) {
+  const { main, checkouts } = await repository([]);
+  const worktree = join(dirname(main), "w");
+  await twoBranches(main);
+  const added = (): void => {
+    git(main, "worktree", "add", "--quiet", "-b", "w", worktree);
+    checkouts.push(worktree);
+  };
+  if (known) added();
+  const watch = new StampTreeWatch();
+  const notices = new WorktreeNotices({ treeWatch: watch, platform: "darwin" });
+  const walks = new WorktreeWalks({ gapMs: 0, notices, ...(textBytes === undefined ? {} : { textBytes }) });
+  const seer = await session(main, checkouts, walks);
+  if (!known) added();
+  for (const name of others) await writeFile(join(worktree, "src", name), twoBranchText(name.slice(0, 2), 0));
+  const files = read.map(name => join(worktree, "src", name));
+  reads.clear();
+  texts.clear();
+  const held = heldTexts(worktree);
+  // No walk runs while the command does: the notices of the worktree wait until it ended, as in the notices cases.
+  watch.hold(worktree);
+  try {
+    await shell(seer.bridge, "shell-1", async () => {
+      await walks.idle();
+      for (const name of COMMAND_FILES) await writeFile(join(worktree, "src", name), twoBranchText(name.slice(0, 2), 0));
+      run(worktree);
+      // The walk begins once the filesystem clock has passed the files' stamps, so each holds what it read.
+      for (const file of files) await awaitClockAfter(file);
+    }, worktree);
+    watch.release(worktree);
+    await turn(seer);
+  } finally {
+    watch.release(worktree);
+    held.stop();
+  }
+  const audited = seer.auditGeneratedEdits.mock.calls.flatMap(([, batch]) => batch.edits.map(edit => ({ ...edit, mode: batch.mode, attribution: batch.attributed?.attribution })));
+  return { held: held.most(), reads: files.map(file => reads.get(file)), edits: audited.sort((left, right) => left.path.localeCompare(right.path)) };
+}
+
+/**
+ * The most text of the files under `folder` the walks held at once, by what each read kept (`texts`): what the reads kept
+ * since the last turn of a session's lane that took a walk's findings, counted as each read ends and each such turn
+ * begins, as the walks' channel tells them.
+ */
+function heldTexts(folder: string): { most: () => number; stop: () => void } {
+  const kept = (): number => [...texts].filter(([file]) => file.startsWith(`${folder}${sep}`)).reduce((bytes, [, size]) => bytes + size, 0);
+  let taken = 0;
+  let most = 0;
+  const listener = (message: unknown): void => {
+    const { kind } = message as { readonly kind?: string };
+    if (kind !== "read" && kind !== "take-turn") return;
+    most = Math.max(most, kept() - taken);
+    if (kind === "take-turn") taken = kept();
+  };
+  subscribe("rerail:worktree-walks", listener);
+  return { most: () => most, stop: () => unsubscribe("rerail:worktree-walks", listener) };
 }
 
 /**

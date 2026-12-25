@@ -68,7 +68,7 @@ import { ToolCallWindows } from "./tool-call-windows.js";
 import { capturedOtherThanMade, placesBeforeWrite, type ReportedPreimage, reportedText, textBeforeWrite, unprovenCaptureBefore } from "./tool-result/reported-preimage.js";
 import { type LentBytes, WalkReadBuffers } from "./walk-read-buffers.js";
 import {
-  type FirstListing, type ReadTurn, stampedSince, tellTakeTurn, unwrittenSinceWalk, type WatcherWalk, WORKTREE_FULL_WALK_MS, type WorktreeFindings,
+  type FirstListing, type ReadTurn, stampedSince, tellTakeTurn, type TextRoom, unwrittenSinceWalk, type WatcherWalk, WORKTREE_FULL_WALK_MS, type WorktreeFindings,
   type WorktreeScan,
   type WorktreeScanned, type WorktreeSnapshot, WorktreeView, type WorktreeWalk, WorktreeWalks, type WorktreeWatch,
 } from "./worktree-walks.js";
@@ -623,9 +623,43 @@ function undatedRead(previous: ObservedSource | undefined, bytes: Buffer, at: nu
  */
 function observedText(walk: SourceWalk, stamped: StampedSource, previous: ObservedSource | undefined, read: LentBytes): Source {
   const digest = sha256(read.bytes);
-  const changed = previous?.digest !== digest
-    && (changedSinceStart(walk.discovery, stamped) || (walk.captureChanges && !firstSightIsBaseline(walk, stamped.path, previous)));
+  const changed = previous?.digest !== digest && mayKeepText(walk, stamped, previous);
   return { ...stamped, digest, ...(changed ? { text: read.text() } : {}) };
+}
+/**
+ * Whether a walk keeps the text of a file whose digest is new to it (`observedText`): one stamped since the session's
+ * start, or one a walk that captures changes sees that is no first sight of a baseline.
+ */
+function mayKeepText(walk: SourceWalk, stamped: StampedSource, previous: ObservedSource | undefined): boolean {
+  return changedSinceStart(walk.discovery, stamped) || (walk.captureChanges && !firstSightIsBaseline(walk, stamped.path, previous));
+}
+/**
+ * Reads a file through `lend` within another worktree's room for text (`SourceWalk.textRoom`): a file whose text the walk
+ * may keep (`mayKeepText`, by its stamp before the read) takes room for its size first, and one that does not fit is not
+ * read at all: the walk keeps what it saw of the file before and leaves the file to the next walk (`SourceScan.partial`),
+ * whose read every session judges, as a file written before a walk's read is. What a read kept no text in goes back.
+ */
+async function lendInRoom(
+  walk: SourceWalk,
+  { stamped, previous, size }: { readonly stamped: StampedSource; readonly previous: ObservedSource | undefined; readonly size: number },
+  lend: () => Promise<Source | undefined>,
+): Promise<Source | undefined> {
+  const room = walk.textRoom;
+  if (room === undefined || !mayKeepText(walk, stamped, previous)) return await lend();
+  if (!room.take(size)) return leftForRoom(walk, previous);
+  let kept = false;
+  try {
+    const source = await lend();
+    kept = source?.text !== undefined;
+    return source;
+  } finally {
+    if (!kept) room.give(size);
+  }
+}
+/** What a walk keeps of a file it leaves to the next walk for room (`lendInRoom`): what it saw before, none for a new file. */
+function leftForRoom(walk: SourceWalk, previous: ObservedSource | undefined): ObservedSource | undefined {
+  walk.scan.partial = true;
+  return previous;
 }
 /**
  * `observedText`, but with no text of a file the walk's first listing leaves to every session's snapshot
@@ -1324,6 +1358,8 @@ export interface SourceScan {
    * walk did not see every file, and another worktree's read is tried again.
    */
   gaveUp?: true;
+  /** Another worktree's read left files whose text it may keep to the next walk, for room (`lendInRoom`). */
+  partial?: true;
   readonly errors: ScanError[];
   /** Files too large to read, by path (`SourceDiscovery.unread`); left out of `errors`. */
   readonly unread: Map<string, { readonly stamp: string; readonly readError: string }>;
@@ -1426,6 +1462,8 @@ interface SourceWalk {
   readonly withdrawn: Set<string>;
   /** For another worktree's read, Git's listing for the sessions it shows the worktree first (`WorktreeScan.firstListing`). */
   readonly firstListing?: FirstListing | undefined;
+  /** For another worktree's read, the walk's room for the text it keeps (`WorktreeScan.textRoom`). */
+  readonly textRoom?: TextRoom | undefined;
 }
 /** What a walk of `SourceDiscovery` compares its scan with, all read before it started. */
 interface WalkStart {
@@ -1450,6 +1488,12 @@ interface WalkStart {
    * and those that may differ.
    */
   readonly listedAtFirstSight?: ReadonlyMap<string, HeadListing>;
+  /**
+   * In a take of the other worktrees' walk, the worktrees (session-relative) whose read left files to the next walk for
+   * room (`WorktreeFindings.partial`): the take ends no first sight of one (`firstSightsEnded`), and keeps no `HEAD` or
+   * unmerged entries of its checkouts (`heldWhole`), so each part is judged as one reading of the whole worktree would be.
+   */
+  readonly partial?: ReadonlySet<string>;
   /**
    * `ToolCallWindows.ends` as the walk started: a command that ended since may have been writing what the walk read
    * (`ToolCallWindows.commandSince`).
@@ -2209,13 +2253,30 @@ function forgetSnapshots(discovery: SourceDiscovery, worktrees: ReadonlySet<stri
 /**
  * Whether `walk` keeps what it read of the Git of the checkout at `root` as what the next walk is judged from. The
  * session folder's walk keeps all it read. The walk of the other worktrees keeps only what it read of a checkout in one
- * of its worktrees that the session walked for the whole walk (`walkHeld`).
+ * of its worktrees that the session walked for the whole walk and that it read whole (`heldWhole`).
  */
 function walkKeeps(discovery: SourceDiscovery, walk: WalkStart, root: string): boolean {
   if (walk.inSession) return true;
   const path = sessionPath(discovery.root, root);
   const worktree = walk.worktrees.has(path) ? path : rootHolding(walk.worktrees, path);
-  return worktree !== undefined && walkHeld(discovery, walk, worktree);
+  return worktree !== undefined && heldWhole(discovery, walk, worktree);
+}
+/**
+ * `walkHeld`, for a worktree whose read left no file to the next walk (`WalkStart.partial`): the later parts are judged
+ * from the `HEAD` and unmerged entries the first was, as one reading of the whole worktree would judge them. A part's
+ * reading that kept them would read `HEAD` as unmoved in the next, and take a file a command wrote and committed, which
+ * holds `HEAD`'s blob, for Git's.
+ */
+function heldWhole(discovery: SourceDiscovery, walk: WalkStart, worktree: string): boolean {
+  return walk.partial?.has(worktree) !== true && walkHeld(discovery, walk, worktree);
+}
+/** The worktrees whose first sight the take of `walk` ends: each the session walked for the whole walk, read whole (`WalkStart.partial`). */
+function firstSightsEnded(walk: WalkStart, gone: ReadonlySet<string>): string[] {
+  return [...walk.worktrees].filter(worktree => !gone.has(worktree) && walk.partial?.has(worktree) !== true);
+}
+/** The worktrees of `found` (each physical) whose read left files to the next walk (`WorktreeFindings.partial`), as `root`'s session names them. */
+function partialWorktrees(root: string, found: ReadonlyMap<string, WorktreeFindings>): Set<string> {
+  return new Set([...found].filter(([, findings]) => findings.partial === true).map(([worktree]) => sessionPath(root, worktree)));
 }
 /**
  * Whether the session walked `worktree`, one of the worktrees `walk` of the other worktrees read, for the whole walk: it
@@ -4902,6 +4963,7 @@ export class CodeRuleBridge {
       held: request.held,
       withdrawn: request.withdrawn,
       firstListing: request.firstListing,
+      textRoom: request.textRoom,
     });
     // The lookup identifies string peers. #checkoutStands checks .git after Git answers so the files of a removed
     // worktree don't count as edits.
@@ -5031,6 +5093,7 @@ export class CodeRuleBridge {
     const walk: WalkStart = {
       inSession: false, baseline: false, checkpoint: "edit", worktrees: new Set(snapshots.keys()), previous, versions: start.versions,
       heads, unmerged, callsEnded: start.callsEnded, observedAt, listed: start.listed, listedAtFirstSight,
+      partial: partialWorktrees(discovery.root, found),
     };
     const views = await this.#readTakenTexts(discovery, walk, scan, found);
     // Not this take's: the reader keeps what it saw of them (`#takeSnapshots`).
@@ -5695,7 +5758,7 @@ export class CodeRuleBridge {
     worktrees.walkedFrom = walk.observedAt;
     // A worktree the session walks again at its path since the walk began is new to it: its first walk is to come.
     const gone = new Set([...walk.worktrees].filter(worktree => !walkHeld(discovery, walk, worktree)));
-    for (const worktree of walk.worktrees) if (!gone.has(worktree)) worktrees.fresh.delete(worktree);
+    for (const worktree of firstSightsEnded(walk, gone)) worktrees.fresh.delete(worktree);
     // A part of a take (`#applyTake`) replaces the unread subtrees of its own worktree, a worktree nested in it aside;
     // the others' wait for their parts.
     const others = [...worktrees.baselineRoots].filter(root => !walk.worktrees.has(heldBy(worktrees.roots, root) ?? ""));
@@ -6358,9 +6421,9 @@ export class CodeRuleBridge {
     await listedBeforeRead(walk, modifiedAt);
     const unread = await unreadFile(location, info);
     if (unread !== undefined) return { ...stamped, modifiedAt, ...unread };
-    return await walk.buffers.lend(
+    return await lendInRoom(walk, { stamped: { ...stamped, modifiedAt }, previous, size: info.size }, async () => await walk.buffers.lend(
       location.absolute, info.size, async read => await this.#readObservedFile(walk, location, { ...stamped, modifiedAt }, previous, read),
-    );
+    ));
   }
 
   async #readObservedFile(

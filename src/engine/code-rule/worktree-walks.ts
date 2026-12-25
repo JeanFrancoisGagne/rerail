@@ -38,6 +38,41 @@ import { SharedTreeWatch, WorktreeNotices, type WorktreeRead } from "./worktree-
 export const WORKTREE_WALK_GAP_MS = 5_000;
 
 /**
+ * The most bytes of text one walk keeps at once (`TextRoom`), over every worktree it reads. A walk keeps the text of each
+ * file a session may take as an edit until every session has taken it, and sessions take every file of a worktree a
+ * command added and committed in: 11,000 files of 40 KB held 450 MB of text at once.
+ */
+const WALK_TEXT_BYTES = 64 * 1024 * 1024;
+
+/**
+ * The room one walk has for the text it keeps (`WALK_TEXT_BYTES`), shared by its reads of every worktree. A read takes
+ * room for a file before it reads one whose text it may keep, and gives back what it did not keep; a file that does not
+ * fit is left to the next walk, which begins once every session has taken this one. The first file always fits, so each
+ * walk reads on.
+ */
+export class TextRoom {
+  readonly #bytes: number;
+  #left: number;
+
+  constructor(bytes: number) {
+    this.#bytes = bytes;
+    this.#left = bytes;
+  }
+
+  /** Takes room for a text of at most `bytes`; false, taking none, when they do not fit beside the text already kept. */
+  take(bytes: number): boolean {
+    if (bytes > this.#left && this.#left < this.#bytes) return false;
+    this.#left -= bytes;
+    return true;
+  }
+
+  /** Gives back room a read took (`take`) and kept no text in. */
+  give(bytes: number): void {
+    this.#left += bytes;
+  }
+}
+
+/**
  * The clock the walks are paced by (`WORKTREE_WALK_GAP_MS`): the one the pause's own timer runs on, not the time of day,
  * so a pause counts what its timer counts. On Linux it stands still while the system is suspended, so a suspend inside a
  * walk adds nothing to the pause after it; on Windows and macOS it counts a sleep, as their timers do. On every system a
@@ -152,6 +187,11 @@ export interface WorktreeFindings {
   readonly errors: readonly ScanError[];
   /** The unlisted files it found too large to read, with their stamps. */
   readonly unread: ReadonlyMap<string, { readonly stamp: string; readonly readError: string }>;
+  /**
+   * The walk left files whose text it may keep to the next walk, for room (`TextRoom`): each session's first sight of the
+   * worktree, and the `HEAD` and unmerged entries it keeps of the worktree's checkouts, wait for a read that leaves none.
+   */
+  readonly partial?: true | undefined;
 }
 
 /**
@@ -209,6 +249,8 @@ export interface WorktreeScan {
   readonly skip: ReadonlySet<string>;
   /** For a read of a worktree the walks never read, that shows sessions the worktree first: Git's listing of it (`FirstListing`). */
   readonly firstListing?: FirstListing | undefined;
+  /** The walk's room for the text it keeps, shared by its reads of every worktree (`TextRoom`). */
+  readonly textRoom?: TextRoom | undefined;
 }
 
 /**
@@ -346,8 +388,8 @@ interface Watching {
 /** What the last read of a worktree found, kept to hand to sessions while nothing tells of a change there. */
 interface Kept {
   readonly commonGit: string | undefined;
-  readonly findings: Omit<WorktreeFindings, "texts" | "listed" | "byHead" | "inner">;
-  /** Whether the read left something to try again: a folder it could not list, or a file it could not read. */
+  readonly findings: Omit<WorktreeFindings, "texts" | "listed" | "byHead" | "inner" | "partial">;
+  /** Whether the read left something to try again: a folder it could not list, a file it could not read, or files it left for room (`readAgain`). */
   readonly retry: boolean;
   /** The other worktrees and sessions' checkouts inside it that the read left out (`leftOut`), one per line. */
   readonly skipped: string;
@@ -381,6 +423,8 @@ interface WalkBegun {
   readonly walking: ReadonlyMap<Watching, WatcherWalk>;
   /** The worktrees whose checkouts' changed files the walk lists, each with when its earliest first seer opened (`firstSeenIn`). */
   readonly firstSeen: ReadonlyMap<string, number>;
+  /** The walk's room for the text it keeps (`TextRoom`). */
+  readonly room: TextRoom;
 }
 
 /**
@@ -479,6 +523,17 @@ function retried(scan: SourceScan): boolean {
   if (scan.gaveUp === true) return true;
   for (const source of scan.sources.values()) if (source.readError !== undefined && source.stamp === undefined) return true;
   return false;
+}
+
+/** Whether the next walk reads a worktree again: the read left files for room (`SourceScan.partial`), or must be tried again (`retried`). */
+function readAgain(scan: SourceScan): boolean {
+  return scan.partial === true || retried(scan);
+}
+
+/** The worktrees a walk left files of to the next walk, for room (`WorktreeFindings.partial`). */
+function partialRoots(walk: WorktreeWalk): Set<string> {
+  if ("error" in walk) return new Set();
+  return new Set([...walk.found].filter(([, findings]) => findings.partial === true).map(([root]) => root));
 }
 
 /** What a walk's Git lists of a worktree's checkouts for a session's first sight of it (`WorktreeFindings`). */
@@ -659,6 +714,8 @@ export class WorktreeWalks {
   readonly #fullWalkMs: number;
   readonly #notices: WorktreeNotices;
   readonly #looks: WorktreeLooks;
+  /** The most text one walk keeps at once (`WALK_TEXT_BYTES`). */
+  readonly #textBytes: number;
   /** Every session watching, in the order they started: a worktree is read through the first that watches it. */
   readonly #watching: Watching[] = [];
   readonly #kept = new Map<string, Kept>();
@@ -695,7 +752,8 @@ export class WorktreeWalks {
    * `notices`: none by default, so every worktree is read on every walk; `RepositoryWorktreeWalks` gives each walk the
    * engine's. `looks`: what each walk looks at in a watched worktree (`WorktreeLooks`). `onWatching`: told `true` as a
    * first session starts watching, and `false` as the last stops. `sessionWatch`: a watch of a session folder through
-   * the engine watch the notices come from, none by default (`sessionWatch()`).
+   * the engine watch the notices come from, none by default (`sessionWatch()`). `textBytes`: the most text one walk keeps
+   * at once, `WALK_TEXT_BYTES` by default.
    */
   constructor(options: {
     gapMs?: number;
@@ -704,11 +762,13 @@ export class WorktreeWalks {
     looks?: WorktreeLooks;
     onWatching?: (watching: boolean) => void;
     sessionWatch?: () => TreeWatch | undefined;
+    textBytes?: number;
   } = {}) {
     this.#gapMs = options.gapMs ?? WORKTREE_WALK_GAP_MS;
     this.#fullWalkMs = options.fullWalkMs ?? WORKTREE_FULL_WALK_MS;
     this.#notices = options.notices ?? new WorktreeNotices();
     this.#looks = options.looks ?? new WorktreeLooks();
+    this.#textBytes = options.textBytes ?? WALK_TEXT_BYTES;
     this.#onWatching = options.onWatching;
     this.#sessionWatch = options.sessionWatch;
   }
@@ -944,7 +1004,21 @@ export class WorktreeWalks {
     if (walking.size === 0) return askers;
     const found = await this.#read(walking);
     for (const [watching, walk] of walking) this.#deliver(watching, { walk, found, answers: answers.get(watching)! });
+    await this.#readOnOnceTaken(found, walking);
     return askers;
+  }
+
+  /**
+   * After a walk that left files of a worktree to the next for room (`TextRoom`): asks the next walk for every session
+   * watching that worktree, and ends only once each session this walk was for has taken it, so the next walk reads on
+   * once the texts this one kept are judged and let go. Without the wait, a session still taking an earlier walk would
+   * take only the newest (`#deliver`), and read again the texts of the one it skipped.
+   */
+  async #readOnOnceTaken(found: WorktreeWalk, walking: ReadonlyMap<Watching, WatcherWalk>): Promise<void> {
+    const partial = partialRoots(found);
+    if (partial.size === 0) return;
+    for (const watching of this.#watching) if ([...watching.worktrees].some(root => partial.has(root))) this.#request(watching);
+    await Promise.all([...walking.keys()].map(async watching => await watching.taking));
   }
 
   /** Each open session's part in the walk beginning now; one that cannot say has its request dropped. */
@@ -996,7 +1070,7 @@ export class WorktreeWalks {
       const skip = leftOut(roots, walking.values());
       // Every notice the system queued before the walk began counts in it.
       this.#notices.collect();
-      const begun: WalkBegun = { checkouts, inner, observedAt, skip, files: this.#looks.begin(), walking, firstSeen };
+      const begun: WalkBegun = { checkouts, inner, observedAt, skip, files: this.#looks.begin(), walking, firstSeen, room: new TextRoom(this.#textBytes) };
       const found = new Map<string, WorktreeFindings>();
       for (const root of roots) {
         // Every session watching it closed meanwhile: watching it now would hold it for nobody.
@@ -1113,11 +1187,11 @@ export class WorktreeWalks {
     };
     if (this.#watched(root)) {
       this.#kept.set(root, {
-        commonGit: scan.strings?.commonGit, findings, retry: retried(scan), skipped: state.skipped, look: state.look, readAt, trackedIgnored: state.trackedIgnored,
+        commonGit: scan.strings?.commonGit, findings, retry: readAgain(scan), skipped: state.skipped, look: state.look, readAt, trackedIgnored: state.trackedIgnored,
       });
       this.#owed.delete(root);
     }
-    return { ...findings, texts, ...listings };
+    return { ...findings, texts, partial: scan.partial, ...listings };
   }
 
   /** Observations still held for other linked checkouts of the same repository. */
@@ -1172,6 +1246,7 @@ export class WorktreeWalks {
       observedAt: read.observedAt,
       skip: begun.skip,
       firstListing: this.#firstListing(own, begun, read.head, watchers),
+      textRoom: begun.room,
     };
     for (const walk of watchers) {
       const scan = await walk.scan(request);

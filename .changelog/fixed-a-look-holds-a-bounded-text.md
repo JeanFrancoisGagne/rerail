@@ -1,0 +1,1 @@
+When an agent commits in a worktree it just added, or switches the branch of another worktree, the daemon no longer holds the text of every changed file there at once: it reads those files in parts of at most 64 MiB of text, and reads the next part once each session has checked the one before.
