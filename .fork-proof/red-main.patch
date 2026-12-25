@@ -1,0 +1,853 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index 763080c7d9f..c2923e449cc 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -28,7 +28,6 @@ import {
+   gitHead,
+   gitModifiedOrUntrackedListing,
+   gitModifiedOrUntrackedPaths,
+-  gitHeldAtTips,
+   GitReads,
+   gitUnmergedReader,
+   headMovedOnlyByCommits,
+@@ -68,7 +67,7 @@ import { ToolCallWindows } from "./tool-call-windows.js";
+ import { capturedOtherThanMade, placesBeforeWrite, type ReportedPreimage, reportedText, textBeforeWrite, unprovenCaptureBefore } from "./tool-result/reported-preimage.js";
+ import { type LentBytes, WalkReadBuffers } from "./walk-read-buffers.js";
+ import {
+-  type FirstListing, type ReadTurn, stampedSince, tellTakeTurn, unwrittenSinceWalk, type WatcherWalk, WORKTREE_FULL_WALK_MS, type WorktreeFindings,
++  type ReadTurn, stampedSince, tellTakeTurn, type WatcherWalk, WORKTREE_FULL_WALK_MS, type WorktreeFindings,
+   type WorktreeScan,
+   type WorktreeScanned, type WorktreeSnapshot, WorktreeView, type WorktreeWalk, WorktreeWalks, type WorktreeWatch,
+ } from "./worktree-walks.js";
+@@ -331,7 +330,7 @@ interface GitVerdict {
+ }
+ /** What Git holds for a walk's changes in one checkout, as one reading of its verdicts finds it (`#gitVerdicts`). */
+ interface GitBlobs {
+-  /** Each change's blobs a verdict can read (`gitRevisions`). */
++  /** Each change's index blob, its conflict stages, its `HEAD` blob and, when `HEAD` moved, its blob at `before`. */
+   readonly blobs: ReadonlyMap<string, Buffer>;
+   /** `HEAD` now. */
+   readonly head: string;
+@@ -352,31 +351,7 @@ interface GitView extends GitBlobs {
+   /** A merge, rebase or cherry-pick stopped on a conflict, having not moved `HEAD` for its work so far. */
+   readonly stopped: boolean;
+ }
+-/** What a reading knows of a checkout's Git before it reads a blob: `HEAD`, how it moved, the unmerged entries. */
+-type GitState = Omit<GitBlobs, "blobs" | "crlf">;
+-/** Which blobs a reading asks of each change (`gitRevisions`): the index's too once a merge is known stopped. */
+-type BlobAsk = Pick<GitState, "committed" | "before"> & { readonly index: boolean };
+-/**
+- * A reading of `checkout`'s Git for `named`, its changes there. The index's blobs are read only while a merge is
+- * stopped: where the entries cannot say before the read (`stoppedByEntries`) and the blobs then show a merge stopped
+- * (`stoppedByConflicts`), Git is read again with them, as one reading.
+- */
+-async function readGitView(discovery: SourceDiscovery, checkout: string, named: readonly CheckoutEdit[]): Promise<GitView | undefined> {
+-  const state = await readGitState(discovery, checkout);
+-  if (state === undefined) return undefined;
+-  const paths = named.map(({ path }) => path);
+-  const known = stoppedByEntries(state);
+-  const [blobs, crlf] = await Promise.all([
+-    askedBlobs(discovery, checkout, paths, { ...state, index: known === true }),
+-    discovery.git.run(signal => readGitCrlfPaths(checkout, paths, { signal })),
+-  ]);
+-  const view = { ...state, blobs, crlf };
+-  const stopped = known ?? stoppedByConflicts(view, named);
+-  if (known !== undefined || !stopped) return { ...view, stopped };
+-  const again = { ...view, blobs: await askedBlobs(discovery, checkout, paths, { ...state, index: true }) };
+-  return { ...again, stopped: stoppedByConflicts(again, named) };
+-}
+-async function readGitState(discovery: SourceDiscovery, checkout: string): Promise<GitState | undefined> {
++async function readGitView(discovery: SourceDiscovery, checkout: string, paths: readonly string[]): Promise<GitBlobs | undefined> {
+   const { git } = discovery;
+   const head = await git.run(signal => readGitHead(checkout, { signal }));
+   if (head === undefined) return undefined;
+@@ -385,13 +360,12 @@ async function readGitState(discovery: SourceDiscovery, checkout: string): Promi
+   const moved = from !== head;
+   const committed = moved && await git.run(signal => headMovedOnlyByCommits(checkout, from, { signal }));
+   const before = from === head ? undefined : from;
+-  return { head, moved, committed, before, ...unmerged };
+-}
+-/** The blobs `ask` names of each of `paths` (`gitRevisions`), by one `git cat-file --batch`. */
+-function askedBlobs(discovery: SourceDiscovery, checkout: string, paths: readonly string[], ask: BlobAsk): Promise<Map<string, Buffer>> {
+-  const revisions = paths.flatMap(path => gitRevisions(path, ask));
+-  // A blob larger than a source could never match its digest: it is skipped, never read into memory.
+-  return discovery.git.run(signal => readGitBlobs(checkout, revisions, { maxBlobBytes: MAX_SOURCE_BYTES, signal }));
++  const [blobs, crlf] = await Promise.all([
++    // A blob larger than a source could never match its digest: it is skipped, never read into memory.
++    git.run(signal => readGitBlobs(checkout, paths.flatMap(path => gitRevisions(path, before)), { maxBlobBytes: MAX_SOURCE_BYTES, signal })),
++    git.run(signal => readGitCrlfPaths(checkout, paths, { signal })),
++  ]);
++  return { blobs, head, moved, committed, before, crlf, ...unmerged };
+ }
+ /**
+  * A checkout's unmerged entries now (`SourceDiscovery.readUnmerged`), read through the session's Git reads, which `close`
+@@ -454,19 +428,15 @@ function keepFirstSnapshot(discovery: SourceDiscovery, checkout: string, view: G
+ }
+ /**
+  * Whether a merge, rebase or cherry-pick stopped on a conflict since the last walk: the unmerged entries changed. A
+- * modify/delete conflict can leave its file as it was, so the walk's changes need not name what stopped Git. Undefined
+- * with no entries to compare (Git could not list them, or no walk has read this checkout's yet, so a conflict older
+- * than the session would read as new): the changes that a conflict wrote are then all there is to go by
+- * (`stoppedByConflicts`).
++ * modify/delete conflict can leave its file as it was, so the walk's changes need not name what stopped Git. With no
++ * entries to compare (Git could not list them, or no walk has read this checkout's yet, so a conflict older than the
++ * session would read as new), the changes that a conflict wrote (`conflictedByGit`) are all there is to go by.
+  */
+-function stoppedByEntries({ unmerged, unmergedBefore }: Pick<GitState, "unmerged" | "unmergedBefore">): boolean | undefined {
+-  if (unmerged === undefined || unmergedBefore === undefined) return undefined;
++function stoppedSince(view: GitBlobs, named: ReadonlyArray<{ path: string; prior: string | undefined }>): boolean {
++  const { unmerged, unmergedBefore } = view;
++  if (unmerged === undefined || unmergedBefore === undefined) return named.some(({ path, prior }) => conflictedByGit(view, path, prior));
+   return [...unmerged].some(([path, entries]) => unmergedBefore.get(path) !== entries);
+ }
+-/** Whether a conflict wrote one of the walk's changes `named` (`conflictedByGit`). */
+-function stoppedByConflicts(view: GitBlobs, named: ReadonlyArray<{ path: string; prior: string | undefined }>): boolean {
+-  return named.some(({ path, prior }) => conflictedByGit(view, path, prior));
+-}
+ /** The commits that moved `HEAD` since the last walk: none when something else moved it, undefined when Git cannot list them. */
+ async function commitsMade(git: GitReads, checkout: string, view: GitBlobs): Promise<string[] | undefined> {
+   if (!view.committed) return [];
+@@ -504,17 +474,9 @@ function findsGitWrite(verdicts: ReadonlyMap<string, GitVerdict>): boolean {
+ async function headStill(discovery: SourceDiscovery, checkout: string, head: string): Promise<boolean> {
+   return await discovery.git.run(signal => gitHead(checkout, { signal })) === head;
+ }
+-/**
+- * The revisions of `path` whose blobs a reading's verdicts can read: the index's only while a merge is stopped
+- * (`ask.index`); both conflict stages, which hold a blob only for a path the index has unmerged, so asking costs a line
+- * of Git's output for any other; `HEAD`'s unless only commits moved it; and, when `HEAD` moved, its blob at `before`.
+- */
+-function gitRevisions(path: string, ask: BlobAsk): string[] {
+-  const revisions = ask.index ? [`:./${path}`] : [];
+-  revisions.push(`:2:./${path}`, `:3:./${path}`);
+-  if (!ask.committed) revisions.push(`HEAD:./${path}`);
+-  if (ask.before !== undefined) revisions.push(`${ask.before}:./${path}`);
+-  return revisions;
++function gitRevisions(path: string, before: string | undefined): string[] {
++  const revisions = [`:./${path}`, `:2:./${path}`, `:3:./${path}`, `HEAD:./${path}`];
++  return before === undefined ? revisions : [...revisions, `${before}:./${path}`];
+ }
+ /** Whether a file at `path` whose bytes have `digest` holds the blob `revision` names, in either form (`heldAs`). */
+ function holdsBlob(view: GitBlobs, path: string, revision: string, digest: string): boolean {
+@@ -627,23 +589,6 @@ function observedText(walk: SourceWalk, stamped: StampedSource, previous: Observ
+     && (changedSinceStart(walk.discovery, stamped) || (walk.captureChanges && !firstSightIsBaseline(walk, stamped.path, previous)));
+   return { ...stamped, digest, ...(changed ? { text: read.text() } : {}) };
+ }
+-/**
+- * `observedText`, but with no text of a file the walk's first listing leaves to every session's snapshot
+- * (`FirstListing.leaves`) and that the walk read with no write since it began (`unwrittenSinceWalk`): Git listed the
+- * worktree before the walk read the file, so it judged the text the walk read.
+- */
+-function readText(walk: SourceWalk, stamped: StampedSource, previous: ObservedSource | undefined, read: LentBytes): Source {
+-  if (walk.firstListing?.leaves(stamped.path) === true && unwrittenSinceWalk(stamped)) return { ...stamped, digest: sha256(read.bytes) };
+-  return observedText(walk, stamped, previous, read);
+-}
+-/**
+- * Waits, before the walk reads a file stamped at `modifiedAt` since the earliest session seeing its worktree first
+- * opened, for Git's listing of the worktree (`FirstListing.ask`), so the read knows whether to keep its text (`readText`).
+- */
+-async function listedBeforeRead(walk: SourceWalk, modifiedAt: number): Promise<void> {
+-  const listing = walk.firstListing;
+-  if (listing !== undefined && stampedSince({ modifiedAt }, listing.since)) await listing.ask();
+-}
+ /**
+  * The walk sees `path` for the first time under one of its `baselineRoots`, so `#discoveredEdit` takes it as a baseline
+  * unless it was stamped since the session's start (`changedSinceStart`).
+@@ -1424,8 +1369,6 @@ interface SourceWalk {
+    * this up to date.
+    */
+   readonly withdrawn: Set<string>;
+-  /** For another worktree's read, Git's listing for the sessions it shows the worktree first (`WorktreeScan.firstListing`). */
+-  readonly firstListing?: FirstListing | undefined;
+ }
+ /** What a walk of `SourceDiscovery` compares its scan with, all read before it started. */
+ interface WalkStart {
+@@ -2234,7 +2177,7 @@ function keepWalkedGit(discovery: SourceDiscovery, walk: WalkStart, scan: Source
+   const keeps = (root: string): boolean => walkKeeps(discovery, walk, root);
+   keepEach(discovery.heads, walk.heads, keeps);
+   keepEach(discovery.unmerged, walk.unmerged, keeps);
+-  // Kept after the audit: a checkout this walk was the first to pass is judged as one no walk has read (`stoppedByEntries`).
++  // Kept after the audit: a checkout this walk was the first to pass is judged as one no walk has read (`stoppedSince`).
+   keepEach(discovery.unmerged, scan.unmerged, root => keeps(root) && !discovery.unmerged.has(root));
+ }
+ /** Puts into `into` each entry of `from` whose root `keep` takes. */
+@@ -4679,7 +4622,6 @@ export class CodeRuleBridge {
+       unmerged: new Set([...discovery.unmerged.keys()].filter(root => inWorktrees(discovery, root))),
+       scan: request => this.#scanWorktree(discovery, request, rules),
+       holdsRefusal: (root, path) => this.#holdsRefusal(inWorktree(sessionPath(discovery.root, root), path === "." ? "" : path)),
+-      firstSightTakes: root => this.#firstSightTakes(discovery, root),
+       take: (walk, inTurn) => this.#takeWorktreeWalk(discovery, { start, walk, inTurn }),
+     };
+   }
+@@ -4901,7 +4843,6 @@ export class CodeRuleBridge {
+       // Its findings serve every session watching the worktree, so only the records of them all spare a refusal its look.
+       held: request.held,
+       withdrawn: request.withdrawn,
+-      firstListing: request.firstListing,
+     });
+     // The lookup identifies string peers. #checkoutStands checks .git after Git answers so the files of a removed
+     // worktree don't count as edits.
+@@ -5119,29 +5060,14 @@ export class CodeRuleBridge {
+    * ran is stamped since it opened, and each one taken is judged on the daemon's thread as the take is applied.
+    */
+   #firstSightPaths(discovery: SourceDiscovery, snapshot: WorktreeSnapshot, heldByGit: (path: string, source: ObservedSource) => boolean): string[] {
+-    const taken = (path: string, source: ObservedSource): boolean => this.#takesIgnoreFile(path)
++    const ignoreFiles = this.#onIgnoreRulesChanged !== undefined;
++    const taken = (path: string, source: ObservedSource): boolean => (ignoreFiles && basename(path) === GITIGNORE)
+       || (stampedSince(source, discovery.startedAt) && !heldByGit(path, source));
+     const paths: string[] = [];
+     for (const [path, source] of snapshot.sources) if (taken(path, source)) paths.push(path);
+     return paths;
+   }
+ 
+-  /** Whether a first sight takes `path` as a `.gitignore`, whose rules the session remembers where it keeps them (`#firstSightPaths`). */
+-  #takesIgnoreFile(path: string): boolean {
+-    return this.#onIgnoreRulesChanged !== undefined && basename(path) === GITIGNORE;
+-  }
+-
+-  /**
+-   * The files of the worktree at `root` (physical; each named relative to it) that this session's first sight takes
+-   * whatever Git's listing says of them (`WatcherWalk.firstSightTakes`): a `.gitignore` it keeps the rules of
+-   * (`#takesIgnoreFile`), and each file whose text the evaluator holds as the session's (`#heldIn`,
+-   * `heldByGitAtFirstSight`).
+-   */
+-  #firstSightTakes(discovery: SourceDiscovery, root: string): (path: string) => boolean {
+-    const held = this.#heldIn(discovery, sessionPath(discovery.root, root));
+-    return path => this.#takesIgnoreFile(path) || held.has(path);
+-  }
+-
+   /**
+    * Reads, off the lane, the text of each changed source the walk kept none of for this session (its snapshot was older
+    * than the walk's last, or a tool call saw the source otherwise), as the session reads it now (`#reread`), and the
+@@ -6047,15 +5973,16 @@ export class CodeRuleBridge {
+ 
+   /** One reading of `#gitVerdicts`, from Git as it is now; undefined where Git cannot say. */
+   async #readGitVerdicts(discovery: SourceDiscovery, checkout: string, named: readonly CheckoutEdit[]): Promise<VerdictReading | undefined> {
+-    const view = await readGitView(discovery, checkout, named);
+-    if (view === undefined) return undefined;
++    const read = await readGitView(discovery, checkout, named.map(({ path }) => path));
++    if (read === undefined) return undefined;
+     const verdicts = new Map<string, GitVerdict>();
++    const view: GitView = { ...read, stopped: stoppedSince(read, named) };
+     for (const { edit, path, prior } of named) {
+       const verdict = edit.readError === undefined ? this.#gitVerdict(view, edit, path, prior) : undefined;
+       if (verdict !== undefined) verdicts.set(edit.path, verdict);
+     }
+     await this.#addRestoredVerdicts(discovery.git, checkout, view, named, verdicts);
+-    return { verdicts, view };
++    return { verdicts, view: read };
+   }
+ 
+   /** Of the changes Git has not explained, those restored from a branch are Git's, their text kept for the next edit. */
+@@ -6110,11 +6037,14 @@ export class CodeRuleBridge {
+     if (candidates.length === 0) return [];
+     const excluded = await commitsMade(git, checkout, view);
+     if (excluded === undefined) return [];
+-    const branches = (await git.run(signal => gitBranchTips(checkout, { signal }))).filter(({ commit }) => !excluded.includes(commit));
+-    const tips = [...branches, ...this.#appliedStashes.map(commit => ({ commit }))];
++    const branches = (await git.run(signal => gitBranchTips(checkout, { signal }))).filter(tip => !excluded.includes(tip));
++    const tips = [...branches, ...this.#appliedStashes];
+     if (tips.length === 0) return [];
+-    const files = candidates.map(({ edit, path }) => ({ edit, path, ids: ids.get(edit.path)! }));
+-    return (await git.run(signal => gitHeldAtTips(checkout, tips, files, { signal }))).map(({ edit }) => edit.path);
++    const branchRevisions = candidates.flatMap(({ path }) => tips.map(tip => `${tip}:./${path}`));
++    const held = await git.run(signal => readGitBlobIds(checkout, branchRevisions, { signal }));
++    return candidates
++      .filter(({ edit, path }) => tips.some(tip => ids.get(edit.path)!.includes(held.get(`${tip}:./${path}`) ?? "")))
++      .map(({ edit }) => edit.path);
+   }
+ 
+   #discoveredEdit(
+@@ -6355,7 +6285,6 @@ export class CodeRuleBridge {
+     const modifiedAt = Math.max(info.mtimeMs, info.ctimeMs);
+     if (staleStamp(previous, stamped.stamp, modifiedAt)) return previous;
+     if (!walk.view.acceptsPath(location.path)) return { ...stamped, ...knownDigest(previous) };
+-    await listedBeforeRead(walk, modifiedAt);
+     const unread = await unreadFile(location, info);
+     if (unread !== undefined) return { ...stamped, modifiedAt, ...unread };
+     return await walk.buffers.lend(
+@@ -6376,7 +6305,7 @@ export class CodeRuleBridge {
+     // A baseline walk keeps what was seen of a file a command may be writing, and leaves the file to the walk after.
+     if (modifiedAt === undefined) return previous;
+     const content = nonText(location, read.bytes);
+-    return content === undefined ? readText(walk, { ...stamped, modifiedAt }, previous, read) : { ...stamped, modifiedAt, ...content };
++    return content === undefined ? observedText(walk, { ...stamped, modifiedAt }, previous, read) : { ...stamped, modifiedAt, ...content };
+   }
+ 
+   /** `file` when the path is known to be a file: an unlisted one fails as a source, not as a folder walked. */
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+index 9bb2102c450..397f16555f3 100644
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -18,7 +18,7 @@ import { join, sep } from "node:path";
+ import { FolderPlaces } from "../catalog/checkouts/folder-places.js";
+ import { watchRuleFiles } from "../catalog/watch/rule-file-reads.js";
+ import { fileStamp } from "../file-stamp.js";
+-import { gitFirstSightListing, GitReads, type FirstSightListing, type HeadListing } from "../git.js";
++import { gitFirstSightListing, GitReads, type HeadListing } from "../git.js";
+ import { readGitHead } from "../git-head-reader.js";
+ import { CheckoutReaders } from "./attribution/checkout-reader.js";
+ import { RepositoryClaims } from "./attribution/claims.js";
+@@ -207,25 +207,6 @@ export interface WorktreeScan {
+    * reads the same whichever sessions take part.
+    */
+   readonly skip: ReadonlySet<string>;
+-  /** For a read of a worktree the walks never read, that shows sessions the worktree first: Git's listing of it (`FirstListing`). */
+-  readonly firstListing?: FirstListing | undefined;
+-}
+-
+-/**
+- * Git's listing of a worktree's own checkout for the sessions a read shows the worktree first, asked before the read
+- * takes the bytes of a file that may be a session's write, so the read keeps the text only of a file a session takes.
+- */
+-export interface FirstListing {
+-  /** When the earliest session seeing the worktree first opened: a file stamped since may be its write (`stampedSince`). */
+-  readonly since: number;
+-  /** Asks Git for the listing (`gitFirstSightListing`) at the first call, and waits for it. */
+-  ask(): Promise<void>;
+-  /**
+-   * Whether every session the read is for leaves the file at `path` (relative to the worktree) to its snapshot where the
+-   * read saw what Git judged: once asked, the listing names it as holding `HEAD`'s text (`HeadListing.atHead`), and no
+-   * session's first sight takes it whatever Git says (`WatcherWalk.firstSightTakes`).
+-   */
+-  leaves(path: string): boolean;
+ }
+ 
+ /** A read of one worktree: what it found, and what it walked into and left out, which notices are weighed against. */
+@@ -265,11 +246,6 @@ export interface WatcherWalk {
+    * `.` for it): a look spared there adds no place to the session's record.
+    */
+   holdsRefusal(root: string, path: string): boolean;
+-  /**
+-   * The files of the worktree at `root` (physical; each named relative to it) that the session's first sight of it takes
+-   * whatever Git's listing says of them; absent, every file. A read keeps the text of each (`FirstListing.leaves`).
+-   */
+-  firstSightTakes?(root: string): (path: string) => boolean;
+   /**
+    * Takes what the walk found. Never rejects: the session records its own failures. What it reads of the walk off its
+    * own lane it reads through `inTurn`, so the sessions taking a walk read one after another.
+@@ -485,14 +461,14 @@ function retried(scan: SourceScan): boolean {
+ type FirstSightListings = Pick<WorktreeFindings, "listed" | "byHead">;
+ 
+ /**
+- * What Git lists as modified or untracked in each of `checkouts`, and in the worktree's own (`own`) which files hold
++ * What Git lists as modified or untracked in each of `checkouts`, and in the worktree's own at `root` which files hold
+  * what `head` holds (`gitFirstSightListing`): `HEAD` is read for that checkout only.
+  */
+-async function listChanged(own: OwnListing, checkouts: ReadonlySet<string>, head: string | undefined): Promise<FirstSightListings> {
++async function listChanged(git: GitReads, root: string, checkouts: ReadonlySet<string>, head: string | undefined): Promise<FirstSightListings> {
+   const listed = new Map<string, readonly string[] | undefined>();
+   const byHead = new Map<string, HeadListing>();
+   for (const checkout of checkouts) {
+-    const listing = await own.listingOf(checkout, head);
++    const listing = await git.run(signal => gitFirstSightListing(checkout, checkout === root ? head : undefined, { signal }));
+     listed.set(checkout, listing.changed);
+     if (listing.byHead !== undefined) byHead.set(checkout, listing.byHead);
+   }
+@@ -535,12 +511,7 @@ export function stampedSince(source: Pick<ObservedSource, "modifiedAt">, since:
+  */
+ async function readStill(absolute: string, source: ObservedSource): Promise<boolean> {
+   const stamp = await lstat(absolute).then(fileStamp, () => undefined);
+-  return stamp === source.stamp && unwrittenSinceWalk(source);
+-}
+-
+-/** Whether the walk read a stamp of `source` older than its own start (`ObservedSource.observedAt`): no write since it began. */
+-export function unwrittenSinceWalk(source: Pick<ObservedSource, "modifiedAt" | "observedAt">): boolean {
+-  return (source.modifiedAt ?? Infinity) < (source.observedAt ?? -Infinity);
++  return stamp === source.stamp && (source.modifiedAt ?? Infinity) < (source.observedAt ?? -Infinity);
+ }
+ 
+ /**
+@@ -564,87 +535,20 @@ async function heldSinceRead(root: string, listed: HeadListing, stamped: Readonl
+  * since. A session that opens beside worktrees Git added before it takes none of their files, and the index's three
+  * listings cost each of them, one worktree after another: on Windows 11, beside 104 worktrees, the walk that first
+  * showed a new session the worktrees took 26 to 78 s. Of the files stamped since, `byHead` names as holding `HEAD`'s
+- * text only those that still hold what the walk read (`OwnListing.held`); only the worktree's own checkout has one.
++ * text only those that still hold what the walk read (`heldSinceRead`); only the worktree's own checkout has one.
+  */
+ async function listedFor(
+-  { own, head, sources }: { readonly own: OwnListing; readonly head: string | undefined; readonly sources: ReadonlyMap<string, ObservedSource> },
++  git: GitReads,
++  { root, head, sources }: { readonly root: string; readonly head: string | undefined; readonly sources: ReadonlyMap<string, ObservedSource> },
+   firstSeen: ReadonlyMap<string, number>,
+   checkouts: ReadonlySet<string>,
+ ): Promise<FirstSightListings> {
+-  const since = firstSeen.get(own.root);
++  const since = firstSeen.get(root);
+   if (since === undefined) return { listed: new Map(), byHead: new Map() };
+   const stamped = [...sources].filter(([, source]) => stampedSince(source, since));
+-  const { listed, byHead } = await listChanged(own, checkouts, stamped.length > 0 ? head : undefined);
+-  const ownByHead = byHead.get(own.root);
+-  return { listed, byHead: ownByHead === undefined ? byHead : new Map([[own.root, await own.held(ownByHead, stamped)]]) };
+-}
+-
+-/**
+- * `listed` without those of the files `stamped` the walk read with a write since it began (`unwrittenSinceWalk`). Git
+- * listed the checkout before the walk read any of them (`OwnListing.ask`), so a file with no write since the walk began
+- * held then what the walk read, and Git judged that text.
+- */
+-function unwrittenBeforeListing(listed: HeadListing, stamped: ReadonlyArray<readonly [string, ObservedSource]>): HeadListing {
+-  const atHead = new Set(listed.atHead);
+-  for (const [path, source] of stamped) if (!unwrittenSinceWalk(source)) atHead.delete(path);
+-  return { notAtHead: listed.notAtHead, atHead };
+-}
+-
+-/**
+- * The listings of the checkouts of the worktree at `root` (`gitFirstSightListing`), its own asked once: before the read
+- * takes the bytes of its first file stamped since a session seeing it first opened, where the read may leave texts
+- * (`firstListing`), else after the read, as `listedFor` asks it.
+- */
+-class OwnListing {
+-  readonly root: string;
+-  readonly #git: GitReads;
+-  #asked: Promise<FirstSightListing> | undefined;
+-
+-  constructor(git: GitReads, root: string) {
+-    this.#git = git;
+-    this.root = root;
+-  }
+-
+-  /** The listing of `checkout`: of the worktree's own against `head`, unless the read asked it, else against none. */
+-  async listingOf(checkout: string, head: string | undefined): Promise<FirstSightListing> {
+-    if (checkout !== this.root) return await this.#list(checkout, undefined);
+-    return await (this.#asked ?? this.#list(checkout, head));
+-  }
+-
+-  /** Asks the worktree's own listing against `head` as the read goes, once. */
+-  async ask(head: string): Promise<FirstSightListing> {
+-    return await (this.#asked ??= this.#list(this.root, head));
+-  }
+-
+-  /**
+-   * `listed` without the files `stamped` whose text Git may not have judged as the walk read it: once the read asked the
+-   * listing, those it read with a write since the walk began (`unwrittenBeforeListing`); else those that no longer hold
+-   * what it read (`heldSinceRead`).
+-   */
+-  async held(listed: HeadListing, stamped: ReadonlyArray<readonly [string, ObservedSource]>): Promise<HeadListing> {
+-    return this.#asked === undefined ? await heldSinceRead(this.root, listed, stamped) : unwrittenBeforeListing(listed, stamped);
+-  }
+-
+-  #list(checkout: string, head: string | undefined): Promise<FirstSightListing> {
+-    return this.#git.run(signal => gitFirstSightListing(checkout, head, { signal }));
+-  }
+-}
+-
+-/**
+- * The listing a read of the worktree of `own` asks for the first sights of `watchers` (`WorktreeScan.firstListing`), as
+- * Git answers it against `head`: of the files it names as holding `HEAD`'s text, the read leaves the text of each that
+- * no watcher's first sight takes whatever Git says (`WatcherWalk.firstSightTakes`), asked once Git answered.
+- */
+-function firstListing(own: OwnListing, { head, since, watchers }: { readonly head: string; readonly since: number; readonly watchers: readonly WatcherWalk[] }): FirstListing {
+-  let atHead: ReadonlySet<string> | undefined;
+-  let takes: ReadonlyArray<(path: string) => boolean> = [];
+-  let asked: Promise<void> | undefined;
+-  const ask = async (): Promise<void> => {
+-    const { byHead } = await own.ask(head);
+-    takes = watchers.map(walk => walk.firstSightTakes?.(own.root) ?? (() => true));
+-    atHead = byHead?.atHead;
+-  };
+-  return { since, ask: async () => await (asked ??= ask()), leaves: path => atHead?.has(path) === true && !takes.some(taken => taken(path)) };
++  const { listed, byHead } = await listChanged(git, root, checkouts, stamped.length > 0 ? head : undefined);
++  const own = byHead.get(root);
++  return { listed, byHead: own === undefined ? byHead : new Map([[root, await heldSinceRead(root, own, stamped)]]) };
+ }
+ 
+ /**
+@@ -1130,7 +1034,7 @@ export class WorktreeWalks {
+   /** What a walk hands on of a worktree it did not read: what was kept, no text, and Git's listing for a session's first sight. */
+   async #keptFindings(root: string, kept: Kept, firstSeen: ReadonlyMap<string, number>): Promise<Omit<WorktreeFindings, "inner">> {
+     const { head, snapshot, checkouts } = kept.findings;
+-    const listings = await listedFor({ own: new OwnListing(this.#git, root), head, sources: snapshot.sources }, firstSeen, checkouts);
++    const listings = await listedFor(this.#git, { root, head, sources: snapshot.sources }, firstSeen, checkouts);
+     return { ...kept.findings, texts: new Map(), ...listings };
+   }
+ 
+@@ -1162,7 +1066,6 @@ export class WorktreeWalks {
+     read: Pick<WorktreeFindings, "head" | "unmerged"> & { readonly observedAt: number },
+   ): Promise<{ readonly listings: FirstSightListings; readonly scan: WorktreeScanned } | undefined> {
+     const watchers = [...begun.walking.values()].filter(walk => walk.worktrees.has(root));
+-    const own = new OwnListing(this.#git, root);
+     const request: WorktreeScan = {
+       root,
+       ...this.#lastRead(root),
+@@ -1171,30 +1074,17 @@ export class WorktreeWalks {
+       startedAt: Math.min(...watchers.map(walk => walk.startedAt)),
+       observedAt: read.observedAt,
+       skip: begun.skip,
+-      firstListing: this.#firstListing(own, begun, read.head, watchers),
+     };
+     for (const walk of watchers) {
+       const scan = await walk.scan(request);
+       if (scan === undefined) continue;
+       this.#notices.read(root, scan.seen);
+-      const listings = await listedFor({ own, head: read.head, sources: scan.sources }, begun.firstSeen, scan.checkouts);
++      const listings = await listedFor(this.#git, { root, head: read.head, sources: scan.sources }, begun.firstSeen, scan.checkouts);
+       return { listings, scan };
+     }
+     return undefined;
+   }
+ 
+-  /**
+-   * The listing a read of the worktree of `own` asks for the sessions it shows the worktree first (`firstListing`): only
+-   * where the walk shows some the worktree first (`WalkBegun.firstSeen`), knows its `HEAD`, and never read it, so every
+-   * session watching it takes it by its first sight. Every file of a worktree Git added since a session opened is stamped
+-   * since: a read that kept each text until a listing made after it would hold the whole worktree's text at once.
+-   */
+-  #firstListing(own: OwnListing, begun: WalkBegun, head: string | undefined, watchers: readonly WatcherWalk[]): FirstListing | undefined {
+-    const since = begun.firstSeen.get(own.root);
+-    if (since === undefined || head === undefined || this.#kept.has(own.root)) return undefined;
+-    return firstListing(own, { head, since, watchers });
+-  }
+-
+   /** The refusals the reads of `root` withdrew (`WorktreeScan.withdrawn`): an empty set before its first read. */
+   #withdrawnIn(root: string): Set<string> {
+     const withdrawn = this.#withdrawn.get(root) ?? new Set<string>();
+diff --git a/src/engine/git.ts b/src/engine/git.ts
+index 57df6e6881f..533ee3d47c5 100644
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -3,7 +3,6 @@ import { access, realpath, stat } from "node:fs/promises";
+ import { availableParallelism, homedir } from "node:os";
+ import { dirname, join, posix, resolve, win32 } from "node:path";
+ import { getSystemErrorMap, promisify } from "node:util";
+-import type { Writable } from "node:stream";
+ import { MessageChannel, type MessagePort, receiveMessageOnPort, Worker } from "node:worker_threads";
+ import { execFile, spawnSync } from "./child-process.js";
+ import {
+@@ -1626,21 +1625,10 @@ export async function headMovedOnlyByCommits(cwd: string, from: string | undefin
+   return moves > 0 && entries.slice(0, moves).every(entry => COMMIT_SUBJECT.test(entry.slice(entry.indexOf(" ") + 1)));
+ }
+ 
+-/** A branch's tip ({@link gitBranchTips}): its commit, and the commit's root tree where Git listed it with the tip. */
+-export interface BranchTip {
+-  readonly commit: string;
+-  readonly tree?: string;
+-}
+-
+-/**
+- * The distinct commits `cwd`'s branches and remote-tracking branches point at, each with the root tree the same
+- * `for-each-ref` names for a commit (none for a ref to another object); empty without Git or outside a repository.
+- */
+-export async function gitBranchTips(cwd: string, options: GitReadOptions = {}): Promise<BranchTip[]> {
+-  const listed = await gitOutput(cwd, ["for-each-ref", "--format=%(objectname) %(tree)", "refs/heads", "refs/remotes"], options.signal, "read-history");
+-  if (listed === undefined || listed === "") return [];
+-  const tips = new Map(listed.split("\n").map(line => line.split(" ")).map(([commit = "", tree = ""]): [string, string] => [commit, tree]));
+-  return [...tips].map(([commit, tree]) => (tree === "" ? { commit } : { commit, tree }));
++/** The distinct commits `cwd`'s branches and remote-tracking branches point at; empty without Git or outside a repository. */
++export async function gitBranchTips(cwd: string, options: GitReadOptions = {}): Promise<string[]> {
++  const tips = await gitOutput(cwd, ["for-each-ref", "--format=%(objectname)", "refs/heads", "refs/remotes"], options.signal, "read-history");
++  return tips === undefined || tips === "" ? [] : [...new Set(tips.split("\n"))];
+ }
+ 
+ /**
+@@ -1934,291 +1922,6 @@ export async function readGitBlobIds(cwd: string, revisions: readonly string[],
+   return ids;
+ }
+ 
+-/** A file asked of the branches' tips ({@link gitHeldAtTips}): its path relative to the checkout, and the blob ids that count. */
+-export interface FileAtTips {
+-  readonly path: string;
+-  readonly ids: readonly string[];
+-}
+-
+-/**
+- * Of `files`, in their order, those one of `tips` holds at its path as one of its ids: what asking Git for each file
+- * at each tip (`<tip>:./<path>`) finds. No file is asked by name: one `git cat-file --batch` reads trees whole, each
+- * distinct root tree of the tips and then each distinct tree of a folder that leads to a file not held yet, once each,
+- * and their entries are compared with the files here ({@link heldInTrees}). Git's work is the distinct trees on the
+- * files' paths, however many files a folder holds and however many tips share a tree. A file no tree read held is
+- * not held: past the read's time limit, without Git, and once `options.signal` is aborted.
+- */
+-export async function gitHeldAtTips<T extends FileAtTips>(
+-  cwd: string,
+-  tips: readonly BranchTip[],
+-  files: readonly T[],
+-  options: GitReadOptions & { treesAtOnce?: number } = {},
+-): Promise<T[]> {
+-  const held = new Set<FileAtTips>();
+-  // `<tree>:./` names the tree at the checkout's folder, where `<tip>:./<path>` starts. A tip listed with no tree (a
+-  // stash's commit, a ref to a tag) is read through itself, which Git peels to a tree as it did for that question.
+-  const roots = [...new Set(tips.map(({ commit, tree }) => `${tree ?? commit}:./`))];
+-  await readTrees(cwd, heldInTrees(roots, foldersOf(files), held, options.treesAtOnce ?? TREES_AT_ONCE), options);
+-  return files.filter(file => held.has(file));
+-}
+-
+-/** A folder of the files a walk asks for ({@link foldersOf}). Each name is the UTF-8 bytes Git stores, read as latin1. */
+-interface Folder {
+-  readonly parent: Folder | undefined;
+-  /** The folders in it that lead to a file asked, by name. */
+-  readonly folders: Map<string, Folder>;
+-  /** Its files asked, by name. */
+-  readonly files: Map<string, FileAtTips[]>;
+-  /** The ids of its trees read or to be read: each is read once. */
+-  readonly trees: Set<string>;
+-  /** How many files asked under it, at any depth, no tree read has held yet. */
+-  left: number;
+-}
+-
+-/** The checkout's folder for `files`: each folder on their paths, with its files and the folders in it that lead to one. */
+-function foldersOf(files: readonly FileAtTips[]): Folder {
+-  const top = emptyFolder(undefined);
+-  for (const file of files) {
+-    const names = file.path.split("/").map(name => Buffer.from(name).toString("latin1"));
+-    const name = names.pop()!;
+-    const folder = names.reduce(folderIn, top);
+-    folder.files.set(name, [...(folder.files.get(name) ?? []), file]);
+-    for (let at: Folder | undefined = folder; at !== undefined; at = at.parent) at.left += 1;
+-  }
+-  return top;
+-}
+-
+-/** A folder in `parent` with no file asked yet. */
+-function emptyFolder(parent: Folder | undefined): Folder {
+-  return { parent, folders: new Map(), files: new Map(), trees: new Set(), left: 0 };
+-}
+-
+-/** The folder named `name` in `folder`, added empty when it has none. */
+-function folderIn(folder: Folder, name: string): Folder {
+-  const below = folder.folders.get(name) ?? emptyFolder(folder);
+-  folder.folders.set(name, below);
+-  return below;
+-}
+-
+-/** A tree a walk reads ({@link heldInTrees}): the folder it is a tree of, and the question that names it. */
+-type TreeOf = readonly [Folder, string];
+-
+-/**
+- * Reads `roots` a part at a time, each part walked one depth at a time from its root trees to the files before the next
+- * part is asked, so a part whose trees hold every file ends the walk. A folder's tree is read once, however many tips
+- * or folders above share it, and only while a file under that folder is not held.
+- */
+-function* heldInTrees(roots: readonly string[], top: Folder, held: Set<FileAtTips>, size: number): TreeParts {
+-  for (const part of inParts(roots, size)) {
+-    let depth: TreeOf[] = part.map(question => [top, question]);
+-    while (depth.length > 0) {
+-      const below: TreeOf[] = [];
+-      yield* inParts(treesToRead(depth, below, held), size);
+-      depth = below;
+-    }
+-  }
+-}
+-
+-/** The reads of `depth` whose folder still has a file not held, each taking its tree into `held` and `below` ({@link readFolder}). */
+-function* treesToRead(depth: readonly TreeOf[], below: TreeOf[], held: Set<FileAtTips>): Generator<TreeAsk, void, unknown> {
+-  for (const [folder, question] of depth) {
+-    if (folder.left > 0) yield { question, take: (tree, idBytes) => readFolder(tree, idBytes, folder, below, held) };
+-  }
+-}
+-
+-/**
+- * Puts in `held` each of `folder`'s files that the tree object `tree` holds at its name with one of the file's ids, a
+- * blob's (a file's or a link's: no folder's tree or submodule's commit has one), and adds to `below` each tree it names
+- * for a folder in it that leads to a file asked.
+- */
+-function readFolder(tree: Buffer, idBytes: number, folder: Folder, below: TreeOf[], held: Set<FileAtTips>): void {
+-  forEachEntry(tree, idBytes, (name, entry, id) => {
+-    const files = folder.files.get(name);
+-    if (files !== undefined) hold(files, tree.toString("hex", id, id + idBytes), folder, held);
+-    const inside = folder.folders.get(name);
+-    if (inside !== undefined && isTree(tree, entry)) readLater(inside, tree.toString("hex", id, id + idBytes), below);
+-  });
+-}
+-
+-/**
+- * Calls `visit` with each entry of the tree object `tree`, `<mode> <name>\0<id>` with an id `idBytes` long: its name,
+- * its bytes read as latin1, where the entry starts and where its id starts.
+- */
+-function forEachEntry(tree: Buffer, idBytes: number, visit: (name: string, entry: number, id: number) => void): void {
+-  for (let entry = 0, end = tree.indexOf(0); end !== -1; entry = end + 1 + idBytes, end = tree.indexOf(0, entry)) {
+-    visit(tree.toString("latin1", tree.indexOf(0x20, entry) + 1, end), entry, end + 1);
+-  }
+-}
+-
+-/**
+- * Whether the entry of `tree` at `entry` names a folder's tree, as Git reads its mode (octal, up to the space after
+- * it): a file of a folder's name is never read as a tree, however large.
+- */
+-function isTree(tree: Buffer, entry: number): boolean {
+-  return (Number.parseInt(tree.toString("latin1", entry, tree.indexOf(0x20, entry)), 8) & 0o170000) === 0o040000;
+-}
+-
+-/** Puts in `held` each of `files` not held yet whose ids hold `id`, and counts it off each folder from `folder` up. */
+-function hold(files: readonly FileAtTips[], id: string, folder: Folder, held: Set<FileAtTips>): void {
+-  for (const file of files) {
+-    if (held.has(file) || !file.ids.includes(id)) continue;
+-    held.add(file);
+-    for (let at: Folder | undefined = folder; at !== undefined; at = at.parent) at.left -= 1;
+-  }
+-}
+-
+-/** Adds the tree `id` of `folder` to `below`, unless it was read already. */
+-function readLater(folder: Folder, id: string, below: TreeOf[]): void {
+-  if (folder.trees.has(id)) return;
+-  folder.trees.add(id);
+-  below.push([folder, id]);
+-}
+-
+-/** `items` in parts of `size`, in order, each made as it is asked for. */
+-function* inParts<T>(items: Iterable<T>, size: number): Generator<readonly T[], void, unknown> {
+-  let part: T[] = [];
+-  for (const item of items) {
+-    part.push(item);
+-    if (part.length < size) continue;
+-    yield part;
+-    part = [];
+-  }
+-  if (part.length > 0) yield part;
+-}
+-
+-/** A tree a walk asks for ({@link readTrees}): the question that names it, and what takes the tree once all of it came. */
+-interface TreeAsk {
+-  readonly question: string;
+-  /** Called with the tree object and the length in bytes of the ids in it; with no entries when Git names no tree. */
+-  readonly take: (tree: Buffer, idBytes: number) => void;
+-}
+-
+-/** The trees a walk asks for, in parts of at least one: the generator gives each part once every tree of the part before was taken. */
+-type TreeParts = Generator<readonly TreeAsk[], void, unknown>;
+-
+-/**
+- * How many trees a walk asks Git for at once ({@link readTrees}): at most 70 KB of questions, which is what a part
+- * holds, as each tree is taken as soon as all of it came.
+- */
+-const TREES_AT_ONCE = 1_000;
+-
+-/**
+- * Asks one `git cat-file --batch` for the trees of `parts`, writing each part once Git answered the one before. Each
+- * tree is handed on once all of it came and then dropped, so what is held is one tree and one part's questions. It is
+- * one Git under one time limit, as {@link streamGit} reads: past that limit, without Git, or once `options.signal` is
+- * aborted, no tree after the last that came is taken. A question must hold no newline.
+- */
+-async function readTrees(cwd: string, parts: TreeParts, options: GitReadOptions): Promise<void> {
+-  const asked = new TreesAsked(parts);
+-  await streamGit(cwd, ["cat-file", "--batch"], {
+-    input: stdin => asked.start(stdin), onData: chunk => asked.read(chunk), signal: options.signal, question: "read-objects",
+-  });
+-}
+-
+-/** The header line of an answer of `git cat-file --batch` ({@link headerOf}). */
+-interface AnswerHeader {
+-  /** The bytes after the line: the object and its newline, none for `<question> missing` (or `ambiguous`). */
+-  readonly bytes: number;
+-  /** The length in bytes of the object's id, and so of each id in a tree: 20 for SHA-1, 32 for SHA-256. */
+-  readonly idBytes: number;
+-}
+-
+-/**
+- * The header `line` names: `<id> <type> <size>`, or `<question> missing` (or `ambiguous`), which has no object after
+- * it. Undefined while the line has not come.
+- */
+-function headerOf(line: string | undefined): AnswerHeader | undefined {
+-  if (line === undefined) return undefined;
+-  const [, id = "", size] = /^([0-9a-f]{40}|[0-9a-f]{64}) [a-z]+ ([0-9]+)$/u.exec(line) ?? [];
+-  return size === undefined ? { bytes: 0, idBytes: 0 } : { bytes: Number(size) + 1, idBytes: id.length / 2 };
+-}
+-
+-/**
+- * {@link readTrees}' side of the conversation: the part Git is answering, how many of its questions Git answered, and
+- * the bytes Git sent that no answer took yet. Git answers each question with a header line ({@link headerOf}), then
+- * the object and a newline; a part is written only once the part before is answered.
+- */
+-class TreesAsked {
+-  readonly #parts: TreeParts;
+-  #part: readonly TreeAsk[] | undefined;
+-  #answered = 0;
+-  #kept: Buffer[] = [];
+-  #length = 0;
+-  /** The header of the answer whose object has not all come. */
+-  #header: AnswerHeader | undefined;
+-  #stdin: Writable | undefined;
+-
+-  constructor(parts: TreeParts) {
+-    this.#parts = parts;
+-    this.#part = nextTreePart(parts);
+-  }
+-
+-  /** Writes the part to be answered to a Git that just started: one started again had found no program, and printed nothing. */
+-  start(stdin: Writable): void {
+-    this.#stdin = stdin;
+-    this.#write();
+-  }
+-
+-  read(chunk: Buffer): void {
+-    this.#kept.push(chunk);
+-    this.#length += chunk.length;
+-    while (this.#part !== undefined && this.#took(this.#part));
+-  }
+-
+-  /** Takes the answer to the next question of `part` once all of it came, handing its tree on; whether it took one. */
+-  #took(part: readonly TreeAsk[]): boolean {
+-    this.#header ??= headerOf(this.#line());
+-    const header = this.#header;
+-    if (header === undefined || this.#length < header.bytes) return false;
+-    this.#header = undefined;
+-    const object = this.#bytes(header.bytes);
+-    part[this.#answered]!.take(object.subarray(0, -1), header.idBytes);
+-    this.#answered += 1;
+-    if (this.#answered === part.length) this.#next();
+-    return true;
+-  }
+-
+-  /** Takes the next line of what Git sent, without its newline; undefined until all of it came. */
+-  #line(): string | undefined {
+-    const bytes = this.#joined();
+-    const end = bytes.indexOf(0x0a);
+-    return end === -1 ? undefined : this.#bytes(end + 1).toString("latin1", 0, end);
+-  }
+-
+-  /** What Git sent that no answer took yet, as one buffer. */
+-  #joined(): Buffer {
+-    if (this.#kept.length > 1) this.#kept = [Buffer.concat(this.#kept, this.#length)];
+-    return this.#kept[0] ?? Buffer.alloc(0);
+-  }
+-
+-  /** Takes the first `length` bytes of what Git sent, which holds them. */
+-  #bytes(length: number): Buffer {
+-    const bytes = this.#joined();
+-    this.#kept = length < bytes.length ? [bytes.subarray(length)] : [];
+-    this.#length -= length;
+-    return bytes.subarray(0, length);
+-  }
+-
+-  /** Writes the next part, Git having answered the one before. */
+-  #next(): void {
+-    this.#answered = 0;
+-    this.#part = nextTreePart(this.#parts);
+-    this.#write();
+-  }
+-
+-  /** Writes the part to be answered, or ends the input once none is left. A write to a Git that has exited fails unseen ({@link streamGit}). */
+-  #write(): void {
+-    if (this.#part === undefined) this.#stdin?.end();
+-    else this.#stdin?.write(this.#part.map(({ question }) => `${question}\n`).join(""));
+-  }
+-}
+-
+-/** The next part of `parts`; undefined once there is none. */
+-function nextTreePart(parts: TreeParts): readonly TreeAsk[] | undefined {
+-  const next = parts.next();
+-  return next.done === true ? undefined : next.value;
+-}
+-
+ /** How long a read waits for Git's output to close once the Git it ended has exited. */
+ const EXIT_DRAIN_MS = 500;
+ 
+@@ -2354,8 +2057,7 @@ function settleWhenDone(child: GitProcess, settle: (ended: boolean) => void, { t
+ 
+ /** What {@link streamGit} writes to Git and does with what Git prints. */
+ interface GitStream extends GitReadOptions {
+-  /** Written to Git's stdin, which is then closed; or what writes to it, and closes it, once Git has started. */
+-  readonly input: string | ((stdin: Writable) => void);
++  readonly input: string;
+   readonly onData: (chunk: Buffer) => void;
+   /** `DEFAULT_TIMEOUT_MS` by default. */
+   readonly timeout?: number;
+@@ -2378,8 +2080,7 @@ async function streamGit(cwd: string, args: readonly string[], stream: GitStream
+     settleWhenDone(child, () => settle(), limits);
+     // Git exits before reading every line when it cannot start in `cwd`; what it answered before that is kept.
+     child.stdin.on("error", () => undefined);
+-    if (typeof stream.input === "string") child.stdin.end(stream.input);
+-    else stream.input(child.stdin);
++    child.stdin.end(stream.input);
+     await Promise.all([promise, exited(child)]);
+     return { answer: undefined, missing: missing() };
+   });
