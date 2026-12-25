@@ -1,0 +1,11 @@
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -68,7 +68,6 @@
+ 
+   /** Takes room for a text of at most `bytes`; false, taking none, when they do not fit beside the text already kept. */
+   take(bytes: number): boolean {
+-    if (bytes > this.#left && this.#left < this.#bytes) return false;
+     this.#left -= bytes;
+     return true;
+   }

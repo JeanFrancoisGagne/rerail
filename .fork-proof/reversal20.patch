@@ -1,0 +1,13 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index f26f8f7a2979..6088db2654a2 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -2272,7 +2272,7 @@ function heldWhole(discovery: SourceDiscovery, walk: WalkStart, worktree: string
+ }
+ /** The worktrees whose first sight the take of `walk` ends: each the session walked for the whole walk, read whole (`WalkStart.partial`). */
+ function firstSightsEnded(walk: WalkStart, gone: ReadonlySet<string>): string[] {
+-  return [...walk.worktrees].filter(worktree => !gone.has(worktree) && walk.partial?.has(worktree) !== true);
++  return [...walk.worktrees].filter(worktree => !gone.has(worktree));
+ }
+ /** The worktrees of `found` (each physical) whose read left files to the next walk (`WorktreeFindings.partial`), as `root`'s session names them. */
+ function partialWorktrees(root: string, found: ReadonlyMap<string, WorktreeFindings>): Set<string> {

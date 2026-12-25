@@ -1,0 +1,27 @@
+diff --git a/src/engine/code-rule/attribution/claims.ts b/src/engine/code-rule/attribution/claims.ts
+index e55dac09c293..32fc8701e5fd 100644
+--- a/src/engine/code-rule/attribution/claims.ts
++++ b/src/engine/code-rule/attribution/claims.ts
+@@ -139,6 +139,7 @@ export class RepositoryClaims {
+    * file (`rerail provenance claim`): each claims it as a call running in its home would, never above that.
+    */
+   claimsOn(change: ObservedChange, checkoutOf: (folder: string) => string = folder => folder, declared: readonly AgentRef[] = []): Claims {
++    console.error(`tick ${change.path.slice(change.path.lastIndexOf("/") + 1)} stamp=${change.stamp} commands=${[...this.#calls()].filter(call => call.kind === "command").map(call => `${call.start}..${call.end ?? "running"}`).join(",")}`);
+     // A folder reaches its own checkout, and every checkout nested below it, as a command run there writes anywhere under it.
+     const inCheckout = (folders: Iterable<string> | undefined): boolean =>
+       [...(folders ?? [])].some(folder => checkoutOf(folder) === change.checkout || reaches(folder, change.checkout));
+diff --git a/test/engine/code-rule/worktree-walks/worktree-walks.test.ts b/test/engine/code-rule/worktree-walks/worktree-walks.test.ts
+index 6d2e1f7689e4..e6ce6a92e0ca 100644
+--- a/test/engine/code-rule/worktree-walks/worktree-walks.test.ts
++++ b/test/engine/code-rule/worktree-walks/worktree-walks.test.ts
+@@ -829,9 +829,7 @@ async function commandLook({ known, others, read, run }: CommandLook, textBytes?
+   const seer = await session(main, checkouts, walks);
+   if (!known) added();
+   for (const name of others) await writeFile(join(worktree, "src", name), twoBranchText(name.slice(0, 2), 0));
+-  // The command's start is read on the filesystem's clock, and a change stamped in that tick is the command's: the
+-  // other writer's files are stamped before it, each look alike, as the folder that holds them was last.
+-  await awaitClockAfter(join(worktree, "src"));
++  console.error(`look ${textBytes === undefined ? "whole" : "in parts"}`);
+   const files = read.map(name => join(worktree, "src", name));
+   reads.clear();
+   texts.clear();

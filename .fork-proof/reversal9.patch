@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -1107,7 +1107,7 @@
+       const skip = leftOut(roots, walking.values());
+       // Every notice the system queued before the walk began counts in it.
+       this.#notices.collect();
+-      const begun: WalkBegun = { checkouts, inner, observedAt, skip, files: this.#looks.begin(), walking, firstSeen, room: new TextRoom(this.#textBytes) };
++      const begun: WalkBegun = { checkouts, inner, observedAt, skip, files: this.#looks.begin(), walking, firstSeen, room: new TextRoom(Infinity) };
+       const found = new Map<string, WorktreeFindings>();
+       for (const root of roots) {
+         // Every session watching it closed meanwhile: watching it now would hold it for nobody.

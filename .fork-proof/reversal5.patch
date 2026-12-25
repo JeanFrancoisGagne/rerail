@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -557,7 +557,7 @@
+ /** The worktrees a walk left files of to the next walk, for room (`WorktreeFindings.partial`). */
+ function partialRoots(walk: WorktreeWalk): Set<string> {
+   if ("error" in walk) return new Set();
+-  return new Set([...walk.found].filter(([, findings]) => findings.partial === true).map(([root]) => root));
++  return new Set();
+ }
+ 
+ /** Waits until each of `takes` has ended, or `ms` (`TAKE_WAIT_MS`) has passed, whichever comes first. */

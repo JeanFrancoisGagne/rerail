@@ -1,0 +1,11 @@
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -1041,7 +1041,6 @@
+     const found = await this.#read(walking);
+     const partial = partialRoots(found);
+     for (const [watching, walk] of walking) this.#deliver(watching, { walk, found, answers: answers.get(watching)! }, partial.size > 0);
+-    await this.#readOnOnceTaken(partial, walking);
+     return askers;
+   }
+ 

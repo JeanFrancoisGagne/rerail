@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index f26f8f7a2979..b69c4ba9d5ba 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -646,7 +646,6 @@ async function lendInRoom(
+ ): Promise<Source | undefined> {
+   const room = walk.textRoom;
+   if (room === undefined || !mayKeepText(walk, stamped, previous)) return await lend();
+-  if (!room.take(size)) return leftForRoom(walk, previous);
+   let kept = false;
+   try {
+     const source = await lend();

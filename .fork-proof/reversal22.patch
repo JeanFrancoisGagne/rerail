@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index f26f8f7a2979..1cfccd77862e 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -4963,7 +4963,6 @@ export class CodeRuleBridge {
+       held: request.held,
+       withdrawn: request.withdrawn,
+       firstListing: request.firstListing,
+-      textRoom: request.textRoom,
+     });
+     // The lookup identifies string peers. #checkoutStands checks .git after Git answers so the files of a removed
+     // worktree don't count as edits.
