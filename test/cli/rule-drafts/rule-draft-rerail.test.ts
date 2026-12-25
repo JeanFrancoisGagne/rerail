@@ -451,6 +451,8 @@ describe("an edited copy of a pack's .rerail rule", { timeout: CHILD_TIMEOUT }, 
     // The engine keeps its test store in the temporary folder (`rerail-test-rr-stores`): here, one of this case's own.
     const temp = folder("rerail-rr-temp-");
     for (const name of ["TMPDIR", "TEMP", "TMP"]) vi.stubEnv(name, temp);
+    // The person's own value would choose another store, or none.
+    vi.stubEnv("RERAIL_TAPE_CACHE", undefined);
 
     const runs = [await run("test", [file, "--repo", repo, "--json"]), await run("test", [file, "--repo", repo, "--json"])];
 

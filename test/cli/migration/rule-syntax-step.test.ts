@@ -329,6 +329,21 @@ describe("rerail migrate's rule-syntax step", () => {
     });
   }, 120_000);
 
+  // The plan that a command's apply makes answers from what its first plan kept: here one rule is ported and one is
+  // refused with what the engine said of its copy.
+  it("reports each file from kept answers as a plan that tests them anew does", async () => {
+    const { root } = smallRepository();
+    const command = { ...options(root), ruleChecks: new Map() };
+    await planMigration(command);
+    tested.length = 0;
+    const kept = await planMigration(command);
+    const again = tested.length;
+    const fresh = await planMigration(options(root));
+
+    expect({ again, items: kept.steps[0]!.items }).toEqual({ again: 0, items: fresh.steps[0]!.items });
+    expect(kept.steps[0]!.items.find(item => item.id === "invalid")?.reason).toContain(join(root, ".rerail/rules/invalid.rerail"));
+  }, 120_000);
+
   it("tests each plan's ported copies over no test store", async () => {
     const { root } = legacyRules(["a", "b"]);
     // The person's own RERAIL_TAPE_CACHE would choose the store of every call: the case runs with none.

@@ -330,16 +330,35 @@ function checkKey(root: string, path: string, textOf: (path: string) => string |
   return digest.digest("hex");
 }
 
+/** The scratch copy `tree` of the repository at `root`. */
+interface ScratchCopy {
+  readonly root: string;
+  readonly tree: string;
+}
+
+/** `checked` naming the person's files where it names their copies: the tree is removed before the answer is read. */
+function namedInRoot({ root, tree }: ScratchCopy, { description, failed, unrun }: Checked): Checked {
+  const named = (text: string): string => text.replaceAll(tree, root);
+  return {
+    description: description.ok ? description : { ...description, error: named(description.error) },
+    failed: failed.map(result => ({ ...result, failures: result.failures.map(named), findings: result.findings.map(named) })),
+    unrun: unrun === undefined ? undefined : named(unrun),
+  };
+}
+
 /**
  * `check` of each of `paths` whose key (`keyOf`) `kept` has not seen; `kept` gains those, and gives every path's
- * answer. With `copy`, the engine reads each at its scratch copy's path, over no test store (`rerailTestResults`).
+ * answer. With `copy`, the engine reads each in that scratch copy, over no test store (`rerailTestResults`).
  */
-async function checkOnce(paths: readonly string[], keyOf: (path: string) => string, kept: RuleChecks, copy?: (path: string) => string): Promise<Map<string, Checked>> {
-  const at = copy ?? ((path: string): string => path);
+async function checkOnce(paths: readonly string[], keyOf: (path: string) => string, kept: RuleChecks, copy?: ScratchCopy): Promise<Map<string, Checked>> {
+  const at = (path: string): string => copy === undefined ? path : join(copy.tree, relative(copy.root, path));
   const keys = new Map(paths.map(path => [path, keyOf(path)] as const));
   const unseen = paths.filter(path => !kept.has(keys.get(path)!));
   const checked = await check(unseen.map(at), copy === undefined);
-  for (const path of unseen) kept.set(keys.get(path)!, checked.get(at(path))!);
+  for (const path of unseen) {
+    const answer = checked.get(at(path))!;
+    kept.set(keys.get(path)!, copy === undefined ? answer : namedInRoot(copy, answer));
+  }
   return new Map(paths.map(path => [path, kept.get(keys.get(path)!)!] as const));
 }
 
@@ -415,17 +434,15 @@ export async function planRuleSyntaxPorts(root: string, coreVersion: string, kep
   const includesOf = (path: string): readonly string[] => [...dependencies.get(path) ?? []];
   const touched = policies.filter(path => ported.has(path) || includesOf(path).some(include => ported.has(include)));
   let afterPort = new Map<string, Checked>();
-  let portTree: string | undefined;
   if (touched.length > 0) {
     let scratch: string | undefined;
     try {
       scratch = mkdtempSync(join(tmpdir(), "rerail-rule-port-"));
-      portTree = physicalPath(scratch);
-      scratchCopy(root, portTree, new Map([...texts].map(([path, text]) => [path, ported.get(path) ?? text])));
-      const tree = portTree;
+      const tree = physicalPath(scratch);
+      scratchCopy(root, tree, new Map([...texts].map(([path, text]) => [path, ported.get(path) ?? text])));
       // Keyed by the texts as the repository will hold them, before the copy rebases their fixture inputs.
       const portedKey = (path: string): string => checkKey(root, path, file => ported.get(file) ?? texts.get(file));
-      afterPort = await checkOnce(touched, portedKey, kept, path => join(tree, relative(root, path)));
+      afterPort = await checkOnce(touched, portedKey, kept, { root, tree });
     } finally {
       if (scratch !== undefined) await removeScratch(scratch);
     }
@@ -463,10 +480,7 @@ export async function planRuleSyntaxPorts(root: string, coreVersion: string, kep
       return { ...base, outcome: port.source === text ? "keep" : "rewrite", text: port.source, reason: `${now.description.ok ? "" : `Rerail ${coreVersion} cannot load it as it is (${error}). `}${said(port)}.${untested}` };
     })();
     verdicts.set(path, verdict.outcome);
-    // Candidate diagnostics must name the person's files, not a random scratch tree already removed above.
-    out.push(portTree !== undefined && verdict.reason?.includes(portTree)
-      ? { ...verdict, reason: verdict.reason.replaceAll(portTree, root) }
-      : verdict);
+    out.push(verdict);
   }
 
   // A library is ported when it changes and every policy that includes it is; else it stays.
