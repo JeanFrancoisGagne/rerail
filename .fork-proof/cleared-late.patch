@@ -1,0 +1,12 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -374,8 +374,8 @@
+   const stopped = known ?? stoppedByConflicts(view, named);
+   if (known !== undefined || !stopped) return { ...view, stopped };
+   // The first read's blobs go before the second's arrive, so a reading never holds two sets of them.
+-  blobs.clear();
+   const again = { ...view, blobs: await askedBlobs(discovery, checkout, paths, { ...state, index: true }) };
++  again.blobs.clear();
+   return { ...again, stopped: stoppedByConflicts(again, named) };
+ }
+ async function readGitState(discovery: SourceDiscovery, checkout: string): Promise<GitState | undefined> {
