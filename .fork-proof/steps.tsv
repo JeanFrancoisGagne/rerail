@@ -1,0 +1,3 @@
+build	900	-	npm run build:js
+green	900	build	npx vitest run --maxWorkers=2 test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts
+m-fallback	900	green	bash "$STEP_FILES/judge-mutant.sh" m-fallback.patch test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts
