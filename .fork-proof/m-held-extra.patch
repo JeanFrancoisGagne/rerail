@@ -1,0 +1,12 @@
+diff --git a/test/support/shards/unit-test-times.test.mjs b/test/support/shards/unit-test-times.test.mjs
+--- a/test/support/shards/unit-test-times.test.mjs
++++ b/test/support/shards/unit-test-times.test.mjs
+@@ -26,7 +26,7 @@
+  * regenerates it, so a change that meets a file over the line seldom made it slow: it holds the file here, naming what
+  * splits it, rather than split another's file.
+  */
+-const HELD = { "test/cli/headless-scan.test.ts": "an open pull request (#1744) changes it; its split follows that change" };
++const HELD = { "test/cli/headless-scan.test.ts": "an open pull request (#1744) changes it; its split follows that change", "test/engine/catalog/packs-rerail/share-7.test.ts": "under the line" };
+ 
+ /** Each unit job of ci.yml by its key in SHARDS, and the platform its times are recorded under. */
+ const JOBS = { linux: { job: "unit", platform: "linux" }, windows: { job: "unit-windows", platform: "win32" } };

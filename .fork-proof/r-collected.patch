@@ -1,0 +1,21 @@
+diff --git a/scripts/generate/tests/unit-test-times.mjs b/scripts/generate/tests/unit-test-times.mjs
+--- a/scripts/generate/tests/unit-test-times.mjs
++++ b/scripts/generate/tests/unit-test-times.mjs
+@@ -10,7 +10,7 @@
+ // `push` on main and the merge queue's runs whose tree reached main, newest first).
+ //   node scripts/generate/tests/unit-test-times.mjs [<run id>...]
+ import { execFileSync } from "node:child_process";
+-import { readFileSync, writeFileSync } from "node:fs";
++import { existsSync, readFileSync, writeFileSync } from "node:fs";
+ import { join, resolve } from "node:path";
+ import { fileURLToPath, pathToFileURL } from "node:url";
+ import { testFiles } from "../../check/ci/test-selection.mjs";
+@@ -275,7 +275,7 @@
+     if (jobs.length === 0) throw new Error(`no successful unit test jobs in runs ${runs.join(", ")}`);
+   }
+   const collected = new Set(listed());
+-  const times = unitTestTimes(jobs, (path) => collected.has(path), readTimes(file.read()));
++  const times = unitTestTimes(jobs, (path) => existsSync(join(ROOT, path)), readTimes(file.read()));
+   writeTimes(times, runs, jobs.length, file);
+ }
+ 

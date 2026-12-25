@@ -1,0 +1,8 @@
+verify	300	-	bash "$STEP_FILES/verify-source.sh" HEAD
+build	3600	-	npm run build:js
+changed-3	3600	build	bash "$STEP_FILES/case.sh" changed plain
+r-long-cli	3600	changed-3	PROBE_SCHEMA=keep bash "$STEP_FILES/judge-mutant.sh" r-long.patch test/cli/setup-cli.test.ts "says the new daemon is upgrading the database" failed 1
+r-short-cli	3600	changed-3	PROBE_SCHEMA=keep bash "$STEP_FILES/judge-mutant.sh" r-short.patch test/cli/setup-cli.test.ts "says the new daemon is upgrading the database" failed 1
+folders	3600	build	npx vitest run --maxWorkers=2 test/scripts test/support
+importers	3600	build	bash "$STEP_FILES/case.sh" importers
+verify-end	300	-	bash "$STEP_FILES/verify-source.sh" HEAD

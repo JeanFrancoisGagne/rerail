@@ -1,0 +1,7 @@
+test/scripts/unit-test-times.test.mjs
+test/support/upgrade/seed-shares.test.ts
+test/upgrade/migrate-properties-1.test.ts
+test/upgrade/migrate-properties-2.test.ts
+test/upgrade/migrate-properties-3.test.ts
+test/upgrade/migrate-properties-crash-1.test.ts
+test/upgrade/migrate-properties-crash-2.test.ts
