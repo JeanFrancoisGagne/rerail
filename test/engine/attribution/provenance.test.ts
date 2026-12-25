@@ -227,24 +227,27 @@ describe("a change to a file the sessions saw, made while another session's comm
   });
 
   // In a worktree no session starts in, the walk of the other worktrees reads the change. a's call runs in the main
-  // checkout, so a person's save in w1 is no session's (docs/reference.md). It comes as b's sed -i changes the file of
-  // the same name in the main checkout: both wait at once, and both are checked as a walk of the tree finds them.
-  it("is checked before that command's result when a person saves it in another worktree as b's sed -i changes it here", { timeout: 60_000 }, async () => {
+  // checkout, so a person's saves in w1 and w2 are no session's (docs/reference.md). They come as b's sed -i changes
+  // the file of the same name in the main checkout: all three are checked as a walk of the tree finds them. Those in w1
+  // and w2 wait at once under one path within their checkouts, each on a stamp of its own.
+  it("is checked before that command's result when a person saves it in two other worktrees as b's sed -i changes it here", { timeout: 60_000 }, async () => {
     const s = await opened();
     const a = await s.session("a", s.main);
     const b = await s.session("b", s.main);
-    const [here, there] = [join(s.main, "src", "seen.py"), join(s.worktrees[0], "src", "seen.py")];
-    await b.write(here, CLEAN);
-    await b.write(there, CLEAN);
+    const [here, there, beside] = [join(s.main, "src", "seen.py"), join(s.worktrees[0], "src", "seen.py"), join(s.worktrees[1], "src", "seen.py")];
+    const files = [here, there, beside];
+    for (const file of files) await b.write(file, CLEAN);
     const waiting = await a.shell("npm test");
     const sed = await b.shell("sed -i '$a print(2)' src/seen.py");
     await s.writes(here, changed);
     await s.personWrites(there, changed);
+    await s.personWrites(beside, changed);
     await sed.end();
     await b.turnEnd();
     await s.settle();
-    const checked = () => [here, there].map(file => s.auditsOf(file).map(audit => [audit.attribution, audit.ruleIds.length]));
-    const found = [[["writer", 0], ["writer", 1]], [["writer", 0], ["unattributed", 1]]];
+    const checked = () => files.map(file => s.auditsOf(file).map(audit => [audit.attribution, audit.ruleIds.length]));
+    const saved = [["writer", 0], ["unattributed", 1]];
+    const found = [[["writer", 0], ["writer", 1]], saved, saved];
     expect(checked()).toEqual(found);
     await waiting.end();
     await s.settle();
