@@ -1,0 +1,5 @@
+build	900	-	npm run build:js
+green-1	900	build	npx vitest run --maxWorkers=2 test/engine/code-rule/bridge/unreadable-walks.test.ts
+green-2	900	build	npx vitest run --maxWorkers=2 test/engine/code-rule/bridge/unreadable-walks.test.ts
+green-3	900	build	npx vitest run --maxWorkers=2 test/engine/code-rule/bridge/unreadable-walks.test.ts
+m-left-size	900	green-1	bash "$STEP_FILES/judge-mutant.sh" m-left-size.patch test/engine/code-rule/bridge/unreadable-walks.test.ts
