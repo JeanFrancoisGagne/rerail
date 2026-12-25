@@ -52,7 +52,7 @@ export function registerBridgeCleanup(): void {
   });
 }
 
-export function holdDiscovery(kind: "reads" | "directories" | "opens", path: string): DiscoveryGate {
+export function holdDiscovery(kind: "reads" | "directories" | "opens" | "looks", path: string): DiscoveryGate {
   const entered = Promise.withResolvers<void>();
   const released = Promise.withResolvers<void>();
   const gate = { entered: entered.promise, release: released.resolve, started: false };
@@ -242,7 +242,7 @@ export function readsHead(args: readonly string[]): boolean {
 
 /** Whether a Git process lists the tips of a checkout's branches (`gitBranchTips`). */
 export function listsBranches(args: readonly string[]): boolean {
-  return args.includes("for-each-ref") && args.includes("--format=%(objectname)");
+  return args.includes("for-each-ref") && args.includes("--format=%(objectname) %(tree)");
 }
 
 /**

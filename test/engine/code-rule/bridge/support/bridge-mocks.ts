@@ -9,7 +9,8 @@ import type * as ChildProcess from "node:child_process";
 import type { BigIntStats, Dirent, Stats } from "node:fs";
 import type * as FileSystem from "node:fs/promises";
 import { basename, dirname } from "node:path";
-import { vi } from "vitest";
+import type { Writable } from "node:stream";
+import { type MockInstance, vi } from "vitest";
 import type * as WalkReads from "../../../../../src/engine/code-rule/walk-read-buffers.js";
 import type * as CrlfReader from "../../../../../src/engine/git-crlf-reader.js";
 import type * as HeadReader from "../../../../../src/engine/git-head-reader.js";
@@ -20,6 +21,8 @@ export const discovery = {
   directories: new Map<string, Array<() => Promise<void>>>(),
   /** Run before an `lstat` of the path, the first one first: a test can make a path look gone to the walk. */
   lstats: new Map<string, Array<() => Promise<void>>>(),
+  /** Run after an `lstat` of the path has what it answers, the first one first: a test can hold a walk's look at a file. */
+  looks: new Map<string, Array<() => Promise<void>>>(),
   /** Run before an `access` of the path, the first one first: a test can make a path look as Windows shows one being deleted. */
   accesses: new Map<string, Array<() => Promise<void>>>(),
   /** How many lstats, folder listings, file reads and attribute looks the walks asked for, for the tests that pin what a walk costs. */
@@ -53,6 +56,23 @@ export const asyncGitCalls = {
   /** Runs before each such Git process starts, with its arguments: what another process does to the checkout meanwhile. */
   before: undefined as ((args: readonly string[]) => void) | undefined,
 };
+
+/** The stdin of each `cat-file --batch` or `--batch-check` Rerail started without blocking, with its form, its writes counted ({@link batchWrites}). */
+const batchInputs: Array<{ readonly form: string; readonly write: MockInstance<Writable["write"]>; readonly end: MockInstance<Writable["end"]> }> = [];
+
+/**
+ * Each `cat-file --batch` or `--batch-check` Rerail started so far: the argument that names its form, and the questions
+ * of each write to its stdin, one list a write, written as text or bytes, for the tests that bound what a walk asks.
+ */
+export function batchWrites(): Array<{ readonly form: string; readonly writes: string[][] }> {
+  return batchInputs.map(({ form, write, end }) => ({
+    form,
+    writes: [...write.mock.calls, ...end.mock.calls].map(([chunk]) => chunk as unknown)
+      .map(chunk => (chunk instanceof Uint8Array ? Buffer.from(chunk).toString("utf8") : chunk))
+      .filter((chunk): chunk is string => typeof chunk === "string" && chunk !== "")
+      .map(chunk => chunk.split("\n").slice(0, -1)),
+  }));
+}
 
 /**
  * The listings of a checkout's changed files a test makes late: the next walk listing (`gitModifiedOrUntrackedPaths`, or
@@ -195,6 +215,8 @@ export function mockChildProcess(actual: typeof ChildProcess) {
     const held = heldGit.reads;
     const child = spawn(...call);
     if (heldGit.reads < held) heldGit.started?.();
+    const form = Array.isArray(call[1]) ? (call[1] as readonly string[]).find(arg => arg.startsWith("--batch")) : undefined;
+    if (form !== undefined && child.stdin !== null) batchInputs.push({ form, write: vi.spyOn(child.stdin, "write"), end: vi.spyOn(child.stdin, "end") });
     return child;
   };
   return { ...actual, spawn: spawnTold };
@@ -264,7 +286,9 @@ export function mockFsPromises(actual: typeof FileSystem) {
         discovery.calls.lstat += 1;
         await discovery.lstats.get(String(args[0]))?.shift()?.();
       }
-      return standIn(String(args[0]), await actual.lstat(...args));
+      const info = await actual.lstat(...args);
+      await discovery.looks.get(String(args[0]))?.shift()?.();
+      return standIn(String(args[0]), info);
     }) as typeof actual.lstat,
     // A test can make Windows hold a folder for a moment (holdRemovals).
     rm: vi.fn(actual.rm),
@@ -340,6 +364,7 @@ export function resetBridgeMocks(): void {
   discovery.reads.clear();
   discovery.directories.clear();
   discovery.lstats.clear();
+  discovery.looks.clear();
   discovery.accesses.clear();
   discovery.calls = { lstat: 0, opendir: 0, read: 0, access: 0 };
   discovery.inNameOrder = false;
@@ -350,6 +375,7 @@ export function resetBridgeMocks(): void {
   heldGit.reads = 0;
   heldGit.started = undefined;
   asyncGitCalls.before = undefined;
+  batchInputs.length = 0;
   readBuffers.watching = false;
   readBuffers.seen.clear();
 }
