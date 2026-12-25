@@ -1852,7 +1852,12 @@ jobs:
             native/index.js
             native/index.d.ts
           key: fork-ci-engine-${{ runner.os }}-${{ runner.arch }}-${{ steps.tree.outputs.id }}
-          fail-on-cache-miss: true
+
+      - name: Say that no CI run built this engine tree
+        if: inputs.proof_os == 'linux' && steps.engine.outputs.cache-hit != 'true'
+        run: |
+          echo "::error::No engine is saved for this engine tree: run the branch's CI here first, then this proof again."
+          exit 1
 
       - id: deps
         uses: ./.github/actions/node-deps
