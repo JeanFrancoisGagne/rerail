@@ -829,9 +829,10 @@ async function commandLook({ known, others, read, run }: CommandLook, textBytes?
   const seer = await session(main, checkouts, walks);
   if (!known) added();
   for (const name of others) await writeFile(join(worktree, "src", name), twoBranchText(name.slice(0, 2), 0));
-  // The command's start is read on the filesystem's clock, and a change stamped in that tick is the command's: the
-  // other writer's files are stamped before it, each look alike, as the folder that holds them was last.
-  await awaitClockAfter(join(worktree, "src"));
+  // The command's start is read on the filesystem's clock, and a change stamped in that tick is the command's: each of
+  // the other writer's files is stamped before it. The folder's stamp would not do: it holds a file's creation, and the
+  // text written into the file next stamps the file alone.
+  for (const name of others) await awaitClockAfter(join(worktree, "src", name));
   const files = read.map(name => join(worktree, "src", name));
   reads.clear();
   texts.clear();
