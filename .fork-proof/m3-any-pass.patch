@@ -1,0 +1,13 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index 378c46d701d2..d33ad764f7d7 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -5831,7 +5831,7 @@ export class CodeRuleBridge {
+     const commandWriting = (current: Source | undefined) =>
+       commandSince !== undefined && (current?.modifiedAt === undefined || commandSince <= current.modifiedAt);
+     const leftToCommand = (path: string, current: Source | undefined) => walk.previous.has(path) && commandWriting(current)
+-      && (walk.boundary !== true || leftAgain(discovery.leftStamps, path, current, walk));
++      && leftAgain(discovery.leftStamps, path, current, walk);
+     return (path, current) => discovery.versions.get(path) !== walk.versions.get(path) || pendingPaths.has(path)
+       || discovery.rewinding.has(path) || leftToCommand(path, current);
+   }

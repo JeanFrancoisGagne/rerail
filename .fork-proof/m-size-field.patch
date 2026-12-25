@@ -1,0 +1,11 @@
+diff --git a/src/engine/file-stamp.ts b/src/engine/file-stamp.ts
+index a4ecb1ddc84c..3d49bf097825 100644
+--- a/src/engine/file-stamp.ts
++++ b/src/engine/file-stamp.ts
+@@ -18,5 +18,5 @@ export function stampTime(stamp: string): number {
+ 
+ /** The size in bytes `stamp` (`fileStamp`) holds. */
+ export function stampSize(stamp: string): number {
+-  return Number(stamp.split(":")[2]);
++  return Number(stamp.split(":")[3]);
+ }

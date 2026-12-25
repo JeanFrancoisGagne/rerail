@@ -1,0 +1,9 @@
+build	900	-	bash "$STEP_FILES/verify-source.sh" HEAD && npm run build:js
+green1	900	build	npx vitest run --maxWorkers=2 test/engine/attribution/provenance.test.ts test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts
+m-size-field	1500	green1	bash "$STEP_FILES/judge-mutant.sh" m-size-field.patch test/engine/attribution/provenance.test.ts test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts
+m3-quiet-look	1500	green1	bash "$STEP_FILES/case.sh" m3-any-pass.patch failed 1 "leaves a file a command writes in parts to its result, though a look for a quiet file walked between" test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts
+m-stamp-kept	1500	green1	bash "$STEP_FILES/judge-mutant.sh" m-stamp-ignored.patch test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts -t "writes in part and again with the"
+green2	900	build	npx vitest run --maxWorkers=2 test/engine/attribution/provenance.test.ts test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts
+green3	900	build	npx vitest run --maxWorkers=2 test/engine/attribution/provenance.test.ts test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts
+neighbours	2400	build	npx vitest run --maxWorkers=2 test/engine/attribution/dispatch-lineage.test.ts test/engine/attribution/provenance.test.ts test/engine/attribution/removed-worktrees.test.ts test/engine/attribution/unattributed.test.ts test/engine/attribution/watched-checkouts.test.ts test/engine/attribution/who-wrote-it.test.ts test/engine/code-rule/bridge
+verify-end	120	build	bash "$STEP_FILES/verify-source.sh" HEAD

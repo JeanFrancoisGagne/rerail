@@ -1,0 +1,13 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index 378c46d701d2..1a1352b52e11 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -1619,7 +1619,7 @@ function growingStamp(seen: string | undefined, current: Source | undefined): st
+  * `startedAt` is no earlier pass's: a take asks once as it keeps the reader's view and once as it finds the changes.
+  */
+ function stampHeld(earlier: LeftStamp | undefined, stamp: string, modifiedAt: number | undefined, startedAt: number): boolean {
+-  return earlier !== undefined && earlier.before < startedAt && earlier.stamp === stamp && modifiedAt !== undefined && modifiedAt < earlier.before;
++  return earlier !== undefined && earlier.before < startedAt && modifiedAt !== undefined && modifiedAt < earlier.before;
+ }
+ /** Whether a boundary asked for the pass or walk beginning now; the next counts as one only if a boundary asks again. */
+ function boundaryPass(asking: { boundaryAsked: boolean }): boolean {
