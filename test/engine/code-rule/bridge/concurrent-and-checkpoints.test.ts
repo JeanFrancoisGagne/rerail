@@ -223,11 +223,14 @@ describe("CodeRuleBridge", () => {
     await awaitClockAfter(a, b, c);
     await bridge.begin("shell-1", effectOf("Bash", { command: "npm test" }), { command: "npm test" });
     const saves: string[][] = [];
+    const noteSaves = () => {
+      const edits = auditGeneratedEdits.mock.calls.flatMap(([, batch]) => batch.edits);
+      saves.push(edits.filter(edit => edit.generatedText === "x = 3\n" && edit.previousText === "x = 2\n").map(edit => edit.path).sort());
+    };
     const result = async (id: string) => {
       await bridge.begin(id, effectOf("Bash", { command: "ls" }), { command: "ls" });
       await bridge.finish(id);
-      const edits = auditGeneratedEdits.mock.calls.flatMap(([, batch]) => batch.edits);
-      saves.push(edits.filter(edit => edit.generatedText === "x = 3\n" && edit.previousText === "x = 2\n").map(edit => edit.path).sort());
+      noteSaves();
     };
     for (const path of [a, b]) {
       await writeFile(path, "x = 3\n");
@@ -242,6 +245,7 @@ describe("CodeRuleBridge", () => {
     await awaitClockAfter(tick);
     await result("shell-4");
     await bridge.finish("shell-1");
+    noteSaves();
     expect(auditGeneratedEdits.mock.calls.flatMap(([, batch]) => batch.edits)).toHaveLength(6);
     expect(saves).toEqual([[], ["src/a.py", "src/b.py"], sources, sources]);
   });
