@@ -1,0 +1,9 @@
+#!/bin/bash
+# Git stand-in first on the measured daemon's PATH: a `cat-file --batch*` call goes through gitcount.py, which counts
+# its questions and bytes; every other call is the real Git, exec'd at once.
+for a in "$@"; do
+  case $a in
+    --batch*) [ -n "${JUMPS_GIT_LOG:-}" ] && exec python3 -B "${JUMPS_SHIM_PY:?}" "$@" ;;
+  esac
+done
+exec "${JUMPS_REAL_GIT:-/usr/bin/git}" "$@"
