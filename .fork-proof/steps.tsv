@@ -1,0 +1,3 @@
+build	900	-	npm run build:js
+head	900	build	bash "$STEP_FILES/one.sh" probe-head.patch
+broken	900	build	bash "$STEP_FILES/one.sh" probe-reversal12.patch

@@ -1,0 +1,10 @@
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -622,6 +622,7 @@
+    * what it read (`heldSinceRead`).
+    */
+   async held(listed: HeadListing, stamped: ReadonlyArray<readonly [string, ObservedSource]>): Promise<HeadListing> {
++    for (const [path, source] of stamped) if (path.endsWith("a.py")) process.stderr.write(`PROBE held ${this.root.slice(-3)} asked=${this.#asked !== undefined} atHead=${listed.atHead.has(path)} modifiedAt=${source.modifiedAt} observedAt=${source.observedAt} digest=${source.digest?.slice(0, 6)} still=${await readStill(join(this.root, path), source)}\n`);
+     return this.#asked === undefined ? await heldSinceRead(this.root, listed, stamped) : unwrittenBeforeListing(listed, stamped);
+   }
+ 
