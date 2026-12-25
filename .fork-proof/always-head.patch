@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -514,7 +514,7 @@
+ function gitRevisions(path: string, ask: BlobAsk): string[] {
+   const revisions = ask.index ? [`:./${path}`] : [];
+   revisions.push(`:2:./${path}`, `:3:./${path}`);
+-  if (!ask.committed) revisions.push(`HEAD:./${path}`);
++  revisions.push(ask.committed ? `${(ask as BlobAsk & { head: string }).head}:./${path}` : `HEAD:./${path}`);
+   if (ask.before !== undefined) revisions.push(`${ask.before}:./${path}`);
+   return revisions;
+ }

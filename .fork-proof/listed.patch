@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -367,7 +367,7 @@
+   const paths = named.map(({ path }) => path);
+   const known = stoppedByEntries(state);
+   const [blobs, crlf] = await Promise.all([
+-    askedBlobs(discovery, checkout, paths, { ...state, index: known === true }),
++    askedBlobs(discovery, checkout, paths, { ...state, index: known !== undefined }),
+     discovery.git.run(signal => readGitCrlfPaths(checkout, paths, { signal })),
+   ]);
+   const view = { ...state, blobs, crlf };

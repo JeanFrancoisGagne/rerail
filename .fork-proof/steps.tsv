@@ -1,0 +1,10 @@
+build	900	-	npm run build:js
+src	300	build	bash "$STEP_FILES/verify-source.sh" HEAD
+green-1	900	build	npx vitest run --maxWorkers=2 test/engine/code-rule/bridge/git-and-sessions.test.ts
+green-2	900	build	npx vitest run --maxWorkers=2 test/engine/code-rule/bridge/git-and-sessions.test.ts
+green-3	900	build	npx vitest run --maxWorkers=2 test/engine/code-rule/bridge/git-and-sessions.test.ts
+back-listed	900	green-1	bash "$STEP_FILES/judge-mutant.sh" listed.patch test/engine/code-rule/bridge/git-and-sessions.test.ts
+back-always-head	900	green-1	bash "$STEP_FILES/judge-mutant.sh" always-head.patch test/engine/code-rule/bridge/git-and-sessions.test.ts
+back-cleared-late	900	green-1	bash "$STEP_FILES/judge-mutant.sh" cleared-late.patch test/engine/code-rule/bridge/git-and-sessions.test.ts
+back-no-second	900	green-1	bash "$STEP_FILES/judge-mutant.sh" no-second.patch test/engine/code-rule/bridge/git-and-sessions.test.ts
+src-after	300	build	bash "$STEP_FILES/verify-source.sh" HEAD
