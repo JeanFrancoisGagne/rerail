@@ -1,0 +1,11 @@
+build	900	-	npm run build:js
+src	300	build	bash "$STEP_FILES/verify-source.sh" HEAD
+green-1	900	build	npx vitest run --maxWorkers=3 test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts test/engine/code-rule/bridge/unreadable-walks.test.ts test/engine/code-rule/many-worktrees/seen-sources-walk-cost.test.ts
+green-2	900	build	npx vitest run --maxWorkers=3 test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts test/engine/code-rule/bridge/unreadable-walks.test.ts test/engine/code-rule/many-worktrees/seen-sources-walk-cost.test.ts
+green-3	900	build	npx vitest run --maxWorkers=3 test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts test/engine/code-rule/bridge/unreadable-walks.test.ts test/engine/code-rule/many-worktrees/seen-sources-walk-cost.test.ts
+back-folder	900	green-1	bash "$STEP_FILES/judge-mutant.sh" folder.patch test/engine/code-rule/bridge/unreadable-walks.test.ts
+back-no-error	900	green-1	bash "$STEP_FILES/judge-mutant.sh" no-error.patch test/engine/code-rule/bridge/unreadable-walks.test.ts
+back-unlisted-large	900	green-1	bash "$STEP_FILES/judge-mutant.sh" unlisted-large.patch test/engine/code-rule/bridge/unreadable-walks.test.ts
+back-still-large	900	green-1	bash "$STEP_FILES/judge-mutant.sh" still-large.patch test/engine/code-rule/bridge/unreadable-walks.test.ts
+back-listed-large	900	green-1	bash "$STEP_FILES/judge-mutant.sh" listed-large.patch test/engine/code-rule/bridge/unreadable-walks.test.ts
+src-after	300	build	bash "$STEP_FILES/verify-source.sh" HEAD

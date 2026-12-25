@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -545,7 +545,7 @@
+  */
+ function leftUnread(location: SourceLocation, info: FoundEntry, previous: ObservedSource | undefined): Pick<Source, "digest" | "readError"> {
+   const known = previous?.errorOfFolder === true ? undefined : previous?.readError;
+-  if (info.size > MAX_SOURCE_BYTES && (!location.unlisted || known === OVERSIZE_ERROR)) return { readError: OVERSIZE_ERROR };
++  if (info.size > MAX_SOURCE_BYTES && !location.unlisted) return { readError: OVERSIZE_ERROR };
+   return known === undefined || known === OVERSIZE_ERROR ? knownDigest(previous) : { ...knownDigest(previous), readError: known };
+ }
+ /** A read file that is no source text: nothing, for an unlisted binary one, else a read error. Undefined for text. */
