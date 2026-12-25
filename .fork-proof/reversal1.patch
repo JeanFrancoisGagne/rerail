@@ -1,0 +1,10 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -642,7 +642,6 @@
+  */
+ async function listedBeforeRead(walk: SourceWalk, modifiedAt: number): Promise<void> {
+   const listing = walk.firstListing;
+-  if (listing !== undefined && stampedSince({ modifiedAt }, listing.since)) await listing.ask();
+ }
+ /**
+  * The walk sees `path` for the first time under one of its `baselineRoots`, so `#discoveredEdit` takes it as a baseline

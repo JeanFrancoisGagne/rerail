@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -5128,7 +5128,7 @@
+ 
+   /** Whether a first sight takes `path` as a `.gitignore`, whose rules the session remembers where it keeps them (`#firstSightPaths`). */
+   #takesIgnoreFile(path: string): boolean {
+-    return this.#onIgnoreRulesChanged !== undefined && basename(path) === GITIGNORE;
++    return false;
+   }
+ 
+   /**

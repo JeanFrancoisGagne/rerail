@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -613,7 +613,7 @@
+ 
+   /** Asks the worktree's own listing against `head` as the read goes, once. */
+   async ask(head: string): Promise<FirstSightListing> {
+-    return await (this.#asked ??= this.#list(this.root, head));
++    return await this.#list(this.root, head);
+   }
+ 
+   /**

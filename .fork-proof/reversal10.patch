@@ -1,0 +1,10 @@
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -607,7 +607,6 @@
+ 
+   /** The listing of `checkout`: of the worktree's own against `head`, unless the read asked it, else against none. */
+   async listingOf(checkout: string, head: string | undefined): Promise<FirstSightListing> {
+-    if (checkout !== this.root) return await this.#list(checkout, undefined);
+     return await (this.#asked ?? this.#list(checkout, head));
+   }
+ 

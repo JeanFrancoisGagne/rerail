@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -5139,7 +5139,7 @@
+    */
+   #firstSightTakes(discovery: SourceDiscovery, root: string): (path: string) => boolean {
+     const held = this.#heldIn(discovery, sessionPath(discovery.root, root));
+-    return path => this.#takesIgnoreFile(path) || held.has(path);
++    return path => this.#takesIgnoreFile(path);
+   }
+ 
+   /**

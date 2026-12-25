@@ -1,0 +1,10 @@
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -642,7 +642,6 @@
+   const ask = async (): Promise<void> => {
+     const { byHead } = await own.ask(head);
+     takes = watchers.map(walk => walk.firstSightTakes?.(own.root) ?? (() => true));
+-    atHead = byHead?.atHead;
+   };
+   return { since, ask: async () => await (asked ??= ask()), leaves: path => atHead?.has(path) === true && !takes.some(taken => taken(path)) };
+ }

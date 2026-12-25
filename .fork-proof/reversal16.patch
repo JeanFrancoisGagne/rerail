@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -644,7 +644,7 @@
+     takes = watchers.map(walk => walk.firstSightTakes?.(own.root) ?? (() => true));
+     atHead = byHead?.atHead;
+   };
+-  return { since, ask: async () => await (asked ??= ask()), leaves: path => atHead?.has(path) === true && !takes.some(taken => taken(path)) };
++  return { since, ask: async () => await (asked ??= ask()), leaves: () => false };
+ }
+ 
+ /**

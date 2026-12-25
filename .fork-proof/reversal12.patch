@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -622,7 +622,7 @@
+    * what it read (`heldSinceRead`).
+    */
+   async held(listed: HeadListing, stamped: ReadonlyArray<readonly [string, ObservedSource]>): Promise<HeadListing> {
+-    return this.#asked === undefined ? await heldSinceRead(this.root, listed, stamped) : unwrittenBeforeListing(listed, stamped);
++    return unwrittenBeforeListing(listed, stamped);
+   }
+ 
+   #list(checkout: string, head: string | undefined): Promise<FirstSightListing> {

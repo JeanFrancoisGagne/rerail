@@ -1,0 +1,10 @@
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -1171,7 +1171,6 @@
+       startedAt: Math.min(...watchers.map(walk => walk.startedAt)),
+       observedAt: read.observedAt,
+       skip: begun.skip,
+-      firstListing: this.#firstListing(own, begun, read.head, watchers),
+     };
+     for (const walk of watchers) {
+       const scan = await walk.scan(request);

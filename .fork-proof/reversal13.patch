@@ -1,0 +1,10 @@
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -586,7 +586,6 @@
+  */
+ function unwrittenBeforeListing(listed: HeadListing, stamped: ReadonlyArray<readonly [string, ObservedSource]>): HeadListing {
+   const atHead = new Set(listed.atHead);
+-  for (const [path, source] of stamped) if (!unwrittenSinceWalk(source)) atHead.delete(path);
+   return { notAtHead: listed.notAtHead, atHead };
+ }
+ 

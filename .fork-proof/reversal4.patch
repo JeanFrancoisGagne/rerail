@@ -1,0 +1,10 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -4901,7 +4901,6 @@
+       // Its findings serve every session watching the worktree, so only the records of them all spare a refusal its look.
+       held: request.held,
+       withdrawn: request.withdrawn,
+-      firstListing: request.firstListing,
+     });
+     // The lookup identifies string peers. #checkoutStands checks .git after Git answers so the files of a removed
+     // worktree don't count as edits.

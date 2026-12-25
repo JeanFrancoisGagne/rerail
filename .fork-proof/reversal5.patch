@@ -1,0 +1,10 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -4679,7 +4679,6 @@
+       unmerged: new Set([...discovery.unmerged.keys()].filter(root => inWorktrees(discovery, root))),
+       scan: request => this.#scanWorktree(discovery, request, rules),
+       holdsRefusal: (root, path) => this.#holdsRefusal(inWorktree(sessionPath(discovery.root, root), path === "." ? "" : path)),
+-      firstSightTakes: root => this.#firstSightTakes(discovery, root),
+       take: (walk, inTurn) => this.#takeWorktreeWalk(discovery, { start, walk, inTurn }),
+     };
+   }

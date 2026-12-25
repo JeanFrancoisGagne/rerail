@@ -1,0 +1,10 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -936,6 +936,5 @@
+   const key = path.slice(worktree.length + 1);
+   const found = findings.snapshot.sources.get(key);
+   if (found === undefined) return undefined;
+-  const text = findings.texts.get(key);
+-  return text === undefined ? { ...found, path } : { ...found, path, text };
++  return { ...found, path };
+ }
