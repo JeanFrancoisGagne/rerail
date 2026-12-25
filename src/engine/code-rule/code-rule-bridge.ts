@@ -20,7 +20,7 @@ import type {
 import { type AgentRef, type CallEffect, UNKNOWN_EFFECT, writtenFiles } from "../adapter-contract.js";
 import { appendToGroup } from "./code-rule.js";
 import type { AuditAttributed, AuditMode } from "../audit/audit.js";
-import { fileStamp, stampTime } from "../file-stamp.js";
+import { fileStamp, stampSize, stampTime } from "../file-stamp.js";
 import {
   gitBranchTips,
   gitStashCommits,
@@ -1588,19 +1588,29 @@ function leftToCommands(walk: WalkStart, scan: SourceScan, commandSince: number 
   return [...walkedPaths(walk, scan.sources)].filter(path => walk.previous.has(path) && writtenSince(path));
 }
 /**
- * Whether a pass a boundary asked for, begun at `startedAt`, leaves `current`, a source a shell command may be writing,
- * to a later walk again, noting the stamp it found. A source whose stamp has not moved since such a pass left it, and is
- * older than that pass's start, is taken whatever command runs: a command still writing it moves its stamp, and a call
- * whose result is not coming (one at its permission prompt) holds no change past two boundaries. A pass no boundary
- * asked for (the reader's first, the one after a baseline) may run with no write between it and the next, so it notes
- * nothing (`WalkStart.boundary`). One with no stamp stays left.
+ * Whether `walk`, a pass a boundary asked for, leaves `current`, a source a shell command may be writing, to a later walk
+ * again, noting the stamp it found. A source whose stamp has not moved since such a pass left it, and is older than that
+ * pass's start, is taken whatever command runs: a command still writing it moves its stamp, and a call whose result is
+ * not coming (one at its permission prompt) holds no change past two boundaries. A pass no boundary asked for (the
+ * reader's first, the one after a baseline) may run with no write between it and the next, so it notes nothing
+ * (`WalkStart.boundary`). One with no stamp, or smaller than the session saw it, stays left (`growingStamp`).
  */
-function leftAgain(left: Map<string, LeftStamp>, path: string, current: Source | undefined, startedAt: number): boolean {
-  const stamp = current?.stamp;
+function leftAgain(left: Map<string, LeftStamp>, path: string, current: Source | undefined, walk: WalkStart): boolean {
+  const stamp = growingStamp(walk.previous.get(path)?.stamp, current);
   if (stamp === undefined) return true;
-  if (stampHeld(left.get(path), stamp, current?.modifiedAt, startedAt)) return false;
-  left.set(path, { stamp, before: startedAt });
+  if (stampHeld(left.get(path), stamp, current?.modifiedAt, walk.observedAt)) return false;
+  left.set(path, { stamp, before: walk.observedAt });
   return true;
+}
+/**
+ * The stamp of `current`, unless it holds fewer bytes than `seen`, the stamp of what the session saw of it before, or
+ * either is missing. A command that empties a file and writes it whole as it ends (a program whose buffered output is
+ * sent to the file) leaves it empty, its stamp still, for as long as it runs; one that writes a file in parts leaves the
+ * first part still between them. Neither is an edit to take before the command's result.
+ */
+function growingStamp(seen: string | undefined, current: Source | undefined): string | undefined {
+  const stamp = current?.stamp;
+  return stamp !== undefined && seen !== undefined && stampSize(seen) <= stampSize(stamp) ? stamp : undefined;
 }
 /**
  * Whether `stamp` is the one an earlier pass left, and older than that pass's start (the racy rule of `staleStamp`). The
@@ -5809,8 +5819,9 @@ export class CodeRuleBridge {
    * any time, for a source with no stamp: one gone, or one the walk failed to stat or read): it may have been part way
    * through writing the source as the walk read it. A walk that took it would audit a half-written file as the
    * session's edit, and the command's result would measure the rest of its change from that. That holds only of a
-   * source the session has observed, and only while its stamp moves (`leftAgain`); the walk at the command's result, or
-   * the next one, takes the change whole, from what the session saw before.
+   * source the session has observed, and only while its stamp moves or it is smaller than the session saw it
+   * (`leftAgain`); the walk at the command's result, or the next one, takes the change whole, from what the session saw
+   * before.
    */
   #toolChanges(discovery: SourceDiscovery, walk: WalkStart): (path: string, current: Source | undefined) => boolean {
     const pendingPaths = this.#pendingPaths();
@@ -5820,7 +5831,7 @@ export class CodeRuleBridge {
     const commandWriting = (current: Source | undefined) =>
       commandSince !== undefined && (current?.modifiedAt === undefined || commandSince <= current.modifiedAt);
     const leftToCommand = (path: string, current: Source | undefined) => walk.previous.has(path) && commandWriting(current)
-      && (walk.boundary !== true || leftAgain(discovery.leftStamps, path, current, walk.observedAt));
+      && (walk.boundary !== true || leftAgain(discovery.leftStamps, path, current, walk));
     return (path, current) => discovery.versions.get(path) !== walk.versions.get(path) || pendingPaths.has(path)
       || discovery.rewinding.has(path) || leftToCommand(path, current);
   }

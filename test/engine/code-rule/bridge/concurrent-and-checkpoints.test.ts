@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type * as FileSystem from "node:fs/promises";
-import { lstat, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, resolve, sep } from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
@@ -102,7 +102,7 @@ describe("CodeRuleBridge", () => {
   // command runs. A command still writing the file changes its stamp, though it keeps the file's times (as a copy that
   // keeps its source's does where no change time is kept), and a file it removed has no stamp: both stay left.
   it.each([
-    ["empties it and writes it again with the same times", (path: string) => writeFile(path, ""), true],
+    ["writes in part and again with the same times", (path: string) => writeFile(path, "x = 3\n# part\n"), true],
     ["removes it and writes it again", (path: string) => rm(path), false],
   ] as const)("leaves a file a command %s to its result, though another command's result walked after each step", async (_name, first, keepsTimes) => {
     const root = await workspace();
@@ -164,11 +164,12 @@ describe("CodeRuleBridge", () => {
   });
 
   // A pass no boundary asked for notes no stamp: here a look for a file a person changed, asked after a result as the
-  // runtime asks it, walks between a command's emptying write and the next result. Had it noted the empty file, the
-  // walk at that result would take it as the session's edit. Each tick folder puts the next stamp past what came
-  // before: b.py's change past the write call's end, which would claim one stamped at it, so the look has a note to
-  // tell of, and the result's walk past the look's. The look's pass is the one that tells it, after the emptying write.
-  it("leaves a file a command empties to its result, though a look for a quiet file walked between", async () => {
+  // runtime asks it, walks between a command's first part, no shorter than the file was, and the next result. Had it
+  // noted that part, the walk at that result would take it as the session's edit. Each tick folder puts the next stamp
+  // past what came before: b.py's change past the write call's end, which would claim one stamped at it, so the look
+  // has a note to tell of, and the result's walk past the look's. The look's pass is the one that tells it, after the
+  // first part.
+  it("leaves a file a command writes in parts to its result, though a look for a quiet file walked between", async () => {
     const root = await workspace();
     const [path, other] = [join(root, "src", "a.py"), join(root, "src", "b.py")];
     await Promise.all([writeFile(path, "x = 1\n"), writeFile(other, "x = 1\n")]);
@@ -187,7 +188,7 @@ describe("CodeRuleBridge", () => {
     await bridge.checkpoint("turn");
     await awaitClockAfter(path, other);
     await bridge.begin("shell-1", effectOf("Bash", { command: "python3 generate.py" }), { command: "python3 generate.py" });
-    await writeFile(path, "");
+    await writeFile(path, "x = 2\ny");
     await awaitClockAfter(path);
     expect(quiet).not.toHaveBeenCalled();
     bridge.lookAgainForQuietFiles();
@@ -248,6 +249,90 @@ describe("CodeRuleBridge", () => {
     noteSaves();
     expect(auditGeneratedEdits.mock.calls.flatMap(([, batch]) => batch.edits)).toHaveLength(6);
     expect(saves).toEqual([[], ["src/a.py", "src/b.py"], sources, sources]);
+  });
+
+  // A command whose program buffers its output (`python3 generate.py > src/a.py`) empties the file as it starts and
+  // writes it whole as it ends; one that writes the file in parts leaves the first part still while it works on the
+  // rest. Each result between walks the file unwritten since the last, the file clock moved on past it, and leaves it:
+  // it holds fewer bytes than the session saw. The command's result measures the change from what the session saw.
+  it.each([
+    ["empties it and writes it whole as it ends", "", 3],
+    ["writes a first part shorter than the file and the rest later", "x = 2\n", 2],
+  ] as const)("leaves a file a command %s to its result, though other results walk it unwritten between", async (_name, part, results) => {
+    const root = await workspace();
+    const path = join(root, "src", "a.py");
+    await writeFile(path, "x = 1\n");
+    const auditGeneratedEdits = vi.fn(async (_sessionId: string, batch: CodeRuleEditBatch) => response(batch));
+    const bridge = createBridge(root, auditor(auditGeneratedEdits));
+    await bridge.openWorkspace("session-1");
+    await bridge.begin("write-1", effectOf("write", { path: ["src/a.py"] }), { path: ["src/a.py"] });
+    await writeFile(path, "x = 2\ny = 2\n");
+    await bridge.finish("write-1");
+    await bridge.checkpoint("turn");
+    await awaitClockAfter(path);
+    const command = "python3 generate.py > src/a.py";
+    await bridge.begin("shell-1", effectOf("Bash", { command }), { command });
+    await writeFile(path, part);
+    for (let result = 2; result < results + 2; result++) {
+      const tick = await mkdtemp(join(tmpdir(), "rerail-policy-tick-"));
+      directories.push(tick);
+      await awaitClockAfter(tick, path);
+      await bridge.begin(`shell-${result}`, effectOf("Bash", { command: "ls" }), { command: "ls" });
+      await bridge.finish(`shell-${result}`);
+    }
+    await writeFile(path, "x = 2\ny = 2\nz = 3\n");
+    await bridge.finish("shell-1");
+    expect(auditGeneratedEdits.mock.calls.flatMap(([, batch]) => batch.edits).map(({ generatedText, previousText }) => ({ generatedText, previousText }))).toEqual([
+      { generatedText: "x = 2\ny = 2\n", previousText: "x = 1\n" },
+      { generatedText: "x = 2\ny = 2\nz = 3\n", previousText: "x = 2\ny = 2\n" },
+    ]);
+  });
+
+  // While a command waits for its result, an edit tool's call a hook reports takes `def helper` out of a.py, another
+  // writer adds a call of it to b.py that no hook reports, and c.py, which prints, is removed. The rule here reads the
+  // texts the auditor was handed, the whole tree at once: b.py's finding needs a.py's edit and b.py's change both. Once
+  // the command's result comes, those texts find what a fresh read of the tree finds.
+  it("hands on what a fresh read of the tree finds at a waiting command's result, after an edit, another writer's change and a removal", async () => {
+    const root = await workspace();
+    const tree = { "src/a.py": "def helper():\n    return 1\n", "src/b.py": "x = 1\n", "src/c.py": "print(1)\n" };
+    const [a, b, c] = [join(root, "src", "a.py"), join(root, "src", "b.py"), join(root, "src", "c.py")];
+    await Promise.all(Object.entries(tree).map(([path, text]) => writeFile(join(root, path), text)));
+    const handed = new Map(Object.entries(tree));
+    const auditGeneratedEdits = vi.fn(async (_sessionId: string, batch: CodeRuleEditBatch) => {
+      for (const edit of batch.edits) {
+        if (edit.deleted === true) handed.delete(edit.path);
+        else if (edit.generatedText !== undefined) handed.set(edit.path, edit.generatedText);
+      }
+      return response(batch);
+    });
+    const findings = (texts: ReadonlyMap<string, string>) => [...texts].flatMap(([path, text]) => [
+      ...text.includes("print(") ? [`${path}: print`] : [],
+      ...text.includes("helper()") && ![...texts.values()].some(other => other.includes("def helper")) ? [`${path}: helper is not defined`] : [],
+    ]).sort();
+    const bridge = createBridge(root, auditor(auditGeneratedEdits));
+    await bridge.openWorkspace("session-1");
+    await awaitClockAfter(a, b, c);
+    await bridge.begin("shell-1", effectOf("Bash", { command: "npm test" }), { command: "npm test" });
+    await bridge.begin("write-1", effectOf("write", { path: ["src/a.py"] }), { path: ["src/a.py"] });
+    await writeFile(a, "def other():\n    return 1\n");
+    await bridge.finish("write-1");
+    await writeFile(b, "x = 1\ny = helper()\n");
+    await rm(c);
+    for (const id of ["shell-2", "shell-3"]) {
+      const tick = await mkdtemp(join(tmpdir(), "rerail-policy-tick-"));
+      directories.push(tick);
+      await awaitClockAfter(tick, a, b);
+      await bridge.begin(id, effectOf("Bash", { command: "ls" }), { command: "ls" });
+      await bridge.finish(id);
+    }
+    await bridge.finish("shell-1");
+    const fresh = new Map<string, string>();
+    for (const path of Object.keys(tree)) {
+      const text = await readFile(join(root, path), "utf8").catch(() => undefined);
+      if (text !== undefined) fresh.set(path, text);
+    }
+    expect(findings(fresh)).toEqual(["src/b.py: helper is not defined"]);
+    expect(findings(handed)).toEqual(findings(fresh));
   });
 
   /**

@@ -350,9 +350,10 @@ that change, else as another writer's, with no audit. Passes run through the fir
 (`#readingOf`), so one leaving hands the reading on. A pass leaves a change to a file the reader has seen to a later
 pass while a shell command of a session sharing it that began by the file's stamp runs, as it may be part way through
 writing the file; a pass a boundary asked for takes it once the file has not been written since such a pass that left it
-began, so a call whose result is not coming holds nothing past two boundaries. Asks that arrive while a pass runs are
-the next pass's, together; a turn or final boundary asks for a new whole read unless one is planned and has not begun
-scanning (`wholePreparing`).
+began and holds at least the bytes the reader saw, so a call whose result is not coming holds such a change no longer
+than two boundaries. A file made smaller, removed or unreadable waits for the command's result, as a command that
+empties a file may write it whole only as it ends. Asks that arrive while a pass runs are the next pass's, together; a
+turn or final boundary asks for a new whole read unless one is planned and has not begun scanning (`wholePreparing`).
 Boundaries that arrive while it prepares share that read. A boundary also asks for a pass of each other checkout
 the session works in that another session's reader reads. The checkouts no session starts in are read by the shared
 walk of the other worktrees (`WorktreeWalks`), once for each reader watching them, and never one a reader reads; a

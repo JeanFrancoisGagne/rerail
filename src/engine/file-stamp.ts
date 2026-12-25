@@ -15,3 +15,8 @@ export function stampTime(stamp: string): number {
   const [, , , mtimeMs, ctimeMs] = stamp.split(":");
   return Math.max(Number(mtimeMs), Number(ctimeMs));
 }
+
+/** The size in bytes `stamp` (`fileStamp`) holds. */
+export function stampSize(stamp: string): number {
+  return Number(stamp.split(":")[2]);
+}
