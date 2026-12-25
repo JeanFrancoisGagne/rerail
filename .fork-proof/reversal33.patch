@@ -1,0 +1,11 @@
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -1003,7 +1003,6 @@
+     if (watching.closed) return;
+     watching.closed = true;
+     watching.requested = false;
+-    watching.waiting = [];
+     this.#watching.splice(this.#watching.indexOf(watching), 1);
+     this.#forget(this.#watching.map(other => other.worktrees));
+     // A walk timed for its ask alone is called off; one timed for another session's waits on.
