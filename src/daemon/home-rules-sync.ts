@@ -26,12 +26,16 @@ export interface HomeRulesSyncOptions {
   readonly log?: (line: string) => void;
 }
 
-/** The shared migration backup and atomic writer, also for changes an older Rerail leaves in the database. */
+/**
+ * The shared migration backup and atomic writer, also for changes an older Rerail leaves in the database. Before a
+ * database write it saves the rows of the plan's rules, the first export's included: a sync writes no other table, so
+ * it never copies the sessions and events beside them.
+ */
 function backedWriter(home: string, db: RerailDatabase, plan: HomeRulePlan, backup: MigrationBackup): HomeRulesWriter {
   const ids = plan.states.filter(state => state.decision !== "none" && state.decision !== "unlisted").map(state => state.id);
   return migrationWriter(write => {
-    backup.save({ files: write.kind === "database" ? [] : [{ path: write.path }], database: write.kind === "database" && !plan.started });
-    if (write.kind === "database" && plan.started) backup.saveRuleRows(db, ids);
+    if (write.kind === "database") backup.saveRuleRows(db, ids);
+    else backup.save({ files: [{ path: write.path }], database: false });
   }, home);
 }
 

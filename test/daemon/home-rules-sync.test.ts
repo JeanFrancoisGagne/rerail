@@ -1,9 +1,24 @@
 import { existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { startHomeRulesSync } from "../../src/daemon/home-rules-sync.js";
-import { loadRuleCatalog, getLibraryRule, upsertLibraryRule, openRerailDatabase } from "../../src/engine/index.js";
+import { loadRuleCatalog, getLibraryRule, upsertLibraryRule, openRerailDatabase, type RerailDatabase } from "../../src/engine/index.js";
+import { SqliteSessionStore } from "../../src/runtime/index.js";
 import { codeRule, temporaryDirectory } from "../support/rule-configuration-builders.js";
+
+/** A personal rule's rows in each table its sync writes, as the database holds them now. */
+function ruleRows(db: RerailDatabase, id: string): Record<string, unknown> {
+  const one = (sql: string): unknown => db.$client.prepare(sql).get(id) ?? null;
+  const all = (sql: string): unknown[] => db.$client.prepare(sql).all(id);
+  return {
+    rule: one("SELECT * FROM library_rules WHERE rule_id = ?"),
+    attachments: all("SELECT * FROM rule_attachments WHERE source_kind = 'library_rule' AND source_id = ?"),
+    settings: all("SELECT * FROM rule_settings WHERE target_kind = 'rule' AND target_id = ?"),
+    identity: one("SELECT * FROM rule_catalog_identities WHERE rule_id = ?"),
+    record: one("SELECT * FROM home_rule_records WHERE rule_id = ?"),
+  };
+}
 
 interface SyncHooks {
   inSync: boolean;
@@ -219,33 +234,64 @@ describe("the daemon's personal rules", () => {
     }
   });
 
-  it("migrates once with a full backup, then preserves prior rule rows without copying session history on each save", async () => {
+  it("backs up the rule's rows and files, never the database, when the first rule comes while it runs", async () => {
     const home = await temporaryDirectory();
     const path = join(home, "rerail.sqlite");
     const db = openRerailDatabase(path);
     const logs: string[] = [];
+    // The history a copy of the whole database would hold.
+    const store = new SqliteSessionStore(path);
     try {
-      upsertLibraryRule(db, loadRuleCatalog(home), codeRule("local:daemon"), "code");
-      // stop joins the real first pass; no polling or real-clock interval wait.
-      await startHomeRulesSync(path, { log: line => logs.push(line) }).stop();
-      expect(logs).toEqual([]);
+      store.openSession({ host: "claude-code", sessionId: "earlier", cwd: home }, 1_000);
+      store.append({ sessionId: "earlier", eventId: "e1", kind: "call", observedAt: 2_000, payload: {} });
+    } finally {
+      store.close();
+    }
+    const statements = vi.spyOn(Database.prototype, "prepare");
+    try {
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+      const idle = Promise.withResolvers<void>();
+      hooks.completed = idle.resolve;
+      const sync = startHomeRulesSync(path, { intervalMs: 10, log: line => logs.push(line) });
+      try {
+        await idle.promise;
+        upsertLibraryRule(db, loadRuleCatalog(home), codeRule("local:daemon"), "code");
+        const exported = Promise.withResolvers<void>();
+        hooks.completed = exported.resolve;
+        await vi.advanceTimersByTimeAsync(10);
+        await exported.promise;
+      } finally {
+        await sync.stop();
+      }
       const file = join(home, "rules", "daemon.json");
       expect(JSON.parse(readFileSync(file, "utf8")).id).toBe("local:daemon");
       if (process.platform !== "win32") {
         expect(statSync(file).mode & 0o777).toBe(0o600);
         expect(statSync(join(home, "rules.json")).mode & 0o777).toBe(0o600);
       }
-      for (const message of ["First save", "Second save", "Third save"]) {
-        writeFileSync(file, JSON.stringify(codeRule("local:daemon", { message })));
-        await startHomeRulesSync(path, { log: line => logs.push(line) }).stop();
-        expect(JSON.stringify(getLibraryRule(db, "local:daemon")?.document)).toContain(message);
-      }
-      const backups = readdirSync(join(home, "backups")).map(name => join(home, "backups", name));
-      expect(backups.filter(folder => existsSync(join(folder, "rerail.sqlite")))).toHaveLength(1);
-      const rowBackups = backups.filter(folder => existsSync(join(folder, "personal-rules.json")));
-      expect(rowBackups).toHaveLength(3);
-      expect(rowBackups.map(folder => readFileSync(join(folder, "personal-rules.json"), "utf8")).join("\n")).toContain("First save");
+      const backups = join(home, "backups");
+      expect(readdirSync(backups).map(name => readdirSync(join(backups, name)).sort())).toEqual([["backup.json", "files", "personal-rules.json"]]);
+      expect(statements.mock.calls.map(([sql]) => sql).filter(sql => sql.startsWith("VACUUM"))).toEqual([]);
       expect(logs).toEqual([]);
+    } finally {
+      statements.mockRestore();
+      db.$client.close();
+    }
+  });
+
+  it("keeps each rule's rows as they were before its first export", async () => {
+    const home = await temporaryDirectory();
+    const path = join(home, "rerail.sqlite");
+    const db = openRerailDatabase(path);
+    try {
+      upsertLibraryRule(db, loadRuleCatalog(home), codeRule("local:daemon"), "code");
+      const before = ruleRows(db, "local:daemon");
+      await startHomeRulesSync(path, { log: vi.fn() }).stop();
+      expect(ruleRows(db, "local:daemon").record).not.toBeNull();
+      const [folder] = readdirSync(join(home, "backups"));
+      const rows = join(home, "backups", folder!, "personal-rules.json");
+      const saved = (existsSync(rows) ? JSON.parse(readFileSync(rows, "utf8")) : {}) as Record<string, unknown[]>;
+      expect(saved["local:daemon"]?.[0]).toEqual(before);
     } finally {
       db.$client.close();
     }
@@ -348,7 +394,8 @@ describe("the daemon's personal rules", () => {
       expect(JSON.stringify(getLibraryRule(db, "local:daemon")?.document)).toContain("Version D");
       const folders = readdirSync(join(home, "backups")).map(name => join(home, "backups", name));
       expect(folders).toHaveLength(2);
-      const runBackup = folders.find(folder => existsSync(join(folder, "personal-rules.json")))!;
+      // The first export's folder holds no copy of a file: each file it wrote was absent before.
+      const runBackup = folders.find(folder => readdirSync(join(folder, "files")).length > 0)!;
       const manifest = JSON.parse(readFileSync(join(runBackup, "backup.json"), "utf8")) as {
         files: { original: string; copy: string | null }[];
         history?: { original: string; copy: string | null }[];

@@ -54,9 +54,12 @@ disk now:
   `rerail migrate --apply --repository-files --only configuration`, then rerun the complete plan.
 - Before a step writes, `rerail migrate` copies existing files it changes, and the database when it already exists and
   changes, into `~/.rerail/backups/migrate-*/`. Its `backup.json` records each path's before-run state in `files`
-  (`copy: null` means that path did not exist before the run, even if later steps rewrote it). Daemon sync backups keep
-  the same before-run `files` entries and append later overwritten copies under `history` (and per-rule row arrays in
-  `personal-rules.json`, oldest first). To undo a run, first stop Rerail and close editors/agents that could write these
+  (`copy: null` means that path did not exist before the run, even if later steps rewrote it). The daemon's own sync of
+  your personal rules, its first move of database rules into files included, makes one such folder per daemon run and
+  never copies the database: it keeps the same before-run `files` entries, appends later overwritten copies under
+  `history`, and saves each rule's rows (the rule, where it runs, its settings, its id's kind and its sync record) in
+  `personal-rules.json` before each change, oldest first.
+  To undo a run, first stop Rerail and close editors/agents that could write these
   files. Follow `files`: remove paths whose `copy` is null and restore the other listed copies to their original paths.
   If `database` names a saved database, remove the home's `rerail.sqlite-wal` and `rerail.sqlite-shm` while writers are
   stopped, then restore that database copy as `rerail.sqlite`. Review the restored repository with Git before restarting

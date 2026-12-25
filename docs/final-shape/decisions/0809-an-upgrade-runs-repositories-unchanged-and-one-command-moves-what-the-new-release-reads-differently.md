@@ -47,7 +47,9 @@ neither, and the pack gate in (1) is recorded in no decision.
 2. **This computer's state moves on its own, once.** What lives only on this computer (the custom rules in its
    database, the packs installed in its home) is migrated by Rerail at its first run after an update, idempotently,
    with a backup first, under the home's lock (0797 §3). `rerail update` may write the home and the database; it
-   writes no repository file.
+   writes no repository file. The daemon's backup of that move holds the files it writes and the rows of the rules it
+   changes, as each later sync's does, and never a copy of the database: the move writes no other table, and a copy
+   of a large history would hold the daemon's one thread for minutes.
 3. **A repository's files move only by command, for the team, after the team.** Rewriting `.rerail/rules/`, the
    repository's packs or its configuration is one person's change in one checkout, committed through review, made
    once every teammate, CI job and scanner of the repository runs the release that writes it.
