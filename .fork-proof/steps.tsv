@@ -1,0 +1,10 @@
+build	900	-	npm run build:js
+source	300	build	bash "$STEP_FILES/verify-source.sh" HEAD
+green-1	900	source	npx vitest run test/engine/code-rule/worktree-walks/worktree-walks.test.ts --maxWorkers=2 --reporter=default --reporter=json --outputFile="$STEP_OUT.json"
+green-2	900	green-1	npx vitest run test/engine/code-rule/worktree-walks/worktree-walks.test.ts --maxWorkers=2 --reporter=default --reporter=json --outputFile="$STEP_OUT.json"
+green-3	900	green-1	npx vitest run test/engine/code-rule/worktree-walks/worktree-walks.test.ts --maxWorkers=2 --reporter=default --reporter=json --outputFile="$STEP_OUT.json"
+no-stop	900	green-1	bash "$STEP_FILES/case.sh" no-stop.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts queue.txt failed 2 --line worktree-walks.test.ts:342
+no-charge	900	green-1	bash "$STEP_FILES/case.sh" no-charge.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts two.txt failed 1 --line worktree-walks.test.ts:344
+first-end	900	green-1	bash "$STEP_FILES/case.sh" first-end.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts gap.txt failed 1 --line worktree-walks.test.ts:370
+last-only	900	green-1	bash "$STEP_FILES/case.sh" last-only.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts gap.txt failed 1 --line worktree-walks.test.ts:370
+restored	300	green-1	bash "$STEP_FILES/verify-source.sh" HEAD

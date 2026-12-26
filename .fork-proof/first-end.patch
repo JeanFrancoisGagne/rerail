@@ -1,0 +1,29 @@
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -899,12 +899,13 @@
+       const startedAt = pacingNow();
+       const askers = new Set<Watching>();
+       this.#walking = true;
++      let firstEnd: number | undefined;
+       try {
+-        await this.#look(askers);
++        await this.#look(askers, () => { firstEnd ??= pacingNow(); });
+       } finally {
+         this.#walking = false;
+         const end = pacingNow();
+-        for (const watching of askers) watching.nextWalkAt = end + Math.max(this.#gapMs, end - startedAt);
++        for (const watching of askers) watching.nextWalkAt = (firstEnd ?? end) + Math.max(this.#gapMs, end - startedAt);
+         this.#askNoticed();
+       }
+     } finally {
+@@ -1045,5 +1046,8 @@
+-  async #look(askers: Set<Watching>): Promise<void> {
++  async #look(askers: Set<Watching>, ended: () => void): Promise<void> {
+     let readOn: boolean;
+-    do readOn = await this.#walkOnce(askers);
++    do {
++      readOn = await this.#walkOnce(askers);
++      ended();
++    }
+     while (readOn);
+   }

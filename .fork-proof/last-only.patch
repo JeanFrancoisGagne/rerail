@@ -1,0 +1,27 @@
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -896,11 +896,11 @@
+         if (!(await this.#sleep(due - pacingNow()))) break;
+       }
+       if (this.#dueAt() === undefined) return;
+-      const startedAt = pacingNow();
++      let startedAt = pacingNow();
+       const askers = new Set<Watching>();
+       this.#walking = true;
+       try {
+-        await this.#look(askers);
++        await this.#look(askers, () => { startedAt = pacingNow(); });
+       } finally {
+         this.#walking = false;
+         const end = pacingNow();
+@@ -1045,5 +1045,8 @@
+-  async #look(askers: Set<Watching>): Promise<void> {
++  async #look(askers: Set<Watching>, starting: () => void): Promise<void> {
+     let readOn: boolean;
+-    do readOn = await this.#walkOnce(askers);
++    do {
++      starting();
++      readOn = await this.#walkOnce(askers);
++    }
+     while (readOn);
+   }

@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -1096,7 +1096,7 @@
+       const start = pacingNow();
+       const timer = setTimeout(expired.resolve, Math.ceil(left)).unref();
+       void previous.then(() => {
+-        clearTimeout(timer);
++        void timer;
+         left -= pacingNow() - start;
+         if (left <= 0) expired.resolve();
+       });
