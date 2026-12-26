@@ -1,0 +1,2 @@
+build	900	-	npm run build:js
+back	600	build	bash "$STEP_FILES/probe-patch.sh" back.patch npx vitest run test/daemon/home-rules-sync.test.ts -t "backs off before taking the lock"; exit 0

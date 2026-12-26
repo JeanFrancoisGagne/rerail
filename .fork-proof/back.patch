@@ -1,0 +1,13 @@
+--- a/test/daemon/home-rules-sync.test.ts
++++ b/test/daemon/home-rules-sync.test.ts
+@@ -390,6 +390,10 @@
+         expect(lockCalls).toBe(1);
+         expect(existsSync(join(home, "rules", "daemon.json"))).toBe(false);
+ 
++        fail = false;
++        vi.setSystemTime(Date.now() - 3_600_000);
++        await vi.advanceTimersByTimeAsync(60_000);
++        console.log(`LOCKS after a minute of checks, the clock set back an hour: ${lockCalls}, rule written: ${existsSync(join(home, "rules", "daemon.json"))}`);
+         // Next tick (10ms < 20ms backoff) must skip before taking the lock or reading the stamp.
+         fail = false;
+         await vi.advanceTimersByTimeAsync(10);
