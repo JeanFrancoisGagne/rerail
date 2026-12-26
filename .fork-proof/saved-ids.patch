@@ -1,0 +1,12 @@
+diff --git a/src/runtime/ledger/checkpoint.ts b/src/runtime/ledger/checkpoint.ts
+--- a/src/runtime/ledger/checkpoint.ts
++++ b/src/runtime/ledger/checkpoint.ts
+@@ -30,7 +30,7 @@
+ function digest(prefix: string, { header, events }: Data): string {
+   // The schema gives the fields the same order on write and on read.
+   const hash = createHash("sha256").update(prefix).update(JSON.stringify(Header.parse(header)));
+-  for (const block of events) hash.update(block);
++  for (const block of events) hash.update(String(block.length));
+   return hash.digest("hex");
+ }
+ 

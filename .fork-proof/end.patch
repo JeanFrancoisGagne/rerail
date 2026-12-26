@@ -1,0 +1,12 @@
+diff --git a/src/runtime/runtime.ts b/src/runtime/runtime.ts
+--- a/src/runtime/runtime.ts
++++ b/src/runtime/runtime.ts
+@@ -1958,7 +1958,7 @@
+   async #dropLedgerOwed(sessionId: string): Promise<void> {
+     const path = join(sessionDirectory(this.#storageRoot, sessionId), SESSION_LEDGER.file);
+     try {
+-      const { entries, appendState } = await readOpeningLedger(path, "owed");
++      const { entries, appendState } = await readSessionLedger(path, { sampleText: false });
+       if (restoredOwed(entries).recorded === 0) return;
+       await appendLedgerEntry(path, { type: "owed", steers: [], findings: [] } satisfies OwedEntry, appendState);
+     } catch (error) {

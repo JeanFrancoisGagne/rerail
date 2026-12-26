@@ -1,0 +1,10 @@
+build	900	-	bash "$STEP_FILES/verify-source.sh" HEAD && npm run build:js
+main1	900	build	bash "$STEP_FILES/verify-source.sh" HEAD && bash "$STEP_FILES/probe-patch.sh" base.patch bash "$STEP_FILES/write.sh" main && bash "$STEP_FILES/verify-source.sh" HEAD
+before1	900	main1	bash "$STEP_FILES/verify-source.sh" HEAD && bash "$STEP_FILES/probe-patch.sh" before.patch bash "$STEP_FILES/write.sh" 41c0f9a34c6b && bash "$STEP_FILES/verify-source.sh" HEAD
+head1	900	before1	bash "$STEP_FILES/verify-source.sh" HEAD && bash "$STEP_FILES/write.sh" "$(git rev-parse HEAD)"
+main2	900	head1	bash "$STEP_FILES/verify-source.sh" HEAD && bash "$STEP_FILES/probe-patch.sh" base.patch bash "$STEP_FILES/write.sh" main && bash "$STEP_FILES/verify-source.sh" HEAD
+before2	900	main2	bash "$STEP_FILES/verify-source.sh" HEAD && bash "$STEP_FILES/probe-patch.sh" before.patch bash "$STEP_FILES/write.sh" 41c0f9a34c6b && bash "$STEP_FILES/verify-source.sh" HEAD
+head2	900	before2	bash "$STEP_FILES/verify-source.sh" HEAD && bash "$STEP_FILES/write.sh" "$(git rev-parse HEAD)"
+main3	900	head2	bash "$STEP_FILES/verify-source.sh" HEAD && bash "$STEP_FILES/probe-patch.sh" base.patch bash "$STEP_FILES/write.sh" main && bash "$STEP_FILES/verify-source.sh" HEAD
+before3	900	main3	bash "$STEP_FILES/verify-source.sh" HEAD && bash "$STEP_FILES/probe-patch.sh" before.patch bash "$STEP_FILES/write.sh" 41c0f9a34c6b && bash "$STEP_FILES/verify-source.sh" HEAD
+head3	900	before3	bash "$STEP_FILES/verify-source.sh" HEAD && bash "$STEP_FILES/write.sh" "$(git rev-parse HEAD)"

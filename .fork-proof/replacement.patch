@@ -1,0 +1,12 @@
+diff --git a/src/runtime/ledger/history.ts b/src/runtime/ledger/history.ts
+--- a/src/runtime/ledger/history.ts
++++ b/src/runtime/ledger/history.ts
+@@ -91,7 +91,7 @@
+     if (entry.type === "event") this.events.add(entry);
+     else if (entry.type === "sample") this.samples += 1;
+     else if (entry.type === "hud-tracking-start") this.#tracking = true;
+-    else if (entry.type === "owed") this.#owed = entry;
++    else if (entry.type === "owed") this.#owed ??= entry;
+     else if (entry.type !== "delivery") this.#ruleOrCall(entry);
+   }
+ 

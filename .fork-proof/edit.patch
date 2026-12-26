@@ -1,0 +1,12 @@
+diff --git a/src/runtime/ledger/checkpoint.ts b/src/runtime/ledger/checkpoint.ts
+--- a/src/runtime/ledger/checkpoint.ts
++++ b/src/runtime/ledger/checkpoint.ts
+@@ -120,7 +120,7 @@
+       history.add(entry);
+     }
+     history.samples = header.samples;
+-    history.edited = header.edited;
++    history.edited = false;
+     history.turn = header.turn;
+     this.#events = this.#owedOnly ? [] : history.events.restore(saved.events);
+     this.#history = history;

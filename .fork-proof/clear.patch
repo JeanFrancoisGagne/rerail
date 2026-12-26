@@ -1,0 +1,12 @@
+diff --git a/src/runtime/session-records.ts b/src/runtime/session-records.ts
+--- a/src/runtime/session-records.ts
++++ b/src/runtime/session-records.ts
+@@ -356,7 +356,7 @@
+ }
+ export const SESSION_CHECKPOINT: WholeStore = listed({
+   kind: "whole", folder: "session", file: "checkpoint.json", noun: "session checkpoint",
+-  form: (value: unknown) => value instanceof LedgerCheckpoint ? value.value : null,
++  form: (value: unknown) => value instanceof LedgerCheckpoint ? value.value : value,
+ });
+ /** The session's watermark assignments, a line for each revision (`watermarksLineForDisk`). */
+ export const WATERMARKS: LineStore = listed({

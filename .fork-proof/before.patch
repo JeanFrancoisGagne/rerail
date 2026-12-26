@@ -1,0 +1,99 @@
+diff --git a/src/runtime/ledger/checkpoint.ts b/src/runtime/ledger/checkpoint.ts
+index 53a03a1b9c03..c9c99575c048 100644
+--- a/src/runtime/ledger/checkpoint.ts
++++ b/src/runtime/ledger/checkpoint.ts
+@@ -7,7 +7,6 @@ import { z } from "zod/v4";
+ import { PACKAGE_ROOT } from "../../engine/package-root.js";
+ import { eachLine } from "../../engine/storage/file-lines.js";
+ import { readLedgerFile, readLedgerLines } from "../../engine/storage/ledger-paths.js";
+-import { nameOnce } from "../../engine/storage/stored-list.js";
+ import type { LedgerEntry } from "../runtime.js";
+ import { LedgerCheckpoint, openRecordLines, SESSION_CHECKPOINT, SESSION_LEDGER, writeRecord } from "../session-records.js";
+ import { HookHistory } from "./history.js";
+@@ -38,10 +37,13 @@ export async function publish({ path, prefix, data }: Publication): Promise<void
+   await writeRecord(SESSION_CHECKPOINT, path, new LedgerCheckpoint({ ...data, digest: digest(prefix, data) }));
+ }
+ 
+-/** A short session avoids starting a thread. Resolve the worker from the package even when the caller is bundled. */
++/** Like the write-lock worker, use the package path in bundles and the source next to this module in tests.
++ * A single small block uses the ordinary async record writer rather than starting a thread for a short session. */
+ async function replace(file: Publication): Promise<void> {
+   if (file.data.events.length <= 1) return await publish(file);
+-  const worker = new Worker(join(PACKAGE_ROOT, "dist/runtime/ledger/checkpoint-worker.js"), { workerData: file });
++  const worker = import.meta.url.endsWith(".ts")
++    ? new Worker(new URL("./checkpoint-worker.ts", import.meta.url), { workerData: file, execArgv: ["--import", "tsx"] })
++    : new Worker(join(PACKAGE_ROOT, "dist/runtime/ledger/checkpoint-worker.js"), { workerData: file });
+   await new Promise<void>((resolve, reject) => {
+     worker.once("error", reject);
+     worker.once("exit", code => code === 0 ? resolve() : reject(new Error(`Checkpoint worker exited with ${code}`)));
+@@ -161,14 +163,15 @@ export class LedgerReader {
+     return { entries, lines: this.#lines + this.source.unread.count, samples, edited, turn };
+   }
+ 
+-  appended(size: number, line: string, entry: LedgerEntry): void {
++  appended(size: number, line: string): void {
+     if (!this.#complete || size !== this.#bytes) return;
+     try {
+       this.#hash.update(line).update("\n");
+       this.#bytes += Buffer.byteLength(line) + 1;
+       this.source.physical += 1;
+       this.#lines += 1;
+-      this.#history.add(entry);
++      const entry = this.#parse(JSON.parse(line));
++      if (entry) this.#history.add(entry);
+     } catch {
+       this.#complete = false;
+     }
+@@ -184,8 +187,7 @@ export class LedgerReader {
+       const header = { version: 1 as const, bytes: this.#bytes, lines: this.#lines, physical, unread, ...state };
+       await replace({ path: this.#path, prefix: this.#hash.copy().digest("hex"), data: { header, events } });
+     } catch {
+-      nameOnce(process.stderr, { file: this.#path, place: "checkpoint" },
+-        `rerail: could not save ${this.#path}; the session can still read its ledger\n`);
++      // A failed replacement leaves the previous checkpoint and its tail, or the full ledger.
+     }
+   }
+ }
+diff --git a/src/runtime/runtime.ts b/src/runtime/runtime.ts
+index 15a098543f87..a9c7a06f6db8 100644
+--- a/src/runtime/runtime.ts
++++ b/src/runtime/runtime.ts
+@@ -390,8 +390,6 @@ export async function readSessionLedger(path: string, keep: { readonly sampleTex
+   return { entries: kept.entries, lines: lines + unread, appendState };
+ }
+ 
+-export { replayLedger, restoredEffect };
+-
+ /** A hook session needs sample counts but not text. Native sessions still read their content from the ledger. */
+ export async function readOpeningLedger(path: string, need: RerailHost | "owed") {
+   if (need !== "owed" && keepsSamples(need)) return { ...await readSessionLedger(path, { sampleText: true }), samples: 0, edited: false, turn: 0 };
+diff --git a/src/runtime/session-records.ts b/src/runtime/session-records.ts
+index c612bd2bf42f..861473a082b3 100644
+--- a/src/runtime/session-records.ts
++++ b/src/runtime/session-records.ts
+@@ -434,7 +434,7 @@ export interface JsonlAppendState {
+   cut: Cut | null;
+   /** Extend the checkpoint with the exact bytes of successful, contiguous writes only. */
+   checkpoint?: {
+-    appended(size: number, line: string, entry: LedgerEntry): void;
++    appended(size: number, line: string): void;
+     save(): Promise<void>;
+   };
+ }
+@@ -451,14 +451,12 @@ export async function appendRecordLine(store: LineStore, path: string, value: un
+   state.cut = null;
+   const handle = await openLedgerFile(path, constants.O_RDWR | constants.O_APPEND | constants.O_CREAT);
+   try {
+-    const stored = store.form(value);
+-    const text = JSON.stringify(stored);
++    const text = JSON.stringify(store.form(value));
+     const { size } = await handle.stat();
+     const prefix = linePrefix(handle.fd, size);
+     try {
+       await handle.appendFile(`${prefix}${text}\n`, "utf8");
+-      // Only appendLedgerEntry writes with a checkpoint. The ledger form redacts text but preserves the entry type.
+-      if (!prefix && store === SESSION_LEDGER) state.checkpoint?.appended(size, text, stored as LedgerEntry);
++      if (!prefix) state.checkpoint?.appended(size, text);
+     } catch (error) {
+       await noteCut(handle, size, state);
+       throw error;

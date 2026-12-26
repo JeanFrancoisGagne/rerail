@@ -1,0 +1,12 @@
+diff --git a/src/runtime/runtime.ts b/src/runtime/runtime.ts
+--- a/src/runtime/runtime.ts
++++ b/src/runtime/runtime.ts
+@@ -1174,7 +1174,7 @@
+   try {
+     const scope = await sessionScope(descriptor, steer.files);
+     const digests: FileDigests = Object.fromEntries(await Promise.all(steer.files.map(async (file, index) => [scope[index]!, await fileDigest(file)] as const)));
+-    const { entries, appendState } = await readOpeningLedger(ledgerPath, "owed");
++    const { entries, appendState } = await readSessionLedger(ledgerPath, { sampleText: false });
+     const owed = entries.findLast((entry): entry is OwedEntry => entry.type === "owed") ?? { steers: [], findings: [] };
+     const kept = owed.steers;
+     const added = unheldDeliveries(descriptor, steer)

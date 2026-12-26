@@ -1,0 +1,12 @@
+diff --git a/src/runtime/ledger/history.ts b/src/runtime/ledger/history.ts
+--- a/src/runtime/ledger/history.ts
++++ b/src/runtime/ledger/history.ts
+@@ -41,7 +41,7 @@
+   #unpack(fields: readonly unknown[], block: string, events: Event[]): void {
+     // Reuse full blocks. Continue the last short block rather than adding a block per pause.
+     const full = fields.length === FULL_BLOCK;
+-    if (full) this.#blocks.push(block);
++    if (full) this.#blocks.push(block); else return;
+     for (let i = 0; i < fields.length; i += 3) {
+       const event = eventOf(fields[i], fields[i + 1], fields[i + 2]);
+       if (!full) this.add(event);
