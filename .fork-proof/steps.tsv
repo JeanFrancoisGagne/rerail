@@ -1,0 +1,2 @@
+build	900	-	npm run build:js
+bench	3600	build	bash "$STEP_FILES/bench.sh"
