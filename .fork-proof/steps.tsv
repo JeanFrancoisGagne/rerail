@@ -1,0 +1,4 @@
+build	900	-	npm run build:js
+src	300	build	bash "$STEP_FILES/verify-source.sh" HEAD
+importers	5400	build	npx vitest run --maxWorkers=2 $(cat "$STEP_FILES/importers.txt")
+src-after	300	build	bash "$STEP_FILES/verify-source.sh" HEAD
