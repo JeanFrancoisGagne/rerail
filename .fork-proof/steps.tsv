@@ -1,0 +1,2 @@
+build	900	-	npm run build:js
+again	9000	build	git apply "$STEP_FILES/say.patch"; for i in $(seq 1 40); do echo "TIME $i"; npx vitest run test/engine/attribution/provenance.test.ts test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts test/engine/code-rule/many-worktrees/seen-sources-walk-cost.test.ts 2>&1 | grep -aE "COUNTED|Tests |FAIL "; done; git checkout -q -- test; exit 0

@@ -1,0 +1,11 @@
+--- a/test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts
++++ b/test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts
+@@ -251,6 +251,8 @@
+     await result("shell-4");
+     await bridge.finish("shell-1");
+     noteSaves();
++    const every = auditGeneratedEdits.mock.calls.map(([, batch], call) => ({ call, mode: batch.mode, edits: batch.edits.map(({ path, previousText, generatedText, previousReadError }) => ({ path, previousText, generatedText, previousReadError })) }));
++    if (every.flatMap(({ edits }) => edits).length !== 6) console.log(`COUNTED ${JSON.stringify({ saves, every })}`);
+     expect(auditGeneratedEdits.mock.calls.flatMap(([, batch]) => batch.edits)).toHaveLength(6);
+     expect(saves).toEqual([[], ["src/a.py", "src/b.py"], sources, sources]);
+   });
