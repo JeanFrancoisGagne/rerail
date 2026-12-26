@@ -735,8 +735,8 @@ function mayKeepText(walk: SourceWalk, stamped: StampedSource, previous: Observe
 /**
  * Reads a file through `lend` within the walk's room for text (`SourceWalk.textRoom`): a file whose text the walk
  * may keep (`mayKeepText`, by its stamp before the read) takes room for its size first, and one that does not fit is not
- * read at all: the walk keeps what it saw of the file before and leaves the file to the next walk (`SourceScan.partial`),
- * whose read every session judges, as a file written before a walk's read is. What a read kept no text in goes back.
+ * read yet. A session pass keeps the path for its next part. A shared walk keeps the last observation and leaves the
+ * file for the next walk. A read that keeps no text gives its space back.
  */
 async function lendInRoom(
   walk: SourceWalk,
@@ -1053,6 +1053,12 @@ interface WorktreeTake {
   readonly views: ReadonlyMap<string, ObservedSource | undefined>;
 }
 
+/** A roomful of rereads. The reader gives up its read turn while it hands these texts to their owners. */
+interface RereadPart {
+  readonly walk: WalkStart;
+  readonly sources: Map<string, Source>;
+}
+
 /** The paths of `next` whose observation is not `base`'s: new, changed or gone. */
 function changedPaths(base: WorktreeSnapshot | undefined, next: WorktreeSnapshot): string[] {
   if (base === next) return [];
@@ -1149,6 +1155,13 @@ function listedUnchanged(edit: CodeRuleEdit, path: string, listed: HeadListing, 
   if (edit.readError !== undefined) return false;
   if (edit.deleted !== true) return listed.atHead.has(path);
   return !headKnown && !listed.notAtHead.has(path) && !listed.atHead.has(path);
+}
+
+/** Bytes kept until this reread's audit, excluding errors and files that disappeared. */
+function keptReread(sources: Map<string, Source>, read: Source | "gone" | "unread"): number {
+  if (typeof read === "string" || read.text === undefined) return 0;
+  sources.set(read.path, read);
+  return Buffer.byteLength(read.text);
 }
 
 /**
@@ -1639,6 +1652,8 @@ interface WalkStart {
   readonly noticed?: ReadonlyMap<string, NoticedRead>;
   /** A part judges these paths only. The whole pass still answers for ignore files, gaps and notices. */
   readonly judging?: readonly string[];
+  /** Changes handed before the final part. Keep their observations, but do not judge them twice. */
+  readonly handed?: ReadonlySet<string>;
   /**
    * The auditor's view the session folder's walk asked of what it found (`SourceWalk.view`), made as it starts, which
    * groups the walk's paths by checkout too (`#byOwningCheckout`). None for the walk of the other worktrees, which one
@@ -1765,7 +1780,10 @@ function walkAnswersFor(discovery: SourceDiscovery, walk: WalkStart, path: strin
 /** What a pass of noticed paths reads (`SessionNotices.begin`). */
 type NoticedReads = Extract<SessionReads, { readonly whole: false }>;
 function judgingPaths(walk: WalkStart, current: ReadonlyMap<string, Source>): Iterable<string> {
-  return walk.judging ?? walkedPaths(walk, current);
+  if (walk.judging !== undefined) return walk.judging;
+  const paths = walkedPaths(walk, current);
+  const handed = walk.handed;
+  return handed === undefined ? paths : [...paths].filter(path => !handed.has(path));
 }
 /** The paths a walk weighs: each it or the walk before found, or only those a pass of noticed paths read. */
 function walkedPaths(walk: WalkStart, current: ReadonlyMap<string, Source>): Iterable<string> {
@@ -5006,9 +5024,8 @@ export class CodeRuleBridge {
     try {
       const handed = await this.#readSessionParts(discovery, walk, scan, left);
       if (this.#abandoned(discovery)) return;
-      const judging = [...walkedPaths(walk, scan.sources)].filter(path => !handed.has(path));
       await this.#readFirstSeenTexts(discovery, walk, scan);
-      await this.#applyWalk(discovery, { ...walk, judging }, scan);
+      await this.#applyWalk(discovery, { ...walk, handed }, scan);
     } finally {
       for (const root of walk.heads.keys()) discovery.lookHeads.delete(root);
     }
@@ -5019,7 +5036,7 @@ export class CodeRuleBridge {
     const handed = new Set<string>();
     let part = scan;
     while (left.length > 0 && !this.#abandoned(discovery)) {
-      await this.#handSessionPart(discovery, walk, part, handed);
+      await this.#handTextPart(discovery, walk, part.sources, handed);
       for (const [root, head] of walk.heads) discovery.lookHeads.set(root, head);
       part = await this.#nextSessionPart(discovery, walk, scan, left);
       for (const [path, source] of part.sources) scan.sources.set(path, left.length === 0 ? source : observation(source));
@@ -5028,18 +5045,18 @@ export class CodeRuleBridge {
   }
 
   /** Only texts need handing now. Weigh deletions and send quiet-file notices once all the deferred paths are known. */
-  async #handSessionPart(discovery: SourceDiscovery, walk: WalkStart, part: SourceScan, handed: Set<string>): Promise<void> {
+  async #handTextPart(discovery: SourceDiscovery, walk: WalkStart, sources: Map<string, Source>, handed: Set<string>): Promise<void> {
     const judging: string[] = [];
-    for (const [path, source] of part.sources) {
+    for (const [path, source] of sources) {
       if (source.text === undefined) continue;
       judging.push(path);
       handed.add(path);
     }
     const uncaptured = new Map<string, string>();
-    const edits = this.#discoverEdits(discovery, { ...walk, judging }, part.sources, uncaptured);
+    const edits = this.#discoverEdits(discovery, { ...walk, judging }, sources, uncaptured);
     for (const edit of edits) discovery.quiet.delete(edit.path);
     await this.#handWalkEdits(discovery, walk, edits, uncaptured);
-    for (const path of judging) part.sources.set(path, observation(part.sources.get(path)!));
+    for (const path of judging) sources.set(path, observation(sources.get(path)!));
   }
 
   /**
@@ -5249,7 +5266,7 @@ export class CodeRuleBridge {
       return;
     }
     try {
-      const take = await inTurn(() => this.#readTake(discovery, start, walk));
+      const take = await this.#readTake(discovery, start, walk, inTurn);
       if (take !== undefined) await this.#applyTake(discovery, take);
     } catch (error) {
       const gaps = await this.#failedWalkGaps(error);
@@ -5266,11 +5283,23 @@ export class CodeRuleBridge {
     discovery: SourceDiscovery,
     start: WorktreeStart,
     { found, observedAt }: { readonly found: ReadonlyMap<string, WorktreeFindings>; readonly observedAt: number },
+    inTurn: ReadTurn,
   ): Promise<WorktreeTake | undefined> {
-    if (this.#abandoned(discovery)) return undefined;
-    const take = await this.#worktreeTake(discovery, start, found, observedAt);
-    for (const worktree of take.snapshots.keys()) if (discovery.worktrees.fresh.has(worktree)) discovery.worktrees.taking.add(worktree);
-    return take;
+    const reading = this.#worktreeTake(discovery, start, found, observedAt);
+    const handed = new Set<string>();
+    const next = () => inTurn(async () => this.#abandoned(discovery) ? undefined : await reading.next());
+    for (let part = await next(); part !== undefined; part = await next()) {
+      if (this.#abandoned(discovery)) return undefined;
+      if (part.done) return this.#readyTake(discovery, part.value, handed);
+      this.#syncWorktrees(discovery);
+      await this.#handTextPart(discovery, part.value.walk, part.value.sources, handed);
+    }
+    return undefined;
+  }
+
+  #readyTake(discovery: SourceDiscovery, take: WorktreeTake, handed: ReadonlySet<string>): WorktreeTake {
+    for (const root of take.snapshots.keys()) if (discovery.worktrees.fresh.has(root)) discovery.worktrees.taking.add(root);
+    return handed.size === 0 ? take : { ...take, walk: { ...take.walk, handed } };
   }
 
   /**
@@ -5326,12 +5355,12 @@ export class CodeRuleBridge {
    * the sources whose observation changed and those its own tool calls saw otherwise; in one new to it, the sources
    * that may say something on first sight (`#firstSightPaths`), every other being its baseline as it is.
    */
-  async #worktreeTake(
+  async *#worktreeTake(
     discovery: SourceDiscovery,
     start: WorktreeStart,
     found: ReadonlyMap<string, WorktreeFindings>,
     observedAt: number,
-  ): Promise<WorktreeTake> {
+  ): AsyncGenerator<RereadPart, WorktreeTake> {
     const previous = new Map<string, ObservedSource>();
     const leftOut = new Map<string, ObservedSource>();
     const scan = emptyScan();
@@ -5355,7 +5384,7 @@ export class CodeRuleBridge {
       heads, unmerged, callsEnded: start.callsEnded, commandSince, observedAt, listed: start.listed, listedAtFirstSight,
       partial: partialWorktrees(discovery.root, found),
     };
-    const views = await this.#readTakenTexts(discovery, walk, scan, found);
+    const views = yield* this.#readTakenTexts(discovery, walk, scan, found);
     // Not this take's: the reader keeps what it saw of them (`#takeSnapshots`).
     for (const path of views.keys()) previous.delete(path);
     // Found gone (`#lookLeftOut`): compared as any source gone is, with no read to ask again.
@@ -5473,14 +5502,16 @@ export class CodeRuleBridge {
    * a snapshot from before the session's tool call made it. Returns the sources it leaves to the next walk, with what
    * it saw of each before (`WorktreeTake.views`).
    */
-  async #readTakenTexts(
+  async *#readTakenTexts(
     discovery: SourceDiscovery,
     walk: WalkStart,
     scan: SourceScan,
     found: ReadonlyMap<string, WorktreeFindings>,
-  ): Promise<Map<string, ObservedSource | undefined>> {
+  ): AsyncGenerator<RereadPart, Map<string, ObservedSource | undefined>> {
     const kept = new Map<string, ObservedSource | undefined>();
-    if (!await this.#keepSeenStill(discovery, walk, scan, kept) || !await this.#rereadMissingTexts(discovery, walk, scan, kept)) return kept;
+    if (!await this.#keepSeenStill(discovery, walk, scan, kept)) return kept;
+    yield* this.#rereadMissingTexts(discovery, walk, scan, kept);
+    if (this.#abandoned(discovery)) return kept;
     const listed = await this.#firstSeenInWorktrees(discovery, walk, scan, found);
     // A first sight Git lists puts the walk's observation back; the next walk shows these instead.
     for (const path of kept.keys()) scan.sources.delete(path);
@@ -5514,22 +5545,40 @@ export class CodeRuleBridge {
     return read !== undefined && read.deleted !== true;
   }
 
-  /**
-   * Rereads each source of `scan` the walk kept no text of (`#textMissing`) as the session reads it now (`takeReread`).
-   * One the take leaves to a shell command whatever a read finds (`WalkStart.commandSince`) goes into `kept` unread,
-   * with what the session saw of it: the read would cost two owner lookups on the daemon's thread at every walk the
-   * command spans. Returns false once the discovery is abandoned.
-   */
-  async #rereadMissingTexts(discovery: SourceDiscovery, walk: WalkStart, scan: SourceScan, kept: Map<string, ObservedSource | undefined>): Promise<boolean> {
+  /** The files to read again. A shell command still writing one keeps its previous observation until it ends. */
+  *#missingTexts(discovery: SourceDiscovery, walk: WalkStart, scan: SourceScan, kept: Map<string, ObservedSource | undefined>): Iterable<Source> {
     const left = leftToCommand(walk.commandSince);
     for (const [path, after] of scan.sources) {
-      if (this.#abandoned(discovery)) return false;
       if (!this.#textMissing(discovery, walk, after)) continue;
       const before = walk.previous.get(path);
       if (left(before, after)) kept.set(path, before);
-      else takeReread(path, await this.#reread(discovery, after), walk, scan, kept);
+      else yield after;
     }
-    return true;
+  }
+
+  /**
+   * A later writer can change a file's size. Reserve the largest source before opening it and give back the unused
+   * bytes. Hand a full part outside the read turn, then resume the same scan, without advancing any snapshot yet.
+   */
+  async *#rereadMissingTexts(
+    discovery: SourceDiscovery, walk: WalkStart, scan: SourceScan, kept: Map<string, ObservedSource | undefined>,
+  ): AsyncGenerator<RereadPart, void> {
+    let room = this.#textRoom();
+    const sources = new Map<string, Source>();
+    for (const after of this.#missingTexts(discovery, walk, scan, kept)) {
+      if (this.#abandoned(discovery)) return;
+      if (!room.take(MAX_SOURCE_BYTES)) {
+        // Drop the second reference before handing the texts over. The next read turn can be far off.
+        for (const [path, source] of sources) scan.sources.set(path, observation(source));
+        yield { walk, sources };
+        sources.clear();
+        room = this.#textRoom();
+        room.take(MAX_SOURCE_BYTES);
+      }
+      const read = await this.#reread(discovery, after);
+      takeReread(after.path, read, walk, scan, kept);
+      room.give(MAX_SOURCE_BYTES - keptReread(sources, read));
+    }
   }
 
   /**
@@ -5638,7 +5687,19 @@ export class CodeRuleBridge {
       if (toolChanged(path, take.scan.sources.get(path))) this.#keepToolView(path, take.walk.previous.get(path));
     }
     for (const [path, before] of take.views) this.#keepToolView(path, before);
+    this.#shareRereads(take);
     return take.walk;
+  }
+
+  /** Earlier parts observed their files against the old snapshot. Keep only differences from the one just taken. */
+  #shareRereads(take: WorktreeTake): void {
+    const handed = take.walk.handed;
+    if (handed === undefined) return;
+    for (const path of take.scan.sources.keys()) {
+      if (!handed.has(path)) continue;
+      const seen = this.#observed.get(path);
+      if (seen !== undefined && this.#worktreeView.holds(path, seen)) this.#observed.delete(path);
+    }
   }
 
   /** Keeps `before`, what the reader saw of `path` before this walk, unless it holds a view of its own of it. */
