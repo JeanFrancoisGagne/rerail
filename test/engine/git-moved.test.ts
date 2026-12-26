@@ -17,7 +17,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 vi.mock("node:child_process", { spy: true });
 vi.mock("node:fs/promises", { spy: true });
 
-import { findGit, gitExecutable, gitHead, prepareDaemonGit, readGitBlobs, runGit, runGitAsync } from "../../src/engine/git.js";
+import { findGit, gitExecutable, gitHead, prepareDaemonGit, readGitBlobGroups, runGit, runGitAsync } from "../../src/engine/git.js";
 import { removeFolder } from "../support/platform/remove-folder.js";
 
 const actual = await vi.importActual<typeof import("node:child_process")>("node:child_process");
@@ -311,14 +311,16 @@ describe("the Git a process keeps, gone under it", () => {
     const second = secondStartRunsOn();
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     try {
-      const read = readGitBlobs(repository, ["HEAD:./a.py"], { maxBlobBytes: 1_000 });
+      const take = vi.fn();
+      const read = readGitBlobGroups(repository, [["HEAD:./a.py"]], take, { maxBlobBytes: 1_000, groupBytes: 20 });
       await second;
       // Past the 4 s the look left, short of a whole new 10 s; then past both, so the read ends either way.
       const goesOn = await readsGoOnAfter(clock, 5_000);
       await readsGoOnAfter(clock, 10_000);
-      const blobs = await read;
+      await read;
+      expect(take).toHaveBeenCalledExactlyOnceWith(new Map(), 1);
       const gits = started(spawn).filter(program => String(program).startsWith(root));
-      expect([goesOn, blobs.size, gits]).toEqual([false, 0, [kept, now]]);
+      expect([goesOn, gits]).toEqual([false, [kept, now]]);
     } finally {
       vi.useRealTimers();
       clock.release();
@@ -396,8 +398,9 @@ describe("the Git a process keeps, gone under it", () => {
 
     [kept, now] = await moveKeptGit();
     started(spawn);
-    const blobs = await readGitBlobs(repository, ["HEAD:./a.py"], { maxBlobBytes: 1_000 });
-    expect(Object.fromEntries([...blobs].map(([revision, blob]) => [revision, blob.toString("utf8")]))).toEqual({ "HEAD:./a.py": "print(1)\n" });
+    const take = vi.fn();
+    await readGitBlobGroups(repository, [["HEAD:./a.py"]], take, { maxBlobBytes: 1_000, groupBytes: 20 });
+    expect(take).toHaveBeenCalledExactlyOnceWith(new Map([["HEAD:./a.py", Buffer.from("print(1)\n")]]), 1);
     expect(started(spawn)).toEqual([kept, now]);
   });
 

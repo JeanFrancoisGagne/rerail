@@ -62,7 +62,7 @@ env_elsewhere(al) :- has(al, s, "shorthand_property_identifier"), node_text(s, "
 env_pair(al, v) :- has(al, p, "pair"), field(p, "key", k), match("[\"']?env[\"']?", k), field(p, "value", v).
 
 // ---- elsewhere: no process runs git -------------------------------------------------------------------------------
-.violation GIT_OUTSIDE_GIT_MODULE(at: node) "Run Git through runGit, gitText or readGitBlobs in src/engine/git.ts, adding a helper there if none fits: they find Git on a trusted PATH entry or a usual install location and turn off hooks, fsmonitor and lazy fetch."
+.violation GIT_OUTSIDE_GIT_MODULE(at: node) "Run Git through runGit, gitText or readGitBlobGroups in src/engine/git.ts, adding a helper there if none fits: they find Git on a trusted PATH entry or a usual install location and turn off hooks, fsmonitor and lazy fetch."
 // A run/spawn/exec-like call whose first argument is the string "git".
 GIT_OUTSIDE_GIT_MODULE(c) :- kind(c, "call_expression"), !git_module(c), arg(c, a, 0),
     (kind(a, "string") ; kind(a, "template_string")), match("[\"'`]git(?:\\.exe)?[\"'`]", a),

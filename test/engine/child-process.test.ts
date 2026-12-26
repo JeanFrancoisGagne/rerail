@@ -12,7 +12,7 @@ vi.mock("node:child_process", { spy: true });
 
 import { assertProgramPath, endProcessTree, execFile, execFileSync, spawn, spawnShown, spawnSync, withHiddenWindow } from "../../src/engine/child-process.js";
 import { processState } from "../../src/engine/process-liveness.js";
-import { gitExecutable, gitHead, readGitBlobIds, readGitBlobs, runGit } from "../../src/engine/git.js";
+import { gitExecutable, gitHead, readGitBlobIds, readGitBlobGroups, runGit } from "../../src/engine/git.js";
 import { removeFolder } from "../support/platform/remove-folder.js";
 
 /** Whether a recorded child_process call passed `windowsHide: true` in its options. */
@@ -224,7 +224,7 @@ describe("Git runs with its window hidden", () => {
   const gitCalls = (start: (...args: never[]) => unknown): unknown[][] =>
     (vi.mocked(start).mock.calls as unknown as unknown[][]).filter(call => call[0] === gitExecutable());
 
-  it("in runGit, gitHead, readGitBlobIds and readGitBlobs", async () => {
+  it("in runGit, gitHead, readGitBlobIds and readGitBlobGroups", async () => {
     const root = await repository();
     // Rerail asks Git's version once in each process, at its first call that reads worktree files: asked here, so the
     // Gits counted below are those of the calls.
@@ -233,7 +233,9 @@ describe("Git runs with its window hidden", () => {
     expect(runGit(root, ["status", "--porcelain"]).status).toBe(0);
     expect(await gitHead(root)).toMatch(/^[0-9a-f]{40}/u);
     expect((await readGitBlobIds(root, ["HEAD:a.txt"])).size).toBe(1);
-    expect((await readGitBlobs(root, ["HEAD:a.txt"], { maxBlobBytes: 1024 })).get("HEAD:a.txt")?.toString()).toBe("a\n");
+    const take = vi.fn();
+    await readGitBlobGroups(root, [["HEAD:a.txt"]], take, { maxBlobBytes: 1024, groupBytes: 20 });
+    expect(take).toHaveBeenCalledExactlyOnceWith(new Map([["HEAD:a.txt", Buffer.from("a\n")]]), 1);
     const calls = [childProcess.spawnSync, childProcess.execFile, childProcess.spawn].map(gitCalls);
     // runGit reads in process that the repository's config defines no driver, and lists none; gitHead's read starts its
     // Git as the blob reads do.
@@ -283,7 +285,9 @@ describe("Git runs with its window hidden", () => {
       return onTime(callback, ms, ...args);
     }) as typeof setTimeout);
     try {
-      expect((await readGitBlobs(root, ["HEAD:a.txt"], { maxBlobBytes: 1024 })).size).toBe(0);
+      const take = vi.fn();
+      await readGitBlobGroups(root, [["HEAD:a.txt"]], take, { maxBlobBytes: 1024, groupBytes: 20 });
+      expect(take).toHaveBeenCalledExactlyOnceWith(new Map(), 1);
       expect((await readGitBlobIds(root, ["HEAD:a.txt"])).size).toBe(0);
     } finally {
       asked.mockRestore();
