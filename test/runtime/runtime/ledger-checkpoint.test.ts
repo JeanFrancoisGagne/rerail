@@ -1,6 +1,8 @@
 import { appendFile, mkdir, mkdtemp, readFile, realpath, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { Worker } from "node:worker_threads";
 import { expect, it, onTestFinished, vi } from "vitest";
 import * as sessions from "../../../src/runtime/runtime.js";
 import { sessionDirectory } from "../../../src/runtime/session-paths.js";
@@ -12,6 +14,10 @@ import { removeFolder } from "../../support/platform/remove-folder.js";
 import { setUpTestRepository } from "../../support/repository-rules.js";
 
 withExperiments("CONVERSATION_RULES");
+vi.mock("node:worker_threads", async original => {
+  const threads = await original<typeof import("node:worker_threads")>();
+  return { ...threads, Worker: vi.fn(threads.Worker) };
+});
 vi.mock("node:fs/promises", async original => {
   const { observingPromises } = await import("../../support/platform/durable-writes.js");
   const fs = observingPromises(await original<typeof import("node:fs/promises")>());
@@ -191,7 +197,47 @@ it("counts lost events from the last recorded id and ignores an old Stop after r
   try { expect(reader.gaps("long").lostEvents).toBe(2); } finally { reader.close(); }
 });
 
-it("keeps the previous checkpoint when a close stops before rename, with the new lines still readable", async () => {
+it("extends the checkpoint with the ledger's disk values without parsing writes", async () => {
+  const at = await ledgerWith("");
+  const { appendState } = await at.open();
+  const parsed = vi.spyOn(JSON, "parse");
+  onTestFinished(() => parsed.mockRestore());
+  await records.appendRecordLine(records.SESSION_LEDGER, at.path, { type: "event", eventId: "write" }, appendState);
+  await records.appendRecordLine(records.SESSION_LEDGER, at.path, {
+    type: "policy-call", toolName: "Edit", toolCallId: "open", paths: ["a.py", "b.py"],
+    preimages: { "a.py": { text: "before" }, "b.py": { text: "private", secretTarget: true } },
+  }, appendState);
+  expect(parsed.mock.calls).toHaveLength(0);
+  await appendState.checkpoint?.save();
+  await expect(readFile(at.checkpoint, "utf8")).resolves.toContain('"withheld":');
+  await compareWithFull(at.path);
+});
+
+it("starts the built worker when a short block fills and a second block begins", async () => {
+  const at = await ledgerWith(event("first"));
+  await at.save();
+  await appendFile(at.path, Array.from({ length: 1_024 }, (_, i) => event(String(i))).join(""));
+  const built: typeof sessions = await import(pathToFileURL(resolve("dist/runtime/runtime.js")).href);
+  const { appendState } = await built.readOpeningLedger(at.path, "claude-code");
+  await appendState.checkpoint?.save();
+  const parsed = vi.spyOn(JSON, "parse");
+  onTestFinished(() => parsed.mockRestore());
+  expect((await at.open()).entries).toHaveLength(1_025);
+  expect(parsed.mock.calls.map(([line]) => line)).not.toContain(event("1023").trimEnd());
+});
+
+it("warns once for the session when the worker cannot start and still closes", async () => {
+  const at = await sessionWith(event("again").repeat(1_025));
+  const warnings = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+  onTestFinished(() => warnings.mockRestore());
+  await vi.mocked(Worker).withImplementation(function () { throw new Error("cannot start worker"); }, async () => {
+    await at.pause();
+    await at.pause();
+  });
+  expect(warnings.mock.calls).toEqual([[`rerail: could not save ${at.checkpoint}; the session can still read its ledger\n`]]);
+});
+
+it("keeps the previous checkpoint when a short session's in-thread write stops before rename", async () => {
   const at = await sessionWith(event("first"));
   await at.pause();
   const previous = await readFile(at.checkpoint);
