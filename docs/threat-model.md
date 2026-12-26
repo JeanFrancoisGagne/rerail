@@ -60,7 +60,7 @@ What Rerail holds that is worth attacking, and where it lives.
 | Asset | Where | Why it matters |
 | --- | --- | --- |
 | Session history: prompts, replies, tool inputs, **raw tool outputs** | `rerail.sqlite` (`RerailRuntime.persistEvent`) | Whatever the agent saw, secrets included, unredacted. |
-| Pre-edit source text and session ledgers | `<repo>/.rerail/sessions/<sha256(session)>/events.jsonl` | Source and prompt text in the working tree; `rewind` restores from it. |
+| Pre-edit source text and session ledgers | `<repo>/.rerail/sessions/<sha256(session)>/events.jsonl` and `checkpoint.json` beside it | The ledger holds source and prompt text in the working tree. `rewind` restores from the ledger. The checkpoint can also hold pre-edit source text for calls still open. |
 | Source copies, syntax trees, check results | `~/.cache/rerail/content-v11.sqlite` (Windows: `%USERPROFILE%\AppData\Local\rerail\content-v11.sqlite`) | A second copy of every file the engine read. |
 | Rule catalog: rules, packs, settings, start state | `rerail.sqlite` | Decides what reaches every future session, and whether Rerail is armed. |
 | Daemon access capability | `~/.rerail/access-token`, `daemon.json` (0600) | Full `person` API: all repositories, unredacted transcripts, every write. |

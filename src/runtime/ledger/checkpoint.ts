@@ -7,6 +7,7 @@ import { z } from "zod/v4";
 import { PACKAGE_ROOT } from "../../engine/package-root.js";
 import { eachLine } from "../../engine/storage/file-lines.js";
 import { readLedgerFile, readLedgerLines } from "../../engine/storage/ledger-paths.js";
+import { nameOnce } from "../../engine/storage/stored-list.js";
 import type { LedgerEntry } from "../runtime.js";
 import { LedgerCheckpoint, openRecordLines, SESSION_CHECKPOINT, SESSION_LEDGER, writeRecord } from "../session-records.js";
 import { HookHistory } from "./history.js";
@@ -37,13 +38,10 @@ export async function publish({ path, prefix, data }: Publication): Promise<void
   await writeRecord(SESSION_CHECKPOINT, path, new LedgerCheckpoint({ ...data, digest: digest(prefix, data) }));
 }
 
-/** Like the write-lock worker, use the package path in bundles and the source next to this module in tests.
- * A single small block uses the ordinary async record writer rather than starting a thread for a short session. */
+/** A short session avoids starting a thread. Resolve the worker from the package even when the caller is bundled. */
 async function replace(file: Publication): Promise<void> {
   if (file.data.events.length <= 1) return await publish(file);
-  const worker = import.meta.url.endsWith(".ts")
-    ? new Worker(new URL("./checkpoint-worker.ts", import.meta.url), { workerData: file, execArgv: ["--import", "tsx"] })
-    : new Worker(join(PACKAGE_ROOT, "dist/runtime/ledger/checkpoint-worker.js"), { workerData: file });
+  const worker = new Worker(join(PACKAGE_ROOT, "dist/runtime/ledger/checkpoint-worker.js"), { workerData: file });
   await new Promise<void>((resolve, reject) => {
     worker.once("error", reject);
     worker.once("exit", code => code === 0 ? resolve() : reject(new Error(`Checkpoint worker exited with ${code}`)));
@@ -163,15 +161,14 @@ export class LedgerReader {
     return { entries, lines: this.#lines + this.source.unread.count, samples, edited, turn };
   }
 
-  appended(size: number, line: string): void {
+  appended(size: number, line: string, entry: LedgerEntry): void {
     if (!this.#complete || size !== this.#bytes) return;
     try {
       this.#hash.update(line).update("\n");
       this.#bytes += Buffer.byteLength(line) + 1;
       this.source.physical += 1;
       this.#lines += 1;
-      const entry = this.#parse(JSON.parse(line));
-      if (entry) this.#history.add(entry);
+      this.#history.add(entry);
     } catch {
       this.#complete = false;
     }
@@ -187,7 +184,8 @@ export class LedgerReader {
       const header = { version: 1 as const, bytes: this.#bytes, lines: this.#lines, physical, unread, ...state };
       await replace({ path: this.#path, prefix: this.#hash.copy().digest("hex"), data: { header, events } });
     } catch {
-      // A failed replacement leaves the previous checkpoint and its tail, or the full ledger.
+      nameOnce(process.stderr, { file: this.#path, place: "checkpoint" },
+        `rerail: could not save ${this.#path}; the session can still read its ledger\n`);
     }
   }
 }

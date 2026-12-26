@@ -4,6 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import { expect, it, onTestFinished, vi } from "vitest";
+import { ConversationRuleRegistry } from "../../../src/engine/index.js";
 import * as sessions from "../../../src/runtime/runtime.js";
 import { sessionDirectory } from "../../../src/runtime/session-paths.js";
 import * as records from "../../../src/runtime/session-records.js";
@@ -119,12 +120,9 @@ async function compareWithFull(path: string) {
   expect(rows(opened.entries, "secret-call")).toEqual(pending(full.entries, "secret"));
   expect(pending(opened.entries, "secret")).toEqual(pending(full.entries, "secret"));
   expect(rows(opened.entries, "owed")).toEqual(rows(full.entries, "owed").slice(-1));
-  expect(opened.turn).toBe(full.entries.reduce((turn, row) => {
-    if (row.type === "rule-match") return Math.max(turn, row.turn);
-    return row.type === "turn" ? turn + 1 : turn;
-  }, 0));
-  expect(opened.edited).toBe(full.entries.some(row => row.type === "policy-call"
-    && (row.effect ? row.effect.kind === "edit" : row.paths.length > 0)));
+  const registry = new ConversationRuleRegistry({ modelPath: resolve("model") });
+  expect(opened.turn).toBe(sessions.replayLedger(registry, full.entries));
+  expect(opened.edited).toBe(full.entries.some(row => row.type === "policy-call" && sessions.restoredEffect(row).kind === "edit"));
   expect(opened.samples).toBe(rows(full.entries, "sample").length);
   expect(opened.lines).toBe(full.lines);
   expect(opened.appendState.cut).toEqual(full.appendState.cut);
@@ -209,7 +207,9 @@ it("extends the checkpoint with the ledger's disk values without parsing writes"
   }, appendState);
   expect(parsed.mock.calls).toHaveLength(0);
   await appendState.checkpoint?.save();
-  await expect(readFile(at.checkpoint, "utf8")).resolves.toContain('"withheld":');
+  const saved = readFile(at.checkpoint, "utf8");
+  await expect(saved).resolves.toContain('"withheld":');
+  await expect(saved).resolves.not.toContain("private");
   await compareWithFull(at.path);
 });
 

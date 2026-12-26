@@ -434,7 +434,7 @@ export interface JsonlAppendState {
   cut: Cut | null;
   /** Extend the checkpoint with the exact bytes of successful, contiguous writes only. */
   checkpoint?: {
-    appended(size: number, line: string): void;
+    appended(size: number, line: string, entry: LedgerEntry): void;
     save(): Promise<void>;
   };
 }
@@ -451,12 +451,14 @@ export async function appendRecordLine(store: LineStore, path: string, value: un
   state.cut = null;
   const handle = await openLedgerFile(path, constants.O_RDWR | constants.O_APPEND | constants.O_CREAT);
   try {
-    const text = JSON.stringify(store.form(value));
+    const stored = store.form(value);
+    const text = JSON.stringify(stored);
     const { size } = await handle.stat();
     const prefix = linePrefix(handle.fd, size);
     try {
       await handle.appendFile(`${prefix}${text}\n`, "utf8");
-      if (!prefix) state.checkpoint?.appended(size, text);
+      // Only appendLedgerEntry writes with a checkpoint. The ledger form redacts text but preserves the entry type.
+      if (!prefix && store === SESSION_LEDGER) state.checkpoint?.appended(size, text, stored as LedgerEntry);
     } catch (error) {
       await noteCut(handle, size, state);
       throw error;

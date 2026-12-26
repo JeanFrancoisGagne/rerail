@@ -390,6 +390,8 @@ export async function readSessionLedger(path: string, keep: { readonly sampleTex
   return { entries: kept.entries, lines: lines + unread, appendState };
 }
 
+export { replayLedger, restoredEffect };
+
 /** A hook session needs sample counts but not text. Native sessions still read their content from the ledger. */
 export async function readOpeningLedger(path: string, need: RerailHost | "owed") {
   if (need !== "owed" && keepsSamples(need)) return { ...await readSessionLedger(path, { sampleText: true }), samples: 0, edited: false, turn: 0 };
