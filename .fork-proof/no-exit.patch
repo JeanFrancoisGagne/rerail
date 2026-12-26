@@ -1,0 +1,13 @@
+diff --git a/src/runtime/ledger/checkpoint.ts b/src/runtime/ledger/checkpoint.ts
+index 53a03a1b9c0..e792ddbe8bc 100644
+--- a/src/runtime/ledger/checkpoint.ts
++++ b/src/runtime/ledger/checkpoint.ts
+@@ -44,7 +44,7 @@ async function replace(file: Publication): Promise<void> {
+   const worker = new Worker(join(PACKAGE_ROOT, "dist/runtime/ledger/checkpoint-worker.js"), { workerData: file });
+   await new Promise<void>((resolve, reject) => {
+     worker.once("error", reject);
+-    worker.once("exit", code => code === 0 ? resolve() : reject(new Error(`Checkpoint worker exited with ${code}`)));
++    worker.once("exit", code => code >= 0 ? resolve() : reject(new Error(`Checkpoint worker exited with ${code}`)));
+   });
+ }
+ 

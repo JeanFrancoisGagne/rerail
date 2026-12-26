@@ -1,0 +1,6 @@
+build	900	-	npm run build:js
+green1	600	build	npx vitest run test/runtime/runtime/ledger-checkpoint.test.ts --maxWorkers=2
+green2	600	build	npx vitest run test/runtime/runtime/ledger-checkpoint.test.ts --maxWorkers=2
+green3	600	build	npx vitest run test/runtime/runtime/ledger-checkpoint.test.ts --maxWorkers=2
+no-error	900	green1	bash "$STEP_FILES/one.sh" no-error.patch
+no-exit	900	green1	bash "$STEP_FILES/one.sh" no-exit.patch
