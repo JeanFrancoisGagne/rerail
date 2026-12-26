@@ -1,0 +1,429 @@
+diff --git a/test/engine/attribution/support/attribution-scene.ts b/test/engine/attribution/support/attribution-scene.ts
+index 3c21a29e913..7244a19ac82 100644
+--- a/test/engine/attribution/support/attribution-scene.ts
++++ b/test/engine/attribution/support/attribution-scene.ts
+@@ -105,10 +105,7 @@ export interface RunningCall {
+ 
+ /** What one agent does: a session's own agent, or one of its subagents. */
+ export interface SceneAgent {
+-  /**
+-   * A Write naming `path` from `cwd`, the agent's folder by default. Its result can precede the steer.
+-   * For attribution, read this answer and the writer's `turnEnd()` or the subagent's `stop()`.
+-   */
++  /** A Write tool call naming `path`; `cwd`, the folder the hook names (the agent's folder by default). */
+   write(path: string, text: string, options?: { cwd?: string; failed?: boolean }): Promise<Answer>;
+   /** A Write tool call that writes and is not ended: `end` is its result; a turn's end before it interrupts it. */
+   beginWrite(path: string, text: string, options?: { cwd?: string }): Promise<RunningCall>;
+diff --git a/test/engine/code-rule/code-rule-runtime-lifecycle.test.ts b/test/engine/code-rule/code-rule-runtime-lifecycle.test.ts
+index b99e648122c..59b74923396 100644
+--- a/test/engine/code-rule/code-rule-runtime-lifecycle.test.ts
++++ b/test/engine/code-rule/code-rule-runtime-lifecycle.test.ts
+@@ -1,3 +1,4 @@
++import "../../support/late-check.probe.js";
+ import { execFileSync } from "node:child_process";
+ import { mkdir, opendir, realpath, rm, writeFile } from "node:fs/promises";
+ import type * as FsPromises from "node:fs/promises";
+@@ -16,7 +17,6 @@ import { RerailRuntime, SqliteSessionReader, SqliteSessionStore } from "../../..
+ /** The store of suspended sessions an engine service gives its runtimes, and what it keeps for one session. */
+ type SuspendedSessions = NonNullable<ConstructorParameters<typeof RerailRuntime>[0]["suspendedSessions"]>;
+ type SessionSuspension = Parameters<SuspendedSessions["keep"]>[0];
+-import { inResultWindow } from "../../support/engine/edit-result.js";
+ import { temporaryDirectories, testEmbedder } from "../../support/hook-events.js";
+ import { type ReleasedInOrder, releasedInOrder } from "../../support/platform/released-in-order.js";
+ import { testCodeRuleCatalog } from "../../support/repository-rules.js";
+@@ -151,10 +151,10 @@ describe("source-scoped steers", () => {
+         toolCallId: "write", toolName: "write", input: { path: "edited.py" }, effect: { kind: "edit", files: ["edited.py"] },
+       });
+       await writeFile(join(root, "edited.py"), "NEEDLE\n");
+-      const editDeliveries = await inResultWindow(() => runtime.ingest({
++      const editDeliveries = await runtime.ingest({
+         kind: "result", eventId: "result", sessionId: session.sessionId,
+         toolCallId: "write", toolName: "write", output: "written",
+-      }));
++      });
+       await vi.waitFor(() => expect(audits.list({ sessionId: session.sessionId }).audits).toEqual(expect.arrayContaining([
+         expect.objectContaining({ scope: "ai-output", status: "completed" }),
+         expect.objectContaining({ scope: "repository", status: "running" }),
+@@ -242,10 +242,10 @@ describe("source-scoped steers", () => {
+       });
+       await writeFile(join(root, "web", "new.py"), "NEEDLE\n");
+       result = true;
+-      const deliveries = await inResultWindow(() => runtime.ingest({
++      const deliveries = await runtime.ingest({
+         kind: "result", eventId: "result", sessionId: session.sessionId,
+         toolCallId: "write", toolName: "write", output: "written",
+-      }));
++      });
+       expect(deliveries).toEqual([expect.objectContaining({ content: expect.stringContaining("web/new.py") })]);
+     } finally {
+       for (const workspace of attachments.workspaces) workspace.release();
+@@ -275,10 +275,10 @@ describe("source-scoped steers", () => {
+       });
+       await writeFile(join(root, "edited.py"), "NEEDLE\n");
+       const deliveries = [
+-        ...await inResultWindow(() => runtime.ingest({
++        ...await runtime.ingest({
+           kind: "result", eventId: "result", sessionId: session.sessionId,
+           toolCallId: "write", toolName: "write", output: "written",
+-        })),
++        }),
+         ...await runtime.ingest({ kind: "turn-end", eventId: "turn", sessionId: session.sessionId, text: "done" }),
+       ];
+       expect(deliveries).toEqual([expect.objectContaining({ content: expect.stringContaining("- `edited.py:1:1` — No needle [") })]);
+@@ -324,9 +324,9 @@ describe("source-scoped steers", () => {
+         effect: { kind: "command", command: "./run.sh", shell: "posix", background: false },
+       });
+       await run();
+-      return await inResultWindow(() => runtime.ingest({
++      return await runtime.ingest({
+         kind: "result", eventId: `${eventId}-result`, sessionId: ran.sessionId, toolCallId: eventId, toolName: "bash", output: "",
+-      }));
++      });
+     };
+     const turnEnd = (sessionId: string, eventId: string) => runtime.ingest({ kind: "turn-end", eventId, sessionId, text: "done" });
+     try {
+@@ -377,10 +377,10 @@ describe("source-scoped steers", () => {
+         toolCallId: "write", toolName: "write", input: { path: "edited.py" }, effect: { kind: "edit", files: ["edited.py"] },
+       });
+       await writeFile(join(root, "edited.py"), "NEEDLE\n");
+-      expect(await inResultWindow(() => runtime.ingest({
++      expect(await runtime.ingest({
+         kind: "result", eventId: "result", sessionId: session.sessionId,
+         toolCallId: "write", toolName: "write", output: "written",
+-      }))).toEqual([expect.objectContaining({ content: expect.stringContaining("- `edited.py:1:1` — No needle [") })]);
++      })).toEqual([expect.objectContaining({ content: expect.stringContaining("- `edited.py:1:1` — No needle [") })]);
+       let ended = false;
+       const turnEnd = runtime.ingest({ kind: "turn-end", eventId: "turn", sessionId: session.sessionId, text: "done" })
+         .finally(() => { ended = true; });
+@@ -1120,10 +1120,10 @@ describe("source-scoped steers", () => {
+         toolCallId: "write", toolName: "write", input: { path: "edited.py" }, effect: { kind: "edit", files: ["edited.py"] },
+       });
+       await writeFile(join(root, "edited.py"), "NEEDLE\n");
+-      expect(await inResultWindow(() => runtime.ingest({
++      expect(await runtime.ingest({
+         kind: "result", eventId: "result", sessionId: session.sessionId,
+         toolCallId: "write", toolName: "write", output: "written",
+-      }))).toEqual([expect.objectContaining({ content: expect.stringContaining("- `edited.py:1:1` — No needle [") })]);
++      })).toEqual([expect.objectContaining({ content: expect.stringContaining("- `edited.py:1:1` — No needle [") })]);
+       expect(audits.list({ sessionId: session.sessionId }).audits).toEqual(expect.arrayContaining([
+         expect.objectContaining({ scope: "ai-output", status: "completed", paths: ["edited.py"] }),
+       ]));
+@@ -1339,7 +1339,7 @@ describe("source-scoped steers", () => {
+         call: (toolCallId: string, toolName: string, input: unknown) =>
+           runtime.ingest({ kind: "call", eventId: `call-${toolCallId}`, ...ids, toolCallId, toolName, input, effect: effectOf(toolName, input) }),
+         result: (toolCallId: string, toolName: string) =>
+-          inResultWindow(() => runtime.ingest({ kind: "result", eventId: `result-${toolCallId}`, ...ids, toolCallId, toolName, output: "done" })),
++          runtime.ingest({ kind: "result", eventId: `result-${toolCallId}`, ...ids, toolCallId, toolName, output: "done" }),
+         write: (toolCallId: string, file: string) => test.call(toolCallId, "Write", { file_path: join(root, file), content: "NEEDLE\n" }),
+         read: async (toolCallId: string, file: string) => [
+           ...await test.call(toolCallId, "Read", { file_path: join(root, file) }), ...await test.result(toolCallId, "Read"),
+@@ -1541,7 +1541,7 @@ describe("source-scoped steers", () => {
+           signal === undefined ? {} : { signal },
+         ),
+         result: (toolCallId: string, toolName: string) =>
+-          inResultWindow(() => runtime.ingest({ kind: "result", eventId: `result-${toolCallId}`, ...ids, toolCallId, toolName, output: "done" })),
++          runtime.ingest({ kind: "result", eventId: `result-${toolCallId}`, ...ids, toolCallId, toolName, output: "done" }),
+         write: (toolCallId: string, file: string, content = "NEEDLE\n") => test.call(toolCallId, "Write", { file_path: join(root, file), content }),
+         turnEnd: (eventId: string) => runtime.ingest({ kind: "turn-end", eventId, sessionId: session.sessionId, text: "done" }),
+         /** The boundaries the session's history counts as answered before its code rules were running. */
+diff --git a/test/runtime/audit-control-polling.test.ts b/test/runtime/audit-control-polling.test.ts
+index 71e6ae25646..46696c51535 100644
+--- a/test/runtime/audit-control-polling.test.ts
++++ b/test/runtime/audit-control-polling.test.ts
+@@ -1,3 +1,4 @@
++import "../support/late-check.probe.js";
+ import { realpathSync } from "node:fs";
+ import { mkdir, realpath, writeFile } from "node:fs/promises";
+ import { dirname, join } from "node:path";
+@@ -669,13 +670,9 @@ describe.runIf(process.platform === "win32")("A session in a Windows folder outs
+       database.$client.prepare("UPDATE checkouts SET checkout_path = ?, repository_key = ?, clone_id = ? WHERE checkout_path = ?")
+         .run(earlierKey, repositoryKey ?? recorded.repositoryKey, repositoryKey ?? recorded.cloneId, stored);
+     } finally { database.$client.close(); }
+-    let enforcer: NativeCodeRuleEnforcer | undefined;
+     const runtime = new RerailRuntime({
+       storageRoot: join(root, "sessions"), databasePath, workspaceRoot: stored, autostart: false, embedder: testEmbedder,
+-      createAuditor: options => {
+-        enforcer = new NativeCodeRuleEnforcer(catalog(), options);
+-        return enforcer;
+-      },
++      createAuditor: options => new NativeCodeRuleEnforcer(catalog(), options),
+     });
+     try {
+       await runtime.ingest({ kind: "session-start", eventId: "start", session: { host: "omp", sessionId: "spelled", cwd: spelled } });
+@@ -686,11 +683,7 @@ describe.runIf(process.platform === "win32")("A session in a Windows folder outs
+         effect: { kind: "edit", files: ["created.py"] },
+       });
+       await writeFile(join(stored, "created.py"), "NEEDLE = 1\n");
+-      const atResult = await runtime.ingest({ kind: "result", eventId: "result", sessionId: "spelled", toolCallId: "w1", toolName: "write", output: "written" });
+-      // The result can answer before the audit is recorded. Log edits need not hold the result at all, so a steer
+-      // one of them wrongly sent would come with the turn's end.
+-      await enforcer!.settleGeneratedEdits();
+-      const deliveries = [...atResult, ...await runtime.ingest({ kind: "turn-end", eventId: "turn", sessionId: "spelled", text: "done" })];
++      const deliveries = await runtime.ingest({ kind: "result", eventId: "result", sessionId: "spelled", toolCallId: "w1", toolName: "write", output: "written" });
+       const reader = openRerailDatabase(databasePath);
+       try {
+         const modes = reader.select({ mode: audits.mode, violations: audits.violations }).from(audits).where(eq(audits.sessionId, "spelled")).all()
+diff --git a/test/runtime/runtime/rule-compile-off-the-hook.test.ts b/test/runtime/runtime/rule-compile-off-the-hook.test.ts
+index 7cffe19cb60..fba9745dbdc 100644
+--- a/test/runtime/runtime/rule-compile-off-the-hook.test.ts
++++ b/test/runtime/runtime/rule-compile-off-the-hook.test.ts
+@@ -1,3 +1,4 @@
++import "../../support/late-check.probe.js";
+ import { execFileSync } from "node:child_process";
+ import { mkdirSync, writeFileSync } from "node:fs";
+ import { mkdir, realpath, writeFile } from "node:fs/promises";
+@@ -5,7 +6,6 @@ import { join } from "node:path";
+ import { describe, expect, it, vi } from "vitest";
+ import type { AdapterDelivery, AdapterEvent, NativeBinding } from "../../../src/engine/index.js";
+ import { RerailRuntime } from "../../../src/runtime/index.js";
+-import { inResultWindow } from "../../support/engine/edit-result.js";
+ import { sessionDatabaseQuery, temporaryDirectories, testEmbedder } from "../../support/hook-events.js";
+ import { installPackDirectory } from "../../support/installed-packs.js";
+ import { setUpTestRepository } from "../../support/repository-rules.js";
+@@ -190,7 +190,7 @@ describe("a session's first edit in a repository after the daemon restarts", ()
+ 
+       released.resolve();
+       await editCall;
+-      expect(ruleIds(await inResultWindow(edit.result))).toContain("rcsibling-needle");
++      expect(ruleIds(await edit.result())).toContain("rcsibling-needle");
+       expect(compiles.onThread).toBe(0);
+     } finally {
+       compiles.hold = undefined;
+@@ -204,7 +204,7 @@ describe("a session's first edit in a repository after the daemon restarts", ()
+     try {
+       const edit = daemon.call(runtime, first, join(daemon.sibling, "api", "x.py"), "NEEDLE = 1\n");
+       await edit.call();
+-      const result = await inResultWindow(edit.result);
++      const result = await edit.result();
+       expect(ruleIds(result), `${JSON.stringify(result)} ${daemon.checks()}`).toContain("rcsibling-needle");
+     } finally {
+       await runtime.dispose();
+@@ -227,8 +227,7 @@ describe("a session's first edit in a repository after the daemon restarts", ()
+       const edit = daemon.call(runtime, first, join(daemon.sibling, "api", "x.py"), "NEEDLE = 1\n");
+       await edit.call();
+       expect({ onThread: compiles.onThread, offThread: compiles.offThread }).toEqual({ onThread: 0, offThread: 0 });
+-      expect(ruleIds(await inResultWindow(edit.result))).toContain("rcsibling-needle");
+-      expect({ onThread: compiles.onThread, offThread: compiles.offThread }).toEqual({ onThread: 0, offThread: 0 });
++      expect(ruleIds(await edit.result())).toContain("rcsibling-needle");
+     } finally {
+       await runtime.dispose();
+     }
+@@ -252,7 +251,7 @@ describe("a session's first edit in a repository after the daemon restarts", ()
+         const edit = daemon.call(runtime, first, join(daemon.sibling, "api", "x.py"), "NEEDLE = 1\n");
+         await edit.call();
+         expect(compiles.offThreadIds).toContain(`${pack}-needle`);
+-        const result = await inResultWindow(edit.result);
++        const result = await edit.result();
+         const rules = result.flatMap(delivery => delivery.rules ?? []);
+         expect(rules, `${JSON.stringify(result)} ${daemon.checks()}`)
+           .toContainEqual(expect.objectContaining({ id: `${pack}-needle`, title: "No NEEDLE in the sibling, still" }));
+@@ -271,7 +270,7 @@ describe("a session's first edit in a repository after the daemon restarts", ()
+       compiles.onThread = 0;
+       const edit = daemon.call(runtime, first, join(daemon.sibling, "api", "x.py"), "NEEDLE = 1\n");
+       await edit.call();
+-      const result = await inResultWindow(edit.result);
++      const result = await edit.result();
+       expect(ruleIds(result), `${JSON.stringify(result)} ${daemon.checks()}`).toContain("rcolder-needle");
+       expect(compiles.onThread).toBeGreaterThan(0);
+     } finally {
+@@ -308,11 +307,8 @@ describe("a session's first edit in a started repository kept inside its folder"
+       await runtime.ingest({ kind: "call", eventId: "w-call", sessionId: session.sessionId, session, toolCallId: "w", toolName: "Write", input, effect: effectOf("Write", input) });
+       expect({ onThread: compiles.onThread, offThread: compiles.offThread }).toEqual({ onThread: 0, offThread: 0 });
+       await writeFile(path, input.content);
+-      const result = await inResultWindow(() => runtime.ingest({
+-        kind: "result", eventId: "w-result", sessionId: session.sessionId, session, toolCallId: "w", toolName: "Write", output: "ok",
+-      }));
++      const result = await runtime.ingest({ kind: "result", eventId: "w-result", sessionId: session.sessionId, session, toolCallId: "w", toolName: "Write", output: "ok" });
+       expect(ruleIds(result)).toContain("rcnested-needle");
+-      expect({ onThread: compiles.onThread, offThread: compiles.offThread }).toEqual({ onThread: 0, offThread: 0 });
+     } finally {
+       await runtime.dispose();
+     }
+@@ -410,15 +406,13 @@ describe("a tool call while rules are built ahead", () => {
+       await runtime.codeRulesOpened(edits.sessionId);
+       expect(compiles.offThreadIds).not.toContain("rcjbehind-needle");
+ 
+-      compiles.onThread = 0;
+       const edit = write(runtime, edits, join(setup.sibling, "api", "x.py"), "NEEDLE = 1\n");
+       let answered = false;
+       const call = edit.call().finally(() => { answered = true; });
+       await vi.waitFor(() => expect(answered).toBe(true), { timeout: 10_000, interval: 10 });
+       await call;
+       expect(compiles.holding).toBe(1);
+-      expect(ruleIds(await inResultWindow(edit.result))).toContain("rcjbehind-needle");
+-      expect(compiles.onThread).toBe(0);
++      expect(ruleIds(await edit.result())).toContain("rcjbehind-needle");
+     } finally {
+       released.resolve();
+       compiles.hold = undefined;
+diff --git a/test/runtime/steer-strategy.test.ts b/test/runtime/steer-strategy.test.ts
+index 7a40978a6b3..45856a1e617 100644
+--- a/test/runtime/steer-strategy.test.ts
++++ b/test/runtime/steer-strategy.test.ts
+@@ -1,3 +1,4 @@
++import "../support/late-check.probe.js";
+ import { createHash } from "node:crypto";
+ import { chmod, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+ import { dirname, join } from "node:path";
+@@ -13,7 +14,6 @@ import {
+   type SteerStrategy,
+ } from "../../src/engine/index.js";
+ import { RerailRuntime, type RerailRuntimeOptions } from "../../src/runtime/runtime.js";
+-import { inResultWindow } from "../support/engine/edit-result.js";
+ import { temporaryDirectories, testEmbedder } from "../support/hook-events.js";
+ import { testCodeRuleCatalog } from "../support/repository-rules.js";
+ import { steerLatitude } from "../support/steers.js";
+@@ -84,10 +84,10 @@ async function strategySession(options: {
+   // Claude Code's adapter reads what its result says the file held before; no other agent's result says it.
+   const result = (toolCallId: string, output: unknown = "written") => {
+     const reported = options.host === "claude-code" ? claudeCodeReportedPreimage(output) : undefined;
+-    return inResultWindow(() => runtime.ingest({
++    return runtime.ingest({
+       kind: "result", eventId: `result-${++event}`, sessionId, toolCallId, toolName: "write", output,
+       ...(reported === undefined ? {} : { reported: [reported] }),
+-    }));
++    });
+   };
+   return {
+     root,
+@@ -468,8 +468,6 @@ describe("The rewind steer strategy", () => {
+       const session = await hookSession();
+       try {
+         const answering = session.result("t1");
+-        await session.checking.promise;
+-        await vi.advanceTimersByTimeAsync(999);
+         session.check.resolve();
+         expect(await answering).toEqual([expect.objectContaining({
+           strategy: "rewind", toolCallId: "t1", rewound: ["a.ts"], content: expect.stringMatching(/\n\nChecked the edit\.$/u),
+@@ -508,7 +506,6 @@ describe("The rewind steer strategy", () => {
+   it("delivers the steer in the background, not in a result's reply, when the rollback outlasts the edit check's cap", async () => {
+     const background: AdapterDelivery[] = [];
+     const delivered = Promise.withResolvers<void>();
+-    const waiting = Promise.withResolvers<void>();
+     const session = await strategySession({
+       strategy: "rewind",
+       host: "claude-code",
+@@ -517,24 +514,12 @@ describe("The rewind steer strategy", () => {
+         delivered.resolve();
+       },
+       createAuditor: auditorOptions => {
+-        // Start the rollback only once the result is waiting for the check, then expire that wait
+-        // during the rollback's own audit. The engine supplies the finding whichever finishes first.
+-        const { steerDelivery } = auditorOptions;
+-        const auditor = new NativeCodeRuleEnforcer(needleCatalog(), {
+-          ...auditorOptions,
+-          steerDelivery: { ...steerDelivery, requestSteer: async (...args) => {
+-            await waiting.promise;
+-            return await steerDelivery.requestSteer(...args);
+-          } },
+-        });
+-        const settle = auditor.settleGeneratedEdits.bind(auditor);
+-        auditor.settleGeneratedEdits = async only => {
+-          if (only === "steering") waiting.resolve();
+-          await settle(only);
+-        };
++        const auditor = new NativeCodeRuleEnforcer(needleCatalog(), auditorOptions);
+         const audit = auditor.auditGeneratedEdits.bind(auditor);
++        // The rollback's own audit (`log` mode) runs past a hook host's one-second cap on the edit's check, so the
++        // result is already waiting for the steer when the rollback ends.
+         auditor.auditGeneratedEdits = async (sessionId, batch) => {
+-          if (batch.mode === "log") await vi.advanceTimersByTimeAsync(1_000);
++          if (batch.mode === "log") await new Promise(resolve => setTimeout(resolve, 1_300));
+           return await audit(sessionId, batch);
+         };
+         return auditor;
+@@ -545,7 +530,6 @@ describe("The rewind steer strategy", () => {
+       await delivered.promise;
+       expect(background).toEqual([expect.objectContaining({ strategy: "rewind", toolCallId: "w1", rewound: ["created.py"] })]);
+     } finally {
+-      waiting.resolve();
+       await session.runtime.dispose();
+     }
+   });
+diff --git a/test/runtime/unresolved-calls.test.ts b/test/runtime/unresolved-calls.test.ts
+index f477d8e0312..acc24f8fa5e 100644
+--- a/test/runtime/unresolved-calls.test.ts
++++ b/test/runtime/unresolved-calls.test.ts
+@@ -1,3 +1,4 @@
++import "../support/late-check.probe.js";
+ import { execFileSync } from "node:child_process";
+ import { realpath, writeFile } from "node:fs/promises";
+ import { join } from "node:path";
+@@ -178,8 +179,7 @@ describe("a subagent's tool call still waiting when the main agent stops", () =>
+       const atResult = await runtime.ingest({ kind: "result", eventId: "write-result", sessionId: "parent", toolCallId: "write", toolName: "Write", output: "" });
+       const atStop = await runtime.ingest(subagentStop("parent"));
+ 
+-      expect([...atResult, ...atStop].map(delivery => delivery.content.split("\n")))
+-        .toEqual([expect.arrayContaining(["- `a.py:1:1` — No needle [test:needle]"])]);
++      expect([...atResult, ...atStop]).toEqual([expect.objectContaining({ content: expect.stringContaining("No needle") })]);
+       expect(findings()).toEqual(["a.py"]);
+     } finally {
+       await runtime.dispose();
+@@ -245,8 +245,7 @@ describe("a subagent's tool call still waiting when the main agent stops", () =>
+       const atResult = await reopened.ingest({ kind: "result", eventId: "write-result", sessionId: "parent", toolCallId: "write", toolName: "Write", output: "" });
+       const atStop = await reopened.ingest(subagentStop("parent"));
+ 
+-      expect([...atResult, ...atStop].map(delivery => delivery.content.split("\n")))
+-        .toEqual([expect.arrayContaining(["- `a.py:1:1` — No needle [test:needle]"])]);
++      expect([...atResult, ...atStop]).toEqual([expect.objectContaining({ content: expect.stringContaining("No needle") })]);
+     } finally {
+       await reopened.dispose();
+     }
+diff --git a/test/support/engine/edit-result.ts b/test/support/engine/edit-result.ts
+deleted file mode 100644
+index 252b66237fe..00000000000
+--- a/test/support/engine/edit-result.ts
++++ /dev/null
+@@ -1,16 +0,0 @@
+-import { vi } from "vitest";
+-
+-/**
+- * Let the real edit check finish inside its result window. Only the timeout clock stands still:
+- * the runtime must still wait for the check and deliver its steer in this answer. A case that
+- * tests the deadline itself owns the clock and advances it while the check is held.
+- */
+-export async function inResultWindow<T>(result: () => Promise<T>): Promise<T> {
+-  if (vi.isFakeTimers()) return await result();
+-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+-  try {
+-    return await result();
+-  } finally {
+-    vi.useRealTimers();
+-  }
+-}
+diff --git a/test/support/late-check.probe.ts b/test/support/late-check.probe.ts
+new file mode 100644
+index 00000000000..9db25f3fbdf
+--- /dev/null
++++ b/test/support/late-check.probe.ts
+@@ -0,0 +1,30 @@
++// Delay only a request carrying the edit's text. The native engine still answers it.
++import { afterEach, beforeEach, type MockInstance, vi } from "vitest";
++import { loadNativeBinding } from "../../src/engine/native/native.js";
++
++const wait = setTimeout;
++const spies: MockInstance[] = [];
++const ms = Number(process.env.HOLD_MS ?? 1500);
++let held = false;
++beforeEach(() => {
++  held = false;
++  const prototype = loadNativeBinding().CodeRuleDslWorkspace.prototype;
++  const tryApply = prototype.tryApply;
++  const applyBufferAsync = prototype.applyBufferAsync;
++  spies.push(vi.spyOn(prototype, "tryApply").mockImplementation(function (this: unknown, json: string) {
++    return json.includes("NEEDLE") ? null : Reflect.apply(tryApply, this, [json]);
++  }));
++  spies.push(vi.spyOn(prototype, "applyBufferAsync").mockImplementation(async function (this: unknown, request: Buffer) {
++    if (request.includes("NEEDLE")) {
++      await new Promise<void>(resolve => wait(resolve, ms));
++      held = true;
++    }
++    return await Reflect.apply(applyBufferAsync, this, [request]);
++  }));
++});
++
++afterEach(() => {
++  for (const spy of spies.splice(0)) spy.mockRestore();
++  if (!held) throw new Error("This case never completed a held request");
++  console.log(`HOLD ${ms} ms`);
++});

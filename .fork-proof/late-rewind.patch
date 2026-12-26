@@ -1,0 +1,12 @@
+diff --git a/src/runtime/runtime.ts b/src/runtime/runtime.ts
+--- a/src/runtime/runtime.ts
++++ b/src/runtime/runtime.ts
+@@ -2193,7 +2193,7 @@
+           await this.#awaitEditChecks(state, bridge, editCheckWaitMs(state.descriptor.host), "steering");
+         });
+       } finally {
+-        if (window !== undefined) {
++        if (window !== undefined && state.overdueEditChecks.steering === undefined) {
+           // A steer from now on is a message; one that already rolled the edit back is queued before this answers.
+           state.resultWindow = undefined;
+           bridge!.release(call!.id);

@@ -1,0 +1,12 @@
+diff --git a/src/runtime/runtime.ts b/src/runtime/runtime.ts
+--- a/src/runtime/runtime.ts
++++ b/src/runtime/runtime.ts
+@@ -141,7 +141,7 @@
+  * that runs longer goes out at the next hook (with the experimental missed-steer digest, in the digest the turn's end
+  * carries instead), and the hook never waits past this.
+  */
+-export const HOOK_EDIT_CHECK_MS = 1_000;
++export const HOOK_EDIT_CHECK_MS = 998;
+ /**
+  * How long an OMP or Pi tool result or turn end waits for the audits of the session's generated edits. An edit's audit
+  * takes milliseconds, so its steer still reaches the agent before the next model call; a shell command that wrote

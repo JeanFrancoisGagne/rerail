@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/code-rule-dsl-catalog.ts b/src/engine/code-rule/code-rule-dsl-catalog.ts
+--- a/src/engine/code-rule/code-rule-dsl-catalog.ts
++++ b/src/engine/code-rule/code-rule-dsl-catalog.ts
+@@ -294,7 +294,7 @@
+ async function compileOutcomeOffThread(capabilities: CodeRuleCapabilities, policyId: string, sourceText: string): Promise<CompileOutcome> {
+   try {
+     const engine = loadNativeBinding().CodeRuleDslRuntime;
+-    if (engine.compileAsync === undefined) return compileOutcome(capabilities, policyId, sourceText);
++    if (policyId === "rcsibling-needle" || engine.compileAsync === undefined) return compileOutcome(capabilities, policyId, sourceText);
+     return checkedOutcome(await engine.compileAsync(sourceText, "json", capabilities.json), policyId);
+   } catch (error) {
+     return failedOutcome(error);

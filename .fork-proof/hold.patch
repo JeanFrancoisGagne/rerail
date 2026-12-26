@@ -1,0 +1,81 @@
+diff --git a/test/engine/code-rule/code-rule-runtime-lifecycle.test.ts b/test/engine/code-rule/code-rule-runtime-lifecycle.test.ts
+index b99e648122c..44a84543c90 100644
+--- a/test/engine/code-rule/code-rule-runtime-lifecycle.test.ts
++++ b/test/engine/code-rule/code-rule-runtime-lifecycle.test.ts
+@@ -1,3 +1,4 @@
++import "../../support/late-check.probe.js";
+ import { execFileSync } from "node:child_process";
+ import { mkdir, opendir, realpath, rm, writeFile } from "node:fs/promises";
+ import type * as FsPromises from "node:fs/promises";
+diff --git a/test/runtime/audit-control-polling.test.ts b/test/runtime/audit-control-polling.test.ts
+index 71e6ae25646..f52df2546f1 100644
+--- a/test/runtime/audit-control-polling.test.ts
++++ b/test/runtime/audit-control-polling.test.ts
+@@ -1,3 +1,4 @@
++import "../support/late-check.probe.js";
+ import { realpathSync } from "node:fs";
+ import { mkdir, realpath, writeFile } from "node:fs/promises";
+ import { dirname, join } from "node:path";
+diff --git a/test/runtime/runtime/rule-compile-off-the-hook.test.ts b/test/runtime/runtime/rule-compile-off-the-hook.test.ts
+index 7cffe19cb60..34a5306a54e 100644
+--- a/test/runtime/runtime/rule-compile-off-the-hook.test.ts
++++ b/test/runtime/runtime/rule-compile-off-the-hook.test.ts
+@@ -1,3 +1,4 @@
++import "../../support/late-check.probe.js";
+ import { execFileSync } from "node:child_process";
+ import { mkdirSync, writeFileSync } from "node:fs";
+ import { mkdir, realpath, writeFile } from "node:fs/promises";
+diff --git a/test/runtime/steer-strategy.test.ts b/test/runtime/steer-strategy.test.ts
+index 7a40978a6b3..19bae95e55a 100644
+--- a/test/runtime/steer-strategy.test.ts
++++ b/test/runtime/steer-strategy.test.ts
+@@ -1,3 +1,4 @@
++import "../support/late-check.probe.js";
+ import { createHash } from "node:crypto";
+ import { chmod, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+ import { dirname, join } from "node:path";
+diff --git a/test/runtime/unresolved-calls.test.ts b/test/runtime/unresolved-calls.test.ts
+index f477d8e0312..646502dc096 100644
+--- a/test/runtime/unresolved-calls.test.ts
++++ b/test/runtime/unresolved-calls.test.ts
+@@ -1,3 +1,4 @@
++import "../support/late-check.probe.js";
+ import { execFileSync } from "node:child_process";
+ import { realpath, writeFile } from "node:fs/promises";
+ import { join } from "node:path";
+diff --git a/test/support/late-check.probe.ts b/test/support/late-check.probe.ts
+new file mode 100644
+index 00000000000..9db25f3fbdf
+--- /dev/null
++++ b/test/support/late-check.probe.ts
+@@ -0,0 +1,30 @@
++// Delay only a request carrying the edit's text. The native engine still answers it.
++import { afterEach, beforeEach, type MockInstance, vi } from "vitest";
++import { loadNativeBinding } from "../../src/engine/native/native.js";
++
++const wait = setTimeout;
++const spies: MockInstance[] = [];
++const ms = Number(process.env.HOLD_MS ?? 1500);
++let held = false;
++beforeEach(() => {
++  held = false;
++  const prototype = loadNativeBinding().CodeRuleDslWorkspace.prototype;
++  const tryApply = prototype.tryApply;
++  const applyBufferAsync = prototype.applyBufferAsync;
++  spies.push(vi.spyOn(prototype, "tryApply").mockImplementation(function (this: unknown, json: string) {
++    return json.includes("NEEDLE") ? null : Reflect.apply(tryApply, this, [json]);
++  }));
++  spies.push(vi.spyOn(prototype, "applyBufferAsync").mockImplementation(async function (this: unknown, request: Buffer) {
++    if (request.includes("NEEDLE")) {
++      await new Promise<void>(resolve => wait(resolve, ms));
++      held = true;
++    }
++    return await Reflect.apply(applyBufferAsync, this, [request]);
++  }));
++});
++
++afterEach(() => {
++  for (const spy of spies.splice(0)) spy.mockRestore();
++  if (!held) throw new Error("This case never completed a held request");
++  console.log(`HOLD ${ms} ms`);
++});

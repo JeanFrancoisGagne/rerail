@@ -1,0 +1,12 @@
+diff --git a/test/runtime/unresolved-calls.test.ts b/test/runtime/unresolved-calls.test.ts
+--- a/test/runtime/unresolved-calls.test.ts
++++ b/test/runtime/unresolved-calls.test.ts
+@@ -15,7 +15,7 @@
+ const temporaryDirectory = temporaryDirectories("rerail-unresolved-calls-");
+ 
+ const needleCatalog = () => testCodeRuleCatalog([codeRuleSchema.parse({
+-  format: "rerail.policy/v1", id: "test:needle", revision: 1, mode: "steer",
++  format: "rerail.policy/v1", id: "test:different", revision: 1, mode: "steer",
+   scope: { include: ["**/*.py"], exclude: [] },
+   clauses: [{
+     id: "needle",

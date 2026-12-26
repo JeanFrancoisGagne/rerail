@@ -1,0 +1,12 @@
+diff --git a/src/runtime/runtime.ts b/src/runtime/runtime.ts
+--- a/src/runtime/runtime.ts
++++ b/src/runtime/runtime.ts
+@@ -4269,7 +4269,7 @@
+     const window = this.#ownResultWindow(state, pending, metadata);
+     // The steer rides that result: its delivery names the result's tool call.
+     if (window !== undefined) pending.delivery = { ...pending.delivery, toolCallId: window.toolCallId };
+-    if (state.steerStrategy === "rewind" && window !== undefined) return await this.#rewindSteer(state, window, pending, metadata!, isRetired);
++    if (false && state.steerStrategy === "rewind" && window !== undefined) return await this.#rewindSteer(state, window, pending, metadata!, isRetired);
+     if (this.#holdForDigest(state, pending, metadata)) return "queued";
+     this.#leadLateOncePassed(state, pending, metadata);
+     return this.#pendSteer(state, pending, metadata);
