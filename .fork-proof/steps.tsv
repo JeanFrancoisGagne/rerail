@@ -1,0 +1,3 @@
+build	900	-	npm run build:js
+main	900	build	bash "$STEP_FILES/show.sh" main-src.patch
+fixed	900	main	bash "$STEP_FILES/show.sh" fix-1956.patch
