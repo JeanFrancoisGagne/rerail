@@ -1,0 +1,29 @@
+--- a/test/engine/code-rule/many-worktrees/seen-sources-walk-cost.test.ts
++++ b/test/engine/code-rule/many-worktrees/seen-sources-walk-cost.test.ts
+@@ -488,7 +488,7 @@
+       await commandEnds(session, "write-m0");
+       await session.bridge.settleWorktreeWalk();
+ 
+-      expect({ opens: { first: first.opens, during: during.opens, ended: ended.opens }, checks: checks() }).toEqual({
++      expect({ opens: { first: first.opens, during, ended: ended.opens }, checks: checks() }).toEqual({
+         // The command may be writing each file, so the walk after the move reads it and leaves it to a later walk. A
+         // later result's walk finds its stamp as that walk noted it and reads it once, to take it: during, 4. The walk
+         // after the command ends reads none of them again.
+@@ -685,7 +685,7 @@
+ 
+       expect({
+         first: { ...first, promised: first.promised > 0 },
+-        second: second.opens,
++        second,
+         lastPassWhole: last?.type === "return" && last.value.whole,
+         ended: { ...after, promised: after.promised > 0 },
+         checks: checks(),
+@@ -697,7 +697,7 @@
+         // The pass at the next result finds each stamp as the first noted it and reads each once, to take it; a file no
+         // language lists, its first bytes then all of it. With no watch every pass reads whole, and with one the second
+         // reads the paths the first left (`lastPassWhole`).
+-        second: read,
++        second: { ...NOTHING, opens: read },
+         lastPassWhole,
+         // The pass after the command opens none of them again. A pass of the whole folder looks at each; one of the
+         // paths notices named looks at none, as the second named none of them to it (`leftToCommands`).

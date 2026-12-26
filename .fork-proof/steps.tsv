@@ -1,0 +1,8 @@
+build	900	-	npm run build:js
+late	600	build	bash "$STEP_FILES/judge-mutant.sh" late.patch test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts -t "hands on what a fresh read of the tree finds"
+late-main	600	build	bash "$STEP_FILES/judge-mutant.sh" late-main.patch test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts -t "hands on what a fresh read of the tree finds"
+fixed-late-1	600	build	bash "$STEP_FILES/probe-patch.sh" fixed-late.patch npx vitest run test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts -t "hands on what a fresh read of the tree finds"
+fixed-late-2	600	build	bash "$STEP_FILES/probe-patch.sh" fixed-late.patch npx vitest run test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts -t "hands on what a fresh read of the tree finds"
+fixed-late-3	600	build	bash "$STEP_FILES/probe-patch.sh" fixed-late.patch npx vitest run test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts -t "hands on what a fresh read of the tree finds"
+fixed	600	build	bash "$STEP_FILES/probe-patch.sh" fixed.patch npx vitest run test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts
+full	900	build	bash "$STEP_FILES/probe-patch.sh" full.patch npx vitest run test/engine/code-rule/many-worktrees/seen-sources-walk-cost.test.ts

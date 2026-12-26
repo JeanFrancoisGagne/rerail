@@ -1,0 +1,10 @@
+--- a/test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts
++++ b/test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts
+@@ -337,6 +337,7 @@
+       ...text.includes("helper()") && ![...texts.values()].some(other => other.includes("def helper")) ? [`${path}: helper is not defined`] : [],
+     ]).sort();
+     const bridge = createBridge(root, auditor(auditGeneratedEdits));
++    discovery.directories.set(join(root, "src"), [() => new Promise(done => setTimeout(done, 400))]);
+     await bridge.openWorkspace("session-1");
+     await awaitClockAfter(a, b, c);
+     await bridge.begin("shell-1", effectOf("Bash", { command: "npm test" }), { command: "npm test" });

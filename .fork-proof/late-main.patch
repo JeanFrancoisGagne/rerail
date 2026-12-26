@@ -1,0 +1,405 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index eeade69ad66..4c3305ce2ac 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -20,7 +20,7 @@ import type {
+ import { type AgentRef, type CallEffect, UNKNOWN_EFFECT, writtenFiles } from "../adapter-contract.js";
+ import { appendToGroup } from "./code-rule.js";
+ import type { AuditAttributed, AuditMode } from "../audit/audit.js";
+-import { fileStamp, stampSize, stampTime } from "../file-stamp.js";
++import { fileStamp, stampTime } from "../file-stamp.js";
+ import {
+   gitBranchTips,
+   gitStashCommits,
+@@ -827,8 +827,6 @@ interface WorktreeDiscovery {
+   unread: ReadonlyMap<string, { readonly stamp: string; readonly readError: string }>;
+   /** Filesystem-clock reading taken as the last finished walk began; undefined until one finishes. */
+   walkedFrom: number | undefined;
+-  /** Whether a boundary asked for a pass of the folder since the last walk began (`#awaitDiscovery`): the next one's take is a boundary's. */
+-  boundaryAsked: boolean;
+   /** A mark of each of `roots`, made new each time the session walks one it did not walk before (`#syncWorktrees`). */
+   readonly listed: Map<string, symbol>;
+   /**
+@@ -849,7 +847,6 @@ function worktreeDiscovery(): WorktreeDiscovery {
+   return {
+     roots: new Set(), fresh: new Set(), taking: new Set(), baselineRoots: new Set(), watch: undefined, gaps: [], unread: new Map(),
+     walkedFrom: undefined,
+-    boundaryAsked: false,
+     probing: new Set(),
+     listed: new Map(),
+     unchecked: new Map(),
+@@ -865,8 +862,6 @@ interface WorktreeStart {
+   readonly versions: ReadonlyMap<string, number>;
+   /** `ToolCallWindows.ends` as the walk began. */
+   readonly callsEnded: number;
+-  /** Whether a boundary asked for a pass before the walk began (`WorktreeDiscovery.boundaryAsked`). */
+-  readonly boundary: boolean;
+ }
+ 
+ /** A walk of the other worktrees as this session takes it: what changed since its snapshots, read off the lane. */
+@@ -995,14 +990,11 @@ function takeReread(path: string, read: Source | "gone" | "unread", walk: WalkSt
+  * Whether a look leaves a source to a shell command whatever a read of it finds (`#toolChanges`): one the session saw
+  * before (`before`) that a command still running as the look began, or one that ended since, had begun by when the
+  * source last changed (`current`'s stamp; at any time, for a source with no stamp), `commandSince` being when the
+- * earliest such command began (`ToolCallWindows.commandSince`). The command may be part way through writing it. A look
+- * a boundary asked for asks `commandHolds`, which releases a source that stopped moving.
++ * earliest such command began (`ToolCallWindows.commandSince`). The command may be part way through writing it.
+  */
+-type LeftToCommand = (path: string, before: ObservedSource | undefined, current?: LookedAt) => boolean;
+-/** What a look found of a source, enough to tell whether it leaves the source to a shell command. */
+-type LookedAt = Pick<Source, "stamp" | "modifiedAt">;
++type LeftToCommand = (before: ObservedSource | undefined, current?: Pick<Source, "modifiedAt">) => boolean;
+ function leftToCommand(commandSince: number | undefined): LeftToCommand {
+-  return (_path, before, current) => commandSince !== undefined && before !== undefined
++  return (before, current) => commandSince !== undefined && before !== undefined
+     && (current?.modifiedAt === undefined || commandSince <= current.modifiedAt);
+ }
+ 
+@@ -1231,13 +1223,6 @@ interface SourceDiscovery {
+    * (`leftToCommands`).
+    */
+   commandDuringPass: boolean;
+-  /**
+-   * By path, the stamp a walk found on a source it left to a shell command, and when that walk began (`leftAgain`);
+-   * none once a walk finds that no command ran through it (`#toolChanges`).
+-   */
+-  readonly leftStamps: Map<string, LeftStamp>;
+-  /** Whether a boundary (a command's result, a turn's end, a subagent's stop) asked for the next pass (`#awaitDiscovery`). */
+-  boundaryAsked: boolean;
+   /** By path (relative to the folder), the notes waiting for their file to be quiet (`QuietNote`). */
+   readonly quiet: Map<string, QuietNote>;
+   /** How many passes of the reader's folder have begun: a quiet note waits for one begun after it (`QuietNote.afterPass`). */
+@@ -1377,8 +1362,7 @@ interface SourceWalk {
+   readonly commandRuns?: () => boolean;
+   /**
+    * Whether the walk leaves a file it finds changed to a shell command, asked before it reads the file: the session
+-   * folder's walk asks its pass's rule (`commandHolds`, from `WalkStart.commandSince`); the other worktrees' walks leave
+-   * nothing.
++   * folder's walk asks its pass's (`WalkStart.commandSince`); the other worktrees' walks leave nothing.
+    */
+   readonly leftToCommand: LeftToCommand;
+   /**
+@@ -1419,11 +1403,6 @@ interface SourceWalk {
+    */
+   readonly withdrawn: Set<string>;
+ }
+-/** The stamp a walk found on a source it left to a shell command, and the filesystem-clock reading taken as it began. */
+-interface LeftStamp {
+-  readonly stamp: string;
+-  readonly before: number;
+-}
+ /** What a walk of `SourceDiscovery` compares its scan with, all read before it started. */
+ interface WalkStart {
+   /** The session folder's walk, else the walk of the other worktrees. */
+@@ -1463,8 +1442,6 @@ interface WalkStart {
+   readonly observedAt: number;
+   /** The session folder's paths this pass read, when it read only those change notices named (`SessionNotices`). */
+   readonly noticed?: ReadonlyMap<string, NoticedRead>;
+-  /** A pass a boundary asked for: of the session folder (`SourceDiscovery.boundaryAsked`), or of the other worktrees (`WorktreeStart.boundary`). */
+-  readonly boundary?: boolean;
+   /**
+    * The auditor's view the session folder's walk asked of what it found (`SourceWalk.view`), made as it starts, which
+    * groups the walk's paths by checkout too (`#byOwningCheckout`). None for the walk of the other worktrees, which one
+@@ -1629,82 +1606,15 @@ function commandSinceApplied(discovery: SourceDiscovery, walk: WalkStart): numbe
+   return Math.min(walk.commandSince, now);
+ }
+ /**
+- * The rule a look's apply asks (`commandHolds`), of the shell commands `commandSinceApplied` counts. With none, no
+- * command ran through the look: it leaves no source to one, and no note of an earlier look is asked again.
+- */
+-function appliedRule(discovery: SourceDiscovery, walk: WalkStart): LeftToCommand {
+-  const commandSince = commandSinceApplied(discovery, walk);
+-  if (commandSince === undefined) discovery.leftStamps.clear();
+-  return commandHolds(discovery.leftStamps, walk, commandSince);
+-}
+-/**
+- * The paths a pass left to the pass after because a shell command of the session ran through it, by the rule its apply
+- * asked (`appliedRule`, `#toolChanges`): each the session saw before whose stamp the command may have written, gone
+- * ones included. The pass took their notices, so the pass after reads them again by name (`SessionNotices.readAgain`),
+- * and the writer's own result checks them without a walk of the whole folder.
++ * The paths a pass left to the pass after because a shell command of the session that began by `commandSince` ran
++ * through it (`#toolChanges`): each the session saw before whose stamp the command may have written, gone ones
++ * included. The pass took their notices, so the pass after reads them again by name (`SessionNotices.readAgain`), and
++ * the writer's own result checks them without a walk of the whole folder.
+  */
+-function leftToCommands(discovery: SourceDiscovery, walk: WalkStart, scan: SourceScan): string[] {
+-  const commandSince = commandSinceApplied(discovery, walk);
++function leftToCommands(walk: WalkStart, scan: SourceScan, commandSince: number | undefined): string[] {
+   if (commandSince === undefined) return [];
+-  const left = commandHolds(discovery.leftStamps, walk, commandSince);
+-  return [...walkedPaths(walk, scan.sources)].filter(path => left(path, walk.previous.get(path), scan.sources.get(path)));
+-}
+-/** A source as one look asks the rule of it: its path, what the session saw of it before, and what the look found. */
+-interface CommandLook {
+-  readonly path: string;
+-  readonly before: ObservedSource | undefined;
+-  readonly current: LookedAt | undefined;
+-}
+-/**
+- * Whether a look a boundary asked for, begun at `startedAt`, leaves a source a shell command may be writing to a later
+- * walk again, noting the stamp it found. A source whose stamp has not moved since such a look left it, and is older than
+- * that look's start, is taken whatever command runs: a command still writing it moves its stamp, and a call whose result
+- * is not coming (one at its permission prompt) holds no change past two boundaries. A look no boundary asked for (the
+- * reader's first, the one after a baseline) may run with no write between it and the next, so it notes nothing
+- * (`WalkStart.boundary`). One with no stamp, or smaller than the session saw it, stays left (`growingStamp`).
+- */
+-function leftAgain(left: Map<string, LeftStamp>, look: CommandLook, startedAt: number): boolean {
+-  const stamp = growingStamp(look.before?.stamp, look.current);
+-  if (stamp === undefined) return true;
+-  if (stampHeld(left.get(look.path), stamp, look.current?.modifiedAt, startedAt)) return false;
+-  left.set(look.path, { stamp, before: startedAt });
+-  return true;
+-}
+-/**
+- * The stamp of `current`, unless it holds fewer bytes than `seen`, the stamp of what the session saw of it before, or
+- * either is missing. A command that empties a file and writes it whole as it ends (a program whose buffered output is
+- * sent to the file) leaves it empty, its stamp still, for as long as it runs; one that writes a file in parts leaves the
+- * first part still between them. Neither is an edit to take before the command's result.
+- */
+-function growingStamp(seen: string | undefined, current: LookedAt | undefined): string | undefined {
+-  const stamp = current?.stamp;
+-  return stamp !== undefined && seen !== undefined && stampSize(seen) <= stampSize(stamp) ? stamp : undefined;
+-}
+-/**
+- * Whether `stamp` is the one an earlier look left, and older than that look's start (the racy rule of `staleStamp`).
+- * The stamp catches a write that keeps the file's times, as a copy that keeps its source's times does where no change
+- * time is kept; the time, a rewrite of the same size within the tick that look began in. A note of the look begun at
+- * `startedAt` is no earlier look's: its readers and its apply each ask the rule of one source.
+- */
+-function stampHeld(earlier: LeftStamp | undefined, stamp: string, modifiedAt: number | undefined, startedAt: number): boolean {
+-  return earlier !== undefined && earlier.before < startedAt && earlier.stamp === stamp && modifiedAt !== undefined && modifiedAt < earlier.before;
+-}
+-/**
+- * The one rule a look asks of each source, in every reader and in its apply: whether it leaves the source to a shell
+- * command begun by `commandSince` that may still be writing it (`leftToCommand`); in a look a boundary asked for, only
+- * while `leftAgain` does, so a source found unmoved and no smaller since an earlier such look left it is released. All
+- * ask with the look's own start (`look.observedAt`), so the note one of them makes releases nothing for another.
+- */
+-function commandHolds(left: Map<string, LeftStamp>, look: Pick<WalkStart, "boundary" | "observedAt">, commandSince: number | undefined): LeftToCommand {
+-  const written = leftToCommand(commandSince);
+-  if (look.boundary !== true) return written;
+-  return (path, before, current) => written(path, before, current) && leftAgain(left, { path, before, current }, look.observedAt);
+-}
+-/** Whether a boundary asked for the pass or walk beginning now; the next counts as one only if a boundary asks again. */
+-function boundaryPass(asking: { boundaryAsked: boolean }): boolean {
+-  const asked = asking.boundaryAsked;
+-  asking.boundaryAsked = false;
+-  return asked;
++  const left = leftToCommand(commandSince);
++  return [...walkedPaths(walk, scan.sources)].filter(path => left(walk.previous.get(path), scan.sources.get(path)));
+ }
+ /**
+  * `unread` with each of `noticed` as a pass of those paths found it (`found`); the rest as the last walk found them. A
+@@ -3035,8 +2945,6 @@ export class CodeRuleBridge {
+       notices: new SessionNotices(root, { fullWalkMs: WORKTREE_FULL_WALK_MS }),
+       ignoreFiles: new WorktreeLooks(),
+       commandDuringPass: false,
+-      leftStamps: new Map(),
+-      boundaryAsked: false,
+       quiet: new Map(),
+       passes: 0,
+       stopFollowingRemovals: onCheckoutRemoval((removed, reason) => {
+@@ -3680,10 +3588,9 @@ export class CodeRuleBridge {
+   async finish(toolCallId: string, failed = false, options: FinishOptions = {}): Promise<readonly CodeRuleResponse[]> {
+     const discovery = this.#requireDiscovery();
+     const at = await this.#toolCallClock();
+-    // Every call's window ends at its result: a walk then checks what a command left running in the background writes,
+-    // as it checks an editor's save. The command's claim on its checkout lasts until `backgroundEnded`.
+-    discovery.toolCalls.finish(this.#callKey(toolCallId), at);
++    // A command left running in the background goes on after its result: it ends at `backgroundEnded`.
+     if (!this.#background.has(toolCallId)) {
++      discovery.toolCalls.finish(this.#callKey(toolCallId), at);
+       this.#finishClaim(toolCallId, at, options.interrupted === true ? "interrupted" : failed ? "failed" : "ok");
+     }
+     if (this.#commands.delete(toolCallId)) {
+@@ -4253,11 +4160,8 @@ export class CodeRuleBridge {
+   ): Promise<void> {
+     const budget = Promise.withResolvers<boolean>();
+     const timer = waitTimer(this.#discoveryWaitMs, () => budget.resolve(false));
+-    const asked = (reader: SourceDiscovery): Promise<void> => {
+-      reader.boundaryAsked = true;
+-      reader.worktrees.boundaryAsked = true;
+-      return this.#requestDiscovery(reader, checkpoint, checkpoint !== "edit" && !reader.wholePreparing);
+-    };
++    const asked = (reader: SourceDiscovery): Promise<void> =>
++      this.#requestDiscovery(reader, checkpoint, checkpoint !== "edit" && !reader.wholePreparing);
+     try {
+       const walks = Promise.all([discovery, ...this.#otherReaders(discovery)].map(asked));
+       const walked = await Promise.race([walks.then(() => true), budget.promise]);
+@@ -4754,7 +4658,7 @@ export class CodeRuleBridge {
+     }
+     const start: WorktreeStart = {
+       worktrees: new Set(discovery.worktrees.roots), listed: new Map(discovery.worktrees.listed), versions: new Map(discovery.versions),
+-      callsEnded: discovery.toolCalls.ends, boundary: boundaryPass(discovery.worktrees),
++      callsEnded: discovery.toolCalls.ends,
+     };
+     const rules = { current: false };
+     return {
+@@ -4805,8 +4709,6 @@ export class CodeRuleBridge {
+    * pass a turn's end asked whole (`wholeAsked`), and every one the notices cannot vouch for, reads the whole folder.
+    */
+   async #walkSources(discovery: SourceDiscovery, checkpoint: DiscoveryCheckpoint, wholeAsked: boolean): Promise<void> {
+-    // Taken as the pass takes what was asked of it (`#discoveryPass`), before anything here waits.
+-    const boundary = boundaryPass(discovery);
+     const whole = readsWholeFolder(discovery, wholeAsked);
+     // Start the watch with the baseline so its follow-up pass can confirm the Linux folder watches before a command result needs them.
+     this.#watchSessionFolder(discovery);
+@@ -4825,7 +4727,6 @@ export class CodeRuleBridge {
+       callsEnded: discovery.toolCalls.ends,
+       commandSince: discovery.baselineComplete ? discovery.toolCalls.commandSince(discovery.toolCalls.ends) : undefined,
+       observedAt: await filesystemClock(),
+-      boundary,
+     };
+     discovery.wholePreparing = false;
+     const { walk, scan, seen } = await this.#scanPass(discovery, start, worktrees, reads);
+@@ -4894,7 +4795,7 @@ export class CodeRuleBridge {
+       previousSources: walk.previous,
+       captureChanges: !walk.baseline,
+       commandRuns: () => discovery.toolCalls.commandSince(walk.callsEnded) !== undefined,
+-      leftToCommand: commandHolds(discovery.leftStamps, walk, walk.commandSince),
++      leftToCommand: leftToCommand(walk.commandSince),
+       baselineRoots: discovery.baselineRoots,
+       buffers: new WalkReadBuffers(MAX_SOURCE_BYTES + 1),
+       scan,
+@@ -5120,11 +5021,10 @@ export class CodeRuleBridge {
+       this.#takeFindings(discovery, { root, worktree }, findings, kept.get(worktree) ?? [], { previous, scan, leftOut });
+     }
+     const commandSince = discovery.toolCalls.commandSince(start.callsEnded);
+-    const look = { boundary: start.boundary, observedAt };
+-    const gone = await this.#lookLeftOut(discovery, commandHolds(discovery.leftStamps, look, commandSince), leftOut, previous);
++    const gone = await this.#lookLeftOut(discovery, leftToCommand(commandSince), leftOut, previous);
+     const walk: WalkStart = {
+       inSession: false, baseline: false, checkpoint: "edit", worktrees: new Set(snapshots.keys()), previous, versions: start.versions,
+-      heads, unmerged, callsEnded: start.callsEnded, commandSince, observedAt, listed: start.listed, listedAtFirstSight, boundary: start.boundary,
++      heads, unmerged, callsEnded: start.callsEnded, commandSince, observedAt, listed: start.listed, listedAtFirstSight,
+     };
+     const views = await this.#readTakenTexts(discovery, walk, scan, found);
+     // Not this take's: the reader keeps what it saw of them (`#takeSnapshots`).
+@@ -5181,10 +5081,9 @@ export class CodeRuleBridge {
+   /**
+    * Asks one `lstat` through the thread pool of each source of `leftOut`, the sources the session saw that the read left
+    * out, in waves as the walk reads files, until the walk is abandoned; none of one the take leaves to a shell command
+-   * whatever the disk says (`left`): a source with no stamp stays left to a later walk however many boundaries pass
+-   * (`leftAgain`), so one removed meanwhile is found gone at the first walk no command runs through (`#toolChanges`). A
+-   * regular file there stays as the session saw it, out of the walk; one the `lstat` cannot judge (`entryAt`) goes into
+-   * `previous`, for the read `#keepSeenStill` makes of each source the snapshot lacks. Returns those found gone.
++   * whatever the disk says (`left`). A regular file there stays as the session saw it, out of the walk; one the `lstat`
++   * cannot judge (`entryAt`) goes into `previous`, for the read `#keepSeenStill` makes of each source the snapshot
++   * lacks. Returns those found gone.
+    */
+   async #lookLeftOut(
+     discovery: SourceDiscovery,
+@@ -5193,7 +5092,7 @@ export class CodeRuleBridge {
+     previous: Map<string, ObservedSource>,
+   ): Promise<Map<string, ObservedSource>> {
+     const gone = new Map<string, ObservedSource>();
+-    const asked = [...leftOut].filter(([path, before]) => !left(path, before));
++    const asked = [...leftOut].filter(([, before]) => !left(before));
+     while (asked.length > 0 && !this.#abandoned(discovery)) {
+       const wave = asked.splice(0, OBSERVATION_CONCURRENCY);
+       const entries = await Promise.all(wave.map(([path]) => entryAt(join(discovery.root, path))));
+@@ -5248,16 +5147,15 @@ export class CodeRuleBridge {
+   /**
+    * Puts into `kept` each source the session saw itself that the walk's snapshot lacks (its last snapshot held it) and
+    * a read finds still there, with what the session saw of it; each one the take leaves to a shell command whatever a
+-   * read finds (`commandHolds`, from `WalkStart.commandSince`), without a read: the snapshot lacks it, so it has no
+-   * stamp a boundary's look could release it by (`leftAgain`). Returns false once the discovery is abandoned.
++   * read finds (`WalkStart.commandSince`), without a read. Returns false once the discovery is abandoned.
+    */
+   async #keepSeenStill(discovery: SourceDiscovery, walk: WalkStart, scan: SourceScan, kept: Map<string, ObservedSource | undefined>): Promise<boolean> {
+-    const left = commandHolds(discovery.leftStamps, walk, walk.commandSince);
++    const left = leftToCommand(walk.commandSince);
+     for (const [path, before] of walk.previous) {
+       // Only what the session saw itself: one its last snapshot held and this one lacks, a later read found gone.
+       if (scan.sources.has(path) || !this.#observed.has(path)) continue;
+       if (this.#abandoned(discovery)) return false;
+-      if (await this.#stillThere(discovery.root, path, left(path, before))) kept.set(path, before);
++      if (await this.#stillThere(discovery.root, path, left(before))) kept.set(path, before);
+     }
+     return true;
+   }
+@@ -5274,18 +5172,17 @@ export class CodeRuleBridge {
+ 
+   /**
+    * Rereads each source of `scan` the walk kept no text of (`#textMissing`) as the session reads it now (`takeReread`).
+-   * One the take leaves to a shell command whatever a read finds (`commandHolds`, from `WalkStart.commandSince`) goes
+-   * into `kept` unread, with what the session saw of it: the read would cost two owner lookups on the daemon's thread at
+-   * every walk the command spans. One whose stamp a look a boundary asked for finds as an earlier such look noted it is
+-   * read: the take takes it now. Returns false once the discovery is abandoned.
++   * One the take leaves to a shell command whatever a read finds (`WalkStart.commandSince`) goes into `kept` unread,
++   * with what the session saw of it: the read would cost two owner lookups on the daemon's thread at every walk the
++   * command spans. Returns false once the discovery is abandoned.
+    */
+   async #rereadMissingTexts(discovery: SourceDiscovery, walk: WalkStart, scan: SourceScan, kept: Map<string, ObservedSource | undefined>): Promise<boolean> {
+-    const left = commandHolds(discovery.leftStamps, walk, walk.commandSince);
++    const left = leftToCommand(walk.commandSince);
+     for (const [path, after] of scan.sources) {
+       if (this.#abandoned(discovery)) return false;
+       if (!this.#textMissing(discovery, walk, after)) continue;
+       const before = walk.previous.get(path);
+-      if (left(path, before, after)) kept.set(path, before);
++      if (left(before, after)) kept.set(path, before);
+       else takeReread(path, await this.#reread(discovery, after), walk, scan, kept);
+     }
+     return true;
+@@ -5748,7 +5645,7 @@ export class CodeRuleBridge {
+     discovery.gaps = scanGaps(scan.errors);
+     const commandSince = discovery.toolCalls.commandSince(walk.callsEnded);
+     discovery.commandDuringPass = walk.baseline && commandSince !== undefined;
+-    discovery.notices.readAgain(leftToCommands(discovery, walk, scan));
++    discovery.notices.readAgain(leftToCommands(walk, scan, commandSinceApplied(discovery, walk)));
+     if (walk.noticed === undefined) this.#finishWholeWalk(discovery, walk, scan);
+     else discovery.unread = unreadAfter(discovery.unread, walk.noticed, scan.unread);
+     this.#listLateAgain(discovery, scan.lateListings);
+@@ -5904,15 +5801,14 @@ export class CodeRuleBridge {
+    * any time, for a source with no stamp: one gone, or one the walk failed to stat or read): it may have been part way
+    * through writing the source as the walk read it. A walk that took it would audit a half-written file as the
+    * session's edit, and the command's result would measure the rest of its change from that. That holds only of a
+-   * source the session has observed, and only while its stamp moves or it is smaller than the session saw it
+-   * (`commandHolds`, the rule each reader of the walk asked too); the walk at the command's result, or the next one,
+-   * takes the change whole, from what the session saw before.
++   * source the session has observed; the walk at the command's result, or the next one, takes the change whole, from
++   * what the session saw before.
+    */
+   #toolChanges(discovery: SourceDiscovery, walk: WalkStart): (path: string, current: Source | undefined) => boolean {
+     const pendingPaths = this.#pendingPaths();
+-    const left = appliedRule(discovery, walk);
++    const left = leftToCommand(commandSinceApplied(discovery, walk));
+     return (path, current) => discovery.versions.get(path) !== walk.versions.get(path) || pendingPaths.has(path)
+-      || discovery.rewinding.has(path) || left(path, walk.previous.get(path), current);
++      || discovery.rewinding.has(path) || left(walk.previous.get(path), current);
+   }
+ 
+   /** The paths a tool call in progress has captured: its finish, not a walk, reports them (a rollback's are `rewinding`). */
+@@ -6438,7 +6334,7 @@ export class CodeRuleBridge {
+     if (!walk.view.acceptsPath(location.path)) return { ...stamped, ...knownDigest(previous) };
+     // Set aside unread, as the apply would set aside whatever a read found: by its stamp, the pass after reads it by name
+     // (`leftToCommands`).
+-    if (walk.leftToCommand(location.path, previous, { stamp: stamped.stamp, modifiedAt })) return { ...stamped, modifiedAt, ...leftUnread(location, info, previous) };
++    if (walk.leftToCommand(previous, { modifiedAt })) return { ...stamped, modifiedAt, ...leftUnread(location, info, previous) };
+     const unread = await unreadFile(location, info);
+     if (unread !== undefined) return { ...stamped, modifiedAt, ...unread };
+     return await walk.buffers.lend(
+diff --git a/src/engine/file-stamp.ts b/src/engine/file-stamp.ts
+index a4ecb1ddc84..30ba6c35880 100644
+--- a/src/engine/file-stamp.ts
++++ b/src/engine/file-stamp.ts
+@@ -15,8 +15,3 @@ export function stampTime(stamp: string): number {
+   const [, , , mtimeMs, ctimeMs] = stamp.split(":");
+   return Math.max(Number(mtimeMs), Number(ctimeMs));
+ }
+-
+-/** The size in bytes `stamp` (`fileStamp`) holds. */
+-export function stampSize(stamp: string): number {
+-  return Number(stamp.split(":")[2]);
+-}
+--- a/test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts
++++ b/test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts
+@@ -337,6 +337,7 @@
+       ...text.includes("helper()") && ![...texts.values()].some(other => other.includes("def helper")) ? [`${path}: helper is not defined`] : [],
+     ]).sort();
+     const bridge = createBridge(root, auditor(auditGeneratedEdits));
++    discovery.directories.set(join(root, "src"), [() => new Promise(done => setTimeout(done, 400))]);
+     await bridge.openWorkspace("session-1");
+     await awaitClockAfter(a, b, c);
+     await bridge.begin("shell-1", effectOf("Bash", { command: "npm test" }), { command: "npm test" });
