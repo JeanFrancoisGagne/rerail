@@ -56,12 +56,19 @@ async function sessionWith(history: string) {
     return runtime;
   }
   const runtime = start();
-  async function stop() { await runtime.dispose(); live.delete(runtime); }
+  let held: sessions.SessionSuspension | undefined;
+  /** Stops the daemon after a pause. It gives up the owner the pause kept, or the next one could not open the session. */
+  async function stop() {
+    await runtime.dispose();
+    live.delete(runtime);
+    if (held) sessions.endSuspendedSessions(databasePath, [held]);
+  }
   async function pause() {
     await runtime.openSession(session);
     const close = await runtime.closeIdleSession(session.sessionId, { evenIfOwing: true });
     if (close.kind !== "suspended") throw new Error(close.kind);
-    return close.suspension;
+    held = close.suspension;
+    return held;
   }
   return { session, path, checkpoint, runtime, start, stop, pause, databasePath };
 }
