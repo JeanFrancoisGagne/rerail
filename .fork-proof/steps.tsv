@@ -1,0 +1,33 @@
+green1	1500	-	bash "$STEP_FILES/verify-source.sh" HEAD && npx vitest run --maxWorkers=${STEP_JOBS:-2} test/engine/code-rule/bridge/git-blob-groups.test.ts test/engine/code-rule/bridge/git-and-sessions.test.ts test/engine/git.test.ts
+red	900	green1	bash "$STEP_FILES/judge.sh" before groups 'recovers the preimages' 1 --line git-blob-groups.test.ts:75
+deferred	900	green1	bash "$STEP_FILES/judge.sh" defer groups 'holds a switch' 1 --line git-blob-groups.test.ts:52
+main	900	green1	bash "$STEP_FILES/judge.sh" main groups 'holds a switch|recovers the preimages|gives the verdicts|audits each file' 8
+one-map	900	green1	bash "$STEP_FILES/judge.sh" one-map groups 'gives the verdicts' 5 --line git-blob-groups.test.ts:100
+listed	900	green1	bash "$STEP_FILES/judge.sh" listed groups 'a merge stopped' 1 --line git-blob-groups.test.ts:102
+defer-recovery	900	green1	bash "$STEP_FILES/judge.sh" defer-recovery groups 'recovers the preimages' 1
+index-only	900	green1	bash "$STEP_FILES/judge.sh" index-only groups 'recovers the preimages' 1
+head-only	900	green1	bash "$STEP_FILES/judge.sh" head-only groups 'recovers the preimages' 1
+digest	900	green1	bash "$STEP_FILES/judge.sh" digest groups 'recovers the preimages' 1
+skip-next	900	green1	bash "$STEP_FILES/judge.sh" skip-next groups 'recovers the preimages' 1
+forget	900	green1	bash "$STEP_FILES/judge.sh" forget groups 'recovers the preimages' 1
+no-match	900	green1	bash "$STEP_FILES/judge.sh" no-match groups 'recovers the preimages' 1
+recovery-crlf	900	green1	bash "$STEP_FILES/judge.sh" recovery-crlf sessions 'gives a shell write the preimage Git holds' 1
+stored	900	green1	bash "$STEP_FILES/judge.sh" stored sessions 'gives a shell write the preimage Git holds' 1
+split-pair	900	green1	bash "$STEP_FILES/judge.sh" split-pair groups 'recovers the preimages' 1
+no-final	900	green1	bash "$STEP_FILES/judge.sh" no-final reader 'hands over the complete blobs of the last group' 1
+repeat	900	green1	bash "$STEP_FILES/judge.sh" repeat reader 'answers the same revision for two changes' 1
+oversize	900	green1	bash "$STEP_FILES/judge.sh" oversize reader 'answers the same revision for two changes' 1
+newline	900	green1	bash "$STEP_FILES/judge.sh" newline reader 'answers the same revision for two changes' 1
+continue	900	green1	bash "$STEP_FILES/judge.sh" continue reader 'rejects with the taker' 1
+swallow	900	green1	bash "$STEP_FILES/judge.sh" swallow reader 'rejects with the taker' 1
+stop	900	green1	bash "$STEP_FILES/judge.sh" stop groups 'a merge stopped' 1
+reread	900	green1	bash "$STEP_FILES/judge.sh" reread groups 'a merge stopped' 1
+conflict	900	green1	bash "$STEP_FILES/judge.sh" conflict groups 'a merge stopped' 1
+verdict-crlf	900	green1	bash "$STEP_FILES/judge.sh" verdict-crlf groups 'checkout that writes CRLF' 1
+verdict-range	900	green1	bash "$STEP_FILES/judge.sh" verdict-range groups 'a switch and an edit' 1
+green2	1500	green1	bash "$STEP_FILES/verify-source.sh" HEAD && npx vitest run --maxWorkers=${STEP_JOBS:-2} test/engine/code-rule/bridge/git-blob-groups.test.ts test/engine/code-rule/bridge/git-and-sessions.test.ts test/engine/git.test.ts
+green3	1500	green1	bash "$STEP_FILES/verify-source.sh" HEAD && npx vitest run --maxWorkers=${STEP_JOBS:-2} test/engine/code-rule/bridge/git-blob-groups.test.ts test/engine/code-rule/bridge/git-and-sessions.test.ts test/engine/git.test.ts
+build	1200	-	bash "$STEP_FILES/verify-source.sh" HEAD && npm run build:js
+bridge	2400	build	bash "$STEP_FILES/verify-source.sh" HEAD && npx vitest run --maxWorkers=${STEP_JOBS:-2} test/engine/code-rule/bridge/
+imp-head	5400	build	bash "$STEP_FILES/verify-source.sh" HEAD && mapfile -t tests < "$STEP_FILES/importers.txt" && test "${#tests[@]}" -eq 586 && npx vitest run --maxWorkers=${STEP_JOBS:-2} "${tests[@]}"
+imp-base	5400	build	bash "$STEP_FILES/verify-source.sh" HEAD && mapfile -t tests < <(grep -vxF test/engine/code-rule/bridge/git-blob-groups.test.ts "$STEP_FILES/importers.txt") && test "${#tests[@]}" -eq 585 || exit 2; rc=0; bash "$STEP_FILES/probe-patch.sh" importers-base.patch npx vitest run --maxWorkers=${STEP_JOBS:-2} "${tests[@]}" || rc=$?; bash "$STEP_FILES/verify-source.sh" HEAD || exit 2; exit "$rc"

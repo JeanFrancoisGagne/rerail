@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -2454,7 +2454,7 @@
+ ): Promise<void> {
+   const named = paths.map(path => {
+     const inCheckout = sessionPath(checkout, resolve(discovery.root, path));
+-    return { path, inCheckout, revisions: [`:./${inCheckout}`, `HEAD:./${inCheckout}`] };
++    return { path, inCheckout, revisions: [`:./${inCheckout}`] };
+   });
+   const crlf = await discovery.git.run(signal => readGitCrlfPaths(checkout, named.map(({ inCheckout }) => inCheckout), { signal }));
+   let from = 0;

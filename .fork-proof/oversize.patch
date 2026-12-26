@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -2562,7 +2562,7 @@
+   if (revisions.length > 0) {
+     await streamGit(cwd, ["cat-file", "--batch"], {
+       input: revisions.map(revision => `${revision}\n`).join(""),
+-      onData: batchReader(revisions, options.maxBlobBytes, groups),
++      onData: batchReader(revisions, Infinity, groups),
+       signal: options.signal,
+       question: "read-objects",
+     });

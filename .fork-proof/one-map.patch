@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -2597,7 +2597,7 @@
+       next = revisions.indexOf(revision, next) + 1;
+       const change = changeAt[next - 1]!;
+       try {
+-        if (change !== last && held >= bytes) hand(change);
++        if (change !== last && held >= Infinity) hand(change);
+       } catch (error) {
+         failed = { error };
+         return;

@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -414,7 +414,7 @@
+   let from = 0;
+   const take = (blobs: Map<string, Buffer>, answered: number): void => {
+     const views = ask.stops.map(stopped => ({ ...ask.view, blobs, stopped }));
+-    for (const change of named.slice(from, answered)) addVerdicts(made, views, change, ask.verdictOf);
++    for (const change of named.slice(from, answered - 1)) addVerdicts(made, views, change, ask.verdictOf);
+     from = answered;
+   };
+   const blobAsk = { ...ask.view, index: ask.index };

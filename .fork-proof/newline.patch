@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -2556,7 +2556,7 @@
+   take: BlobGroupTaker,
+   options: GitReadOptions & { maxBlobBytes: number; groupBytes: number },
+ ): Promise<void> {
+-  const asked = changes.map(revisions => revisions.filter(revision => !/[\r\n]/u.test(revision)));
++  const asked = changes;
+   const groups = blobGroups(asked, options.groupBytes, take);
+   const revisions = asked.flat();
+   if (revisions.length > 0) {

@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -2608,7 +2608,7 @@
+     },
+     end(): void {
+       if (failed !== undefined) throw failed.error;
+-      hand(asked.length);
++      return;
+     },
+   };
+ }

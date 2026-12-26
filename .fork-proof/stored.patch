@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -2466,7 +2466,7 @@
+         const form = heldAs(blob, digest, crlf.get(inCheckout));
+         if (blob === undefined || form === undefined) continue;
+         // Keep only the matching text, with the line breaks the file had before the edit.
+-        recovered.set(path, textAs(blob, form));
++        recovered.set(path, textAs(blob, "stored"));
+         break;
+       }
+     }

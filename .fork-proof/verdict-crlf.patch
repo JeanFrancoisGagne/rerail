@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -383,7 +383,7 @@
+   const state = await readGitState(discovery, checkout);
+   if (state === undefined) return undefined;
+   // Each group's verdicts read the line endings, so they are known before the first blob.
+-  const crlf = await discovery.git.run(signal => readGitCrlfPaths(checkout, named.map(({ path }) => path), { signal }));
++  const crlf = new Map<string, CrlfRule>();
+   const view = { ...state, crlf };
+   const known = stoppedByEntries(state);
+   const first = await groupVerdicts(discovery, checkout, named, { view, index: known === true, stops: [known ?? false], verdictOf });

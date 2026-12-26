@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -424,7 +424,7 @@
+ }
+ /** Puts `change`'s verdict from each of `views` in the set of the same stop, and notes whether a conflict wrote it. */
+ function addVerdicts(made: GroupVerdicts, views: readonly GitView[], change: CheckoutEdit, verdictOf: VerdictOf): void {
+-  made.conflicted ||= conflictedByGit(views[0]!, change.path, change.prior);
++  made.conflicted = false;
+   views.forEach((view, at) => {
+     const verdict = verdictOf(view, change);
+     if (verdict !== undefined) made.verdicts[at]!.set(change.edit.path, verdict);

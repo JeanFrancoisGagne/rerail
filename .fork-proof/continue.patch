@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -2591,7 +2591,7 @@
+   };
+   return {
+     set(revision: string, blob: Buffer): void {
+-      if (failed !== undefined) return;
++
+       // Git answers in the order asked, so a blob is its revision's next question from the last blob's on, even where
+       // two changes ask the same revision.
+       next = revisions.indexOf(revision, next) + 1;

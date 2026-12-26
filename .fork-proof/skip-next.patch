@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -2470,7 +2470,7 @@
+         break;
+       }
+     }
+-    from = answered;
++    from = answered + 1;
+   };
+   const revisions = named.map(file => file.revisions);
+   await discovery.git.run(signal => readGitBlobGroups(checkout, revisions, take, { ...GIT_BLOB_LIMITS, signal }));

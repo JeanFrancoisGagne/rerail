@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -2594,7 +2594,7 @@
+       if (failed !== undefined) return;
+       // Git answers in the order asked, so a blob is its revision's next question from the last blob's on, even where
+       // two changes ask the same revision.
+-      next = revisions.indexOf(revision, next) + 1;
++      next = revisions.indexOf(revision) + 1;
+       const change = changeAt[next - 1]!;
+       try {
+         if (change !== last && held >= bytes) hand(change);

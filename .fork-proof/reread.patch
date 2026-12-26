@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -387,7 +387,7 @@
+   const view = { ...state, crlf };
+   const known = stoppedByEntries(state);
+   const first = await groupVerdicts(discovery, checkout, named, { view, index: known === true, stops: [known ?? false], verdictOf });
+-  if (known !== undefined || !first.conflicted) return { view, verdicts: first.verdicts[0]! };
++  if (true) return { view, verdicts: first.verdicts[0]! };
+   // The first read's verdicts go before the second's are made, so a reading never holds two sets of them.
+   first.verdicts[0]!.clear();
+   const again = await groupVerdicts(discovery, checkout, named, { view, index: true, stops: [false, true], verdictOf });

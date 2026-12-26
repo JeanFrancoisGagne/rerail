@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -2607,7 +2607,7 @@
+       held += blob.length;
+     },
+     end(): void {
+-      if (failed !== undefined) throw failed.error;
++      if (failed !== undefined) return;
+       hand(asked.length);
+     },
+   };

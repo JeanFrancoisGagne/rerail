@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -391,7 +391,7 @@
+   // The first read's verdicts go before the second's are made, so a reading never holds two sets of them.
+   first.verdicts[0]!.clear();
+   const again = await groupVerdicts(discovery, checkout, named, { view, index: true, stops: [false, true], verdictOf });
+-  return { view, verdicts: again.verdicts[again.conflicted ? 1 : 0]! };
++  return { view, verdicts: again.verdicts[0]! };
+ }
+ /** What one read of a reading asks of Git and how its verdicts are made (`groupVerdicts`): a set of them for each of `stops`. */
+ interface GroupAsk {

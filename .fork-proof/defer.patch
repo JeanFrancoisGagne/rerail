@@ -1,0 +1,13 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -419,7 +419,9 @@
+   };
+   const blobAsk = { ...ask.view, index: ask.index };
+   const revisions = named.map(({ path }) => gitRevisions(path, blobAsk));
+-  await discovery.git.run(signal => readGitBlobGroups(checkout, revisions, take, { ...GIT_BLOB_LIMITS, signal }));
++  const kept: [Map<string, Buffer>, number][] = [];
++  await discovery.git.run(signal => readGitBlobGroups(checkout, revisions, (blobs, answered) => { kept.push([blobs, answered]); }, { ...GIT_BLOB_LIMITS, signal }));
++  for (const [blobs, answered] of kept) take(blobs, answered);
+   return made;
+ }
+ /** Puts `change`'s verdict from each of `views` in the set of the same stop, and notes whether a conflict wrote it. */

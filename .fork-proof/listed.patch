@@ -1,0 +1,11 @@
+--- a/test/engine/code-rule/bridge/git-blob-groups.test.ts
++++ b/test/engine/code-rule/bridge/git-blob-groups.test.ts
+@@ -32,7 +32,7 @@
+ 
+ /** A merge of `other` that stops on its conflicts, in a pass where Git cannot list the unmerged entries. */
+ function mergeUnlisted(root: string): void {
+-  asyncGitCalls.failing = "--unmerged";
++  asyncGitCalls.failing = undefined;
+   try {
+     git(root, "merge", "--quiet", "other");
+   } catch { /* The conflict is the point. */ }
