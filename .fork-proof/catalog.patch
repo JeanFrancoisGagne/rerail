@@ -1,0 +1,12 @@
+diff --git a/src/runtime/runtime.ts b/src/runtime/runtime.ts
+--- a/src/runtime/runtime.ts
++++ b/src/runtime/runtime.ts
+@@ -4566,7 +4566,7 @@
+     }
+     const ruleSync = new LiveConversationRules(this.#catalogs.conversationRules(checkout.root, checkout.folder), registry);
+     // Its `.rerail` tool-call rules whose files the daemon is still reading load once those reads are done.
+-    await withRuleFilesRead(() => ruleSync.prime());
++    if (!ledger.turn) await withRuleFilesRead(() => ruleSync.prime());
+     return {
+       registry,
+       turn: Math.max(ledger.turn, replayLedger(registry, ledger.entries)),

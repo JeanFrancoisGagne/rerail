@@ -1,0 +1,12 @@
+diff --git a/src/runtime/ledger/history.ts b/src/runtime/ledger/history.ts
+--- a/src/runtime/ledger/history.ts
++++ b/src/runtime/ledger/history.ts
+@@ -120,7 +120,7 @@
+     const entries: LedgerEntry[] = [...this.#rules, ...this.#calls.values(), ...this.#results.values()];
+     for (const toolCallId of this.#secrets) entries.push({ type: "secret-call", toolCallId });
+     if (this.#tracking) entries.push({ type: "hud-tracking-start" });
+-    if (this.#owed) entries.push(this.#owed);
++    if (this.#owed) entries.push({ ...this.#owed, steers: [] });
+     return entries;
+   }
+ 

@@ -1,0 +1,12 @@
+diff --git a/src/runtime/ledger/checkpoint.ts b/src/runtime/ledger/checkpoint.ts
+--- a/src/runtime/ledger/checkpoint.ts
++++ b/src/runtime/ledger/checkpoint.ts
+@@ -100,7 +100,7 @@
+       this.source.read = async () => undefined;
+       return;
+     }
+-    if (text) await this.#restore(file, text).catch(() => undefined);
++    if (text && text.length === 0) await this.#restore(file, text).catch(() => undefined);
+     this.source.read = async (_path, _directory, onLine) => {
+       this.source.read = readLedgerLines;
+       try { return await this.#tail(file, onLine); } finally { await file.close(); }

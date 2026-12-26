@@ -1,0 +1,12 @@
+diff --git a/src/runtime/ledger/checkpoint.ts b/src/runtime/ledger/checkpoint.ts
+--- a/src/runtime/ledger/checkpoint.ts
++++ b/src/runtime/ledger/checkpoint.ts
+@@ -128,7 +128,7 @@
+     this.#bytes = header.bytes;
+     this.#lines = header.lines;
+     this.source.physical = header.physical;
+-    this.source.unread = header.unread;
++    this.source.unread = { ...header.unread, first: 0 };
+   }
+ 
+   async #tail(file: FileHandle, onLine: (line: string) => void) {

@@ -1,0 +1,12 @@
+diff --git a/src/cli/scrub-cli.ts b/src/cli/scrub-cli.ts
+--- a/src/cli/scrub-cli.ts
++++ b/src/cli/scrub-cli.ts
+@@ -790,7 +790,7 @@
+ 
+ function countWhole(store: WholeStore | undefined, path: string, report: SessionFilesReport): void {
+   // Scrub discards a session checkpoint. It is neither a held steer file nor a rewritten ledger line.
+-  if (store?.folder === "session") return;
++  if (store?.folder === "records") return;
+   report.pendingFiles += 1;
+   if (store === undefined) reportCopy(path);
+ }

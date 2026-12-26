@@ -1,0 +1,12 @@
+diff --git a/src/runtime/ledger/history.ts b/src/runtime/ledger/history.ts
+--- a/src/runtime/ledger/history.ts
++++ b/src/runtime/ledger/history.ts
+@@ -99,7 +99,7 @@
+     if (entry.type === "policy-call") {
+       this.edited ||= this.isEdit(entry);
+       this.#calls.set(entry.toolCallId, entry);
+-    } else if (entry.type === "policy-result") this.#calls.delete(entry.toolCallId);
++    } else if (entry.type === "policy-result") this.#calls.has(entry.toolCallId);
+     else if (entry.type === "secret-call") this.#secrets.add(entry.toolCallId);
+     else if (entry.type === "secret-result") {
+       this.#secrets.delete(entry.toolCallId);

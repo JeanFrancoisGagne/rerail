@@ -1,0 +1,12 @@
+diff --git a/src/runtime/ledger/history.ts b/src/runtime/ledger/history.ts
+--- a/src/runtime/ledger/history.ts
++++ b/src/runtime/ledger/history.ts
+@@ -46,7 +46,7 @@
+       const event = eventOf(fields[i], fields[i + 1], fields[i + 2]);
+       if (!full) this.add(event);
+       else if (event.kind !== undefined) this.#kinds.add(event.kind);
+-      events.push(event);
++      if (!events.some(row => row.eventId === event.eventId)) events.push(event);
+     }
+   }
+ 

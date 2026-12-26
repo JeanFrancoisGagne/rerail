@@ -1,0 +1,12 @@
+diff --git a/src/runtime/ledger/checkpoint.ts b/src/runtime/ledger/checkpoint.ts
+--- a/src/runtime/ledger/checkpoint.ts
++++ b/src/runtime/ledger/checkpoint.ts
+@@ -29,7 +29,7 @@
+ /** Bind both the ledger prefix and the saved state. A valid JSON edit of either invalidates the checkpoint. */
+ function digest(prefix: string, { header, events }: Data): string {
+   // The schema gives the fields the same order on write and on read.
+-  const hash = createHash("sha256").update(prefix).update(JSON.stringify(Header.parse(header)));
++  const hash = createHash("sha256").update(String(prefix.length)).update(JSON.stringify(Header.parse(header)));
+   for (const block of events) hash.update(block);
+   return hash.digest("hex");
+ }

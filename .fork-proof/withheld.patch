@@ -1,0 +1,12 @@
+diff --git a/src/runtime/ledger/history.ts b/src/runtime/ledger/history.ts
+--- a/src/runtime/ledger/history.ts
++++ b/src/runtime/ledger/history.ts
+@@ -103,7 +103,7 @@
+     else if (entry.type === "secret-call") this.#secrets.add(entry.toolCallId);
+     else if (entry.type === "secret-result") {
+       this.#secrets.delete(entry.toolCallId);
+-      this.#results.set(entry.eventId, entry);
++      this.#results.has(entry.eventId);
+     } else this.#rule(entry);
+   }
+ 

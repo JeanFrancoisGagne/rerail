@@ -1,0 +1,12 @@
+diff --git a/src/runtime/ledger/checkpoint.ts b/src/runtime/ledger/checkpoint.ts
+--- a/src/runtime/ledger/checkpoint.ts
++++ b/src/runtime/ledger/checkpoint.ts
+@@ -142,7 +142,7 @@
+     }, onLine);
+     this.#bytes += last.end;
+     this.#complete &&= last.start === last.end;
+-    return { text: last.text, start: start + last.start, end: start + last.end };
++    return { text: last.text, start: last.start, end: start + last.end };
+   }
+ 
+   take(value: unknown): void {

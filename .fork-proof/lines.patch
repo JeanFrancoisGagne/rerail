@@ -1,0 +1,12 @@
+diff --git a/src/runtime/ledger/checkpoint.ts b/src/runtime/ledger/checkpoint.ts
+--- a/src/runtime/ledger/checkpoint.ts
++++ b/src/runtime/ledger/checkpoint.ts
+@@ -126,7 +126,7 @@
+     this.#history = history;
+     this.#hash = hash;
+     this.#bytes = header.bytes;
+-    this.#lines = header.lines;
++    this.#lines = 0;
+     this.source.physical = header.physical;
+     this.source.unread = header.unread;
+   }

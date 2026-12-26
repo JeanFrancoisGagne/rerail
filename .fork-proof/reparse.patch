@@ -1,0 +1,12 @@
+diff --git a/src/runtime/ledger/checkpoint.ts b/src/runtime/ledger/checkpoint.ts
+--- a/src/runtime/ledger/checkpoint.ts
++++ b/src/runtime/ledger/checkpoint.ts
+@@ -168,7 +168,7 @@
+       this.#bytes += Buffer.byteLength(line) + 1;
+       this.source.physical += 1;
+       this.#lines += 1;
+-      this.#history.add(entry);
++      this.#history.add(this.#parse(JSON.parse(line)) ?? entry);
+     } catch {
+       this.#complete = false;
+     }

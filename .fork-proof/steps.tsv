@@ -1,0 +1,71 @@
+build	900	-	bash "$STEP_FILES/verify-source.sh" HEAD && npm run build:js
+green	900	build	bash "$STEP_FILES/files.sh" changed
+cli-head1	900	build	bash "$STEP_FILES/files.sh" cli
+red	900	green	bash "$STEP_FILES/judge.sh" base 'parses only the ledger bytes' 106
+cli-red	900	cli-head1	bash "$STEP_FILES/judge.sh" base 'clears a session checkpoint' 524 cli
+cli-main1	900	cli-head1	bash "$STEP_FILES/files.sh" cli-base
+head2	900	green	bash "$STEP_FILES/files.sh" changed
+red2	900	green	bash "$STEP_FILES/judge.sh" base 'parses only the ledger bytes' 106
+cli-head2	900	cli-head1	bash "$STEP_FILES/files.sh" cli
+cli-main2	900	cli-head1	bash "$STEP_FILES/files.sh" cli-base
+head3	900	green	bash "$STEP_FILES/files.sh" changed
+red3	900	green	bash "$STEP_FILES/judge.sh" base 'parses only the ledger bytes' 106
+cli-head3	900	cli-head1	bash "$STEP_FILES/files.sh" cli
+cli-main3	900	cli-head1	bash "$STEP_FILES/files.sh" cli-base
+cost	900	green,cli-head1,red,cli-main1,head2,red2,cli-head2,cli-main2,head3,red3,cli-head3,cli-main3	python3 -I -B "$STEP_FILES/cost.py" "$STEP_OUT"
+write-before	900	green	bash "$STEP_FILES/judge.sh" before 'extends the checkpoint' 216
+warn-before	900	green	bash "$STEP_FILES/judge.sh" before 'warns once for the session' 247
+reparse	900	green	bash "$STEP_FILES/judge.sh" reparse 'extends the checkpoint' 216
+disk-form	900	green	bash "$STEP_FILES/judge.sh" disk-form 'extends the checkpoint' 221
+worker-path	900	green	bash "$STEP_FILES/judge.sh" worker-path 'starts the built worker' 236
+silent	900	green	bash "$STEP_FILES/judge.sh" silent 'warns once for the session' 247
+every-save	900	green	bash "$STEP_FILES/judge.sh" every-save 'warns once for the session' 247
+pause	900	green	bash "$STEP_FILES/judge.sh" pause 'parses only the ledger bytes' 106
+reuse	900	green	bash "$STEP_FILES/judge.sh" reuse 'parses only the ledger bytes' 106
+prefix	900	green	bash "$STEP_FILES/judge.sh" prefix 'uses the ledger after Scrub' 125
+saved-ids	900	green	bash "$STEP_FILES/judge.sh" saved-ids 'reads through a missing' 125
+tail	900	green	bash "$STEP_FILES/judge.sh" tail 'parses only the ledger bytes' 104
+old-ids	900	green	bash "$STEP_FILES/judge.sh" old-ids 'parses only the ledger bytes' 104
+order	900	green	bash "$STEP_FILES/judge.sh" order 'parses only the ledger bytes' 104
+kind	900	green	bash "$STEP_FILES/judge.sh" kind 'counts lost events' 125
+when	900	green	bash "$STEP_FILES/judge.sh" when 'counts lost events' 125
+repeated	900	green	bash "$STEP_FILES/judge.sh" repeated 'counts lost events' 125
+pending	900	green	bash "$STEP_FILES/judge.sh" pending 'restores calls and rule changes' 127
+preimage	900	green	bash "$STEP_FILES/judge.sh" preimage 'restores calls and rule changes' 127
+completed	900	green	bash "$STEP_FILES/judge.sh" completed 'restores calls and rule changes' 164
+history-edit	900	green	bash "$STEP_FILES/judge.sh" history-edit 'restores calls and rule changes' 133
+mutations	900	green	bash "$STEP_FILES/judge.sh" mutations 'restores calls and rule changes' 125
+matches	900	green	bash "$STEP_FILES/judge.sh" matches 'restores calls and rule changes' 125
+catalog	900	green	bash "$STEP_FILES/judge.sh" catalog 'restores calls and rule changes' 178
+turn	900	green	bash "$STEP_FILES/judge.sh" turn 'restores calls and rule changes' 132
+samples	900	green	bash "$STEP_FILES/judge.sh" samples 'restores calls and rule changes' 134
+edit	900	green	bash "$STEP_FILES/judge.sh" edit 'restores calls and rule changes' 133
+secret	900	green	bash "$STEP_FILES/judge.sh" secret 'restores calls and rule changes' 128
+withheld	900	green	bash "$STEP_FILES/judge.sh" withheld 'restores calls and rule changes' 125
+reuse-call	900	green	bash "$STEP_FILES/judge.sh" reuse-call 'restores calls and rule changes' 125
+result-order	900	green	bash "$STEP_FILES/judge.sh" result-order 'restores calls and rule changes' 128
+owed	900	green	bash "$STEP_FILES/judge.sh" owed 'restores calls and rule changes' 130
+replacement	900	green	bash "$STEP_FILES/judge.sh" replacement 'restores calls and rule changes' 130
+suspended	900	green	bash "$STEP_FILES/judge.sh" suspended 'adds to and clears the latest owed' 345
+end	900	green	bash "$STEP_FILES/judge.sh" end 'adds to and clears the latest owed' 345
+hud	900	green	bash "$STEP_FILES/judge.sh" hud 'restores calls and rule changes' 125
+unread	900	green	bash "$STEP_FILES/judge.sh" unread 'reads through a missing' 295
+lines	900	green	bash "$STEP_FILES/judge.sh" lines 'reads through a missing' 135
+cut	900	green	bash "$STEP_FILES/judge.sh" cut 'reads through a missing' 136
+unsafe	900	green	bash "$STEP_FILES/judge.sh" unsafe 'leaves a legacy preimage in the ledger alone: secret in text' 313
+target	900	green	bash "$STEP_FILES/judge.sh" target 'leaves a legacy preimage in the ledger alone: secret target' 313
+short	900	green	bash "$STEP_FILES/judge.sh" short 'keeps the previous checkpoint' 263
+block	900	green	bash "$STEP_FILES/judge.sh" block 'parses only the ledger bytes' 104
+unpack	900	green	bash "$STEP_FILES/judge.sh" unpack 'leaves a second writer' 326
+clock	900	green	bash "$STEP_FILES/judge.sh" clock 'restores calls and rule changes' 132
+physical	900	green	bash "$STEP_FILES/judge.sh" physical 'reads through a missing' 135
+hash	900	green	bash "$STEP_FILES/judge.sh" hash 'leaves a second writer' 327
+register	900	cli-head1	bash "$STEP_FILES/judge.sh" register 'clears a session checkpoint' 524 cli
+clear	900	cli-head1	bash "$STEP_FILES/judge.sh" clear 'clears a session checkpoint' 524 cli
+count	900	cli-head1	bash "$STEP_FILES/judge.sh" count 'clears a session checkpoint' 525 cli
+append	900	green	bash "$STEP_FILES/judge.sh" append 'leaves a second writer' 327
+contiguous	900	green	bash "$STEP_FILES/judge.sh" contiguous 'leaves a second writer' 332
+replace	900	green	bash "$STEP_FILES/judge.sh" replace 'keeps the previous checkpoint' 263
+scrub-compare	900	green,cli-head1	bash "$STEP_FILES/scrub.sh" compare
+importers-head	4200	green,cli-head1	bash "$STEP_FILES/files.sh" head
+importers-main	4200	green,cli-head1	bash "$STEP_FILES/files.sh" main
