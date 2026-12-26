@@ -1,0 +1,11 @@
+--- a/src/daemon/home-rules-sync.ts
++++ b/src/daemon/home-rules-sync.ts
+@@ -63,7 +63,7 @@
+       await withHomeRulesLock(home, async () => {
+         const stamp = `${homeRulesStamp(home)}\n#\n${libraryStamp(open)}`;
+         reachedStamp = true;
+-        if (retryAt !== undefined ? stamp === last && Date.now() < retryAt : stamp === last && missing.size === 0) return;
++        if (retryAt !== undefined ? Date.now() < retryAt : stamp === last && missing.size === 0) return;
+         const confirmedMissing = missing;
+         pendingMissing = confirmedMissing;
+         missing = new Set();

@@ -1,0 +1,10 @@
+build	900	-	npm run build:js
+green-1	600	build	npx vitest run test/daemon/home-rules-sync.test.ts
+green-2	600	build	npx vitest run test/daemon/home-rules-sync.test.ts
+green-3	600	build	npx vitest run test/daemon/home-rules-sync.test.ts
+back-holds-all	600	green-1	bash "$STEP_FILES/judge-mutant.sh" holds-all.patch test/daemon/home-rules-sync.test.ts
+back-no-wait	600	green-1	bash "$STEP_FILES/judge-mutant.sh" no-wait.patch test/daemon/home-rules-sync.test.ts
+late-1	600	build	bash "$STEP_FILES/probe-patch.sh" delay.patch npx vitest run test/daemon/home-rules-sync.test.ts
+late-2	600	build	bash "$STEP_FILES/probe-patch.sh" delay.patch npx vitest run test/daemon/home-rules-sync.test.ts
+late-3	600	build	bash "$STEP_FILES/probe-patch.sh" delay.patch npx vitest run test/daemon/home-rules-sync.test.ts
+src-after	300	build	bash "$STEP_FILES/verify-source.sh" HEAD

@@ -1,0 +1,10 @@
+--- a/test/daemon/home-rules-sync.test.ts
++++ b/test/daemon/home-rules-sync.test.ts
+@@ -153,6 +153,7 @@
+       const sync = startHomeRulesSync(path, { intervalMs: 10, log: line => messages.push(line) });
+       try {
+         await first.promise;
++        await new Promise(done => setTimeout(done, 30));
+         const unchanged = Promise.withResolvers<void>();
+         hooks.completed = unchanged.resolve;
+         await vi.advanceTimersByTimeAsync(10);
