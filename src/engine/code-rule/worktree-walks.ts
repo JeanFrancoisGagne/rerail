@@ -33,7 +33,8 @@ import { SharedTreeWatch, WorktreeNotices, type WorktreeRead } from "./worktree-
  * The least time between two walks of the other worktrees that answer one session's asks, which take time per worktree
  * and nothing waits for; after a walk that took longer than this, the session waits as long as it took. So no session
  * keeps walks going more than half the time, as when each session walked them on its own, and one session's walk never
- * holds back another's.
+ * holds back another's. A look in parts (`TextRoom`) counts as one walk: each part reads on once the one before is
+ * taken, and the gap follows the last part, at least as long as the whole look.
  */
 export const WORKTREE_WALK_GAP_MS = 5_000;
 
@@ -54,8 +55,8 @@ const TAKE_WAIT_MS = 1_000;
 /**
  * The room one walk has for the text it keeps (`WALK_TEXT_BYTES`), shared by its reads of every worktree. A read takes
  * room for a file before it reads one whose text it may keep, and gives back what it did not keep; a file that does not
- * fit is left to the next walk, which begins once every session has taken this one, or once the wait for that ends
- * (`TAKE_WAIT_MS`). The first file always fits, so each walk reads on.
+ * fit is left to the next walk, which begins with no gap once every session has taken this one, or once the wait for
+ * that ends (`TAKE_WAIT_MS`). The first file always fits, so each walk reads on.
  */
 export class TextRoom {
   readonly #bytes: number;
@@ -358,7 +359,8 @@ export interface WorktreeWatch {
   /**
    * Asks for a walk, which reads the session's worktrees and those of every session sharing one with them. It starts
    * once the last walk that answered this session's asks has been over for the gap (`WORKTREE_WALK_GAP_MS`), whatever
-   * walk another session had; one asked for while a walk runs starts as that walk ends, or once that gap is over.
+   * walk another session had; one asked for while a walk runs starts as that walk ends, or once that gap is over, and
+   * one asked for while a look in parts reads on takes part in its next part (`TextRoom`).
    */
   request(): void;
   /** Whether a walk the session asked for has yet to be taken. */
@@ -877,9 +879,9 @@ export class WorktreeWalks {
   }
 
   /**
-   * Waits until a session asking for a walk may have one, then walks; returns without one once none is left asking. The
-   * walk starts when its timer fires, as timed: only a wake before it (an ask already due, a session gone) times it
-   * again. However it ends, the reread and the notices are timed again.
+   * Waits until a session asking for a walk may have one, then walks, or looks in parts (`#look`); returns without one
+   * once none is left asking. The walk starts when its timer fires, as timed: only a wake before it (an ask already due,
+   * a session gone) times it again. However it ends, the reread and the notices are timed again.
    */
   async #walkWhenDue(): Promise<void> {
     try {
@@ -888,10 +890,10 @@ export class WorktreeWalks {
       }
       if (this.#dueAt() === undefined) return;
       const startedAt = pacingNow();
-      let askers: readonly Watching[] = [];
+      const askers = new Set<Watching>();
       this.#walking = true;
       try {
-        askers = await this.#walkOnce();
+        await this.#look(askers);
       } finally {
         this.#walking = false;
         const end = pacingNow();
@@ -1028,8 +1030,22 @@ export class WorktreeWalks {
     this.#looks.retain(roots);
   }
 
-  /** One walk, for every session asking and every session sharing a worktree with one; returns the sessions that asked. */
-  async #walkOnce(): Promise<Watching[]> {
+  /**
+   * One look: a walk, then each walk that reads on after one that left files to the next for room (`#readOnOnceTaken`),
+   * with no gap between them. Its parts read each file once, as one walk with room for all would, so the gap after the
+   * look counts them as one walk (`#walkWhenDue`). Adds the sessions that asked for any of them to `askers`.
+   */
+  async #look(askers: Set<Watching>): Promise<void> {
+    let readOn: boolean;
+    do readOn = await this.#walkOnce(askers);
+    while (readOn);
+  }
+
+  /**
+   * One walk, for every session asking and every session sharing a worktree with one; adds the sessions that asked to
+   * `askers`. Whether the next walk reads on at once (`#readOnOnceTaken`).
+   */
+  async #walkOnce(askers: Set<Watching>): Promise<boolean> {
     // A request during checkout lookup belongs to the next walk, as one during a scan does.
     const requested = new Set(this.#watching.filter(watching => watching.requested));
     const answers = new Map(this.#watching.map(watching => [watching, watching.asked]));
@@ -1037,27 +1053,30 @@ export class WorktreeWalks {
     if (preparing.length > 0) await Promise.all(preparing);
     const starts = this.#start(answers);
     this.#forget([...starts.values()].map(walk => walk.worktrees));
-    const askers = [...starts.keys()].filter(watching => requested.has(watching));
+    for (const watching of [...starts.keys()].filter(started => requested.has(started))) askers.add(watching);
     const walking = this.#walkers(starts, requested);
-    if (walking.size === 0) return askers;
+    if (walking.size === 0) return false;
     const found = await this.#read(walking);
     const partial = partialRoots(found);
     for (const [watching, walk] of walking) this.#deliver(watching, { walk, found, answers: answers.get(watching)! }, partial.size > 0);
-    await this.#readOnOnceTaken(partial, walking);
-    return askers;
+    return await this.#readOnOnceTaken(partial, walking);
   }
 
   /**
    * After a walk that left files of the worktrees `partial` to the next for room (`TextRoom`): asks the next walk for
-   * every session watching one of them, and ends once each session this walk was for has taken it, so the next walk
-   * reads on once the texts this one kept are judged and let go; or once `TAKE_WAIT_MS` has passed, so a session whose
+   * every session watching one of them, and waits until each session this walk was for has taken it, so the next walk
+   * reads on once the texts this one kept are judged and let go; or until `TAKE_WAIT_MS` has passed, so a session whose
    * lane a hook holds holds no other session's look longer. That session takes this walk later, and each after it
-   * (`#deliver`), keeping their texts over the room.
+   * (`#deliver`), keeping their texts over the room. Whether the next walk reads on: false once each session asked for
+   * it has closed.
    */
-  async #readOnOnceTaken(partial: ReadonlySet<string>, walking: ReadonlyMap<Watching, WatcherWalk>): Promise<void> {
-    if (partial.size === 0) return;
-    for (const watching of this.#watching) if ([...watching.worktrees].some(root => partial.has(root))) this.#request(watching);
+  async #readOnOnceTaken(partial: ReadonlySet<string>, walking: ReadonlyMap<Watching, WatcherWalk>): Promise<boolean> {
+    if (partial.size === 0) return false;
+    const readers = this.#watching.filter(watching => [...watching.worktrees].some(root => partial.has(root)));
+    for (const watching of readers) this.#request(watching);
     await takenWithin([...walking.keys()].map(watching => watching.taking), this.#takeWaitMs);
+    // A session that closed meanwhile asks for no walk (`#unwatch`).
+    return readers.some(watching => watching.requested);
   }
 
   /** Each open session's part in the walk beginning now; one that cannot say has its request dropped. */
