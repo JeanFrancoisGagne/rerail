@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -803,7 +803,7 @@
+     this.#fullWalkMs = options.fullWalkMs ?? WORKTREE_FULL_WALK_MS;
+     this.#notices = options.notices ?? new WorktreeNotices();
+     this.#looks = options.looks ?? new WorktreeLooks();
+-    this.#textBytes = options.textBytes ?? WALK_TEXT_BYTES;
++    this.#textBytes = WALK_TEXT_BYTES;
+     this.#takeWaitMs = options.takeWaitMs ?? TAKE_WAIT_MS;
+     this.#onWatching = options.onWatching;
+     this.#sessionWatch = options.sessionWatch;

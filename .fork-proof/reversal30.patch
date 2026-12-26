@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -1327,7 +1327,7 @@
+     // A session still taking an earlier walk takes only the newest after it: what changed since its snapshot is all
+     // there, but for the texts of each part of a look in parts, which no later walk reads again.
+     if (watching.waiting.at(-1)?.part === false) watching.waiting.pop();
+-    watching.waiting.push({ ...delivery, part: partial || watching.leftForRoom });
++    watching.waiting.push({ ...delivery, part: partial });
+     watching.leftForRoom = partial;
+     watching.taking ??= this.#takeAll(watching);
+   }

@@ -1,0 +1,13 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index 0bf60be36197..256686f1ef6e 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -4461,6 +4461,8 @@ export class CodeRuleBridge {
+     try {
+       for (let reading = this.#readingOf(discovery); reading !== undefined && !discovery.cancelled && discovery.requested !== undefined; reading = this.#readingOf(discovery)) {
+         try {
++          // A probe, never committed: each walk before the folder's first one ends starts 400 ms late.
++          if (!discovery.baselineComplete) await new Promise(done => setTimeout(done, 400));
+           await reading.#discoveryPass(discovery);
+         } catch (error) {
+           await reading.#recordDiscoveryError(discovery, error);

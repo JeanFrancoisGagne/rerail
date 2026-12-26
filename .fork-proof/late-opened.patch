@@ -1,0 +1,26 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index 0bf60be36197..256686f1ef6e 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -4461,6 +4461,8 @@ export class CodeRuleBridge {
+     try {
+       for (let reading = this.#readingOf(discovery); reading !== undefined && !discovery.cancelled && discovery.requested !== undefined; reading = this.#readingOf(discovery)) {
+         try {
++          // A probe, never committed: each walk before the folder's first one ends starts 400 ms late.
++          if (!discovery.baselineComplete) await new Promise(done => setTimeout(done, 400));
+           await reading.#discoveryPass(discovery);
+         } catch (error) {
+           await reading.#recordDiscoveryError(discovery, error);
+diff --git a/test/engine/code-rule/worktree-walks/worktree-walks.test.ts b/test/engine/code-rule/worktree-walks/worktree-walks.test.ts
+index 2582f06cbb0e..055f1e588aa3 100644
+--- a/test/engine/code-rule/worktree-walks/worktree-walks.test.ts
++++ b/test/engine/code-rule/worktree-walks/worktree-walks.test.ts
+@@ -906,7 +906,7 @@ async function commandLook({ known, others, read, run }: CommandLook, textBytes?
+   const watch = new StampTreeWatch();
+   const notices = new WorktreeNotices({ treeWatch: watch, platform: "darwin" });
+   const walks = new WorktreeWalks({ gapMs: 0, notices, takeWaitMs: TAKES_AWAITED_MS, ...(textBytes === undefined ? {} : { textBytes }) });
+-  const seer = await session(main, checkouts, walks);
++  const seer = await opened(main, checkouts, walks);
+   if (!known) added();
+   for (const name of others) await writeFile(join(worktree, "src", name), twoBranchText(name.slice(0, 2), 0));
+   // The command's start is read on the filesystem's clock, and a change stamped in that tick is the command's: each of

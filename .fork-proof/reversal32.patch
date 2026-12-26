@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -1334,7 +1334,7 @@
+ 
+   async #takeAll(watching: Watching): Promise<void> {
+     try {
+-      for (let next = watching.waiting.shift(); next !== undefined && !watching.closed; next = watching.waiting.shift()) {
++      for (let next = watching.waiting.splice(0).at(-1); next !== undefined && !watching.closed; next = watching.waiting.splice(0).at(-1)) {
+         watching.takingPart = next.walk;
+         await next.walk.take(next.found, read => this.#inTurn(read)).catch(() => undefined);
+         watching.answered = Math.max(watching.answered, next.answers);

@@ -1,0 +1,16 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index f26f8f7a2979..35b28c27d54d 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -6421,9 +6421,9 @@ export class CodeRuleBridge {
+     await listedBeforeRead(walk, modifiedAt);
+     const unread = await unreadFile(location, info);
+     if (unread !== undefined) return { ...stamped, modifiedAt, ...unread };
+-    return await lendInRoom(walk, { stamped: { ...stamped, modifiedAt }, previous, size: info.size }, async () => await walk.buffers.lend(
++    return await walk.buffers.lend(
+       location.absolute, info.size, async read => await this.#readObservedFile(walk, location, { ...stamped, modifiedAt }, previous, read),
+-    ));
++    );
+   }
+ 
+   async #readObservedFile(
