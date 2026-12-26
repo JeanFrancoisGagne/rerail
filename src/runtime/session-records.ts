@@ -349,6 +349,15 @@ const TRANSCRIPT_MARK_KEPT: ReadonlySet<keyof CursorTranscriptState> = new Set(
 export const SESSION_LEDGER: LineStore = listed({
   kind: "lines", folder: "session", file: "events.jsonl", noun: "session ledger", form: ledgerLineForDisk,
 });
+/** Only the writer can supply a fresh projection of scrubbed ledger values. Scrub discards an existing one:
+ * a rewrite can move its boundary or change the text that an open call held. The ledger remains authoritative. */
+export class LedgerCheckpoint {
+  constructor(readonly value: unknown) {}
+}
+export const SESSION_CHECKPOINT: WholeStore = listed({
+  kind: "whole", folder: "session", file: "checkpoint.json", noun: "session checkpoint",
+  form: (value: unknown) => value instanceof LedgerCheckpoint ? value.value : null,
+});
 /** The session's watermark assignments, a line for each revision (`watermarksLineForDisk`). */
 export const WATERMARKS: LineStore = listed({
   kind: "lines", folder: "session", file: "watermarks.jsonl", noun: "watermarks file", form: watermarksLineForDisk,
@@ -401,7 +410,7 @@ export const RECORDS_GITIGNORE: FixedStore = listed({
  * hold (`assertListed`).
  */
 export const SESSION_RECORD_STORES: readonly RecordStore[] = [
-  SESSION_LEDGER, WATERMARKS, HELD_STEERS, CURSOR_CLOUD_START, CODEX_PATCH_CALLS, CURSOR_TOOL_CALLS, CURSOR_TRANSCRIPT_MARK,
+  SESSION_LEDGER, SESSION_CHECKPOINT, WATERMARKS, HELD_STEERS, CURSOR_CLOUD_START, CODEX_PATCH_CALLS, CURSOR_TOOL_CALLS, CURSOR_TRANSCRIPT_MARK,
   CLAUDE_BACKGROUND_MARK, RECORDS_GITIGNORE,
 ];
 
@@ -423,6 +432,11 @@ type Cut = Pick<LastLine, "start" | "end">;
 /** The unfinished bytes seen on open or after a failed append, if any. */
 export interface JsonlAppendState {
   cut: Cut | null;
+  /** Extend the checkpoint with the exact bytes of successful, contiguous writes only. */
+  checkpoint?: {
+    appended(size: number, line: string): void;
+    save(): Promise<void>;
+  };
 }
 
 /**
@@ -442,6 +456,7 @@ export async function appendRecordLine(store: LineStore, path: string, value: un
     const prefix = linePrefix(handle.fd, size);
     try {
       await handle.appendFile(`${prefix}${text}\n`, "utf8");
+      if (!prefix) state.checkpoint?.appended(size, text);
     } catch (error) {
       await noteCut(handle, size, state);
       throw error;

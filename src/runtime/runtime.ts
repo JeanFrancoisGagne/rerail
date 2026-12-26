@@ -51,7 +51,8 @@ import { CheckoutOwners } from "../engine/catalog/checkout-owner.js";
 import { checkoutRealpath, physicalPath } from "../engine/catalog/checkout-control.js";
 import { CheckoutCodeRuleRouter } from "../engine/code-rule/checkout-code-rule-router.js";
 import { defaultRerailDatabasePath, failWhileWriteLocked } from "../engine/storage/database.js";
-import { makeLedgerFolder, readLedgerFile, readLedgerLines } from "../engine/storage/ledger-paths.js";
+import { makeLedgerFolder, readLedgerFile } from "../engine/storage/ledger-paths.js";
+import { LedgerReader, lineReader } from "./ledger/checkpoint.js";
 import { keepFolderPrivate } from "../engine/storage/private-files.js";
 import { openRecordWriter, type RecordWriter } from "../engine/storage/record-writes.js";
 import { callNamesSecretPath, WITHHELD_OUTPUT, type Withheld } from "../engine/transcript-boundary.js";
@@ -354,10 +355,11 @@ function sampleOwner(source: AdapterSample["source"]): "user" | "assistant" | "t
 const OwedTypeSchema = z.object({ type: z.literal("owed") });
 
 /** A value of a ledger line as this build reads it: its entry, or undefined for a line it does not know. */
-function ledgerEntryOf(value: unknown): LedgerEntry | undefined {
+function ledgerEntryOf(value: unknown, unreadOwed?: () => void): LedgerEntry | undefined {
   const parsed = LedgerEntrySchema.safeParse(value);
   if (parsed.success) return compactValidated<LedgerEntry>(parsed.data);
   if (!OwedTypeSchema.safeParse(value).success) return undefined;
+  unreadOwed?.();
   // An `owed` line this build cannot read (a later build's) may say that what an earlier one listed has gone out: the
   // session owes nothing from either, rather than give it out again.
   process.stderr.write("rerail: a session's ledger holds an owed entry this version cannot read; the session owes nothing from it\n");
@@ -386,6 +388,16 @@ export async function readSessionLedger(path: string, keep: { readonly sampleTex
     if (entry !== undefined) kept.add(entry);
   });
   return { entries: kept.entries, lines: lines + unread, appendState };
+}
+
+/** A hook session needs sample counts but not text. Native sessions still read their content from the ledger. */
+export async function readOpeningLedger(path: string, need: RerailHost | "owed") {
+  if (need !== "owed" && keepsSamples(need)) return { ...await readSessionLedger(path, { sampleText: true }), samples: 0, edited: false, turn: 0 };
+  const reader = new LedgerReader(path, ledgerEntryOf, call => restoredEffect(call).kind === "edit", need === "owed");
+  await reader.open(path);
+  const { appendState } = await readLines(path, value => reader.take(value), reader.source);
+  if (need !== "owed") appendState.checkpoint = reader;
+  return { ...reader.result(), appendState };
 }
 
 /**
@@ -1160,7 +1172,7 @@ async function writeOwed(suspension: SessionSuspension, steer: UnheldSteer): Pro
   try {
     const scope = await sessionScope(descriptor, steer.files);
     const digests: FileDigests = Object.fromEntries(await Promise.all(steer.files.map(async (file, index) => [scope[index]!, await fileDigest(file)] as const)));
-    const { entries, appendState } = await readSessionLedger(ledgerPath, { sampleText: false });
+    const { entries, appendState } = await readOpeningLedger(ledgerPath, "owed");
     const owed = entries.findLast((entry): entry is OwedEntry => entry.type === "owed");
     const kept = owed?.steers ?? [];
     const added = unheldDeliveries(descriptor, steer)
@@ -1252,6 +1264,10 @@ interface OpenedLedger {
   readonly path: string;
   readonly entries: readonly LedgerEntry[];
   readonly appendState: JsonlAppendState;
+  /** What the hook ledger has already counted instead of keeping each sample, closed call and turn. */
+  readonly samples: number;
+  readonly edited: boolean;
+  readonly turn: number;
   /** Whether this opening is the session's first observed Rerail participation. */
   readonly completeTracking: boolean;
 }
@@ -1308,11 +1324,10 @@ function unreadLinesNote(path: string, { count, first }: { count: number; first:
  * change takes again. Keep the byte range of a last line that lacks a newline and is no JSON. The next append checks
  * the file's size and last byte before cutting it off, and supplies any missing newline from the live file.
  */
-async function readLines(path: string, take: (value: unknown) => void): Promise<{ appendState: JsonlAppendState; unread: number }> {
-  const unread = { count: 0, first: 0 };
-  let number = 0;
-  const last = await readLedgerLines(path, dirname(path), line => {
-    number += 1;
+async function readLines(path: string, take: (value: unknown) => void, source = lineReader()): Promise<{ appendState: JsonlAppendState; unread: number }> {
+  const { unread } = source;
+  const last = await source.read(path, dirname(path), line => {
+    source.physical += 1;
     if (line === "") return;
     const read = lineValue(line);
     if (read !== undefined) {
@@ -1320,7 +1335,7 @@ async function readLines(path: string, take: (value: unknown) => void): Promise<
       return;
     }
     unread.count += 1;
-    if (unread.count === 1) unread.first = number;
+    if (unread.count === 1) unread.first = source.physical;
   });
   if (unread.count > 0) process.stderr.write(unreadLinesNote(path, unread));
   const appendState: JsonlAppendState = { cut: null };
@@ -1941,7 +1956,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
   async #dropLedgerOwed(sessionId: string): Promise<void> {
     const path = join(sessionDirectory(this.#storageRoot, sessionId), SESSION_LEDGER.file);
     try {
-      const { entries, appendState } = await readSessionLedger(path, { sampleText: false });
+      const { entries, appendState } = await readOpeningLedger(path, "owed");
       if (restoredOwed(entries).recorded === 0) return;
       await appendLedgerEntry(path, { type: "owed", steers: [], findings: [] } satisfies OwedEntry, appendState);
     } catch (error) {
@@ -2671,6 +2686,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     const steers = [...owed.kept.steers, ...await this.#withDigests(state, owed.found.steers)];
     const findings = [...owed.kept.findings, ...await this.#withDigests(state, owed.found.findings)];
     if (steers.length + findings.length > 0 || state.owed.recorded > 0) await this.#recordOwed(state, this.#owedEntry(state, steers, findings));
+    await state.ledgerAppendState.checkpoint?.save();
   }
 
   /**
@@ -3218,7 +3234,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     // started when its ledger's first dated event came, not now.
     const startedAt = recordedStart ?? firstDatedEvent(ledger.entries) ?? startTime;
     const checkout = this.#startingCheckout(session);
-    const restored = await this.#restoreRegistry(session, ledger.entries, checkout);
+    const restored = await this.#restoreRegistry(session, ledger, checkout);
     const watermarks = await JsonlWatermarkStore.open(join(ledger.directory, WATERMARKS.file));
     // Saved settings win over the runtime's defaults; `#scheduleAuditRequests` keeps the strategy current.
     const auditSettings = this.#controls.getWorkspaceSettings(checkout.cwd);
@@ -3451,14 +3467,14 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     await makeLedgerFolder(directory, { repair: this.#storageRootIsDefault });
     keepFolderPrivate(directory);
     const path = join(directory, SESSION_LEDGER.file);
-    const { entries, lines, appendState } = await readSessionLedger(path, { sampleText: keepsSamples(session.host) });
+    const { entries, lines, appendState, samples, edited, turn } = await readOpeningLedger(path, session.host);
     // The ledger marker survives a database reset. Never mistake resumed or reset history for a fresh session.
     // With no DB, ledger, or native replay history, this is the session's first observed Rerail participation.
     const completeTracking = unrecorded && lines === 0 && (this.#nativeSession?.turn ?? 0) === 0;
     if (!entries.some(entry => entry.type === "hud-tracking-start")) {
       await appendLedgerEntry(path, { type: "hud-tracking-start" }, appendState);
     }
-    return { directory, path, entries, appendState, completeTracking };
+    return { directory, path, entries, appendState, samples, edited, turn, completeTracking };
   }
 
   /** A session's state as its ledger restores it, before anything of the session is live. */
@@ -3479,7 +3495,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
       projections: new Map(),
       ledgerPath: ledger.path,
       ledgerAppendState: ledger.appendState,
-      sampleSequence: items.length,
+      sampleSequence: items.length + ledger.samples,
       ...(registry === undefined ? {} : { registry }),
       ruleSync,
       turn,
@@ -3501,7 +3517,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
       auditRequestWork: undefined,
       mergeAssistNotesInFlight: new Set(),
       mergeAssistEdits: new Set(),
-      editToolHooked: ledger.entries.some(entry => entry.type === "policy-call" && restoredEffect(entry).kind === "edit"),
+      editToolHooked: ledger.edited || ledger.entries.some(entry => entry.type === "policy-call" && restoredEffect(entry).kind === "edit"),
       repositoryAudit: undefined,
       // Restored whether or not the evaluator opens, so their results still close them in the ledger.
       pendingCodeRuleCalls: openCalls.map(call => ({
@@ -4538,7 +4554,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
 
   async #restoreRegistry(
     session: AdapterSession,
-    ledger: readonly LedgerEntry[],
+    ledger: OpenedLedger,
     checkout: StartingCheckout,
   ): Promise<RestoredRegistry> {
     if (this.#nativeSession !== undefined) return this.#nativeSession;
@@ -4551,7 +4567,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     await withRuleFilesRead(() => ruleSync.prime());
     return {
       registry,
-      turn: replayLedger(registry, ledger),
+      turn: Math.max(ledger.turn, replayLedger(registry, ledger.entries)),
       ruleSync,
     };
   }
