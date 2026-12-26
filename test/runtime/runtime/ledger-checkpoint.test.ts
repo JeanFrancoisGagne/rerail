@@ -2,7 +2,6 @@ import { appendFile, mkdir, mkdtemp, readFile, realpath, stat, unlink, writeFile
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { WorkerOptions } from "node:worker_threads";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { ConversationRuleRegistry } from "../../../src/engine/index.js";
 import * as sessions from "../../../src/runtime/runtime.js";
@@ -15,18 +14,6 @@ import { removeFolder } from "../../support/platform/remove-folder.js";
 import { setUpTestRepository } from "../../support/repository-rules.js";
 
 withExperiments("CONVERSATION_RULES");
-const refused = vi.hoisted(() => ({ checkpoint: "" }));
-vi.mock("node:worker_threads", async original => {
-  const threads = await original<typeof import("node:worker_threads")>();
-  class Worker extends threads.Worker {
-    constructor(script: string | URL, options?: WorkerOptions) {
-      // Opening a session can also start Git workers. Only refuse this session's checkpoint.
-      if (refused.checkpoint && options?.workerData?.path === refused.checkpoint) throw new Error("cannot start worker");
-      super(script, options);
-    }
-  }
-  return { ...threads, Worker };
-});
 vi.mock("node:fs/promises", async original => {
   const { observingPromises } = await import("../../support/platform/durable-writes.js");
   const fs = observingPromises(await original<typeof import("node:fs/promises")>());
@@ -236,14 +223,17 @@ it("starts the built worker when a short block fills and a second block begins",
   expect(parsed.mock.calls.map(([line]) => line)).not.toContain(event("1023").trimEnd());
 });
 
-it("warns once for the session when the worker cannot start and still closes", async () => {
+it("warns once for the session when the worker cannot replace the checkpoint and still closes", { timeout: 30_000 }, async () => {
   const at = await sessionWith(event("again").repeat(1_025));
   const warnings = vi.spyOn(process.stderr, "write").mockReturnValue(true);
   onTestFinished(() => warnings.mockRestore());
-  refused.checkpoint = at.checkpoint;
-  onTestFinished(() => { refused.checkpoint = ""; });
-  await at.pause();
-  await at.pause();
+  for (let close = 0; close < 2; close += 1) {
+    await at.runtime.openSession(at.session);
+    // The worker has started and written its copy by the time the rename meets a folder.
+    await mkdir(at.checkpoint);
+    await at.pause();
+    await removeFolder(at.checkpoint);
+  }
   expect(warnings.mock.calls).toEqual([[`rerail: could not save ${at.checkpoint}; the session can still read its ledger\n`]]);
 });
 
