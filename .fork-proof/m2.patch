@@ -1,0 +1,13 @@
+diff --git a/src/engine/git.ts b/src/engine/git.ts
+index 830550fdc5ba..5a017ca5a42d 100644
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1622,7 +1622,7 @@ const COMMIT_SUBJECT = /^commit(?: \([^)]*\))?: /u;
+  */
+ export async function commitGitWroteSince(cwd: string, from: string | undefined, options: GitReadOptions = {}): Promise<string | undefined> {
+   const reflog = await gitOutput(cwd, ["reflog", "show", "-n", String(MAX_REFLOG_ENTRIES), "--format=%H %gs", "HEAD"], options.signal, "read-history");
+-  const entries = reflog === undefined || reflog === "" ? [] : reflog.split("\n");
++  const entries = reflog === undefined ? [] : reflog.split("\n");
+   const moves = from === undefined ? Math.min(entries.length, 1) : entries.findIndex(entry => entry.startsWith(`${from} `));
+   if (moves <= 0) return "HEAD";
+   const written = entries.slice(0, moves).find(entry => !COMMIT_SUBJECT.test(entry.slice(entry.indexOf(" ") + 1)));

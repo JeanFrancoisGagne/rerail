@@ -1,0 +1,3 @@
+build	900	-	npm run build:js
+person-base10	3000	build	mkdir -p "$HOME/.cache" && bash "$STEP_FILES/probe-patch.sh" red.patch bash "$STEP_FILES/probe-at.sh" 10 person-switch.mjs --root "$PWD" --out "$STEP_OUT" --scenes own-one,wt-one
+person-head10	3000	build	mkdir -p "$HOME/.cache" && bash "$STEP_FILES/probe-at.sh" 10 person-switch.mjs --root "$PWD" --out "$STEP_OUT" --scenes own-one,wt-one

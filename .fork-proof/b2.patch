@@ -1,0 +1,22 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index 6e64229f7aaf..f059e6abaf33 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -525,7 +525,7 @@ function gitRevisions(path: string, ask: BlobAsk): string[] {
+   const revisions = ask.index ? [`:./${path}`] : [];
+   revisions.push(`:2:./${path}`, `:3:./${path}`);
+   const written = writtenRevision(ask, path);
+-  if (written !== undefined) revisions.push(written);
++  if (written !== undefined) revisions.push(written, `HEAD:./${path}`);
+   if (ask.before !== undefined) revisions.push(`${ask.before}:./${path}`);
+   return revisions;
+ }
+@@ -561,7 +561,7 @@ function conflictSeenBefore(view: GitBlobs, path: string): boolean {
+  */
+ function removedByGit(view: GitView, path: string): boolean {
+   const written = writtenRevision(view, path);
+-  return (view.moved && written !== undefined && !view.blobs.has(written)) || (view.stopped && !view.blobs.has(`:./${path}`));
++  return (view.moved && written !== undefined && !view.blobs.has(`HEAD:./${path}`)) || (view.stopped && !view.blobs.has(`:./${path}`));
+ }
+ /**
+  * A file holding the blob Git's last write left, unless only commits moved `HEAD`; while a merge is stopped, one holding

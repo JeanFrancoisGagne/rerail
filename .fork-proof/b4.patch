@@ -1,0 +1,15 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index 6e64229f7aaf..b64605927105 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -480,8 +480,8 @@ function stoppedByConflicts(view: GitBlobs, named: ReadonlyArray<{ path: string;
+  */
+ async function commitsMade(git: GitReads, checkout: string, view: GitBlobs): Promise<string[] | undefined> {
+   const { written, before, head } = view;
+-  const since = written ?? before;
+-  if (since === "HEAD" || since === head) return [];
++  if (written !== undefined) return [];
++  const since = before;
+   const commits = since === undefined ? [head] : await git.run(signal => gitCommitsBetween(checkout, since, head, { signal }));
+   return commits.length === 0 ? undefined : commits;
+ }

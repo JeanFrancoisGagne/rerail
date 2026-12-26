@@ -1,0 +1,22 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index 6e64229f7aaf..417378c36631 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -525,7 +525,7 @@ function gitRevisions(path: string, ask: BlobAsk): string[] {
+   const revisions = ask.index ? [`:./${path}`] : [];
+   revisions.push(`:2:./${path}`, `:3:./${path}`);
+   const written = writtenRevision(ask, path);
+-  if (written !== undefined) revisions.push(written);
++  if (written !== undefined) revisions.push(written, `HEAD:./${path}`);
+   if (ask.before !== undefined) revisions.push(`${ask.before}:./${path}`);
+   return revisions;
+ }
+@@ -580,7 +580,7 @@ function movedFromText(view: GitBlobs, path: string, prior: string | undefined):
+   const form = heldAs(view.blobs.get(`${view.before}:./${path}`), prior, view.crlf.get(path));
+   if (form === undefined) return undefined;
+   const written = writtenRevision(view, path);
+-  const earlier = written === undefined ? undefined : view.blobs.get(written);
++  const earlier = written === undefined ? undefined : view.blobs.get(`HEAD:./${path}`);
+   const previous = earlier ?? view.blobs.get(`${view.before}:./${path}`);
+   return previous === undefined ? undefined : { previousText: textAs(previous, form) };
+ }
