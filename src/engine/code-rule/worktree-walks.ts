@@ -1067,16 +1067,14 @@ export class WorktreeWalks {
    * every session watching one of them, and waits until each session this walk was for has taken it, so the next walk
    * reads on once the texts this one kept are judged and let go; or until `TAKE_WAIT_MS` has passed, so a session whose
    * lane a hook holds holds no other session's look longer. That session takes this walk later, and each after it
-   * (`#deliver`), keeping their texts over the room. Whether the next walk reads on: false once each session asked for
-   * it has closed.
+   * (`#deliver`), keeping their texts over the room. Whether the next walk reads on (`#look`): one that finds no session
+   * asking, each having closed meanwhile, reads nothing and ends the look.
    */
   async #readOnOnceTaken(partial: ReadonlySet<string>, walking: ReadonlyMap<Watching, WatcherWalk>): Promise<boolean> {
     if (partial.size === 0) return false;
-    const readers = this.#watching.filter(watching => [...watching.worktrees].some(root => partial.has(root)));
-    for (const watching of readers) this.#request(watching);
+    for (const watching of this.#watching) if ([...watching.worktrees].some(root => partial.has(root))) this.#request(watching);
     await takenWithin([...walking.keys()].map(watching => watching.taking), this.#takeWaitMs);
-    // A session that closed meanwhile asks for no walk (`#unwatch`).
-    return readers.some(watching => watching.requested);
+    return true;
   }
 
   /** Each open session's part in the walk beginning now; one that cannot say has its request dropped. */

@@ -338,7 +338,8 @@ describe("WorktreeWalks", () => {
   // after the switch waits. One walk read the switch whole, and its take keeps the HEAD after the commit, so the next
   // walk takes the file as the agent's edit. A look in parts keeps no HEAD until its last part, so the part that reads
   // the file judges it from the HEAD before the switch, which more than commits moved, and takes it for Git's checkout:
-  // the agent's edit is never audited. This case pins that loss.
+  // the agent's edit is never audited. One walk takes it for Git's the same way when the commit lands before its own
+  // take; a look in parts holds that window open until its last part's take. This case pins both outcomes.
   it.each<{ room: string; textBytes?: number; audited: boolean }>([
     { room: "room for all", audited: true },
     { room: "room for two", textBytes: 2 * TWO_BRANCH_FILE_BYTES, audited: false },
