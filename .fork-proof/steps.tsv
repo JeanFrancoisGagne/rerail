@@ -1,0 +1,19 @@
+build	1200	-	nice -n 19 npm run build:js
+verify	1200	build	bash "$STEP_FILES/verify-source.sh" HEAD && git diff --exit-code HEAD -- test conformance scripts/generate/tests docs/adding-rules-to-a-pack.md && test ! -e test/cli/cli-dispatch.test.ts
+pack-data	1200	verify	test -d .rerail/pack-data/archives || { printf "%s\n" "Restore the locked archives as in the unit job before running the proof."; exit 2; }; nice -n 19 npm run fixtures:pull
+packs-alone-1-share-1	1800	pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-1.test.ts
+packs-alone-1-share-2	1800	pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-2.test.ts
+packs-alone-1-share-3	1800	pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-3.test.ts
+packs-alone-1-share-4	1800	pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-4.test.ts
+packs-alone-1-share-5	1800	pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-5.test.ts
+packs-alone-1-share-6	1800	pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-6.test.ts
+packs-alone-1-share-7	1800	pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-7.test.ts
+packs-alone-1-share-8	1800	pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-8.test.ts
+packs-alone-1-share-9	1800	pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-9.test.ts
+packs-alone-1-share-10	1800	pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-10.test.ts
+packs-alone-1-share-11	1800	pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-11.test.ts
+packs-alone-1-share-12	1800	pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-12.test.ts
+packs-alone-1-share-13	1800	pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-13.test.ts
+packs-alone-1-share-14	1800	pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-14.test.ts
+packs-alone-1-share-15	1800	pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-15.test.ts
+packs-alone-1-share-16	1800	pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-16.test.ts

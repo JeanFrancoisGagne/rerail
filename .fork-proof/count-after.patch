@@ -1,0 +1,66 @@
+--- a/conformance/pack-validation.ts
++++ b/conformance/pack-validation.ts
+@@ -1049,6 +1049,7 @@
+  * candidates and ports follow the same id rule.
+  */
+ function checkRules(validation: Validation): ReadPack {
++  console.log("ENTER-CHECK Rules");
+   const { directory, id, fail } = validation;
+   const { pack, packJson } = readPackJson(validation);
+   const compiled = new Map<string, Compiled>();
+@@ -1121,6 +1122,7 @@
+ 
+ /** Check 2: proof. Every rule has examples or a port entry, and every own rule is shipped and sets no violation.suppress. */
+ function checkProof(validation: Validation, pack: RulePackFile | undefined, loaded: LoadedPack | undefined): void {
++  console.log("ENTER-CHECK Proof");
+   const { fail } = validation;
+   if (pack === undefined) {
+     fail("proof", "pack.json does not parse; see check 1");
+@@ -1158,6 +1160,7 @@
+  * example none: pack.json's, and the pairs candidates carry in conformance.json until they ship.
+  */
+ function checkExamples(validation: Validation, { pack, compiled }: ReadPack, loaded: LoadedPack | undefined): void {
++  console.log("ENTER-CHECK Examples");
+   const { fail } = validation;
+   let registry: ConversationRuleRegistry | undefined;
+   const conversationRegistry = (): ConversationRuleRegistry => (registry ??= new ConversationRuleRegistry({ modelPath: resolveModelPath(process.cwd()) }));
+@@ -1358,6 +1361,7 @@
+  * coverage and each port's suppression comments.
+  */
+ async function checkPorts(validation: Validation, read: ReadPack, loaded: LoadedPack | undefined): Promise<void> {
++  console.log("ENTER-CHECK Ports");
+   if (loaded === undefined) return;
+   const ports = portRules(validation, loaded, read);
+   await scorePorts(validation, loaded, ports);
+@@ -1545,6 +1549,7 @@
+  * README whose rule details describe only the rules pack.json lists.
+  */
+ function checkPackage(validation: Validation, read: ReadPack, sources: Sources): void {
++  console.log("ENTER-CHECK Package");
+   const { fail } = validation;
+   const manifest = readPackageManifest(validation);
+   if (manifest !== undefined) {
+@@ -1580,6 +1585,7 @@
+  * samples are licensed through scripts/samples/licences.ts and checked by the publish's prep (publishedSamples).
+  */
+ function checkLicences(validation: Validation, sources: Sources): void {
++  console.log("ENTER-CHECK Licences");
+   const { directory, fail } = validation;
+   for (const failure of sources.failures) fail("licences", failure);
+   if (!existsSync(join(directory, "LICENSE"))) fail("licences", "LICENSE is missing");
+@@ -1595,6 +1601,7 @@
+  * private (never published, so set-up must not fetch it from npm).
+  */
+ function checkManifest({ directory, options, fail }: Validation, packJson: unknown): void {
++  console.log("ENTER-CHECK Manifest");
+   const listed = options.listed ?? resolve(dirname(directory)) === PACKS_DIRECTORY;
+   for (const failure of manifestFailures(directory, packJson, listed)) fail("manifest", failure);
+ }
+@@ -1613,6 +1620,7 @@
+  * by no one, so are left out.
+  */
+ function checkText({ directory, fail }: Validation, { pack, compiled }: Pick<ReadPack, "pack" | "compiled">): void {
++  console.log("ENTER-CHECK Text");
+   const listedBy = new Map((pack?.rules ?? []).map(rule => [rule.document, rule.id]));
+   const documents = [...filesUnder(directory, join(directory, "rules")), ...candidateDocuments(directory, filesUnder(directory, join(directory, "candidates"))).filter(file => !file.startsWith("candidates/probes/"))];
+   for (const file of documents) {

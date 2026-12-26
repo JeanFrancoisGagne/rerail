@@ -1,0 +1,176 @@
+--- a/conformance/pack-validation.ts
++++ b/conformance/pack-validation.ts
+@@ -1049,6 +1049,7 @@
+  * candidates and ports follow the same id rule.
+  */
+ function checkRules(validation: Validation): ReadPack {
++  console.log("ENTER-CHECK Rules");
+   const { directory, id, fail } = validation;
+   const { pack, packJson } = readPackJson(validation);
+   const compiled = new Map<string, Compiled>();
+@@ -1121,6 +1122,7 @@
+ 
+ /** Check 2: proof. Every rule has examples or a port entry, and every own rule is shipped and sets no violation.suppress. */
+ function checkProof(validation: Validation, pack: RulePackFile | undefined, loaded: LoadedPack | undefined): void {
++  console.log("ENTER-CHECK Proof");
+   const { fail } = validation;
+   if (pack === undefined) {
+     fail("proof", "pack.json does not parse; see check 1");
+@@ -1158,6 +1160,7 @@
+  * example none: pack.json's, and the pairs candidates carry in conformance.json until they ship.
+  */
+ function checkExamples(validation: Validation, { pack, compiled }: ReadPack, loaded: LoadedPack | undefined): void {
++  console.log("ENTER-CHECK Examples");
+   const { fail } = validation;
+   let registry: ConversationRuleRegistry | undefined;
+   const conversationRegistry = (): ConversationRuleRegistry => (registry ??= new ConversationRuleRegistry({ modelPath: resolveModelPath(process.cwd()) }));
+@@ -1358,6 +1361,7 @@
+  * coverage and each port's suppression comments.
+  */
+ async function checkPorts(validation: Validation, read: ReadPack, loaded: LoadedPack | undefined): Promise<void> {
++  console.log("ENTER-CHECK Ports");
+   if (loaded === undefined) return;
+   const ports = portRules(validation, loaded, read);
+   await scorePorts(validation, loaded, ports);
+@@ -1545,6 +1549,7 @@
+  * README whose rule details describe only the rules pack.json lists.
+  */
+ function checkPackage(validation: Validation, read: ReadPack, sources: Sources): void {
++  console.log("ENTER-CHECK Package");
+   const { fail } = validation;
+   const manifest = readPackageManifest(validation);
+   if (manifest !== undefined) {
+@@ -1580,6 +1585,7 @@
+  * samples are licensed through scripts/samples/licences.ts and checked by the publish's prep (publishedSamples).
+  */
+ function checkLicences(validation: Validation, sources: Sources): void {
++  console.log("ENTER-CHECK Licences");
+   const { directory, fail } = validation;
+   for (const failure of sources.failures) fail("licences", failure);
+   if (!existsSync(join(directory, "LICENSE"))) fail("licences", "LICENSE is missing");
+@@ -1595,6 +1601,7 @@
+  * private (never published, so set-up must not fetch it from npm).
+  */
+ function checkManifest({ directory, options, fail }: Validation, packJson: unknown): void {
++  console.log("ENTER-CHECK Manifest");
+   const listed = options.listed ?? resolve(dirname(directory)) === PACKS_DIRECTORY;
+   for (const failure of manifestFailures(directory, packJson, listed)) fail("manifest", failure);
+ }
+@@ -1613,6 +1620,7 @@
+  * by no one, so are left out.
+  */
+ function checkText({ directory, fail }: Validation, { pack, compiled }: Pick<ReadPack, "pack" | "compiled">): void {
++  console.log("ENTER-CHECK Text");
+   const listedBy = new Map((pack?.rules ?? []).map(rule => [rule.document, rule.id]));
+   const documents = [...filesUnder(directory, join(directory, "rules")), ...candidateDocuments(directory, filesUnder(directory, join(directory, "candidates"))).filter(file => !file.startsWith("candidates/probes/"))];
+   for (const file of documents) {
+@@ -1632,33 +1640,6 @@
+     if (result?.kind === "not-supported-yet") return { id: rule.id, document: rule.document, status: "not-supported-yet", reason: result.reason };
+     return { id: rule.id, document: rule.document, status: "ok" };
+   });
+-}
+-
+-/**
+- * Only the named `.rerail` rules' part of checks 2 and 3. The engine reads their documents and parts, and proof
+- * needs the upstream tool for suppression comments. Neither needs check 4 to compile and score the pack's ports.
+- * The file that asserts the pack checks calls validatePack instead. Only that call gives a verdict on the pack.
+- */
+-export async function validateRerailRules(directory: string, ids: ReadonlySet<string>): Promise<Pick<PackValidation, "rules">> {
+-  const failures = new Map<string, string[]>();
+-  const fail: Fail = (_check, text, rule) => {
+-    if (rule === undefined) throw new Error(text);
+-    if (!failures.has(rule)) failures.set(rule, [text]);
+-  };
+-  const validation: Validation = { directory, id: basename(directory), options: {}, fail };
+-  const { pack: listed, packJson } = readPackJson(validation);
+-  if (listed === undefined) return { rules: [] };
+-  const rules = listed.rules.filter(rule => ids.has(rule.id) && extname(rule.document) === RERAIL_DOCUMENT_EXTENSION);
+-  const pack = { ...listed, rules };
+-  const described = describeRerailDocuments(directory, pack);
+-  const compiled = new Map<string, Compiled>();
+-  for (const rule of rules) {
+-    const result = compileListed(validation, rule, described);
+-    if (result !== undefined) compiled.set(rule.id, result);
+-  }
+-  const read = { pack, packJson, compiled };
+-  await checkRerailRules(validation, read, loadPorts(validation));
+-  return { rules: ruleResults(read, failures) };
+ }
+ 
+ /**
+--- a/test/engine/support/pack-suite.ts
++++ b/test/engine/support/pack-suite.ts
+@@ -20,7 +20,7 @@
+ import { fileURLToPath } from "node:url";
+ import { describe, expect, it, test } from "vitest";
+ import { z } from "zod";
+-import { PACK_CHECKS, validatePack, validateRerailRules, type PackValidation } from "../../../conformance/pack-validation.js";
++import { PACK_CHECKS, validatePack, type PackValidation } from "../../../conformance/pack-validation.js";
+ import { compareDeterministicStrings } from "../../../src/engine/stable-json.js";
+ import { fileShare } from "../../support/shards/file-share.js";
+ 
+@@ -62,7 +62,8 @@
+ }
+ 
+ /**
+- * What one file validates of a pack: its id, the exact rule ids to declare as tests, and whether to assert the checks.
++ * What one file validates of a pack with rules written in `.rerail`: the pack's id, those of its `.rerail` rules whose
++ * own work it does, and whether it holds the pack's checks and its other rules.
+  */
+ export interface PackPart {
+   readonly id: string;
+@@ -80,14 +81,9 @@
+   const parts: PackPart[] = [];
+   let dealt = 0;
+   for (const id of packs) {
+-    const listed = listedRules(id);
+-    const rerail = listed.filter(rule => rule.document.endsWith(".rerail")).map(rule => rule.id);
++    const rerail = listedRules(id).filter(rule => rule.document.endsWith(".rerail")).map(rule => rule.id);
+     const own = rerail.filter((_, at) => (dealt + at) % RERAIL_PACK_FILES === file - 1);
+-    if (own.length > 0) {
+-      const checks = dealt % RERAIL_PACK_FILES === file - 1;
+-      if (checks) own.push(...listed.filter(rule => !rule.document.endsWith(".rerail")).map(rule => rule.id));
+-      parts.push({ id, rules: own, checks });
+-    }
++    if (own.length > 0) parts.push({ id, rules: own, checks: dealt % RERAIL_PACK_FILES === file - 1 });
+     dealt += rerail.length;
+   }
+   return parts;
+@@ -98,31 +94,24 @@
+   describePackParts(ids.map(id => ({ id, rules: listedRules(id).map(rule => rule.id), checks: true })));
+ }
+ 
+-/** The results this part's tests assert. Only the part with the pack's checks needs a result for each check. */
+-type PartResult = Pick<PackValidation, "rules"> & Partial<Pick<PackValidation, "checks">>;
+-
+-export function validatePart(directory: string, part: Pick<PackPart, "checks" | "rules">): Promise<PartResult> {
+-  const rerailRules = new Set(part.rules);
+-  if (!part.checks) return validateRerailRules(directory, rerailRules);
+-  return validatePack(directory, { fixtures: !FIXTURES_IN_CONFORMANCE, rerailRules });
+-}
+-
+ /**
+  * Each part validated: `describe("pack <id>")`, a test per check where the part holds the pack's checks, and a test per
+  * rule pack.json lists that the part holds, in that order: its `.rerail` rules, and the pack's others with its checks.
+  */
+ export function describePackParts(parts: readonly PackPart[]): void {
+   describe.each(parts)("pack $id", ({ id, rules, checks }) => {
+-    let validation: Promise<PartResult> | undefined;
+-    const validated = (): Promise<PartResult> => (validation ??= validatePart(join(PACKS, id), { rules, checks }));
++    let validation: Promise<PackValidation> | undefined;
++    const rerailRules = new Set(rules);
++    const validated = (): Promise<PackValidation> => (validation ??= validatePack(join(PACKS, id), { fixtures: !FIXTURES_IN_CONFORMANCE, rerailRules }));
++    const held = listedRules(id).filter(rule => rerailRules.has(rule.id) || (checks && !rule.document.endsWith(".rerail")));
+ 
+     if (checks) {
+       it.each(PACK_CHECKS)("check $number: $name", { timeout: TIMEOUT }, async ({ name }) => {
+-        expect((await validated()).checks?.[name]).toEqual([]);
++        expect((await validated()).checks[name]).toEqual([]);
+       });
+     }
+ 
+-    test.for([...rules])("rule %s", { timeout: TIMEOUT }, async (ruleId, { skip }) => {
++    test.for(held.map(rule => rule.id))("rule %s", { timeout: TIMEOUT }, async (ruleId, { skip }) => {
+       const rule = (await validated()).rules.find(entry => entry.id === ruleId);
+       if (rule?.status === "not-supported-yet") skip(`not supported yet: ${rule.reason}`);
+       expect(rule?.status, rule?.reason).toBe("ok");
