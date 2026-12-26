@@ -141,6 +141,22 @@ describe("CodeRuleBridge and Git's own writes", () => {
     expect(auditGeneratedEdits).not.toHaveBeenCalled();
   });
 
+  it("audits nothing a switch and the fast-forward pull after it wrote in one command", async () => {
+    const root = await twoBranches();
+    git(root, "switch", "--quiet", "-c", "ahead", "other");
+    await writeFile(join(root, "src", "later.py"), "violation\nlater\n");
+    git(root, "add", ".");
+    git(root, "commit", "--quiet", "-m", "ahead");
+    git(root, "switch", "--quiet", "main");
+    await awaitClockAfter(join(root, "src", "a.py"), join(root, "src", "gone.py"));
+    const { bridge, auditGeneratedEdits } = await opened(root);
+    await expect(shell(bridge, () => {
+      git(root, "switch", "--quiet", "other");
+      git(root, "pull", "--quiet", "--ff-only", ".", "ahead");
+    })).resolves.toEqual([]);
+    expect(auditGeneratedEdits).not.toHaveBeenCalled();
+  });
+
   it("audits nothing a switch wrote when its command then commits no file of its own", async () => {
     const root = await twoBranches();
     const { bridge, auditGeneratedEdits } = await opened(root);

@@ -356,6 +356,7 @@ describe("gitHead and commitGitWroteSince", () => {
     const root = await repository({ "a.py": "1\n" });
     const seed = (await gitHead(root))!;
     git(root, "commit", "--quiet", "--allow-empty", "-m", "two");
+    const two = (await gitHead(root))!;
     git(root, "commit", "--quiet", "--allow-empty", "--amend", "-m", "two again");
     expect(await commitGitWroteSince(root, seed)).toBeUndefined();
     const committed = (await gitHead(root))!;
@@ -364,6 +365,10 @@ describe("gitHead and commitGitWroteSince", () => {
     // A commit after the move does not hide it, nor take its place.
     git(root, "commit", "--quiet", "--allow-empty", "-m", "three");
     expect(await commitGitWroteSince(root, committed)).toBe(seed);
+    // Of two such moves, the later one's commit is the one Git last wrote.
+    git(root, "reset", "--quiet", "--soft", two);
+    git(root, "commit", "--quiet", "--allow-empty", "-m", "four");
+    expect(await commitGitWroteSince(root, committed)).toBe(two);
   });
 
   it("goes by HEAD's newest move for a checkout not seen before, and answers HEAD where the reflog cannot show the moves", async () => {
