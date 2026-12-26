@@ -1,0 +1,4 @@
+build	900	-	npm run build:js
+green-1	900	build	npx vitest run test/engine/code-rule/worktree-walks/worktree-walks.test.ts
+back-own-line	900	green-1	bash "$STEP_FILES/judge-mutant.sh" own-line.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts
+src-after	300	build	bash "$STEP_FILES/verify-source.sh" HEAD
