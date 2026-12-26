@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index 0bf60be36197..db3ac80f31b9 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -5147,7 +5147,6 @@ export class CodeRuleBridge {
+     const walk: WalkStart = {
+       inSession: false, baseline: false, checkpoint: "edit", worktrees: new Set(snapshots.keys()), previous, versions: start.versions,
+       heads, unmerged, callsEnded: start.callsEnded, commandSince, observedAt, listed: start.listed, listedAtFirstSight,
+-      partial: partialWorktrees(discovery.root, found),
+     };
+     const views = await this.#readTakenTexts(discovery, walk, scan, found);
+     // Not this take's: the reader keeps what it saw of them (`#takeSnapshots`).

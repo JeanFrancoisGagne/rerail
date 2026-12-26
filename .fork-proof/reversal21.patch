@@ -1,0 +1,13 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index f26f8f7a2979..a8885d3f03e3 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -2276,7 +2276,7 @@ function firstSightsEnded(walk: WalkStart, gone: ReadonlySet<string>): string[]
+ }
+ /** The worktrees of `found` (each physical) whose read left files to the next walk (`WorktreeFindings.partial`), as `root`'s session names them. */
+ function partialWorktrees(root: string, found: ReadonlyMap<string, WorktreeFindings>): Set<string> {
+-  return new Set([...found].filter(([, findings]) => findings.partial === true).map(([worktree]) => sessionPath(root, worktree)));
++  return new Set();
+ }
+ /**
+  * Whether the session walked `worktree`, one of the worktrees `walk` of the other worktrees read, for the whole walk: it

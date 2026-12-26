@@ -1,0 +1,11 @@
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -75,7 +75,6 @@
+ 
+   /** Gives back room a read took (`take`) and kept no text in. */
+   give(bytes: number): void {
+-    this.#left += bytes;
+   }
+ }
+ 

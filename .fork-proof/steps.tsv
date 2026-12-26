@@ -1,0 +1,32 @@
+build	900	-	npm run build:js
+src	300	build	bash "$STEP_FILES/verify-source.sh" HEAD
+q-tick	900	build	bash "$STEP_FILES/probe-patch.sh" q-tick.patch npx vitest run test/engine/code-rule/worktree-walks/worktree-walks.test.ts -t "holds two files. text at once"
+q-old-1	900	build	bash "$STEP_FILES/case.sh" old-src.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts table.txt passed 2
+q-old-2	900	build	bash "$STEP_FILES/case.sh" old-src.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts table.txt passed 2
+q-old-3	900	build	bash "$STEP_FILES/case.sh" old-src.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts table.txt passed 2
+green-1	900	build	npx vitest run --maxWorkers=2 test/engine/code-rule/worktree-walks/worktree-walks.test.ts
+red-start	1200	green-1	bash "$STEP_FILES/case.sh" old-src.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts red-case.txt failed 1 --message "Test timed out in 60000ms"
+green-2	900	build	npx vitest run --maxWorkers=2 test/engine/code-rule/worktree-walks/worktree-walks.test.ts
+green-3	900	build	npx vitest run --maxWorkers=2 test/engine/code-rule/worktree-walks/worktree-walks.test.ts
+walk-first	900	green-1	bash "$STEP_FILES/case.sh" late-first-walk.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts added-cases.txt passed 5
+q-walk-opened	900	green-1	bash "$STEP_FILES/judge-mutant.sh" late-opened.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts -t "holds two files. text at once"
+q-room	900	build	npx vitest run --maxWorkers=2 test/engine/code-rule/worktree-walks/worktree-walks.test.ts -t "reads a worktree whole in each walk that keeps no text"
+q-room-reversal14	900	q-room	bash "$STEP_FILES/case.sh" reversal14.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts room.txt failed 1 --message "Test timed out in 60000ms"
+q-room-reversal17	900	q-room	bash "$STEP_FILES/case.sh" reversal17.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts room.txt failed 1 --message "Test timed out in 60000ms"
+reversal22	900	green-1	bash "$STEP_FILES/judge.sh" reversal22.patch
+reversal23	900	green-1	bash "$STEP_FILES/judge.sh" reversal23.patch
+reversal24	900	green-1	bash "$STEP_FILES/judge.sh" reversal24.patch
+reversal25	900	green-1	bash "$STEP_FILES/judge.sh" reversal25.patch
+reversal26	900	green-1	bash "$STEP_FILES/judge.sh" reversal26.patch
+reversal27	900	green-1	bash "$STEP_FILES/judge.sh" reversal27.patch
+reversal28	900	green-1	bash "$STEP_FILES/judge.sh" reversal28.patch
+reversal29	900	green-1	bash "$STEP_FILES/judge.sh" reversal29.patch
+reversal30	900	green-1	bash "$STEP_FILES/judge.sh" reversal30.patch
+reversal31	900	green-1	bash "$STEP_FILES/judge.sh" reversal31.patch
+reversal32	900	green-1	bash "$STEP_FILES/judge.sh" reversal32.patch
+reversal33	900	green-1	bash "$STEP_FILES/judge.sh" reversal33.patch
+walks	2400	build	npx vitest run --maxWorkers=2 test/engine/code-rule/worktree-walks
+bridge	2400	build	npx vitest run --maxWorkers=2 test/engine/code-rule/bridge
+attribution	1800	build	npx vitest run --maxWorkers=2 test/engine/code-rule/attribution test/engine/attribution
+b-putback	1200	bridge	bash "$STEP_FILES/case.sh" b-take-rereads.patch test/engine/code-rule/bridge/worktrees-walks.test.ts putback.txt failed 1
+src-after	300	build	bash "$STEP_FILES/verify-source.sh" HEAD

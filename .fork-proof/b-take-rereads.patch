@@ -1,0 +1,11 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -668,6 +668,7 @@
+  */
+ function readText(walk: SourceWalk, stamped: StampedSource, previous: ObservedSource | undefined, read: LentBytes): Source {
+   if (walk.firstListing?.leaves(stamped.path) === true && unwrittenSinceWalk(stamped)) return { ...stamped, digest: sha256(read.bytes) };
++  if (walk.firstListing !== undefined) return { ...stamped, digest: sha256(read.bytes) };
+   return observedText(walk, stamped, previous, read);
+ }
+ /**
