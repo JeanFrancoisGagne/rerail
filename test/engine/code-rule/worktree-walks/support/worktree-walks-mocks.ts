@@ -25,6 +25,7 @@ export const counted = {
   heldOpenings: new Map<string, () => Promise<void>>(),
   listings: new Map<string, number>(),
   blobReads: new Map<string, number>(),
+  beforeBlobs: new Map<string, () => void>(),
   aroundListing: new Map<string, { readonly before: () => void; readonly after: () => void }>(),
   busy: new Set<string>(),
   denied: new Set<string>(),
@@ -91,6 +92,7 @@ export function mockGit(actual: typeof Git): typeof Git {
       return listing;
     },
     readGitBlobGroups: async (...args: Parameters<typeof actual.readGitBlobGroups>) => {
+      counted.beforeBlobs.get(args[0])?.();
       counted.blobReads.set(args[0], (counted.blobReads.get(args[0]) ?? 0) + 1);
       await actual.readGitBlobGroups(...args);
     },

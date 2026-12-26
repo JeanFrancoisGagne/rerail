@@ -223,6 +223,28 @@ describe("WorktreeWalks", () => {
       .toEqual({ reads: unwritten.map(() => 1), kept });
   });
 
+  it("keeps at most two files of text between Git judgments of a switch in the session folder", async () => {
+    const { main, checkouts } = await repository([]);
+    await twoBranches(main);
+    const room = 2 * TWO_BRANCH_FILE_BYTES;
+    const seer = await session(main, checkouts, new WorktreeWalks({ gapMs: 0, textBytes: room }));
+    const held: number[] = [];
+    texts.clear();
+    reads.clear();
+    counted.beforeBlobs.set(main, () => {
+      held.push([...texts.values()].reduce((sum, bytes) => sum + bytes, 0));
+      texts.clear();
+    });
+    try {
+      await shell(seer.bridge, "switch", () => git(main, "switch", "--quiet", "two"));
+    } finally {
+      counted.beforeBlobs.delete(main);
+    }
+    expect(held).toEqual([room, room, room]);
+    expect(TWO_BRANCH_FILES.map(name => reads.get(join(main, "src", name)))).toEqual([1, 1, 1, 1, 1, 1]);
+    expect(seer.auditGeneratedEdits).not.toHaveBeenCalled();
+  });
+
   // A walk keeps each text a session may take until every session has taken it, and a session takes every file of a
   // worktree Git added since it opened once a command commits there, and every file a branch switch rewrote. With room
   // for two files' text, the walk reads two, leaves the rest unread for the next walk, which begins once the session has
