@@ -1,0 +1,3 @@
+- the packs with rules written in .rerail > fall, each once, to the files of packs-rerail/ by their names, one for each share
++ the packs with rules written in .rerail > fall, each .rerail rule once and each pack's checks once, to the files of packs-rerail/ by their names, one for each share
++ react pack practice rules on their cases > fall, each once, to the files that share them, one for each share

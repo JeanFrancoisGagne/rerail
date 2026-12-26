@@ -1,0 +1,62 @@
+build	900	-	npm run build:js
+verify	600	-	bash "$STEP_FILES/verify-source.sh" HEAD
+gen-green	900	-	npx vitest run test/scripts/unit-test-times.test.mjs test/support/upgrade/seed-shares.test.ts test/support/shards/unit-test-times.test.mjs
+m-text-sort	900	gen-green	bash "$STEP_FILES/probe-patch.sh" m-text-sort.patch bash "$STEP_FILES/judge.sh" m-text-sort failed
+m-cut-all	900	gen-green	bash "$STEP_FILES/probe-patch.sh" m-cut-all.patch bash "$STEP_FILES/judge.sh" m-cut-all failed
+m-text-sort-old-case	900	gen-green	bash "$STEP_FILES/probe-patch.sh" m-text-sort-old-case.patch bash "$STEP_FILES/judge.sh" m-text-sort-old-case passed
+m-cut-all-old-case	900	gen-green	bash "$STEP_FILES/probe-patch.sh" m-cut-all-old-case.patch bash "$STEP_FILES/judge.sh" m-cut-all-old-case passed
+partition	900	-	npx vitest run test/engine/catalog/packs.test.ts -t "the packs with rules written in .rerail"
+cases	1800	-	bash "$STEP_FILES/case.sh" 735e036724eb9cd8430e2d222b319c0926e9e1f9
+dispatch-beside-1	3600	build	npx vitest run --maxWorkers=$STEP_JOBS test/cli/dispatch/experiments-off.test.ts test/cli/dispatch/bad-arguments-usage.test.ts test/cli/dispatch/bad-arguments.test.ts test/cli/dispatch/help-and-answers.test.ts
+dispatch-alone-1-experiments-off	1800	build	npx vitest run test/cli/dispatch/experiments-off.test.ts
+dispatch-alone-1-bad-arguments-usage	1800	build	npx vitest run test/cli/dispatch/bad-arguments-usage.test.ts
+dispatch-alone-1-bad-arguments	1800	build	npx vitest run test/cli/dispatch/bad-arguments.test.ts
+dispatch-alone-1-help-and-answers	1800	build	npx vitest run test/cli/dispatch/help-and-answers.test.ts
+status-beside-1	3600	build	npx vitest run --maxWorkers=$STEP_JOBS test/cli/status/status-cli.test.ts test/cli/status/status-connected-agents.test.ts
+status-alone-1-status-cli	1800	build	npx vitest run test/cli/status/status-cli.test.ts
+status-alone-1-status-connected-agents	1800	build	npx vitest run test/cli/status/status-connected-agents.test.ts
+crash-beside-1	3600	build	npx vitest run --maxWorkers=$STEP_JOBS test/upgrade/migrate-properties-crash-1.test.ts test/upgrade/migrate-properties-crash-2.test.ts test/upgrade/migrate-properties-crash-3.test.ts test/upgrade/migrate-properties-crash-4.test.ts
+crash-alone-1-migrate-properties-crash-1	1800	build	npx vitest run test/upgrade/migrate-properties-crash-1.test.ts
+crash-alone-1-migrate-properties-crash-2	1800	build	npx vitest run test/upgrade/migrate-properties-crash-2.test.ts
+crash-alone-1-migrate-properties-crash-3	1800	build	npx vitest run test/upgrade/migrate-properties-crash-3.test.ts
+crash-alone-1-migrate-properties-crash-4	1800	build	npx vitest run test/upgrade/migrate-properties-crash-4.test.ts
+react-beside-1	3600	build	npx vitest run --maxWorkers=$STEP_JOBS test/cli/react-practice-rules.test.ts test/cli/react-practice-rules-2.test.ts
+react-alone-1-react-practice-rules	1800	build	npx vitest run test/cli/react-practice-rules.test.ts
+react-alone-1-react-practice-rules-2	1800	build	npx vitest run test/cli/react-practice-rules-2.test.ts
+packs-beside-1	3600	build	npx vitest run --maxWorkers=$STEP_JOBS test/engine/catalog/packs-rerail/share-1.test.ts test/engine/catalog/packs-rerail/share-2.test.ts test/engine/catalog/packs-rerail/share-3.test.ts test/engine/catalog/packs-rerail/share-4.test.ts test/engine/catalog/packs-rerail/share-5.test.ts test/engine/catalog/packs-rerail/share-6.test.ts test/engine/catalog/packs-rerail/share-7.test.ts test/engine/catalog/packs-rerail/share-8.test.ts test/engine/catalog/packs-rerail/share-9.test.ts test/engine/catalog/packs-rerail/share-10.test.ts test/engine/catalog/packs-rerail/share-11.test.ts test/engine/catalog/packs-rerail/share-12.test.ts test/engine/catalog/packs-rerail/share-13.test.ts test/engine/catalog/packs-rerail/share-14.test.ts test/engine/catalog/packs-rerail/share-15.test.ts test/engine/catalog/packs-rerail/share-16.test.ts
+dispatch-beside-2	3600	build	npx vitest run --maxWorkers=$STEP_JOBS test/cli/dispatch/experiments-off.test.ts test/cli/dispatch/bad-arguments-usage.test.ts test/cli/dispatch/bad-arguments.test.ts test/cli/dispatch/help-and-answers.test.ts
+dispatch-alone-2-experiments-off	1800	build	npx vitest run test/cli/dispatch/experiments-off.test.ts
+dispatch-alone-2-bad-arguments-usage	1800	build	npx vitest run test/cli/dispatch/bad-arguments-usage.test.ts
+dispatch-alone-2-bad-arguments	1800	build	npx vitest run test/cli/dispatch/bad-arguments.test.ts
+dispatch-alone-2-help-and-answers	1800	build	npx vitest run test/cli/dispatch/help-and-answers.test.ts
+status-beside-2	3600	build	npx vitest run --maxWorkers=$STEP_JOBS test/cli/status/status-cli.test.ts test/cli/status/status-connected-agents.test.ts
+status-alone-2-status-cli	1800	build	npx vitest run test/cli/status/status-cli.test.ts
+status-alone-2-status-connected-agents	1800	build	npx vitest run test/cli/status/status-connected-agents.test.ts
+crash-beside-2	3600	build	npx vitest run --maxWorkers=$STEP_JOBS test/upgrade/migrate-properties-crash-1.test.ts test/upgrade/migrate-properties-crash-2.test.ts test/upgrade/migrate-properties-crash-3.test.ts test/upgrade/migrate-properties-crash-4.test.ts
+crash-alone-2-migrate-properties-crash-1	1800	build	npx vitest run test/upgrade/migrate-properties-crash-1.test.ts
+crash-alone-2-migrate-properties-crash-2	1800	build	npx vitest run test/upgrade/migrate-properties-crash-2.test.ts
+crash-alone-2-migrate-properties-crash-3	1800	build	npx vitest run test/upgrade/migrate-properties-crash-3.test.ts
+crash-alone-2-migrate-properties-crash-4	1800	build	npx vitest run test/upgrade/migrate-properties-crash-4.test.ts
+react-beside-2	3600	build	npx vitest run --maxWorkers=$STEP_JOBS test/cli/react-practice-rules.test.ts test/cli/react-practice-rules-2.test.ts
+react-alone-2-react-practice-rules	1800	build	npx vitest run test/cli/react-practice-rules.test.ts
+react-alone-2-react-practice-rules-2	1800	build	npx vitest run test/cli/react-practice-rules-2.test.ts
+dispatch-beside-3	3600	build	npx vitest run --maxWorkers=$STEP_JOBS test/cli/dispatch/experiments-off.test.ts test/cli/dispatch/bad-arguments-usage.test.ts test/cli/dispatch/bad-arguments.test.ts test/cli/dispatch/help-and-answers.test.ts
+dispatch-alone-3-experiments-off	1800	build	npx vitest run test/cli/dispatch/experiments-off.test.ts
+dispatch-alone-3-bad-arguments-usage	1800	build	npx vitest run test/cli/dispatch/bad-arguments-usage.test.ts
+dispatch-alone-3-bad-arguments	1800	build	npx vitest run test/cli/dispatch/bad-arguments.test.ts
+dispatch-alone-3-help-and-answers	1800	build	npx vitest run test/cli/dispatch/help-and-answers.test.ts
+status-beside-3	3600	build	npx vitest run --maxWorkers=$STEP_JOBS test/cli/status/status-cli.test.ts test/cli/status/status-connected-agents.test.ts
+status-alone-3-status-cli	1800	build	npx vitest run test/cli/status/status-cli.test.ts
+status-alone-3-status-connected-agents	1800	build	npx vitest run test/cli/status/status-connected-agents.test.ts
+crash-beside-3	3600	build	npx vitest run --maxWorkers=$STEP_JOBS test/upgrade/migrate-properties-crash-1.test.ts test/upgrade/migrate-properties-crash-2.test.ts test/upgrade/migrate-properties-crash-3.test.ts test/upgrade/migrate-properties-crash-4.test.ts
+crash-alone-3-migrate-properties-crash-1	1800	build	npx vitest run test/upgrade/migrate-properties-crash-1.test.ts
+crash-alone-3-migrate-properties-crash-2	1800	build	npx vitest run test/upgrade/migrate-properties-crash-2.test.ts
+crash-alone-3-migrate-properties-crash-3	1800	build	npx vitest run test/upgrade/migrate-properties-crash-3.test.ts
+crash-alone-3-migrate-properties-crash-4	1800	build	npx vitest run test/upgrade/migrate-properties-crash-4.test.ts
+react-beside-3	3600	build	npx vitest run --maxWorkers=$STEP_JOBS test/cli/react-practice-rules.test.ts test/cli/react-practice-rules-2.test.ts
+react-alone-3-react-practice-rules	1800	build	npx vitest run test/cli/react-practice-rules.test.ts
+react-alone-3-react-practice-rules-2	1800	build	npx vitest run test/cli/react-practice-rules-2.test.ts
+packs-beside-2	3600	build	npx vitest run --maxWorkers=$STEP_JOBS test/engine/catalog/packs-rerail/share-1.test.ts test/engine/catalog/packs-rerail/share-2.test.ts test/engine/catalog/packs-rerail/share-3.test.ts test/engine/catalog/packs-rerail/share-4.test.ts test/engine/catalog/packs-rerail/share-5.test.ts test/engine/catalog/packs-rerail/share-6.test.ts test/engine/catalog/packs-rerail/share-7.test.ts test/engine/catalog/packs-rerail/share-8.test.ts test/engine/catalog/packs-rerail/share-9.test.ts test/engine/catalog/packs-rerail/share-10.test.ts test/engine/catalog/packs-rerail/share-11.test.ts test/engine/catalog/packs-rerail/share-12.test.ts test/engine/catalog/packs-rerail/share-13.test.ts test/engine/catalog/packs-rerail/share-14.test.ts test/engine/catalog/packs-rerail/share-15.test.ts test/engine/catalog/packs-rerail/share-16.test.ts
+packs-beside-3	3600	build	npx vitest run --maxWorkers=$STEP_JOBS test/engine/catalog/packs-rerail/share-1.test.ts test/engine/catalog/packs-rerail/share-2.test.ts test/engine/catalog/packs-rerail/share-3.test.ts test/engine/catalog/packs-rerail/share-4.test.ts test/engine/catalog/packs-rerail/share-5.test.ts test/engine/catalog/packs-rerail/share-6.test.ts test/engine/catalog/packs-rerail/share-7.test.ts test/engine/catalog/packs-rerail/share-8.test.ts test/engine/catalog/packs-rerail/share-9.test.ts test/engine/catalog/packs-rerail/share-10.test.ts test/engine/catalog/packs-rerail/share-11.test.ts test/engine/catalog/packs-rerail/share-12.test.ts test/engine/catalog/packs-rerail/share-13.test.ts test/engine/catalog/packs-rerail/share-14.test.ts test/engine/catalog/packs-rerail/share-15.test.ts test/engine/catalog/packs-rerail/share-16.test.ts
+packs-base-beside	3600	build	bash "$STEP_FILES/files.sh" 735e036724eb9cd8430e2d222b319c0926e9e1f9 packs-base test/engine/catalog/packs-rerail/
+importers	3600	build	npx vitest run --maxWorkers=$STEP_JOBS $(cat "$STEP_FILES/importers-head.txt")
