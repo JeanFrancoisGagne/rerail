@@ -1,0 +1,66 @@
+diff --git a/test/engine/code-rule/runtime-checkout-owners.test.ts b/test/engine/code-rule/runtime-checkout-owners.test.ts
+index fb1ef58e92f4..69eec48f05e5 100644
+--- a/test/engine/code-rule/runtime-checkout-owners.test.ts
++++ b/test/engine/code-rule/runtime-checkout-owners.test.ts
+@@ -10,6 +10,7 @@ import { temporaryDirectories, testEmbedder } from "../../support/hook-events.js
+ import { setUpTestRepository } from "../../support/repository-rules.js";
+ import { removeFolder } from "../../support/platform/remove-folder.js";
+ import { effectOf } from "../../support/engine/tool-effects.js";
++import "../../support/late-check.probe.js";
+ 
+ const temporaryDirectory = temporaryDirectories("rerail-runtime-checkout-owners-");
+ 
+diff --git a/test/runtime/unresolved-calls.test.ts b/test/runtime/unresolved-calls.test.ts
+index 904acd80efe1..b4d62882bf09 100644
+--- a/test/runtime/unresolved-calls.test.ts
++++ b/test/runtime/unresolved-calls.test.ts
+@@ -7,6 +7,7 @@ import { RerailRuntime } from "../../src/runtime/index.js";
+ import { temporaryDirectories, testEmbedder } from "../support/hook-events.js";
+ import { testCodeRuleCatalog } from "../support/repository-rules.js";
+ import { startTestRepository } from "../support/started-repository.js";
++import "../support/late-check.probe.js";
+ 
+ // A tool call whose result never comes: Claude Code asks before a write, and when the person refuses it sends no
+ // PostToolUse; a hook's result is also lost while the daemon is down. The call must not hold its file out of the
+diff --git a/test/support/late-check.probe.ts b/test/support/late-check.probe.ts
+new file mode 100644
+index 000000000000..8cedee2b5e01
+--- /dev/null
++++ b/test/support/late-check.probe.ts
+@@ -0,0 +1,36 @@
++/**
++ * Probe, not for the repository: holds the check of each write the five cases of #1910's second round make past the
++ * 1 s a hook's tool result waits for it (HOOK_EDIT_CHECK_MS, src/runtime/runtime.ts:144), as the first stand-in did.
++ * The stand-in sits at the engine call the check makes (src/engine/code-rule/code-rule-enforcer.ts:2798-2799): the
++ * inline apply is refused, as when another apply holds the engine's slot, and the buffered apply answers 1,500 ms late.
++ * It holds every apply whose request carries a text that breaks a case's rule (`print(1)`, `NEEDLE`): the source rides
++ * the request, while a file name like the seed `x.py` would also hold the checkouts' first walks.
++ */
++import { setTimeout as delay } from "node:timers/promises";
++import { afterEach, beforeEach, type MockInstance, vi } from "vitest";
++import { loadNativeBinding } from "../../src/engine/native/native.js";
++
++const HELD = ["print(1)", "NEEDLE"];
++const HOLD_MS = 1_500;
++const spies: MockInstance[] = [];
++
++beforeEach(() => {
++  const prototype = loadNativeBinding().CodeRuleDslWorkspace.prototype;
++  const tryApply = prototype.tryApply;
++  const applyBufferAsync = prototype.applyBufferAsync;
++  const names = (request: string | Buffer) => HELD.some(text => request.includes(text));
++  spies.push(vi.spyOn(prototype, "tryApply").mockImplementation(function (this: unknown, json: string) {
++    return names(json) ? null : (Reflect.apply(tryApply, this, [json]) as string | null);
++  }));
++  spies.push(vi.spyOn(prototype, "applyBufferAsync").mockImplementation(async function (this: unknown, request: Buffer) {
++    if (names(request)) {
++      console.log(`HOLD ${HOLD_MS} ms`);
++      await delay(HOLD_MS);
++    }
++    return (await Reflect.apply(applyBufferAsync, this, [request])) as string;
++  }));
++});
++
++afterEach(() => {
++  for (const spy of spies.splice(0)) spy.mockRestore();
++});

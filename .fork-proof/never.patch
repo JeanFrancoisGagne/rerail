@@ -1,0 +1,13 @@
+diff --git a/src/runtime/runtime.ts b/src/runtime/runtime.ts
+index 6b20d95c4e51..234056e3a657 100644
+--- a/src/runtime/runtime.ts
++++ b/src/runtime/runtime.ts
+@@ -3048,7 +3048,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
+     const steerDelivery: RuleSteerDelivery = {
+       requestSteer: async (sessionId, requested, content, metadata) => {
+         const activeState = this.#sessions.get(sessionId);
+-        if (activeState !== opened || activeState.closed || retired) return "discarded";
++        if (activeState !== opened || activeState.closed || retired || content.length > 0) return "discarded";
+         // The steer goes to each agent whose change its audits checked, as its own; to the session's own when the audits
+         // name no agent, nor another session's (an audit of a change only an unheld session claims steers this one not).
+         const bridge = activeState.codeRuleBridge;

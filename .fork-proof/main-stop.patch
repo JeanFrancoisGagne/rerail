@@ -1,0 +1,13 @@
+diff --git a/src/runtime/runtime.ts b/src/runtime/runtime.ts
+index 6b20d95c4e51..ab00b0557e86 100644
+--- a/src/runtime/runtime.ts
++++ b/src/runtime/runtime.ts
+@@ -519,7 +519,7 @@ interface PendingCodeRuleCall {
+  * the agent's own call to be begun again at a reopen. Each call kept is marked as having outlived this yield.
+  */
+ function takeUnanswered(pending: PendingCodeRuleCall[], sessionEnds: boolean): PendingCodeRuleCall[] {
+-  const due = sessionEnds ? [...pending] : pending.filter(call => call.agentId === undefined || call.outlivedYield === true);
++  const due = sessionEnds || pending.length > 0 ? [...pending] : [];
+   const kept = pending.filter(call => !due.includes(call));
+   pending.splice(0, pending.length, ...kept);
+   for (const call of kept) call.outlivedYield = true;

@@ -1,0 +1,119 @@
+diff --git a/test/engine/code-rule/runtime-checkout-owners.test.ts b/test/engine/code-rule/runtime-checkout-owners.test.ts
+index fb1ef58e92f4..41da035bf1cd 100644
+--- a/test/engine/code-rule/runtime-checkout-owners.test.ts
++++ b/test/engine/code-rule/runtime-checkout-owners.test.ts
+@@ -67,35 +67,18 @@ async function openedSession(root: string, main: string, databasePath: string):
+   return runtime;
+ }
+ 
+-/** Writes `text` to `path` in a Write tool call of `sessionId`; what its result answers. */
+-async function writeCall(runtime: RerailRuntime, sessionId: string, path: string, text: string): ReturnType<RerailRuntime["ingest"]> {
++/** Writes `text` to `path` in a Write tool call of `sessionId`; the lines of the steers its result brings that name a file. */
++async function write(runtime: RerailRuntime, sessionId: string, path: string, text: string): Promise<string[]> {
+   const toolCallId = `write-${path}`;
+   const input = { file_path: path, content: text };
+   await runtime.ingest({ kind: "call", eventId: `call-${path}`, sessionId, toolCallId, toolName: "Write", input, effect: effectOf("Write", input) });
+   await mkdir(join(path, ".."), { recursive: true });
+   await writeFile(path, text);
+-  return await runtime.ingest({ kind: "result", eventId: `result-${path}`, sessionId, toolCallId, toolName: "Write", output: "ok" });
+-}
+-
+-/**
+- * The lines naming a file of the steers that `atResult`, a tool call's result, and the turn's end `eventId` after it
+- * bring. A result waits up to a second for its call's checks (`HOOK_EDIT_CHECK_MS`); the turn's end waits for every
+- * check of the session, so a slower one steers by then.
+- */
+-async function steersByTurnEnd(runtime: RerailRuntime, sessionId: string, eventId: string, atResult: readonly { content: string }[]): Promise<string[]> {
+-  const atTurnEnd = await runtime.ingest({ kind: "turn-end", eventId, sessionId, text: "" });
+-  return [...atResult, ...atTurnEnd].flatMap(delivery => delivery.content.split("\n").filter(line => line.includes("No print")));
+-}
+-
+-/** Writes `text` to `path` in a Write tool call of `sessionId`, then ends the turn; the steers' lines (`steersByTurnEnd`). */
+-async function write(runtime: RerailRuntime, sessionId: string, path: string, text: string): Promise<string[]> {
+-  return await steersByTurnEnd(runtime, sessionId, `turn-${path}`, await writeCall(runtime, sessionId, path, text));
++  const deliveries = await runtime.ingest({ kind: "result", eventId: `result-${path}`, sessionId, toolCallId, toolName: "Write", output: "ok" });
++  return deliveries.flatMap(delivery => delivery.content.split("\n").filter(line => line.includes("No print")));
+ }
+ 
+-/**
+- * Writes `text` to `path` from a shell command of `sessionId`, which the session's walk finds at the command's result,
+- * then ends the turn; the steers' lines (`steersByTurnEnd`).
+- */
++/** Writes `text` to `path` from a shell command of `sessionId`, which the session's walk finds at the command's result. */
+ async function shellWrite(runtime: RerailRuntime, sessionId: string, path: string, text: string): Promise<string[]> {
+   const toolCallId = `shell-${path}`;
+   await runtime.ingest({
+@@ -103,8 +86,8 @@ async function shellWrite(runtime: RerailRuntime, sessionId: string, path: strin
+     effect: { kind: "command", command: "./write.sh", shell: "posix", background: false },
+   });
+   await writeFile(path, text);
+-  const atResult = await runtime.ingest({ kind: "result", eventId: `result-${toolCallId}`, sessionId, toolCallId, toolName: "Bash", output: "" });
+-  return await steersByTurnEnd(runtime, sessionId, `turn-${toolCallId}`, atResult);
++  const deliveries = await runtime.ingest({ kind: "result", eventId: `result-${toolCallId}`, sessionId, toolCallId, toolName: "Bash", output: "" });
++  return deliveries.flatMap(delivery => delivery.content.split("\n").filter(line => line.includes("No print")));
+ }
+ 
+ /** The one object of `type` among a spy's `this` values: the runtime's own. */
+@@ -136,8 +119,8 @@ describe("a runtime's checkout lookups", () => {
+       // its way up. The session works in each worktree first: its first call there records the worktree, and each
+       // checkout recorded drops every answer kept, so the deep writes after are what is kept.
+       await instanceOf(opens.mock.contexts, CodeRuleBridge).settleWorktreeWalk();
+-      for (const worktree of worktrees) await writeCall(runtime, session.sessionId, join(worktree, "z.py"), "z = 1\n");
+-      for (const checkout of [main, ...worktrees]) await writeCall(runtime, session.sessionId, join(checkout, ...FOLDERS.at(-1)!, "y.py"), "y = 1\n");
++      for (const worktree of worktrees) await write(runtime, session.sessionId, join(worktree, "z.py"), "z = 1\n");
++      for (const checkout of [main, ...worktrees]) await write(runtime, session.sessionId, join(checkout, ...FOLDERS.at(-1)!, "y.py"), "y = 1\n");
+       expect(owners.cachedFolders()).toBeGreaterThanOrEqual(checkouts * FOLDERS.length);
+ 
+       await runtime.ingest({ kind: "session-end", eventId: "end", sessionId: session.sessionId });
+diff --git a/test/runtime/unresolved-calls.test.ts b/test/runtime/unresolved-calls.test.ts
+index 904acd80efe1..b1c253a30002 100644
+--- a/test/runtime/unresolved-calls.test.ts
++++ b/test/runtime/unresolved-calls.test.ts
+@@ -163,11 +163,8 @@ describe("a tool call whose result never comes", () => {
+ // subagent in the background: the main agent may stop while a subagent's write still waits for its result.
+ describe("a subagent's tool call still waiting when the main agent stops", () => {
+   const subagentWrite = (root: string, sessionId: string) => ({ ...writeCall(root, sessionId), agentId: "agent-a" });
+-  // A result waits up to a second for its call's checks (`HOOK_EDIT_CHECK_MS`); the subagent's stop waits for every check
+-  // of the session, so a slower one steers the subagent by then.
+-  const subagentStop = (sessionId: string) => ({ kind: "agent-stop" as const, eventId: "agent-stop", sessionId, agentId: "agent-a" });
+ 
+-  it("is checked at its own result, which comes after the main agent's stop, and steers by the subagent's stop", async () => {
++  it("is checked at its own result, which comes after the stop, and steers there", async () => {
+     const { root, open, findings } = await checkout();
+     const runtime = await open("parent");
+     try {
+@@ -176,9 +173,8 @@ describe("a subagent's tool call still waiting when the main agent stops", () =>
+       await writeFile(join(root, "a.py"), "NEEDLE\n");
+ 
+       const atResult = await runtime.ingest({ kind: "result", eventId: "write-result", sessionId: "parent", toolCallId: "write", toolName: "Write", output: "" });
+-      const atStop = await runtime.ingest(subagentStop("parent"));
+ 
+-      expect([...atResult, ...atStop]).toEqual([expect.objectContaining({ content: expect.stringContaining("No needle") })]);
++      expect(atResult).toEqual([expect.objectContaining({ content: expect.stringContaining("No needle") })]);
+       expect(findings()).toEqual(["a.py"]);
+     } finally {
+       await runtime.dispose();
+@@ -242,9 +238,8 @@ describe("a subagent's tool call still waiting when the main agent stops", () =>
+     try {
+       await writeFile(join(root, "a.py"), "NEEDLE\n");
+       const atResult = await reopened.ingest({ kind: "result", eventId: "write-result", sessionId: "parent", toolCallId: "write", toolName: "Write", output: "" });
+-      const atStop = await reopened.ingest(subagentStop("parent"));
+ 
+-      expect([...atResult, ...atStop]).toEqual([expect.objectContaining({ content: expect.stringContaining("No needle") })]);
++      expect(atResult).toEqual([expect.objectContaining({ content: expect.stringContaining("No needle") })]);
+     } finally {
+       await reopened.dispose();
+     }
+diff --git a/src/runtime/runtime.ts b/src/runtime/runtime.ts
+index 6b20d95c4e51..ab00b0557e86 100644
+--- a/src/runtime/runtime.ts
++++ b/src/runtime/runtime.ts
+@@ -519,7 +519,7 @@ interface PendingCodeRuleCall {
+  * the agent's own call to be begun again at a reopen. Each call kept is marked as having outlived this yield.
+  */
+ function takeUnanswered(pending: PendingCodeRuleCall[], sessionEnds: boolean): PendingCodeRuleCall[] {
+-  const due = sessionEnds ? [...pending] : pending.filter(call => call.agentId === undefined || call.outlivedYield === true);
++  const due = sessionEnds || pending.length > 0 ? [...pending] : [];
+   const kept = pending.filter(call => !due.includes(call));
+   pending.splice(0, pending.length, ...kept);
+   for (const call of kept) call.outlivedYield = true;

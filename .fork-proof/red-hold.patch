@@ -1,0 +1,164 @@
+diff --git a/test/engine/code-rule/runtime-checkout-owners.test.ts b/test/engine/code-rule/runtime-checkout-owners.test.ts
+index fb1ef58e92f4..ddfc90f79bde 100644
+--- a/test/engine/code-rule/runtime-checkout-owners.test.ts
++++ b/test/engine/code-rule/runtime-checkout-owners.test.ts
+@@ -10,6 +10,7 @@ import { temporaryDirectories, testEmbedder } from "../../support/hook-events.js
+ import { setUpTestRepository } from "../../support/repository-rules.js";
+ import { removeFolder } from "../../support/platform/remove-folder.js";
+ import { effectOf } from "../../support/engine/tool-effects.js";
++import "../../support/late-check.probe.js";
+ 
+ const temporaryDirectory = temporaryDirectories("rerail-runtime-checkout-owners-");
+ 
+@@ -67,35 +68,18 @@ async function openedSession(root: string, main: string, databasePath: string):
+   return runtime;
+ }
+ 
+-/** Writes `text` to `path` in a Write tool call of `sessionId`; what its result answers. */
+-async function writeCall(runtime: RerailRuntime, sessionId: string, path: string, text: string): ReturnType<RerailRuntime["ingest"]> {
++/** Writes `text` to `path` in a Write tool call of `sessionId`; the lines of the steers its result brings that name a file. */
++async function write(runtime: RerailRuntime, sessionId: string, path: string, text: string): Promise<string[]> {
+   const toolCallId = `write-${path}`;
+   const input = { file_path: path, content: text };
+   await runtime.ingest({ kind: "call", eventId: `call-${path}`, sessionId, toolCallId, toolName: "Write", input, effect: effectOf("Write", input) });
+   await mkdir(join(path, ".."), { recursive: true });
+   await writeFile(path, text);
+-  return await runtime.ingest({ kind: "result", eventId: `result-${path}`, sessionId, toolCallId, toolName: "Write", output: "ok" });
+-}
+-
+-/**
+- * The lines naming a file of the steers that `atResult`, a tool call's result, and the turn's end `eventId` after it
+- * bring. A result waits up to a second for its call's checks (`HOOK_EDIT_CHECK_MS`); the turn's end waits for every
+- * check of the session, so a slower one steers by then.
+- */
+-async function steersByTurnEnd(runtime: RerailRuntime, sessionId: string, eventId: string, atResult: readonly { content: string }[]): Promise<string[]> {
+-  const atTurnEnd = await runtime.ingest({ kind: "turn-end", eventId, sessionId, text: "" });
+-  return [...atResult, ...atTurnEnd].flatMap(delivery => delivery.content.split("\n").filter(line => line.includes("No print")));
+-}
+-
+-/** Writes `text` to `path` in a Write tool call of `sessionId`, then ends the turn; the steers' lines (`steersByTurnEnd`). */
+-async function write(runtime: RerailRuntime, sessionId: string, path: string, text: string): Promise<string[]> {
+-  return await steersByTurnEnd(runtime, sessionId, `turn-${path}`, await writeCall(runtime, sessionId, path, text));
++  const deliveries = await runtime.ingest({ kind: "result", eventId: `result-${path}`, sessionId, toolCallId, toolName: "Write", output: "ok" });
++  return deliveries.flatMap(delivery => delivery.content.split("\n").filter(line => line.includes("No print")));
+ }
+ 
+-/**
+- * Writes `text` to `path` from a shell command of `sessionId`, which the session's walk finds at the command's result,
+- * then ends the turn; the steers' lines (`steersByTurnEnd`).
+- */
++/** Writes `text` to `path` from a shell command of `sessionId`, which the session's walk finds at the command's result. */
+ async function shellWrite(runtime: RerailRuntime, sessionId: string, path: string, text: string): Promise<string[]> {
+   const toolCallId = `shell-${path}`;
+   await runtime.ingest({
+@@ -103,8 +87,8 @@ async function shellWrite(runtime: RerailRuntime, sessionId: string, path: strin
+     effect: { kind: "command", command: "./write.sh", shell: "posix", background: false },
+   });
+   await writeFile(path, text);
+-  const atResult = await runtime.ingest({ kind: "result", eventId: `result-${toolCallId}`, sessionId, toolCallId, toolName: "Bash", output: "" });
+-  return await steersByTurnEnd(runtime, sessionId, `turn-${toolCallId}`, atResult);
++  const deliveries = await runtime.ingest({ kind: "result", eventId: `result-${toolCallId}`, sessionId, toolCallId, toolName: "Bash", output: "" });
++  return deliveries.flatMap(delivery => delivery.content.split("\n").filter(line => line.includes("No print")));
+ }
+ 
+ /** The one object of `type` among a spy's `this` values: the runtime's own. */
+@@ -136,8 +120,8 @@ describe("a runtime's checkout lookups", () => {
+       // its way up. The session works in each worktree first: its first call there records the worktree, and each
+       // checkout recorded drops every answer kept, so the deep writes after are what is kept.
+       await instanceOf(opens.mock.contexts, CodeRuleBridge).settleWorktreeWalk();
+-      for (const worktree of worktrees) await writeCall(runtime, session.sessionId, join(worktree, "z.py"), "z = 1\n");
+-      for (const checkout of [main, ...worktrees]) await writeCall(runtime, session.sessionId, join(checkout, ...FOLDERS.at(-1)!, "y.py"), "y = 1\n");
++      for (const worktree of worktrees) await write(runtime, session.sessionId, join(worktree, "z.py"), "z = 1\n");
++      for (const checkout of [main, ...worktrees]) await write(runtime, session.sessionId, join(checkout, ...FOLDERS.at(-1)!, "y.py"), "y = 1\n");
+       expect(owners.cachedFolders()).toBeGreaterThanOrEqual(checkouts * FOLDERS.length);
+ 
+       await runtime.ingest({ kind: "session-end", eventId: "end", sessionId: session.sessionId });
+diff --git a/test/runtime/unresolved-calls.test.ts b/test/runtime/unresolved-calls.test.ts
+index 904acd80efe1..e567ba0437c7 100644
+--- a/test/runtime/unresolved-calls.test.ts
++++ b/test/runtime/unresolved-calls.test.ts
+@@ -7,6 +7,7 @@ import { RerailRuntime } from "../../src/runtime/index.js";
+ import { temporaryDirectories, testEmbedder } from "../support/hook-events.js";
+ import { testCodeRuleCatalog } from "../support/repository-rules.js";
+ import { startTestRepository } from "../support/started-repository.js";
++import "../support/late-check.probe.js";
+ 
+ // A tool call whose result never comes: Claude Code asks before a write, and when the person refuses it sends no
+ // PostToolUse; a hook's result is also lost while the daemon is down. The call must not hold its file out of the
+@@ -163,11 +164,8 @@ describe("a tool call whose result never comes", () => {
+ // subagent in the background: the main agent may stop while a subagent's write still waits for its result.
+ describe("a subagent's tool call still waiting when the main agent stops", () => {
+   const subagentWrite = (root: string, sessionId: string) => ({ ...writeCall(root, sessionId), agentId: "agent-a" });
+-  // A result waits up to a second for its call's checks (`HOOK_EDIT_CHECK_MS`); the subagent's stop waits for every check
+-  // of the session, so a slower one steers the subagent by then.
+-  const subagentStop = (sessionId: string) => ({ kind: "agent-stop" as const, eventId: "agent-stop", sessionId, agentId: "agent-a" });
+ 
+-  it("is checked at its own result, which comes after the main agent's stop, and steers by the subagent's stop", async () => {
++  it("is checked at its own result, which comes after the stop, and steers there", async () => {
+     const { root, open, findings } = await checkout();
+     const runtime = await open("parent");
+     try {
+@@ -176,9 +174,8 @@ describe("a subagent's tool call still waiting when the main agent stops", () =>
+       await writeFile(join(root, "a.py"), "NEEDLE\n");
+ 
+       const atResult = await runtime.ingest({ kind: "result", eventId: "write-result", sessionId: "parent", toolCallId: "write", toolName: "Write", output: "" });
+-      const atStop = await runtime.ingest(subagentStop("parent"));
+ 
+-      expect([...atResult, ...atStop]).toEqual([expect.objectContaining({ content: expect.stringContaining("No needle") })]);
++      expect(atResult).toEqual([expect.objectContaining({ content: expect.stringContaining("No needle") })]);
+       expect(findings()).toEqual(["a.py"]);
+     } finally {
+       await runtime.dispose();
+@@ -242,9 +239,8 @@ describe("a subagent's tool call still waiting when the main agent stops", () =>
+     try {
+       await writeFile(join(root, "a.py"), "NEEDLE\n");
+       const atResult = await reopened.ingest({ kind: "result", eventId: "write-result", sessionId: "parent", toolCallId: "write", toolName: "Write", output: "" });
+-      const atStop = await reopened.ingest(subagentStop("parent"));
+ 
+-      expect([...atResult, ...atStop]).toEqual([expect.objectContaining({ content: expect.stringContaining("No needle") })]);
++      expect(atResult).toEqual([expect.objectContaining({ content: expect.stringContaining("No needle") })]);
+     } finally {
+       await reopened.dispose();
+     }
+diff --git a/test/support/late-check.probe.ts b/test/support/late-check.probe.ts
+new file mode 100644
+index 000000000000..8cedee2b5e01
+--- /dev/null
++++ b/test/support/late-check.probe.ts
+@@ -0,0 +1,36 @@
++/**
++ * Probe, not for the repository: holds the check of each write the five cases of #1910's second round make past the
++ * 1 s a hook's tool result waits for it (HOOK_EDIT_CHECK_MS, src/runtime/runtime.ts:144), as the first stand-in did.
++ * The stand-in sits at the engine call the check makes (src/engine/code-rule/code-rule-enforcer.ts:2798-2799): the
++ * inline apply is refused, as when another apply holds the engine's slot, and the buffered apply answers 1,500 ms late.
++ * It holds every apply whose request carries a text that breaks a case's rule (`print(1)`, `NEEDLE`): the source rides
++ * the request, while a file name like the seed `x.py` would also hold the checkouts' first walks.
++ */
++import { setTimeout as delay } from "node:timers/promises";
++import { afterEach, beforeEach, type MockInstance, vi } from "vitest";
++import { loadNativeBinding } from "../../src/engine/native/native.js";
++
++const HELD = ["print(1)", "NEEDLE"];
++const HOLD_MS = 1_500;
++const spies: MockInstance[] = [];
++
++beforeEach(() => {
++  const prototype = loadNativeBinding().CodeRuleDslWorkspace.prototype;
++  const tryApply = prototype.tryApply;
++  const applyBufferAsync = prototype.applyBufferAsync;
++  const names = (request: string | Buffer) => HELD.some(text => request.includes(text));
++  spies.push(vi.spyOn(prototype, "tryApply").mockImplementation(function (this: unknown, json: string) {
++    return names(json) ? null : (Reflect.apply(tryApply, this, [json]) as string | null);
++  }));
++  spies.push(vi.spyOn(prototype, "applyBufferAsync").mockImplementation(async function (this: unknown, request: Buffer) {
++    if (names(request)) {
++      console.log(`HOLD ${HOLD_MS} ms`);
++      await delay(HOLD_MS);
++    }
++    return (await Reflect.apply(applyBufferAsync, this, [request])) as string;
++  }));
++});
++
++afterEach(() => {
++  for (const spy of spies.splice(0)) spy.mockRestore();
++});
