@@ -27,8 +27,6 @@ const TWO_BRANCH_FILE_BYTES = 23;
 const COMMAND_FILES = ["h0.py", "h1.py", "h2.py", "h3.py", "h4.py", "h5.py"];
 /** Files of the same size another writer leaves in the worktree's `src/` before the command (`CommandLook.others`). */
 const OTHER_FILES = ["g0.py", "g1.py", "g2.py", "g3.py", "g4.py", "g5.py"];
-/** A queue wait past the file's `testTimeout`, so the next part has to wait for every take. */
-const UNREACHED_WAIT_MS = 600_000;
 /** Files under `src/` a walk reads one after another: each in a folder of its own, below the one before. */
 const CHAIN_FILES = ["c0/f6.py", "c0/c1/f7.py", "c0/c1/c2/f8.py"];
 
@@ -282,7 +280,7 @@ describe("WorktreeWalks", () => {
     const { main, checkouts, worktrees: [worktree, other] } = await repository(["w", "v"]);
     const files = [...TWO_BRANCH_FILES, ...CHAIN_FILES].map(name => join(worktree!, "src", name));
     await writeSame(files);
-    const walks = new WorktreeWalks({ gapMs: 0, textBytes: 2 * TWO_BRANCH_FILE_BYTES, takeWaitMs: UNREACHED_WAIT_MS });
+    const walks = new WorktreeWalks({ gapMs: 0, textBytes: 2 * TWO_BRANCH_FILE_BYTES });
     const takes = heldTakes(walks);
     const first = await session(main, checkouts, walks, { works: [main] });
     const second = await session(other!, checkouts, takes.walks, { works: [other!] });
@@ -1067,7 +1065,7 @@ async function afterSwitch({ writer, run }: AfterSwitch, chosen?: string) {
   await threeBranches(main);
   git(main, "worktree", "add", "--quiet", "-b", "w", worktree);
   checkouts.push(worktree);
-  const walks = new WorktreeWalks({ gapMs: 0, takeWaitMs: UNREACHED_WAIT_MS, ...(chosen === undefined ? { textBytes: 2 * TWO_BRANCH_FILE_BYTES } : {}) });
+  const walks = new WorktreeWalks({ gapMs: 0, ...(chosen === undefined ? { textBytes: 2 * TWO_BRANCH_FILE_BYTES } : {}) });
   const takes = heldTakes(walks);
   const seer = await session(main, checkouts, takes.walks);
   const read = (file: string): boolean => reads.has(join(worktree, "src", file));
@@ -1111,8 +1109,7 @@ interface CommandLook {
 /**
  * What the session meets after `command`, with walks that take change notices as the daemon's do and whose room for text
  * is `textBytes` (the default when none): the most text the walks held at once (`heldTexts`), how many times each file
- * of `read` was read, and each edit the session audited, by path. Even with no time to wait behind another caller, the
- * walk must wait out the take's own reads, Git verdicts and audits.
+ * of `read` was read, and each edit the session audited, by path.
  */
 async function commandLook({ known, others, read, run }: CommandLook, textBytes?: number) {
   const { main, checkouts } = await repository([]);
@@ -1125,7 +1122,7 @@ async function commandLook({ known, others, read, run }: CommandLook, textBytes?
   if (known) added();
   const watch = new StampTreeWatch();
   const notices = new WorktreeNotices({ treeWatch: watch, platform: "darwin" });
-  const walks = new WorktreeWalks({ gapMs: 0, notices, takeWaitMs: 0, ...(textBytes === undefined ? {} : { textBytes }) });
+  const walks = new WorktreeWalks({ gapMs: 0, notices, ...(textBytes === undefined ? {} : { textBytes }) });
   const held = heldTexts(walks);
   const seer = await session(main, checkouts, held.walks);
   if (!known) added();
@@ -1268,7 +1265,7 @@ async function pacedLook() {
   const { main, checkouts, worktrees } = await repository(["w"]);
   const worktree = worktrees[0]!;
   vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
-  const walks = new WorktreeWalks({ gapMs: 5, textBytes: 2 * TWO_BRANCH_FILE_BYTES, takeWaitMs: 10 });
+  const walks = new WorktreeWalks({ gapMs: 5, textBytes: 2 * TWO_BRANCH_FILE_BYTES });
   const watching = vi.spyOn(walks, "watch");
   const held = heldTexts(walks);
   const takes = heldTakes(held.walks);

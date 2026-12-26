@@ -2882,8 +2882,6 @@ export class CodeRuleBridge {
   #claimant: string | undefined;
   #revision = 0;
   #queue: Promise<void> = Promise.resolve();
-  /** Calls on this session's lane, including the one running. */
-  #queued = 0;
   #discovery: SourceDiscovery | undefined;
   /** The reader state a `close` is leaving, so a second `close` meanwhile does nothing. */
   #closing: SourceDiscovery | undefined;
@@ -5749,8 +5747,7 @@ export class CodeRuleBridge {
     let failure: unknown;
     const run = async (target: CodeRuleBridge, handed: readonly CodeRuleEdit[], work: () => Promise<void>): Promise<void> => {
       try {
-        // The target owns the lane, but it is the reader's take that waits for it.
-        await target.#enqueue(work, walk.inSession ? undefined : discovery.worktrees.watch);
+        await target.#enqueue(work);
       } catch (error) {
         failure ??= error;
         // A rejected evaluator submission is not an observation we have enforced: the next walk finds these again.
@@ -7081,12 +7078,9 @@ export class CodeRuleBridge {
     return this.#sessionId;
   }
 
-  async #enqueue<T>(operation: () => Promise<T>, take?: WorktreeWatch): Promise<T> {
-    if (this.#queued > 0) take?.queuedBehind(this.#queue);
-    this.#queued++;
+  async #enqueue<T>(operation: () => Promise<T>): Promise<T> {
     const pending = this.#queue.then(operation, operation);
-    const done = (): void => { this.#queued--; };
-    this.#queue = pending.then(done, done);
+    this.#queue = pending.then(() => undefined, () => undefined);
     return await pending;
   }
 }
