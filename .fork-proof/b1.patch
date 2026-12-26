@@ -1,0 +1,22 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index 6e64229f7aaf..d9f312417fcf 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -525,7 +525,7 @@ function gitRevisions(path: string, ask: BlobAsk): string[] {
+   const revisions = ask.index ? [`:./${path}`] : [];
+   revisions.push(`:2:./${path}`, `:3:./${path}`);
+   const written = writtenRevision(ask, path);
+-  if (written !== undefined) revisions.push(written);
++  if (written !== undefined) revisions.push(written, `HEAD:./${path}`);
+   if (ask.before !== undefined) revisions.push(`${ask.before}:./${path}`);
+   return revisions;
+ }
+@@ -569,7 +569,7 @@ function removedByGit(view: GitView, path: string): boolean {
+  */
+ function holdsGitBlob(view: GitView, path: string, after: string): boolean {
+   const written = writtenRevision(view, path);
+-  return (written !== undefined && holdsBlob(view, path, written, after)) || (view.stopped && holdsBlob(view, path, `:./${path}`, after));
++  return (written !== undefined && holdsBlob(view, path, `HEAD:./${path}`, after)) || (view.stopped && holdsBlob(view, path, `:./${path}`, after));
+ }
+ /**
+  * The text the change was made from, when it held the file's blob at `before`: the one Git's last write left, unless
