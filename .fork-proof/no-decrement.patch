@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -6953,7 +6953,7 @@
+     if (this.#queued > 0) take?.queuedBehind(this.#queue);
+     this.#queued++;
+     const pending = this.#queue.then(operation, operation);
+-    const done = (): void => { this.#queued--; };
++    const done = (): void => {  };
+     this.#queue = pending.then(done, done);
+     return await pending;
+   }

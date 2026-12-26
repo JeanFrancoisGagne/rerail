@@ -1,0 +1,13 @@
+build	900	-	npm run build:js
+source	300	build	bash "$STEP_FILES/verify-source.sh" HEAD
+always-busy	900	source	bash "$STEP_FILES/whole.sh" always-busy.patch
+no-decrement	900	source	bash "$STEP_FILES/whole.sh" no-decrement.patch
+no-finish	900	source	bash "$STEP_FILES/whole.sh" no-finish.patch
+no-idle	900	source	bash "$STEP_FILES/whole.sh" no-idle.patch
+no-close-guard	900	source	bash "$STEP_FILES/whole.sh" no-close-guard.patch
+no-injection	900	source	bash "$STEP_FILES/whole.sh" no-injection.patch
+no-stop	900	source	bash "$STEP_FILES/whole.sh" no-stop.patch
+no-charge	900	source	bash "$STEP_FILES/whole.sh" no-charge.patch
+no-late	900	source	bash "$STEP_FILES/whole.sh" no-late.patch
+no-detach	900	source	bash "$STEP_FILES/whole.sh" no-detach.patch
+no-session-guard	900	source	bash "$STEP_FILES/whole.sh" no-session-guard.patch

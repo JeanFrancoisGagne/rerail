@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -1103,7 +1103,7 @@
+     };
+     if (ahead !== undefined) watching.countWait(ahead);
+     await Promise.race([taking, expired.promise]);
+-    watching.countWait = undefined;
++    
+   }
+ 
+   /** Each open session's part in the walk beginning now; one that cannot say has its request dropped. */

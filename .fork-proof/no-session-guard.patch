@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -5614,7 +5614,7 @@
+     const run = async (target: CodeRuleBridge, handed: readonly CodeRuleEdit[], work: () => Promise<void>): Promise<void> => {
+       try {
+         // The target owns the lane, but it is the reader's take that waits for it.
+-        await target.#enqueue(work, walk.inSession ? undefined : discovery.worktrees.watch);
++        await target.#enqueue(work, discovery.worktrees.watch);
+       } catch (error) {
+         failure ??= error;
+         // A rejected evaluator submission is not an observation we have enforced: the next walk finds these again.

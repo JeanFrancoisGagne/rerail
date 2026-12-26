@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -1098,7 +1098,7 @@
+       void previous.then(() => {
+         clearTimeout(timer);
+         left -= pacingNow() - start;
+-        if (left <= 0) expired.resolve();
++        
+       });
+     };
+     if (ahead !== undefined) watching.countWait(ahead);
