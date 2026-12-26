@@ -1,0 +1,11 @@
+--- a/test/engine/support/pack-suite.ts
++++ b/test/engine/support/pack-suite.ts
+@@ -86,7 +86,7 @@
+     if (own.length > 0) {
+       const checks = dealt % RERAIL_PACK_FILES === file - 1;
+       if (checks) own.push(...listed.filter(rule => !rule.document.endsWith(".rerail")).map(rule => rule.id));
+-      parts.push({ id, rules: own, checks });
++      parts.push({ id, rules: checks ? own : [], checks });
+     }
+     dealt += rerail.length;
+   }

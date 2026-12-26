@@ -1,0 +1,11 @@
+--- a/conformance/pack-validation.ts
++++ b/conformance/pack-validation.ts
+@@ -1657,7 +1657,7 @@
+     if (result !== undefined) compiled.set(rule.id, result);
+   }
+   const read = { pack, packJson, compiled };
+-  await checkRerailRules(validation, read, loadPorts(validation));
++
+   return { rules: ruleResults(read, failures) };
+ }
+ 

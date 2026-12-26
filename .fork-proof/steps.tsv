@@ -1,0 +1,132 @@
+build	1200	-	nice -n 19 npm run build:js
+verify	1200	build	bash "$STEP_FILES/verify-source.sh" HEAD && git diff --exit-code HEAD -- test conformance scripts/generate/tests docs/adding-rules-to-a-pack.md && test ! -e test/cli/cli-dispatch.test.ts
+pack-data	1200	verify	test -d .rerail/pack-data/archives || { printf "%s\n" "Restore the locked archives as in the unit job before running the proof."; exit 2; }; nice -n 19 npm run fixtures:pull
+cost	1200	pack-data	nice -n 19 bash "$STEP_FILES/probe-patch.sh" cost.patch nice -n 19 node --import tsx "$STEP_FILES/cost.mjs"
+validate	1200	pack-data	bash "$STEP_FILES/verify-source.sh" HEAD && git diff --exit-code HEAD -- test conformance scripts/generate/tests docs/adding-rules-to-a-pack.md && test ! -e test/cli/cli-dispatch.test.ts && nice -n 19 npx vitest run --maxWorkers="$STEP_JOBS" test/engine/catalog/packs-validation/rerail-rules-examples-and-range.test.ts
+partition	1200	pack-data	bash "$STEP_FILES/verify-source.sh" HEAD && git diff --exit-code HEAD -- test conformance scripts/generate/tests docs/adding-rules-to-a-pack.md && test ! -e test/cli/cli-dispatch.test.ts && nice -n 19 npx vitest run --maxWorkers="$STEP_JOBS" test/engine/catalog/packs.test.ts -t "the packs with rules written in .rerail"
+sql-green	1200	pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run --maxWorkers="$STEP_JOBS" test/engine/catalog/packs-rerail/ -t '^pack sql '
+count-before	1200	sql-green	nice -n 19 bash "$STEP_FILES/probe-patch.sh" count-before.patch bash "$STEP_FILES/count.sh" 16
+count-after	1200	sql-green	nice -n 19 bash "$STEP_FILES/probe-patch.sh" count-after.patch bash "$STEP_FILES/count.sh" 1
+reverse-whole	1200	validate	nice -n 19 bash "$STEP_FILES/probe-patch.sh" whole.patch bash "$STEP_FILES/judge-mutant.sh" whole
+reverse-rule	1200	validate	nice -n 19 bash "$STEP_FILES/probe-patch.sh" rule.patch bash "$STEP_FILES/judge-mutant.sh" rule
+reverse-subset	1200	validate	nice -n 19 bash "$STEP_FILES/probe-patch.sh" subset.patch bash "$STEP_FILES/judge-mutant.sh" subset
+reverse-omitted	1200	validate	nice -n 19 bash "$STEP_FILES/probe-patch.sh" omitted.patch bash "$STEP_FILES/judge-mutant.sh" omitted
+reverse-empty	1200	validate	nice -n 19 bash "$STEP_FILES/probe-patch.sh" empty.patch bash "$STEP_FILES/judge-mutant.sh" empty
+reverse-selected	1200	validate	nice -n 19 bash "$STEP_FILES/probe-patch.sh" selected.patch bash "$STEP_FILES/judge-mutant.sh" selected
+reverse-partition	1200	partition	nice -n 19 bash "$STEP_FILES/probe-patch.sh" partition.patch bash "$STEP_FILES/judge-mutant.sh" partition
+cases-main	1200	partition	nice -n 19 bash "$STEP_FILES/probe-patch.sh" main.patch bash "$STEP_FILES/case.sh" main
+cases-head	1200	cases-main	bash "$STEP_FILES/verify-source.sh" HEAD && git diff --exit-code HEAD -- test conformance scripts/generate/tests docs/adding-rules-to-a-pack.md && test ! -e test/cli/cli-dispatch.test.ts && bash "$STEP_FILES/case.sh" head
+before-times	1200	pack-data	bash "$STEP_FILES/verify-source.sh" HEAD && git diff --exit-code HEAD -- test conformance scripts/generate/tests docs/adding-rules-to-a-pack.md && test ! -e test/cli/cli-dispatch.test.ts
+packs-head-1	4800	before-times	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; bash "$STEP_FILES/verify-source.sh" HEAD && git diff --exit-code HEAD -- test conformance scripts/generate/tests docs/adding-rules-to-a-pack.md && test ! -e test/cli/cli-dispatch.test.ts && nice -n 19 npx vitest run --maxWorkers="$STEP_JOBS" --reporter=default --reporter=json --outputFile.json="$STEP_OUT.json" test/engine/catalog/packs-rerail/
+packs-main-1	4800	packs-head-1	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 bash "$STEP_FILES/probe-patch.sh" main.patch nice -n 19 npx vitest run --maxWorkers="$STEP_JOBS" --reporter=default --reporter=json --outputFile.json="$STEP_OUT.json" test/engine/catalog/packs-rerail/
+packs-head-2	4800	before-times	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; bash "$STEP_FILES/verify-source.sh" HEAD && git diff --exit-code HEAD -- test conformance scripts/generate/tests docs/adding-rules-to-a-pack.md && test ! -e test/cli/cli-dispatch.test.ts && nice -n 19 npx vitest run --maxWorkers="$STEP_JOBS" --reporter=default --reporter=json --outputFile.json="$STEP_OUT.json" test/engine/catalog/packs-rerail/
+packs-main-2	4800	packs-head-2	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 bash "$STEP_FILES/probe-patch.sh" main.patch nice -n 19 npx vitest run --maxWorkers="$STEP_JOBS" --reporter=default --reporter=json --outputFile.json="$STEP_OUT.json" test/engine/catalog/packs-rerail/
+packs-head-3	4800	before-times	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; bash "$STEP_FILES/verify-source.sh" HEAD && git diff --exit-code HEAD -- test conformance scripts/generate/tests docs/adding-rules-to-a-pack.md && test ! -e test/cli/cli-dispatch.test.ts && nice -n 19 npx vitest run --maxWorkers="$STEP_JOBS" --reporter=default --reporter=json --outputFile.json="$STEP_OUT.json" test/engine/catalog/packs-rerail/
+packs-main-3	4800	packs-head-3	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 bash "$STEP_FILES/probe-patch.sh" main.patch nice -n 19 npx vitest run --maxWorkers="$STEP_JOBS" --reporter=default --reporter=json --outputFile.json="$STEP_OUT.json" test/engine/catalog/packs-rerail/
+packs-summary	1200	packs-head-1,packs-main-1,packs-head-2,packs-main-2,packs-head-3,packs-main-3	python3 -I -B "$STEP_FILES/sums.py" "$STEP_OUT"
+restored	1200	build	bash "$STEP_FILES/verify-source.sh" HEAD && git diff --exit-code HEAD -- test conformance scripts/generate/tests docs/adding-rules-to-a-pack.md && test ! -e test/cli/cli-dispatch.test.ts
+importers-head	7200	restored,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run --maxWorkers="$STEP_JOBS" $(<"$STEP_FILES/importers-head.txt")
+importers-main	7200	importers-head	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 bash "$STEP_FILES/probe-patch.sh" main.patch nice -n 19 npx vitest run --maxWorkers="$STEP_JOBS" $(<"$STEP_FILES/importers-main.txt")
+after-importers	1200	build	bash "$STEP_FILES/verify-source.sh" HEAD && git diff --exit-code HEAD -- test conformance scripts/generate/tests docs/adding-rules-to-a-pack.md && test ! -e test/cli/cli-dispatch.test.ts
+gen-green	900	after-importers	nice -n 19 npx vitest run test/scripts/unit-test-times.test.mjs test/support/upgrade/seed-shares.test.ts test/support/shards/unit-test-times.test.mjs
+m-text-sort	900	gen-green	nice -n 19 bash "$STEP_FILES/probe-patch.sh" m-text-sort.patch bash "$STEP_FILES/judge.sh" m-text-sort failed
+m-cut-all	900	gen-green	nice -n 19 bash "$STEP_FILES/probe-patch.sh" m-cut-all.patch bash "$STEP_FILES/judge.sh" m-cut-all failed
+m-text-sort-old-case	900	gen-green	nice -n 19 bash "$STEP_FILES/probe-patch.sh" m-text-sort-old-case.patch bash "$STEP_FILES/judge.sh" m-text-sort-old-case passed
+m-cut-all-old-case	900	gen-green	nice -n 19 bash "$STEP_FILES/probe-patch.sh" m-cut-all-old-case.patch bash "$STEP_FILES/judge.sh" m-cut-all-old-case passed
+dispatch-beside-1	3600	after-importers	nice -n 19 npx vitest run --maxWorkers=$STEP_JOBS test/cli/dispatch/experiments-off.test.ts test/cli/dispatch/bad-arguments-usage.test.ts test/cli/dispatch/bad-arguments.test.ts test/cli/dispatch/help-and-answers.test.ts
+dispatch-alone-1-experiments-off	1800	after-importers	nice -n 19 npx vitest run test/cli/dispatch/experiments-off.test.ts
+dispatch-alone-1-bad-arguments-usage	1800	after-importers	nice -n 19 npx vitest run test/cli/dispatch/bad-arguments-usage.test.ts
+dispatch-alone-1-bad-arguments	1800	after-importers	nice -n 19 npx vitest run test/cli/dispatch/bad-arguments.test.ts
+dispatch-alone-1-help-and-answers	1800	after-importers	nice -n 19 npx vitest run test/cli/dispatch/help-and-answers.test.ts
+status-beside-1	3600	after-importers	nice -n 19 npx vitest run --maxWorkers=$STEP_JOBS test/cli/status/status-cli.test.ts test/cli/status/status-connected-agents.test.ts
+status-alone-1-status-cli	1800	after-importers	nice -n 19 npx vitest run test/cli/status/status-cli.test.ts
+status-alone-1-status-connected-agents	1800	after-importers	nice -n 19 npx vitest run test/cli/status/status-connected-agents.test.ts
+crash-beside-1	3600	after-importers	nice -n 19 npx vitest run --maxWorkers=$STEP_JOBS test/upgrade/migrate-properties-crash-1.test.ts test/upgrade/migrate-properties-crash-2.test.ts test/upgrade/migrate-properties-crash-3.test.ts test/upgrade/migrate-properties-crash-4.test.ts
+crash-alone-1-migrate-properties-crash-1	1800	after-importers	nice -n 19 npx vitest run test/upgrade/migrate-properties-crash-1.test.ts
+crash-alone-1-migrate-properties-crash-2	1800	after-importers	nice -n 19 npx vitest run test/upgrade/migrate-properties-crash-2.test.ts
+crash-alone-1-migrate-properties-crash-3	1800	after-importers	nice -n 19 npx vitest run test/upgrade/migrate-properties-crash-3.test.ts
+crash-alone-1-migrate-properties-crash-4	1800	after-importers	nice -n 19 npx vitest run test/upgrade/migrate-properties-crash-4.test.ts
+react-beside-1	3600	after-importers,pack-data	nice -n 19 npx vitest run --maxWorkers=$STEP_JOBS test/cli/react-practice-rules.test.ts test/cli/react-practice-rules-2.test.ts
+react-alone-1-react-practice-rules	1800	after-importers,pack-data	nice -n 19 npx vitest run test/cli/react-practice-rules.test.ts
+react-alone-1-react-practice-rules-2	1800	after-importers,pack-data	nice -n 19 npx vitest run test/cli/react-practice-rules-2.test.ts
+dispatch-beside-2	3600	after-importers	nice -n 19 npx vitest run --maxWorkers=$STEP_JOBS test/cli/dispatch/experiments-off.test.ts test/cli/dispatch/bad-arguments-usage.test.ts test/cli/dispatch/bad-arguments.test.ts test/cli/dispatch/help-and-answers.test.ts
+dispatch-alone-2-experiments-off	1800	after-importers	nice -n 19 npx vitest run test/cli/dispatch/experiments-off.test.ts
+dispatch-alone-2-bad-arguments-usage	1800	after-importers	nice -n 19 npx vitest run test/cli/dispatch/bad-arguments-usage.test.ts
+dispatch-alone-2-bad-arguments	1800	after-importers	nice -n 19 npx vitest run test/cli/dispatch/bad-arguments.test.ts
+dispatch-alone-2-help-and-answers	1800	after-importers	nice -n 19 npx vitest run test/cli/dispatch/help-and-answers.test.ts
+status-beside-2	3600	after-importers	nice -n 19 npx vitest run --maxWorkers=$STEP_JOBS test/cli/status/status-cli.test.ts test/cli/status/status-connected-agents.test.ts
+status-alone-2-status-cli	1800	after-importers	nice -n 19 npx vitest run test/cli/status/status-cli.test.ts
+status-alone-2-status-connected-agents	1800	after-importers	nice -n 19 npx vitest run test/cli/status/status-connected-agents.test.ts
+crash-beside-2	3600	after-importers	nice -n 19 npx vitest run --maxWorkers=$STEP_JOBS test/upgrade/migrate-properties-crash-1.test.ts test/upgrade/migrate-properties-crash-2.test.ts test/upgrade/migrate-properties-crash-3.test.ts test/upgrade/migrate-properties-crash-4.test.ts
+crash-alone-2-migrate-properties-crash-1	1800	after-importers	nice -n 19 npx vitest run test/upgrade/migrate-properties-crash-1.test.ts
+crash-alone-2-migrate-properties-crash-2	1800	after-importers	nice -n 19 npx vitest run test/upgrade/migrate-properties-crash-2.test.ts
+crash-alone-2-migrate-properties-crash-3	1800	after-importers	nice -n 19 npx vitest run test/upgrade/migrate-properties-crash-3.test.ts
+crash-alone-2-migrate-properties-crash-4	1800	after-importers	nice -n 19 npx vitest run test/upgrade/migrate-properties-crash-4.test.ts
+react-beside-2	3600	after-importers,pack-data	nice -n 19 npx vitest run --maxWorkers=$STEP_JOBS test/cli/react-practice-rules.test.ts test/cli/react-practice-rules-2.test.ts
+react-alone-2-react-practice-rules	1800	after-importers,pack-data	nice -n 19 npx vitest run test/cli/react-practice-rules.test.ts
+react-alone-2-react-practice-rules-2	1800	after-importers,pack-data	nice -n 19 npx vitest run test/cli/react-practice-rules-2.test.ts
+dispatch-beside-3	3600	after-importers	nice -n 19 npx vitest run --maxWorkers=$STEP_JOBS test/cli/dispatch/experiments-off.test.ts test/cli/dispatch/bad-arguments-usage.test.ts test/cli/dispatch/bad-arguments.test.ts test/cli/dispatch/help-and-answers.test.ts
+dispatch-alone-3-experiments-off	1800	after-importers	nice -n 19 npx vitest run test/cli/dispatch/experiments-off.test.ts
+dispatch-alone-3-bad-arguments-usage	1800	after-importers	nice -n 19 npx vitest run test/cli/dispatch/bad-arguments-usage.test.ts
+dispatch-alone-3-bad-arguments	1800	after-importers	nice -n 19 npx vitest run test/cli/dispatch/bad-arguments.test.ts
+dispatch-alone-3-help-and-answers	1800	after-importers	nice -n 19 npx vitest run test/cli/dispatch/help-and-answers.test.ts
+status-beside-3	3600	after-importers	nice -n 19 npx vitest run --maxWorkers=$STEP_JOBS test/cli/status/status-cli.test.ts test/cli/status/status-connected-agents.test.ts
+status-alone-3-status-cli	1800	after-importers	nice -n 19 npx vitest run test/cli/status/status-cli.test.ts
+status-alone-3-status-connected-agents	1800	after-importers	nice -n 19 npx vitest run test/cli/status/status-connected-agents.test.ts
+crash-beside-3	3600	after-importers	nice -n 19 npx vitest run --maxWorkers=$STEP_JOBS test/upgrade/migrate-properties-crash-1.test.ts test/upgrade/migrate-properties-crash-2.test.ts test/upgrade/migrate-properties-crash-3.test.ts test/upgrade/migrate-properties-crash-4.test.ts
+crash-alone-3-migrate-properties-crash-1	1800	after-importers	nice -n 19 npx vitest run test/upgrade/migrate-properties-crash-1.test.ts
+crash-alone-3-migrate-properties-crash-2	1800	after-importers	nice -n 19 npx vitest run test/upgrade/migrate-properties-crash-2.test.ts
+crash-alone-3-migrate-properties-crash-3	1800	after-importers	nice -n 19 npx vitest run test/upgrade/migrate-properties-crash-3.test.ts
+crash-alone-3-migrate-properties-crash-4	1800	after-importers	nice -n 19 npx vitest run test/upgrade/migrate-properties-crash-4.test.ts
+react-beside-3	3600	after-importers,pack-data	nice -n 19 npx vitest run --maxWorkers=$STEP_JOBS test/cli/react-practice-rules.test.ts test/cli/react-practice-rules-2.test.ts
+react-alone-3-react-practice-rules	1800	after-importers,pack-data	nice -n 19 npx vitest run test/cli/react-practice-rules.test.ts
+react-alone-3-react-practice-rules-2	1800	after-importers,pack-data	nice -n 19 npx vitest run test/cli/react-practice-rules-2.test.ts
+packs-alone-1-share-1	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-1.test.ts
+packs-alone-1-share-2	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-2.test.ts
+packs-alone-1-share-3	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-3.test.ts
+packs-alone-1-share-4	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-4.test.ts
+packs-alone-1-share-5	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-5.test.ts
+packs-alone-1-share-6	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-6.test.ts
+packs-alone-1-share-7	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-7.test.ts
+packs-alone-1-share-8	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-8.test.ts
+packs-alone-1-share-9	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-9.test.ts
+packs-alone-1-share-10	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-10.test.ts
+packs-alone-1-share-11	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-11.test.ts
+packs-alone-1-share-12	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-12.test.ts
+packs-alone-1-share-13	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-13.test.ts
+packs-alone-1-share-14	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-14.test.ts
+packs-alone-1-share-15	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-15.test.ts
+packs-alone-1-share-16	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-16.test.ts
+packs-alone-2-share-1	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-1.test.ts
+packs-alone-2-share-2	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-2.test.ts
+packs-alone-2-share-3	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-3.test.ts
+packs-alone-2-share-4	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-4.test.ts
+packs-alone-2-share-5	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-5.test.ts
+packs-alone-2-share-6	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-6.test.ts
+packs-alone-2-share-7	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-7.test.ts
+packs-alone-2-share-8	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-8.test.ts
+packs-alone-2-share-9	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-9.test.ts
+packs-alone-2-share-10	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-10.test.ts
+packs-alone-2-share-11	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-11.test.ts
+packs-alone-2-share-12	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-12.test.ts
+packs-alone-2-share-13	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-13.test.ts
+packs-alone-2-share-14	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-14.test.ts
+packs-alone-2-share-15	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-15.test.ts
+packs-alone-2-share-16	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-16.test.ts
+packs-alone-3-share-1	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-1.test.ts
+packs-alone-3-share-2	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-2.test.ts
+packs-alone-3-share-3	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-3.test.ts
+packs-alone-3-share-4	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-4.test.ts
+packs-alone-3-share-5	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-5.test.ts
+packs-alone-3-share-6	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-6.test.ts
+packs-alone-3-share-7	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-7.test.ts
+packs-alone-3-share-8	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-8.test.ts
+packs-alone-3-share-9	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-9.test.ts
+packs-alone-3-share-10	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-10.test.ts
+packs-alone-3-share-11	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-11.test.ts
+packs-alone-3-share-12	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-12.test.ts
+packs-alone-3-share-13	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-13.test.ts
+packs-alone-3-share-14	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-14.test.ts
+packs-alone-3-share-15	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-15.test.ts
+packs-alone-3-share-16	1800	after-importers,pack-data	export RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1; nice -n 19 npx vitest run test/engine/catalog/packs-rerail/share-16.test.ts
+final	1200	build	bash "$STEP_FILES/verify-source.sh" HEAD && git diff --exit-code HEAD -- test conformance scripts/generate/tests docs/adding-rules-to-a-pack.md && test ! -e test/cli/cli-dispatch.test.ts

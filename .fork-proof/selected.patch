@@ -1,0 +1,11 @@
+--- a/conformance/pack-validation.ts
++++ b/conformance/pack-validation.ts
+@@ -1187,7 +1187,7 @@
+  * `options.rerailRules` names, when it names some.
+  */
+ async function checkRerailRules({ directory, options, fail }: Validation, { pack, compiled }: ReadPack, loaded: LoadedPack | undefined): Promise<void> {
+-  for (const rule of (pack?.rules ?? []).filter(listed => options.rerailRules?.has(listed.id) !== false)) {
++  for (const rule of (pack?.rules ?? []).filter(listed => options.rerailRules === undefined)) {
+     const result = compiled.get(rule.id);
+     if (result?.kind !== "rerail") continue;
+     const port = portOfDocument(loaded, rule.document);

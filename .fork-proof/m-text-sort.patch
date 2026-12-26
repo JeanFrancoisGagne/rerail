@@ -1,0 +1,13 @@
+diff --git a/scripts/generate/tests/unit-test-times.mjs b/scripts/generate/tests/unit-test-times.mjs
+index fcb5922400e7..4e2633d8c97c 100644
+--- a/scripts/generate/tests/unit-test-times.mjs
++++ b/scripts/generate/tests/unit-test-times.mjs
+@@ -117,7 +117,7 @@ function median(values) {
+  */
+ function fileSamples(jobs) {
+   const samples = new Map();
+-  for (const { log } of [...jobs].sort((a, b) => Number(b.run) - Number(a.run))) {
++  for (const { log } of [...jobs].sort((a, b) => String(b.run).localeCompare(String(a.run)))) {
+     for (const [path, ms] of log.files) {
+       const newest = samples.get(path) ?? { tests: log.tests.get(path), ms: [] };
+       if (newest.tests === log.tests.get(path)) samples.set(path, { ...newest, ms: [...newest.ms, ms] });
