@@ -767,11 +767,16 @@ describe("Git reads and their time limit", () => {
     const groups: Array<[number, Map<string, Buffer>]> = [];
     const read = readGitBlobGroups(root, [[":a.py"], [":b.py"]], (blobs, answered) => {
       groups.push([answered, new Map(blobs)]);
-    }, { maxBlobBytes: 2, groupBytes: 8 });
+    }, { maxBlobBytes: 2, groupBytes: 8, timeout: 20_000 });
     await printed;
     clockAhead(10_000);
     vi.advanceTimersByTime(1_000);
+    await afterLook();
+    const stoppedAtDefault = vi.mocked(endProcessTree).mock.calls.length;
+    clockAhead(10_000);
+    vi.advanceTimersByTime(1_000);
     await read;
+    expect(stoppedAtDefault).toBe(0);
     expect(endProcessTree).toHaveBeenCalledTimes(1);
     expect(groups).toEqual([[2, new Map([[":a.py", Buffer.from("a")]])]]);
   });
