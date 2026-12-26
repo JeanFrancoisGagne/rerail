@@ -338,6 +338,8 @@ describe("CodeRuleBridge", () => {
     ]).sort();
     const bridge = createBridge(root, auditor(auditGeneratedEdits));
     await bridge.openWorkspace("session-1");
+    // The session's first walk sees each file: one removed before that walk came to it was never there for the session.
+    await bridge.checkpoint("turn");
     await awaitClockAfter(a, b, c);
     await bridge.begin("shell-1", effectOf("Bash", { command: "npm test" }), { command: "npm test" });
     await bridge.begin("write-1", effectOf("write", { path: ["src/a.py"] }), { path: ["src/a.py"] });
@@ -358,8 +360,8 @@ describe("CodeRuleBridge", () => {
       const text = await readFile(join(root, path), "utf8").catch(() => undefined);
       if (text !== undefined) fresh.set(path, text);
     }
-    expect(findings(fresh)).toEqual(["src/b.py: helper is not defined"]);
-    expect(findings(handed)).toEqual(findings(fresh));
+    expect(handed).toEqual(fresh);
+    expect(findings(handed)).toEqual(["src/b.py: helper is not defined"]);
   });
 
   /**

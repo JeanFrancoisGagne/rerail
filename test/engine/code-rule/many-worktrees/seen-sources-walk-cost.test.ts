@@ -488,11 +488,13 @@ describe("a walk of the other worktrees, about the files a session saw there", (
       await commandEnds(session, "write-m0");
       await session.bridge.settleWorktreeWalk();
 
-      expect({ opens: { first: first.opens, during: during.opens, ended: ended.opens }, checks: checks() }).toEqual({
+      expect({ opens: { first: first.opens, ended: ended.opens }, during: { ...during, promised: during.promised > 0 }, checks: checks() }).toEqual({
         // The command may be writing each file, so the walk after the move reads it and leaves it to a later walk. A
-        // later result's walk finds its stamp as that walk noted it and reads it once, to take it: during, 4. The walk
-        // after the command ends reads none of them again.
-        opens: { first: 4, during: 4, ended: 0 },
+        // later result's walk finds its stamp as that walk noted it and reads it once, to take it: during, 4 opens. The
+        // walk after the command ends reads none of them again.
+        opens: { first: 4, ended: 0 },
+        // Each of those reads looks up the file's owner twice, and never two of those lookups in one turn (`run`).
+        during: { existsSync: 8, realpath: 8, lstat: 8, promised: true, opens: 4, run: 1 },
         // Git's writes are no one's edit to check; the next write, a call's that ran elsewhere, is checked as no one's,
         // from what Git wrote.
         checks: [{
@@ -685,7 +687,7 @@ describe("a pass of the session folder, about the files a session saw there", ()
 
       expect({
         first: { ...first, promised: first.promised > 0 },
-        second: second.opens,
+        second: { ...second, promised: second.promised > 0 },
         lastPassWhole: last?.type === "return" && last.value.whole,
         ended: { ...after, promised: after.promised > 0 },
         checks: checks(),
@@ -696,8 +698,8 @@ describe("a pass of the session folder, about the files a session saw there", ()
         first: { ...NOTHING, promised: true },
         // The pass at the next result finds each stamp as the first noted it and reads each once, to take it; a file no
         // language lists, its first bytes then all of it. With no watch every pass reads whole, and with one the second
-        // reads the paths the first left (`lastPassWhole`).
-        second: read,
+        // reads the paths the first left (`lastPassWhole`). No lookup of it is made on the daemon's thread.
+        second: { ...NOTHING, promised: true, opens: read },
         lastPassWhole,
         // The pass after the command opens none of them again. A pass of the whole folder looks at each; one of the
         // paths notices named looks at none, as the second named none of them to it (`leftToCommands`).
