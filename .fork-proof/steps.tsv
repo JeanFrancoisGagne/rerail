@@ -1,0 +1,2 @@
+build	900	-	npm run build:js
+cost-timing	3600	build	node --expose-gc "$STEP_FILES/reading-cost.mjs" .
