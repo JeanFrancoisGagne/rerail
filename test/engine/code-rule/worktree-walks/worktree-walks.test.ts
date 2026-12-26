@@ -574,6 +574,32 @@ describe("WorktreeWalks", () => {
     expect(audited(other)).toEqual([[["written ../w3/src/b.ts"], undefined]]);
   });
 
+  it("rereads a missed walk in parts without losing either the previous text or new files", async () => {
+    const { checkouts, worktrees } = await repository();
+    const { first, second, release } = await heldTake(checkouts, worktrees, 10);
+    // The reader misses two more complete walks. The last walk has only observations of all three changes.
+    for (const name of ["b", "c"]) {
+      await shell(second.bridge, name, () => writeFile(join(worktrees[2]!, "src", `${name}.py`), `${name} = 1\n`));
+      await second.bridge.settleWorktreeWalk();
+    }
+    await turn(second);
+    const auditsBeforeRead: number[] = [];
+    for (const name of ["a", "b", "c"]) {
+      counted.heldOpenings.set(join(worktrees[2]!, "src", `${name}.py`), async () => {
+        auditsBeforeRead.push(first.auditGeneratedEdits.mock.calls.length);
+      });
+    }
+    release();
+    await first.bridge.settleWorktreeWalk();
+    const batches = first.auditGeneratedEdits.mock.calls.slice(1).map(([, batch]) => batch.edits);
+    expect(auditsBeforeRead).toEqual([1, 2, 3]);
+    expect(batches.flat().sort((a, b) => a.path.localeCompare(b.path))).toEqual([
+      { path: "../w3/src/a.py", language: "python", previousText: "old\n", generatedText: "old\nmine\n" },
+      { path: "../w3/src/b.py", language: "python", generatedText: "b = 1\n" },
+      { path: "../w3/src/c.py", language: "python", generatedText: "c = 1\n" },
+    ]);
+  });
+
   it("records a file that changed again after the walk it takes read it, from the text it last recorded", async () => {
     const { checkouts, worktrees } = await repository();
     const { first, second, path, release } = await heldTake(checkouts, worktrees);
@@ -615,9 +641,9 @@ describe("WorktreeWalks", () => {
  * beside it, not in `w3`: it writes there from calls in its own folder, which claim nothing, and its walks of `main`
  * are the ones `first` takes.
  */
-async function heldTake(checkouts: readonly string[], worktrees: readonly string[]): Promise<{ first: Session; second: Session; path: string; release: () => void }> {
+async function heldTake(checkouts: readonly string[], worktrees: readonly string[], textBytes?: number): Promise<{ first: Session; second: Session; path: string; release: () => void }> {
   const w3 = worktrees[2]!;
-  const walks = new WorktreeWalks({ gapMs: 0 });
+  const walks = new WorktreeWalks({ gapMs: 0, ...(textBytes === undefined ? {} : { textBytes }) });
   const first = await session(worktrees[0]!, checkouts, walks, declaring(w3));
   const second = await session(worktrees[1]!, checkouts, walks, { works: [checkouts[0]!, worktrees[1]!] });
   const entered = Promise.withResolvers<void>();
