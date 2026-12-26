@@ -38,6 +38,48 @@ import { SharedTreeWatch, WorktreeNotices, type WorktreeRead } from "./worktree-
 export const WORKTREE_WALK_GAP_MS = 5_000;
 
 /**
+ * The most bytes of text one walk keeps at once (`TextRoom`), over every worktree it reads. A walk keeps the text of each
+ * file a session may take as an edit until every session has taken it, and sessions take every file of a worktree a
+ * command added and committed in: 11,000 files of 40 KB held 450 MB of text at once.
+ */
+const WALK_TEXT_BYTES = 64 * 1024 * 1024;
+
+/**
+ * The longest a walk that left files to the next for room waits for each session to take it (`#readOnOnceTaken`): small
+ * beside a hook's 25 s budget, so a session whose lane a hook holds delays the next part of every other session's look
+ * by this at most. A session that takes later keeps every part it has not taken (`#deliver`), over the room if it must.
+ */
+const TAKE_WAIT_MS = 1_000;
+
+/**
+ * The room one walk has for the text it keeps (`WALK_TEXT_BYTES`), shared by its reads of every worktree. A read takes
+ * room for a file before it reads one whose text it may keep, and gives back what it did not keep; a file that does not
+ * fit is left to the next walk, which begins once every session has taken this one, or once the wait for that ends
+ * (`TAKE_WAIT_MS`). The first file always fits, so each walk reads on.
+ */
+export class TextRoom {
+  readonly #bytes: number;
+  #left: number;
+
+  constructor(bytes: number) {
+    this.#bytes = bytes;
+    this.#left = bytes;
+  }
+
+  /** Takes room for a text of at most `bytes`; false, taking none, when they do not fit beside the text already kept. */
+  take(bytes: number): boolean {
+    if (bytes > this.#left && this.#left < this.#bytes) return false;
+    this.#left -= bytes;
+    return true;
+  }
+
+  /** Gives back room a read took (`take`) and kept no text in. */
+  give(bytes: number): void {
+    this.#left += bytes;
+  }
+}
+
+/**
  * The clock the walks are paced by (`WORKTREE_WALK_GAP_MS`): the one the pause's own timer runs on, not the time of day,
  * so a pause counts what its timer counts. On Linux it stands still while the system is suspended, so a suspend inside a
  * walk adds nothing to the pause after it; on Windows and macOS it counts a sleep, as their timers do. On every system a
@@ -152,6 +194,11 @@ export interface WorktreeFindings {
   readonly errors: readonly ScanError[];
   /** The unlisted files it found too large to read, with their stamps. */
   readonly unread: ReadonlyMap<string, { readonly stamp: string; readonly readError: string }>;
+  /**
+   * The walk left files whose text it may keep to the next walk, for room (`TextRoom`): each session's first sight of the
+   * worktree, and the `HEAD` and unmerged entries it keeps of the worktree's checkouts, wait for a read that leaves none.
+   */
+  readonly partial?: true | undefined;
 }
 
 /**
@@ -209,6 +256,8 @@ export interface WorktreeScan {
   readonly skip: ReadonlySet<string>;
   /** For a read of a worktree the walks never read, that shows sessions the worktree first: Git's listing of it (`FirstListing`). */
   readonly firstListing?: FirstListing | undefined;
+  /** The walk's room for the text it keeps, shared by its reads of every worktree (`TextRoom`). */
+  readonly textRoom?: TextRoom | undefined;
 }
 
 /**
@@ -335,9 +384,14 @@ interface Watching {
   answered: number;
   /** When a walk may next begin for its asks, on `pacingNow`: the gap after the last walk that answered one (`WORKTREE_WALK_GAP_MS`). */
   nextWalkAt: number;
-  /** Taking walks, one after the other; the newest it has yet to take waits in `waiting`, replacing any older. */
+  /**
+   * Taking walks, one after the other; those it has yet to take wait in `waiting`, the newest replacing an older one
+   * that is no part of a look in parts (`Delivery.part`).
+   */
   taking: Promise<void> | undefined;
-  waiting: { readonly walk: WatcherWalk; readonly found: WorktreeWalk; readonly answers: number } | undefined;
+  waiting: Delivery[];
+  /** Whether the last walk handed to it left files to the next for room (`partialRoots`). */
+  leftForRoom: boolean;
   /** Its part in the walk it is taking now (`taking`): it takes that walk before any that begins meanwhile. */
   takingPart: WatcherWalk | undefined;
   /** The worktrees it watched as the last walk began. */
@@ -345,11 +399,23 @@ interface Watching {
   closed: boolean;
 }
 
+/** A walk handed to a session to take (`Watching.waiting`). */
+interface Delivery {
+  readonly walk: WatcherWalk;
+  readonly found: WorktreeWalk;
+  readonly answers: number;
+  /**
+   * A part of a look in parts: its walk left files to the next for room, or read on after one that did. No later walk
+   * holds its texts again, so a newer walk never replaces it (`#deliver`).
+   */
+  readonly part: boolean;
+}
+
 /** What the last read of a worktree found, kept to hand to sessions while nothing tells of a change there. */
 interface Kept {
   readonly commonGit: string | undefined;
-  readonly findings: Omit<WorktreeFindings, "texts" | "listed" | "byHead" | "inner">;
-  /** Whether the read left something to try again: a folder it could not list, or a file it could not read. */
+  readonly findings: Omit<WorktreeFindings, "texts" | "listed" | "byHead" | "inner" | "partial">;
+  /** Whether the read left something to try again: a folder it could not list, a file it could not read, or files it left for room (`readAgain`). */
   readonly retry: boolean;
   /** The other worktrees and sessions' checkouts inside it that the read left out (`leftOut`), one per line. */
   readonly skipped: string;
@@ -383,6 +449,8 @@ interface WalkBegun {
   readonly walking: ReadonlyMap<Watching, WatcherWalk>;
   /** The worktrees whose checkouts' changed files the walk lists, each with when its earliest first seer opened (`firstSeenIn`). */
   readonly firstSeen: ReadonlyMap<string, number>;
+  /** The walk's room for the text it keeps (`TextRoom`). */
+  readonly room: TextRoom;
 }
 
 /**
@@ -481,6 +549,24 @@ function retried(scan: SourceScan): boolean {
   if (scan.gaveUp === true) return true;
   for (const source of scan.sources.values()) if (source.readError !== undefined && source.stamp === undefined) return true;
   return false;
+}
+
+/** Whether the next walk reads a worktree again: the read left files for room (`SourceScan.partial`), or must be tried again (`retried`). */
+function readAgain(scan: SourceScan): boolean {
+  return scan.partial === true || retried(scan);
+}
+
+/** The worktrees a walk left files of to the next walk, for room (`WorktreeFindings.partial`). */
+function partialRoots(walk: WorktreeWalk): Set<string> {
+  if ("error" in walk) return new Set();
+  return new Set([...walk.found].filter(([, findings]) => findings.partial === true).map(([root]) => root));
+}
+
+/** Waits until each of `takes` has ended, or `ms` (`TAKE_WAIT_MS`) has passed, whichever comes first. */
+async function takenWithin(takes: ReadonlyArray<Promise<void> | undefined>, ms: number): Promise<void> {
+  // Its timer keeps no process alive, and firing after the takes ended resolves a promise no one waits for.
+  const late = AbortSignal.timeout(ms);
+  await Promise.race([Promise.all(takes), new Promise<void>(done => late.addEventListener("abort", () => done()))]);
 }
 
 /** What a walk's Git lists of a worktree's checkouts for a session's first sight of it (`WorktreeFindings`). */
@@ -661,6 +747,10 @@ export class WorktreeWalks {
   readonly #fullWalkMs: number;
   readonly #notices: WorktreeNotices;
   readonly #looks: WorktreeLooks;
+  /** The most text one walk keeps at once (`WALK_TEXT_BYTES`). */
+  readonly #textBytes: number;
+  /** The longest a walk that left files to the next waits for each session's take (`TAKE_WAIT_MS`). */
+  readonly #takeWaitMs: number;
   /** Every session watching, in the order they started: a worktree is read through the first that watches it. */
   readonly #watching: Watching[] = [];
   readonly #kept = new Map<string, Kept>();
@@ -697,7 +787,9 @@ export class WorktreeWalks {
    * `notices`: none by default, so every worktree is read on every walk; `RepositoryWorktreeWalks` gives each walk the
    * engine's. `looks`: what each walk looks at in a watched worktree (`WorktreeLooks`). `onWatching`: told `true` as a
    * first session starts watching, and `false` as the last stops. `sessionWatch`: a watch of a session folder through
-   * the engine watch the notices come from, none by default (`sessionWatch()`).
+   * the engine watch the notices come from, none by default (`sessionWatch()`). `textBytes`: the most text one walk keeps
+   * at once, `WALK_TEXT_BYTES` by default. `takeWaitMs`: the longest a walk that left files to the next waits for each
+   * session's take, `TAKE_WAIT_MS` by default.
    */
   constructor(options: {
     gapMs?: number;
@@ -706,11 +798,15 @@ export class WorktreeWalks {
     looks?: WorktreeLooks;
     onWatching?: (watching: boolean) => void;
     sessionWatch?: () => TreeWatch | undefined;
+    textBytes?: number;
+    takeWaitMs?: number;
   } = {}) {
     this.#gapMs = options.gapMs ?? WORKTREE_WALK_GAP_MS;
     this.#fullWalkMs = options.fullWalkMs ?? WORKTREE_FULL_WALK_MS;
     this.#notices = options.notices ?? new WorktreeNotices();
     this.#looks = options.looks ?? new WorktreeLooks();
+    this.#textBytes = options.textBytes ?? WALK_TEXT_BYTES;
+    this.#takeWaitMs = options.takeWaitMs ?? TAKE_WAIT_MS;
     this.#onWatching = options.onWatching;
     this.#sessionWatch = options.sessionWatch;
   }
@@ -722,8 +818,8 @@ export class WorktreeWalks {
 
   watch(watcher: WorktreeWatcher): WorktreeWatch {
     const watching: Watching = {
-      watcher, requested: false, asked: 0, answered: 0, nextWalkAt: 0, taking: undefined, waiting: undefined, takingPart: undefined,
-      worktrees: new Set(), closed: false,
+      watcher, requested: false, asked: 0, answered: 0, nextWalkAt: 0, taking: undefined, waiting: [], leftForRoom: false,
+      takingPart: undefined, worktrees: new Set(), closed: false,
     };
     this.#watching.push(watching);
     if (this.#watching.length === 1) this.#onWatching?.(true);
@@ -909,7 +1005,7 @@ export class WorktreeWalks {
     if (watching.closed) return;
     watching.closed = true;
     watching.requested = false;
-    watching.waiting = undefined;
+    watching.waiting = [];
     this.#watching.splice(this.#watching.indexOf(watching), 1);
     this.#forget(this.#watching.map(other => other.worktrees));
     // A walk timed for its ask alone is called off; one timed for another session's waits on.
@@ -945,8 +1041,23 @@ export class WorktreeWalks {
     const walking = this.#walkers(starts, requested);
     if (walking.size === 0) return askers;
     const found = await this.#read(walking);
-    for (const [watching, walk] of walking) this.#deliver(watching, { walk, found, answers: answers.get(watching)! });
+    const partial = partialRoots(found);
+    for (const [watching, walk] of walking) this.#deliver(watching, { walk, found, answers: answers.get(watching)! }, partial.size > 0);
+    await this.#readOnOnceTaken(partial, walking);
     return askers;
+  }
+
+  /**
+   * After a walk that left files of the worktrees `partial` to the next for room (`TextRoom`): asks the next walk for
+   * every session watching one of them, and ends once each session this walk was for has taken it, so the next walk
+   * reads on once the texts this one kept are judged and let go; or once `TAKE_WAIT_MS` has passed, so a session whose
+   * lane a hook holds holds no other session's look longer. That session takes this walk later, and each after it
+   * (`#deliver`), keeping their texts over the room.
+   */
+  async #readOnOnceTaken(partial: ReadonlySet<string>, walking: ReadonlyMap<Watching, WatcherWalk>): Promise<void> {
+    if (partial.size === 0) return;
+    for (const watching of this.#watching) if ([...watching.worktrees].some(root => partial.has(root))) this.#request(watching);
+    await takenWithin([...walking.keys()].map(watching => watching.taking), this.#takeWaitMs);
   }
 
   /** Each open session's part in the walk beginning now; one that cannot say has its request dropped. */
@@ -998,7 +1109,7 @@ export class WorktreeWalks {
       const skip = leftOut(roots, walking.values());
       // Every notice the system queued before the walk began counts in it.
       this.#notices.collect();
-      const begun: WalkBegun = { checkouts, inner, observedAt, skip, files: this.#looks.begin(), walking, firstSeen };
+      const begun: WalkBegun = { checkouts, inner, observedAt, skip, files: this.#looks.begin(), walking, firstSeen, room: new TextRoom(this.#textBytes) };
       const found = new Map<string, WorktreeFindings>();
       for (const root of roots) {
         // Every session watching it closed meanwhile: watching it now would hold it for nobody.
@@ -1115,11 +1226,11 @@ export class WorktreeWalks {
     };
     if (this.#watched(root)) {
       this.#kept.set(root, {
-        commonGit: scan.strings?.commonGit, findings, retry: retried(scan), skipped: state.skipped, look: state.look, readAt, trackedIgnored: state.trackedIgnored,
+        commonGit: scan.strings?.commonGit, findings, retry: readAgain(scan), skipped: state.skipped, look: state.look, readAt, trackedIgnored: state.trackedIgnored,
       });
       this.#owed.delete(root);
     }
-    return { ...findings, texts, ...listings };
+    return { ...findings, texts, partial: scan.partial, ...listings };
   }
 
   /** Observations still held for other linked checkouts of the same repository. */
@@ -1174,6 +1285,7 @@ export class WorktreeWalks {
       observedAt: read.observedAt,
       skip: begun.skip,
       firstListing: this.#firstListing(own, begun, read.head, watchers),
+      textRoom: begun.room,
     };
     for (const walk of watchers) {
       const scan = await walk.scan(request);
@@ -1211,17 +1323,20 @@ export class WorktreeWalks {
     return { previous: kept.snapshot.sources, captureChanges: true, baselineRoots: kept.failedRoots };
   }
 
-  #deliver(watching: Watching, delivery: NonNullable<Watching["waiting"]>): void {
+  /** Hands `watching` a walk to take; `partial` when the walk left files to the next for room (`partialRoots`). */
+  #deliver(watching: Watching, delivery: Omit<Delivery, "part">, partial: boolean): void {
     if (watching.closed) return;
-    // A session still taking an earlier walk takes only the newest after it: what changed since its snapshot is all there.
-    watching.waiting = delivery;
+    // A session still taking an earlier walk takes only the newest after it: what changed since its snapshot is all
+    // there, but for the texts of each part of a look in parts, which no later walk reads again.
+    if (watching.waiting.at(-1)?.part === false) watching.waiting.pop();
+    watching.waiting.push({ ...delivery, part: partial || watching.leftForRoom });
+    watching.leftForRoom = partial;
     watching.taking ??= this.#takeAll(watching);
   }
 
   async #takeAll(watching: Watching): Promise<void> {
     try {
-      for (let next = watching.waiting; next !== undefined && !watching.closed; next = watching.waiting) {
-        watching.waiting = undefined;
+      for (let next = watching.waiting.shift(); next !== undefined && !watching.closed; next = watching.waiting.shift()) {
         watching.takingPart = next.walk;
         await next.walk.take(next.found, read => this.#inTurn(read)).catch(() => undefined);
         watching.answered = Math.max(watching.answered, next.answers);
