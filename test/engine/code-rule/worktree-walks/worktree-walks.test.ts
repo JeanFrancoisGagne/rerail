@@ -308,71 +308,26 @@ describe("WorktreeWalks", () => {
     expect(fits).toEqual([true, true, false, true, true]);
   });
 
-  // The Write result occupies the second session's lane. Its take can read, but its audits queue behind that result.
-  // With no time to wait in the queue, the first session finishes both looks before the Write returns.
-  it("reads on past a hook holding another session's audits and keeps the text of each part for that session", async () => {
-    const { main, checkouts, worktrees: [w1, w2, w3] } = await repository();
-    const walks = new WorktreeWalks({ gapMs: 0, textBytes: 2 * TWO_BRANCH_FILE_BYTES, takeWaitMs: 0 });
-    // Both watch `w2`, so each walk is for both; only the held one watches `w3`, so its reader alone hands what changes there.
-    const first = await session(w1!, checkouts, walks, { works: [w1!, w2!] });
-    const second = await session(main, checkouts, walks, { works: [main, w2!, w3!] });
-    const finishWrite = await heldWrite(second, main);
-    const theirs = await commandWrites(second, w3!, ["b0", "b1", "b2"]);
-    await commandWrites(first, w2!, ["a0", "a1", "a2"]);
-    // Each look of the first session ends once every walk it led to has read and been handed out.
-    const look = async (): Promise<void> => {
-      await turn(first);
-      await walks.idle();
-    };
-    // A failure bound only: the hook stays held until both looks have finished.
-    expect(await within(look(), 20_000)).toBe(true);
-    for (const [index, path] of theirs.entries()) await writeFile(path, twoBranchText(`b${index}`, 1));
-    await awaitClockAfter(theirs.at(-1)!);
-    expect(await within(look(), 20_000)).toBe(true);
-    const beforeRelease = judged(first);
-    await finishWrite();
-    await turn(second);
-    expect({ first: beforeRelease, second: judged(second) }).toEqual({
-      first: ["a0", "a1", "a2"].map(name => `../w2/src/${name}.py writer ${twoBranchText(name, 0)}`),
-      second: ["b0", "b1", "b2"].flatMap(name => [1, 0].map(value => `../w3/src/${name}.py ${value === 0 ? "writer" : "unattributed"} ${twoBranchText(name, value)}`)),
-    });
-  });
-
-  // The bridge reports a 6 ms wait behind a Write result. Even 12 ms into the take's audit, 4 ms of its 10 ms remain.
-  // Report another wait then and the next part reads on after 4 ms, while the first take still holds two texts.
-  it.each([
-    { queue: "one short wait", again: false, parts: 1, files: 2 },
-    { queue: "two short waits", again: true, parts: 2, files: 3 },
-  ])("counts only queue time with $queue in one take", async ({ again, parts, files }) => {
+  // Hold a Write until the first two changes have owners. Even a long wait behind it leaves no room for a third text.
+  it("keeps one part while a Write holds the session's audits, then reads on without losing a change", async () => {
     const { walks, watch, watcher, seer, main, worktree, takes, held } = await pacedLook();
     const begun = vi.spyOn(watcher, "start");
     takes.hold();
-    const paths = await commandWrites(seer, worktree, ["a0", "a1", "a2"]);
+    const names = ["a0", "a1", "a2"];
+    const paths = await commandWrites(seer, worktree, names);
     await takes.entered;
     const finishWrite = await heldWrite(seer, main);
-    const audit = heldFirstAudit(seer, []);
-    const queued = vi.spyOn(watch, "queuedBehind");
+    const claimed = vi.spyOn(daemonOf(walks).readers, "attributed");
     takes.release();
-    // Wait for the take's reads to reach the queue without advancing the fake clock.
-    await vi.waitUntil(() => queued.mock.calls[0], { interval: 0, timeout: 10_000 });
-    vi.advanceTimersByTime(6);
+    await vi.waitUntil(() => claimed.mock.calls.length >= 2, { interval: 0, timeout: 10_000 });
+    await vi.advanceTimersByTimeAsync(1_001);
+    const parts = begun.mock.calls.length;
     await finishWrite();
-    await audit.entered;
-    await vi.advanceTimersByTimeAsync(12);
-    const second = Promise.withResolvers<void>();
-    if (again) watch.queuedBehind(second.promise);
-    await vi.advanceTimersByTimeAsync(3);
-    expect(begun).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(begun).toHaveBeenCalledTimes(parts);
-    // Let both short waits last 6 ms. The last part can finish reading before the second wait ends.
-    if (again) await walks.idle();
-    vi.advanceTimersByTime(2);
-    second.resolve();
-    audit.release();
     await watch.settled();
-    expect({ read: paths.map(path => reads.get(path)), held: held.most() })
-      .toEqual({ read: [1, 1, 1], held: files * TWO_BRANCH_FILE_BYTES });
+    expect({ parts, read: paths.map(path => reads.get(path)), held: held.most(), changes: judged(seer) }).toEqual({
+      parts: 1, read: [1, 1, 1], held: 2 * TWO_BRANCH_FILE_BYTES,
+      changes: names.map(name => `../w/src/${name}.py writer ${twoBranchText(name, 0)}`),
+    });
   });
 
   // Three 10 ms parts run without a gap. The next look waits the whole 30 ms from the end of the third part.
@@ -397,7 +352,7 @@ describe("WorktreeWalks", () => {
 
   // A whole walk of the switch keeps the HEAD it began at. A later part still sees the HEAD before the switch,
   // but must measure a rewrite from the switched text, even when a commit has made the rewrite HEAD's own text.
-  it.each<AfterSwitch>([
+  const changes: AfterSwitch[] = [
     {
       writer: "another writer", change: "rewrites a file",
       judged: name => [{ path: `../w/src/${name}.py`, attribution: "unattributed", previousText: twoBranchText(name, 1), generatedText: twoBranchText(name, 2) }],
@@ -449,12 +404,22 @@ describe("WorktreeWalks", () => {
         await awaitClockAfter(join(worktree, "src", "y0.py"));
       },
     },
-  ])("judges what happens when $writer $change after a branch switch with room for two as with room for all", async change => {
+  ];
+  it.each(changes)("judges what happens when $writer $change after a branch switch with room for two as with room for all", async change => {
     const two = await afterSwitch(change);
     const whole = await afterSwitch(change, two.name);
     const all = change.switchedTextToo === true ? { ...whole, edits: whole.edits.slice(-1) } : whole;
     const expected = { name: two.name, total: TWO_BRANCH_FILES.length, edits: change.judged(two.name) };
     expect({ all, two }).toStrictEqual({ all: { ...expected, first: TWO_BRANCH_FILES.length }, two: { ...expected, first: 2 } });
+  });
+
+  it.each(changes)("judges a session switch when $writer $change with room for two as with room for all", async change => {
+    const two = await sessionSwitch(change);
+    const whole = await sessionSwitch(change, two.name);
+    const edits = change.judged(two.name).map(edit => ({ ...edit, path: edit.path.slice("../w/".length) }));
+    expect({ two, whole }).toStrictEqual({
+      two: { name: two.name, first: 2, edits }, whole: { name: two.name, first: TWO_BRANCH_FILES.length, edits },
+    });
   });
 
   // The evaluator still holds the text a session's edit left of a file in a worktree Git removed and added again at its
@@ -1031,6 +996,41 @@ interface AfterSwitch {
   readonly run: (worktree: string, name: string) => Promise<void>;
 }
 
+async function threeBranches(main: string): Promise<void> {
+  await twoBranches(main);
+  git(main, "switch", "--quiet", "-c", "three", "two");
+  await writeFile(join(main, "src", "y0.py"), twoBranchText("y0", 0));
+  git(main, "add", ".");
+  git(main, "commit", "--quiet", "-m", "y0");
+  git(main, "switch", "--quiet", "-");
+}
+
+/** The result of the switch waits for the whole pass. An outside writer need not wait; an agent's next call does. */
+async function sessionSwitch({ writer, run }: AfterSwitch, chosen?: string) {
+  const { main, checkouts } = await repository([]);
+  await threeBranches(main);
+  const walks = new WorktreeWalks(chosen === undefined ? { textBytes: 2 * TWO_BRANCH_FILE_BYTES } : {});
+  const seer = await session(main, checkouts, walks);
+  reads.clear();
+  let first = 0;
+  let name = "";
+  counted.beforeBlobs.set(main, async () => {
+    counted.beforeBlobs.delete(main);
+    const read = (file: string): boolean => reads.has(join(main, "src", file));
+    first = TWO_BRANCH_FILES.filter(read).length;
+    name = chosen ?? (TWO_BRANCH_FILES.find(file => !read(file)) ?? TWO_BRANCH_FILES[0]!).slice(0, 2);
+    if (writer === "another writer") await run(main, name);
+  });
+  try {
+    await shell(seer.bridge, "switch", () => git(main, "switch", "--quiet", "two"));
+  } finally {
+    counted.beforeBlobs.delete(main);
+  }
+  if (writer === "the agent") await shell(seer.bridge, "next", () => run(main, name));
+  await turn(seer);
+  return { name, first, edits: switchEdits(seer) };
+}
+
 /**
  * Switch `w` to `two`, then change it while the first take waits. With room for two, choose a file that part left
  * unread, whatever order the filesystem listed them in. With room for all, use the same file (`chosen`).
@@ -1038,12 +1038,7 @@ interface AfterSwitch {
 async function afterSwitch({ writer, run }: AfterSwitch, chosen?: string) {
   const { main, checkouts } = await repository([]);
   const worktree = join(dirname(main), "w");
-  await twoBranches(main);
-  git(main, "switch", "--quiet", "-c", "three", "two");
-  await writeFile(join(main, "src", "y0.py"), twoBranchText("y0", 0));
-  git(main, "add", ".");
-  git(main, "commit", "--quiet", "-m", "y0");
-  git(main, "switch", "--quiet", "-");
+  await threeBranches(main);
   git(main, "worktree", "add", "--quiet", "-b", "w", worktree);
   checkouts.push(worktree);
   const walks = new WorktreeWalks({ gapMs: 0, takeWaitMs: UNREACHED_WAIT_MS, ...(chosen === undefined ? { textBytes: 2 * TWO_BRANCH_FILE_BYTES } : {}) });
@@ -1065,9 +1060,12 @@ async function afterSwitch({ writer, run }: AfterSwitch, chosen?: string) {
   takes.release();
   await looked;
   await turn(seer);
-  const edits = seer.auditGeneratedEdits.mock.calls.flatMap(([, batch]) => batch.edits.map(({ path, previousText, generatedText }) =>
+  return { name, first, total: TWO_BRANCH_FILES.filter(read).length, edits: switchEdits(seer) };
+}
+
+function switchEdits(seer: Session) {
+  return seer.auditGeneratedEdits.mock.calls.flatMap(([, batch]) => batch.edits.map(({ path, previousText, generatedText }) =>
     ({ path, attribution: batch.attributed?.attribution, previousText, generatedText })));
-  return { name, first, total: TWO_BRANCH_FILES.filter(read).length, edits };
 }
 
 /**
@@ -1158,8 +1156,8 @@ function heldTexts(walks: WorktreeWalks): { walks: WorktreeWalks; count: (folder
       }
     },
   };
-  // The session asks the walks to watch it and for their session watch (`CodeRuleBridge` calls nothing else on them).
   const through = {
+    textBytes: walks.textBytes,
     watch: (watcher: WorktreeWatcher) => walks.watch({ ...watcher, start: () => counted(watcher.start()) }),
     sessionWatch: () => walks.sessionWatch(),
   } as unknown as WorktreeWalks;
@@ -1229,8 +1227,8 @@ function heldTakes(walks: WorktreeWalks): { walks: WorktreeWalks; hold: () => vo
       await walk.take(taken, turn);
     },
   };
-  // The session asks the walks to watch it and for their session watch (`CodeRuleBridge` calls nothing else on them).
   const through = {
+    textBytes: walks.textBytes,
     watch: (watcher: WorktreeWatcher) => walks.watch({ ...watcher, start: () => held(watcher.start()) }),
     sessionWatch: () => walks.sessionWatch(),
   } as unknown as WorktreeWalks;
@@ -1291,8 +1289,8 @@ function heldTurns(walks: WorktreeWalks) {
   const seen = (taken: TakenWalk): TakenWalk => "found" in taken ? { ...taken, found: new NotedMap(taken.found, () => note("reads the walk")) } : taken;
   const watched = (walk: WatcherWalk | undefined): WatcherWalk | undefined =>
     walk === undefined ? undefined : { ...walk, take: async (taken, turn) => await walk.take(seen(taken), spied(turn)) };
-  // The session asks the walks to watch it and for their session watch (`CodeRuleBridge` calls nothing else on them).
   const through = {
+    textBytes: walks.textBytes,
     watch: (watcher: WorktreeWatcher) => walks.watch({ ...watcher, start: () => watched(watcher.start()) }),
     sessionWatch: () => walks.sessionWatch(),
   } as unknown as WorktreeWalks;

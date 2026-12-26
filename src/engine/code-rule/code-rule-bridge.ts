@@ -68,7 +68,7 @@ import { ToolCallWindows } from "./tool-call-windows.js";
 import { capturedOtherThanMade, placesBeforeWrite, type ReportedPreimage, reportedText, textBeforeWrite, unprovenCaptureBefore } from "./tool-result/reported-preimage.js";
 import { type LentBytes, WalkReadBuffers } from "./walk-read-buffers.js";
 import {
-  type FirstListing, type ReadTurn, stampedSince, tellTakeTurn, type TextRoom, unwrittenSinceWalk, type WatcherWalk, WORKTREE_FULL_WALK_MS, type WorktreeFindings,
+  type FirstListing, type ReadTurn, stampedSince, tellTakeTurn, TextRoom, unwrittenSinceWalk, type WatcherWalk, WORKTREE_FULL_WALK_MS, type WorktreeFindings,
   type WorktreeScan,
   type WorktreeScanned, type WorktreeSnapshot, WorktreeView, type WorktreeWalk, WorktreeWalks, type WorktreeWatch,
 } from "./worktree-walks.js";
@@ -733,7 +733,7 @@ function mayKeepText(walk: SourceWalk, stamped: StampedSource, previous: Observe
   return changedSinceStart(walk.discovery, stamped) || (walk.captureChanges && !firstSightIsBaseline(walk, stamped.path, previous));
 }
 /**
- * Reads a file through `lend` within another worktree's room for text (`SourceWalk.textRoom`): a file whose text the walk
+ * Reads a file through `lend` within the walk's room for text (`SourceWalk.textRoom`): a file whose text the walk
  * may keep (`mayKeepText`, by its stamp before the read) takes room for its size first, and one that does not fit is not
  * read at all: the walk keeps what it saw of the file before and leaves the file to the next walk (`SourceScan.partial`),
  * whose read every session judges, as a file written before a walk's read is. What a read kept no text in goes back.
@@ -745,7 +745,7 @@ async function lendInRoom(
 ): Promise<Source | undefined> {
   const room = walk.textRoom;
   if (room === undefined || !mayKeepText(walk, stamped, previous)) return await lend();
-  if (!room.take(size)) return leftForRoom(walk, previous);
+  if (!room.take(size)) return leftForRoom(walk, previous, stamped.path);
   let kept = false;
   try {
     const source = await lend();
@@ -756,7 +756,11 @@ async function lendInRoom(
   }
 }
 /** What a walk keeps of a file it leaves to the next walk for room (`lendInRoom`): what it saw before, none for a new file. */
-function leftForRoom(walk: SourceWalk, previous: ObservedSource | undefined): ObservedSource | undefined {
+function leftForRoom(walk: SourceWalk, previous: ObservedSource | undefined, path: string): ObservedSource | undefined {
+  if (walk.scan.deferred !== undefined) {
+    walk.scan.deferred.push(path);
+    return undefined;
+  }
   walk.scan.partial = true;
   return previous;
 }
@@ -1476,6 +1480,8 @@ export interface SourceScan {
   gaveUp?: true;
   /** Another worktree's read left files whose text it may keep to the next walk, for room (`lendInRoom`). */
   partial?: true;
+  /** Session files not yet read. They belong to this pass, not to the next set of change notices. */
+  readonly deferred?: string[];
   readonly errors: ScanError[];
   /** Files too large to read, by path (`SourceDiscovery.unread`); left out of `errors`. */
   readonly unread: Map<string, { readonly stamp: string; readonly readError: string }>;
@@ -1583,7 +1589,7 @@ interface SourceWalk {
   readonly withdrawn: Set<string>;
   /** For another worktree's read, Git's listing for the sessions it shows the worktree first (`WorktreeScan.firstListing`). */
   readonly firstListing?: FirstListing | undefined;
-  /** For another worktree's read, the walk's room for the text it keeps (`WorktreeScan.textRoom`). */
+  /** Room for changed text, shared by every file this part reads. */
   readonly textRoom?: TextRoom | undefined;
 }
 /** What a walk of `SourceDiscovery` compares its scan with, all read before it started. */
@@ -1631,6 +1637,8 @@ interface WalkStart {
   readonly observedAt: number;
   /** The session folder's paths this pass read, when it read only those change notices named (`SessionNotices`). */
   readonly noticed?: ReadonlyMap<string, NoticedRead>;
+  /** A part judges these paths only. The whole pass still answers for ignore files, gaps and notices. */
+  readonly judging?: readonly string[];
   /**
    * The auditor's view the session folder's walk asked of what it found (`SourceWalk.view`), made as it starts, which
    * groups the walk's paths by checkout too (`#byOwningCheckout`). None for the walk of the other worktrees, which one
@@ -1756,6 +1764,9 @@ function walkAnswersFor(discovery: SourceDiscovery, walk: WalkStart, path: strin
 }
 /** What a pass of noticed paths reads (`SessionNotices.begin`). */
 type NoticedReads = Extract<SessionReads, { readonly whole: false }>;
+function judgingPaths(walk: WalkStart, current: ReadonlyMap<string, Source>): Iterable<string> {
+  return walk.judging ?? walkedPaths(walk, current);
+}
 /** The paths a walk weighs: each it or the walk before found, or only those a pass of noticed paths read. */
 function walkedPaths(walk: WalkStart, current: ReadonlyMap<string, Source>): Iterable<string> {
   return walk.noticed?.keys() ?? new Set([...walk.previous.keys(), ...current.keys()]);
@@ -4863,6 +4874,12 @@ export class CodeRuleBridge {
     discovery.notices.use(watch);
   }
 
+  #textRoom(): TextRoom {
+    const walks = this.#worktreeWalks;
+    // Looking up the repository walk would create a scanner even for a session that never watches another checkout.
+    return new TextRoom(typeof walks === "function" ? undefined : walks?.textBytes);
+  }
+
   #sharedWorktreeWalks(): WorktreeWalks {
     // A walk given as a function is taken now, at the first walk, so the repository's walk this session joins is the one
     // its other sessions watch then, not one dropped since the session opened.
@@ -4971,10 +4988,84 @@ export class CodeRuleBridge {
     discovery.wholePreparing = false;
     const { walk, scan, seen } = await this.#scanPass(discovery, start, worktrees, reads);
     if (this.#abandoned(discovery)) return;
-    await this.#applyWalk(discovery, walk, scan);
+    await this.#applySessionPass(discovery, walk, scan);
+    if (this.#abandoned(discovery)) return;
     // Only once applied: a pass whose audit failed leaves the next to read whole, which finds its changes again.
     discovery.notices.ended(seen, { linked: reads.linked, files: scan.sources.size }, await ignores);
     passAfterBaseline(discovery, walk, checkpoint, wholeAsked);
+  }
+
+  /**
+   * Finish every part under the boundary's one wait. A later commit can change HEAD while files still wait for room:
+   * measure those edits from the branch the first part saw, and advance the checkout snapshots only at the end.
+   */
+  async #applySessionPass(discovery: SourceDiscovery, walk: WalkStart, scan: SourceScan): Promise<void> {
+    const left = scan.deferred ?? [];
+    if (left.length === 0) {
+      await this.#readFirstSeenTexts(discovery, walk, scan);
+      return this.#applyWalk(discovery, walk, scan);
+    }
+    try {
+      const handed = await this.#readSessionParts(discovery, walk, scan, left);
+      if (this.#abandoned(discovery)) return;
+      const judging = [...walkedPaths(walk, scan.sources)].filter(path => !handed.has(path));
+      await this.#readFirstSeenTexts(discovery, walk, scan);
+      await this.#applyWalk(discovery, { ...walk, judging }, scan);
+    } finally {
+      for (const root of walk.heads.keys()) discovery.lookHeads.delete(root);
+    }
+  }
+
+  /** Keep only the observations of earlier parts in the pass. The last part goes through the usual apply. */
+  async #readSessionParts(discovery: SourceDiscovery, walk: WalkStart, scan: SourceScan, left: string[]): Promise<Set<string>> {
+    const handed = new Set<string>();
+    let part = scan;
+    while (left.length > 0 && !this.#abandoned(discovery)) {
+      await this.#handSessionPart(discovery, walk, part, handed);
+      for (const [root, head] of walk.heads) discovery.lookHeads.set(root, head);
+      part = await this.#nextSessionPart(discovery, walk, scan, left);
+      for (const [path, source] of part.sources) scan.sources.set(path, left.length === 0 ? source : observation(source));
+    }
+    return handed;
+  }
+
+  /** Only texts need handing now. Weigh deletions and send quiet-file notices once all the deferred paths are known. */
+  async #handSessionPart(discovery: SourceDiscovery, walk: WalkStart, part: SourceScan, handed: Set<string>): Promise<void> {
+    const judging: string[] = [];
+    for (const [path, source] of part.sources) {
+      if (source.text === undefined) continue;
+      judging.push(path);
+      handed.add(path);
+    }
+    const uncaptured = new Map<string, string>();
+    const edits = this.#discoverEdits(discovery, { ...walk, judging }, part.sources, uncaptured);
+    for (const edit of edits) discovery.quiet.delete(edit.path);
+    await this.#handWalkEdits(discovery, walk, edits, uncaptured);
+    for (const path of judging) part.sources.set(path, observation(part.sources.get(path)!));
+  }
+
+  /**
+   * Look again only at files not yet read. Once a wave leaves files, save them for fresh room. The first look already
+   * counted hard links. Use fresh stamps and the same file checks, not the sizes or file types seen before the wait.
+   */
+  async #nextSessionPart(discovery: SourceDiscovery, walk: WalkStart, scan: SourceScan, left: string[]): Promise<SourceScan> {
+    const deferred: string[] = [];
+    const part = { ...emptyScan(), deferred, errors: scan.errors, unread: scan.unread, failedRoots: scan.failedRoots };
+    const traversal = this.#sessionTraversal(discovery, walk, part);
+    while (left.length > 0 && deferred.length === 0 && !this.#abandoned(discovery)) {
+      const wave = left.splice(-OBSERVATION_CONCURRENCY);
+      await Promise.all(wave.map(async path => {
+        if (await this.#readNoticed(traversal, path, "stamp")) return;
+        // Now a folder, or no longer safe to read by name. Only a whole pass can answer for it.
+        const before = walk.previous.get(path);
+        if (before !== undefined) part.sources.set(path, before);
+        void this.#requestDiscovery(discovery, walk.checkpoint, true);
+      }));
+    }
+    for (const source of part.sources.values()) recordReadError(part, source);
+    if (traversal.refusals !== undefined) settleRefusals(part, await judgeRefusals(traversal));
+    left.push(...deferred);
+    return part;
   }
 
   #abandoned(discovery: SourceDiscovery): boolean {
@@ -5012,14 +5103,12 @@ export class CodeRuleBridge {
   ): Promise<SourceScan & { readonly seen: WorktreeRead }> {
     // An earlier session's baseline of this workspace lets unchanged sources skip the read.
     const seed = walk.baseline ? this.#observations?.get(discovery.root) : undefined;
-    const scan = { ...emptyScan(), linked, seen: { folders: new Set<string>(), leftOut: new Set<string>() } };
+    const scan = { ...emptyScan(), deferred: [], linked, seen: { folders: new Set<string>(), leftOut: new Set<string>() } };
     await this.#observeSources({
       ...this.#sessionTraversal(discovery, walk, scan),
       previousSources: seed === undefined ? walk.previous : new Map([...seed, ...walk.previous]),
       stack: [discovery.root], roots: new Set([discovery.root, ...worktrees]),
     });
-    // Read off the lane, as the scan is, so tool calls are not held up behind it.
-    await this.#readFirstSeenTexts(discovery, walk, scan);
     await this.#readPassedCheckouts(discovery, walk, scan);
     return scan;
   }
@@ -5033,7 +5122,7 @@ export class CodeRuleBridge {
     return {
       discovery, checkoutOf: path => this.#owningCheckout(discovery.root, path), observedAt: walk.observedAt,
       previousSources: walk.previous,
-      captureChanges: !walk.baseline,
+      captureChanges: !walk.baseline, textRoom: this.#textRoom(),
       commandRuns: () => discovery.toolCalls.commandSince(walk.callsEnded) !== undefined,
       leftToCommand: leftToCommand(walk.commandSince),
       baselineRoots: discovery.baselineRoots,
@@ -5053,11 +5142,10 @@ export class CodeRuleBridge {
    * Undefined when one of them is a folder now or cannot be looked at, which only a whole walk reads.
    */
   async #scanNoticed(discovery: SourceDiscovery, walk: WalkStart, reads: NoticedReads): Promise<SourceScan | undefined> {
-    const traversal = this.#sessionTraversal(discovery, walk, { ...emptyScan(), linked: reads.linked });
+    const traversal = this.#sessionTraversal(discovery, walk, { ...emptyScan(), deferred: [], linked: reads.linked });
     if (!(await this.#readNoticedPaths(discovery, walk, traversal, reads))) return undefined;
     const { scan } = traversal;
     for (const source of scan.sources.values()) recordReadError(scan, source);
-    await this.#readFirstSeenTexts(discovery, walk, scan);
     return scan;
   }
 
@@ -6040,7 +6128,7 @@ export class CodeRuleBridge {
   #discoverEdits(discovery: SourceDiscovery, walk: WalkStart, current: ReadonlyMap<string, Source>, uncaptured: Map<string, string>): CodeRuleEdit[] {
     const toolChanged = this.#toolChanges(discovery, walk);
     const edits: CodeRuleEdit[] = [];
-    for (const path of walkedPaths(walk, current)) {
+    for (const path of judgingPaths(walk, current)) {
       if (!walkAnswersFor(discovery, walk, path) || toolChanged(path, current.get(path))) continue;
       const previous = walk.previous.get(path);
       const edit = this.#discoveredEdit(discovery, path, previous, current.get(path), walk.baseline);

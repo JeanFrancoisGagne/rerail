@@ -62,7 +62,7 @@ export class TextRoom {
   readonly #bytes: number;
   #left: number;
 
-  constructor(bytes: number) {
+  constructor(bytes = WALK_TEXT_BYTES) {
     this.#bytes = bytes;
     this.#left = bytes;
   }
@@ -756,7 +756,7 @@ export class WorktreeWalks {
   readonly #notices: WorktreeNotices;
   readonly #looks: WorktreeLooks;
   /** The most text one walk keeps at once (`WALK_TEXT_BYTES`). */
-  readonly #textBytes: number;
+  readonly textBytes: number;
   /** The time each session's take may spend queued before the next part reads on (`TAKE_WAIT_MS`). */
   readonly #takeWaitMs: number;
   /** Every session watching, in the order they started: a worktree is read through the first that watches it. */
@@ -813,7 +813,7 @@ export class WorktreeWalks {
     this.#fullWalkMs = options.fullWalkMs ?? WORKTREE_FULL_WALK_MS;
     this.#notices = options.notices ?? new WorktreeNotices();
     this.#looks = options.looks ?? new WorktreeLooks();
-    this.#textBytes = options.textBytes ?? WALK_TEXT_BYTES;
+    this.textBytes = options.textBytes ?? WALK_TEXT_BYTES;
     this.#takeWaitMs = options.takeWaitMs ?? TAKE_WAIT_MS;
     this.#onWatching = options.onWatching;
     this.#sessionWatch = options.sessionWatch;
@@ -1155,7 +1155,7 @@ export class WorktreeWalks {
       const skip = leftOut(roots, walking.values());
       // Every notice the system queued before the walk began counts in it.
       this.#notices.collect();
-      const begun: WalkBegun = { checkouts, inner, observedAt, skip, files: this.#looks.begin(), walking, firstSeen, room: new TextRoom(this.#textBytes) };
+      const begun: WalkBegun = { checkouts, inner, observedAt, skip, files: this.#looks.begin(), walking, firstSeen, room: new TextRoom(this.textBytes) };
       const found = new Map<string, WorktreeFindings>();
       for (const root of roots) {
         // Every session watching it closed meanwhile: watching it now would hold it for nobody.
