@@ -687,7 +687,7 @@ describe("a pass of the session folder, about the files a session saw there", ()
         first: { ...first, promised: first.promised > 0 },
         second: second.opens,
         lastPassWhole: last?.type === "return" && last.value.whole,
-        ended: after.opens,
+        ended: { ...after, promised: after.promised > 0 },
         checks: checks(),
       }).toEqual({
         // The pass at the first result while the command runs looks at each file and opens none, a file no language
@@ -699,8 +699,9 @@ describe("a pass of the session folder, about the files a session saw there", ()
         // reads the paths the first left (`lastPassWhole`).
         second: read,
         lastPassWhole,
-        // The pass after the command reads none of them again.
-        ended: 0,
+        // The pass after the command opens none of them again. A pass of the whole folder looks at each; one of the
+        // paths notices named looks at none, as the second named none of them to it (`leftToCommands`).
+        ended: { ...NOTHING, promised: !watched },
         checks: writeFromGit(session, moved[0]!),
       });
     } finally {
@@ -708,11 +709,15 @@ describe("a pass of the session folder, about the files a session saw there", ()
     }
   });
 
-  it("leaves each file it left unread to the pass after, though the command ended and the reader kept nothing of it by the pass's end, and measures a later write from what Git wrote", { timeout: 120_000 }, async () => {
-    const session = await sessionBesideWorktree();
+  it.each([
+    { name: "a pass of the whole folder", watched: false },
+    { name: "a pass of the paths notices named", watched: true },
+  ])("leaves each file it left unread to the pass after, though the command ended and the reader kept nothing of it by the pass's end, and measures a later write from what Git wrote: $name", { timeout: 120_000 }, async ({ watched }) => {
+    const watch = watched ? toldWatch() : undefined;
+    const session = await sessionBesideWorktree([printRule], watch);
     try {
       const begins = vi.spyOn(ToolCallWindows.prototype, "begin");
-      const moved = await movedWhileCommandRuns(session, "py");
+      const moved = await movedWhileCommandRuns(session, "py", watch);
       const checks = recordedChecks();
       const begun = begins.mock.calls.findIndex(([key]) => key.endsWith("long-command"));
       const windows = begins.mock.contexts[begun];
@@ -720,15 +725,18 @@ describe("a pass of the session folder, about the files a session saw there", ()
       outlivedAt(moved, windows, begins.mock.calls[begun]![0]);
 
       await shellCall(session);
+      // The pass at that result looked at a moved file, so the windows dropped the command as it read (`outlivedAt`).
+      const outlived = disk.asking === undefined;
       await shellCall(session);
       await commandEnds(session, "long-command");
-      await commandWrites(session, moved[0]!);
+      await commandWrites(session, moved[0]!, watch);
 
       // The pass that meets the files as the command runs leaves each unread, and still leaves it as it is applied,
-      // when the reader holds nothing of the command: the pass after reads what Git wrote. A pass that took each as
-      // read there would keep its new stamp with the digest of what the session saw before, and the write would be
-      // measured from that.
-      expect(checks()).toEqual(writeFromGit(session, moved[0]!));
+      // when the reader holds nothing of the command: the pass after reads what Git wrote, by the names the first
+      // gave it when notices name the paths (`leftToCommands`). A pass that took each as read there would keep its new
+      // stamp with the digest of what the session saw before, and one that named none would leave that digest to the
+      // pass by notices after it: either way the write would be measured from what the session saw before.
+      expect({ outlived, checks: checks() }).toEqual({ outlived: true, checks: writeFromGit(session, moved[0]!) });
     } finally {
       await session.runtime.dispose();
     }

@@ -1452,6 +1452,45 @@ describe("CodeRuleBridge", () => {
     expect(fresh.observedDigest("src/a.py")).toBe(createHash("sha256").update("x = 3\n").digest("hex"));
   });
 
+  // A fresh session's first walk reads every file, though a command answered as its evaluator opened runs, and checks
+  // what that command wrote over its whole file; the next change is measured from it. A first walk that left the file
+  // to the command unread would keep the shared observations' digest under the file's new stamp: no walk would check
+  // what the command wrote, and the next change would be measured from what Git holds of the earlier text.
+  it("checks what a command answered as a fresh session opened wrote at that session's first walk, though the folder's shared observations saw the file before", async () => {
+    const observations: SourceObservationCache = new Map();
+    const { root, path } = await quietAfterEdit(observations);
+    commitAll(root);
+    const auditGeneratedEdits = vi.fn(async (_sessionId: string, batch: CodeRuleEditBatch) => response(batch));
+    const [opening, entered] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    releases.push(opening.resolve);
+    const fresh = createBridge(root, {
+      ...auditor(auditGeneratedEdits),
+      openWorkspace: async () => {
+        entered.resolve();
+        await opening.promise;
+      },
+    }, { observations });
+    const open = fresh.openWorkspace("session-2");
+    await entered.promise;
+    const command = "python3 generate.py";
+    await fresh.unwatchedCall("shell-1", { effect: effectOf("Bash", { command }), input: { command } });
+    await writeFile(path, "x = 3\n");
+    // Past the write's clock tick, so no walk reads the file again for a racy stamp (`staleStamp`).
+    await awaitClockAfter(path);
+    opening.resolve();
+    await open;
+    await fresh.settleWalk();
+    await fresh.finish("shell-1");
+    await fresh.checkpoint("turn");
+    await fresh.begin("shell-2", effectOf("Bash", { command }), { command });
+    await writeFile(path, "x = 3\ny = 4\n");
+    await fresh.finish("shell-2");
+    expect(auditGeneratedEdits.mock.calls.flatMap(([, batch]) => batch.edits).map(({ generatedText, previousText, previousReadError }) => ({ generatedText, previousText, previousReadError }))).toEqual([
+      { generatedText: "x = 3\n", previousText: undefined, previousReadError: "Source changed during initial discovery without a captured preimage" },
+      { generatedText: "x = 3\ny = 4\n", previousText: "x = 3\n", previousReadError: undefined },
+    ]);
+  });
+
   it("delivers committed full-file snapshots in deterministic batches", async () => {
     const root = await workspace();
     await writeFile(join(root, "src", "a.py"), "before\n");
