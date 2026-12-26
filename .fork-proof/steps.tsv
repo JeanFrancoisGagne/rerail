@@ -1,0 +1,4 @@
+build	900	-	npm run build:js
+src	300	build	bash "$STEP_FILES/verify-source.sh" HEAD
+main-own-1	1800	build	bash "$STEP_FILES/probe-patch.sh" red-main.patch bash "$STEP_FILES/size.sh" main-own-1 40960 own-switch
+head-own-1	1800	build	bash "$STEP_FILES/size.sh" head-own-1 40960 own-switch
