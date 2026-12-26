@@ -1,0 +1,28 @@
+diff --git a/scripts/generate/tests/unit-test-times.mjs b/scripts/generate/tests/unit-test-times.mjs
+index fcb5922400e7..2e88b0bf69b8 100644
+--- a/scripts/generate/tests/unit-test-times.mjs
++++ b/scripts/generate/tests/unit-test-times.mjs
+@@ -116,14 +116,17 @@ function median(values) {
+  * the one with the highest id, whatever order the runs were named in.
+  */
+ function fileSamples(jobs) {
++  const sorted = [...jobs].sort((a, b) => Number(b.run) - Number(a.run));
++  const counts = new Map();
++  for (const { log } of sorted) for (const [path] of log.files) if (!counts.has(path)) counts.set(path, log.tests.get(path));
++  const changed = sorted.filter(({ log }) => [...log.files.keys()].some((path) => log.tests.get(path) !== counts.get(path)));
++  const cut = changed.length === 0 ? -Infinity : Math.max(...changed.map(({ run }) => Number(run)));
+   const samples = new Map();
+-  for (const { log } of [...jobs].sort((a, b) => Number(b.run) - Number(a.run))) {
+-    for (const [path, ms] of log.files) {
+-      const newest = samples.get(path) ?? { tests: log.tests.get(path), ms: [] };
+-      if (newest.tests === log.tests.get(path)) samples.set(path, { ...newest, ms: [...newest.ms, ms] });
+-    }
++  for (const { run, log } of sorted) {
++    if (Number(run) <= cut) continue;
++    for (const [path, ms] of log.files) samples.set(path, [...(samples.get(path) ?? []), ms]);
+   }
+-  return [...samples].map(([path, { ms }]) => [path, ms]);
++  return [...samples];
+ }
+ 
+ /**
