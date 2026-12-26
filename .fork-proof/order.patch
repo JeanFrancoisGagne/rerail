@@ -1,0 +1,12 @@
+diff --git a/src/runtime/ledger/history.ts b/src/runtime/ledger/history.ts
+--- a/src/runtime/ledger/history.ts
++++ b/src/runtime/ledger/history.ts
+@@ -35,7 +35,7 @@
+       if (!Array.isArray(fields) || this.#pending.length) throw new Error("Invalid event block");
+       this.#unpack(fields, block, events);
+     }
+-    return events;
++    return events.reverse();
+   }
+ 
+   #unpack(fields: readonly unknown[], block: string, events: Event[]): void {

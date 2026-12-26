@@ -1,0 +1,7 @@
+build	900	-	bash "$STEP_FILES/verify-source.sh" HEAD && npm run build:js
+main1	3600	build	bash "$STEP_FILES/verify-source.sh" HEAD && bash "$STEP_FILES/probe-patch.sh" base.patch bash "$STEP_FILES/measure.sh" main && bash "$STEP_FILES/verify-source.sh" HEAD
+head1	3600	main1	bash "$STEP_FILES/verify-source.sh" HEAD && bash "$STEP_FILES/measure.sh" "$(git rev-parse HEAD)"
+main2	3600	head1	bash "$STEP_FILES/verify-source.sh" HEAD && bash "$STEP_FILES/probe-patch.sh" base.patch bash "$STEP_FILES/measure.sh" main && bash "$STEP_FILES/verify-source.sh" HEAD
+head2	3600	main2	bash "$STEP_FILES/verify-source.sh" HEAD && bash "$STEP_FILES/measure.sh" "$(git rev-parse HEAD)"
+main3	3600	head2	bash "$STEP_FILES/verify-source.sh" HEAD && bash "$STEP_FILES/probe-patch.sh" base.patch bash "$STEP_FILES/measure.sh" main && bash "$STEP_FILES/verify-source.sh" HEAD
+head3	3600	main3	bash "$STEP_FILES/verify-source.sh" HEAD && bash "$STEP_FILES/measure.sh" "$(git rev-parse HEAD)"

@@ -1,0 +1,12 @@
+diff --git a/src/runtime/session-records.ts b/src/runtime/session-records.ts
+--- a/src/runtime/session-records.ts
++++ b/src/runtime/session-records.ts
+@@ -458,7 +458,7 @@
+     try {
+       await handle.appendFile(`${prefix}${text}\n`, "utf8");
+       // Only appendLedgerEntry writes with a checkpoint. The ledger form redacts text but preserves the entry type.
+-      if (!prefix && store === SESSION_LEDGER) state.checkpoint?.appended(size, text, stored as LedgerEntry);
++      if (prefix && store === SESSION_LEDGER) state.checkpoint?.appended(size, text, stored as LedgerEntry);
+     } catch (error) {
+       await noteCut(handle, size, state);
+       throw error;

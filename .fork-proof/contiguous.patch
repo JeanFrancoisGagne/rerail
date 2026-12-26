@@ -1,0 +1,12 @@
+diff --git a/src/runtime/ledger/checkpoint.ts b/src/runtime/ledger/checkpoint.ts
+--- a/src/runtime/ledger/checkpoint.ts
++++ b/src/runtime/ledger/checkpoint.ts
+@@ -162,7 +162,7 @@
+   }
+ 
+   appended(size: number, line: string, entry: LedgerEntry): void {
+-    if (!this.#complete || size !== this.#bytes) return;
++    if (!this.#complete || size < this.#bytes) return;
+     try {
+       this.#hash.update(line).update("\n");
+       this.#bytes += Buffer.byteLength(line) + 1;

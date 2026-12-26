@@ -1,0 +1,12 @@
+diff --git a/src/runtime/ledger/checkpoint.ts b/src/runtime/ledger/checkpoint.ts
+--- a/src/runtime/ledger/checkpoint.ts
++++ b/src/runtime/ledger/checkpoint.ts
+@@ -184,7 +184,7 @@
+       const header = { version: 1 as const, bytes: this.#bytes, lines: this.#lines, physical, unread, ...state };
+       await replace({ path: this.#path, prefix: this.#hash.copy().digest("hex"), data: { header, events } });
+     } catch {
+-      nameOnce(process.stderr, { file: this.#path, place: "checkpoint" },
++      process.stderr.write(
+         `rerail: could not save ${this.#path}; the session can still read its ledger\n`);
+     }
+   }

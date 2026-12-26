@@ -1,0 +1,12 @@
+diff --git a/src/runtime/session-records.ts b/src/runtime/session-records.ts
+--- a/src/runtime/session-records.ts
++++ b/src/runtime/session-records.ts
+@@ -410,7 +410,7 @@
+  * hold (`assertListed`).
+  */
+ export const SESSION_RECORD_STORES: readonly RecordStore[] = [
+-  SESSION_LEDGER, SESSION_CHECKPOINT, WATERMARKS, HELD_STEERS, CURSOR_CLOUD_START, CODEX_PATCH_CALLS, CURSOR_TOOL_CALLS, CURSOR_TRANSCRIPT_MARK,
++  SESSION_LEDGER, WATERMARKS, HELD_STEERS, CURSOR_CLOUD_START, CODEX_PATCH_CALLS, CURSOR_TOOL_CALLS, CURSOR_TRANSCRIPT_MARK,
+   CLAUDE_BACKGROUND_MARK, RECORDS_GITIGNORE,
+ ];
+ 

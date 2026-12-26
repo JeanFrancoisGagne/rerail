@@ -1,0 +1,12 @@
+diff --git a/src/runtime/ledger/checkpoint.ts b/src/runtime/ledger/checkpoint.ts
+--- a/src/runtime/ledger/checkpoint.ts
++++ b/src/runtime/ledger/checkpoint.ts
+@@ -175,7 +175,7 @@
+   }
+ 
+   async save(): Promise<void> {
+-    if (!this.#complete) return;
++    if (!this.#complete || this.#lines > 2) return;
+     try {
+       const snapshot = this.#history.snapshot();
+       if (!snapshot) return;

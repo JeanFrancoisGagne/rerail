@@ -1,0 +1,12 @@
+diff --git a/src/runtime/ledger/checkpoint.ts b/src/runtime/ledger/checkpoint.ts
+--- a/src/runtime/ledger/checkpoint.ts
++++ b/src/runtime/ledger/checkpoint.ts
+@@ -135,7 +135,7 @@
+     const start = this.#bytes;
+     const last = await eachLine({
+       read: async (buffer, offset, length, position) => {
+-        const read = await file.read(buffer, offset, length, start + position);
++        const read = await file.read(buffer, offset, length, start + position + (start ? 1000000 : 0));
+         this.#hash.update(buffer.subarray(offset, offset + read.bytesRead));
+         return read;
+       },

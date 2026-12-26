@@ -1,0 +1,12 @@
+diff --git a/src/runtime/runtime.ts b/src/runtime/runtime.ts
+--- a/src/runtime/runtime.ts
++++ b/src/runtime/runtime.ts
+@@ -2688,7 +2688,7 @@
+     const steers = [...owed.kept.steers, ...await this.#withDigests(state, owed.found.steers)];
+     const findings = [...owed.kept.findings, ...await this.#withDigests(state, owed.found.findings)];
+     if (steers.length + findings.length > 0 || state.owed.recorded > 0) await this.#recordOwed(state, this.#owedEntry(state, steers, findings));
+-    await state.ledgerAppendState.checkpoint?.save();
++    void state.ledgerAppendState;
+   }
+ 
+   /**

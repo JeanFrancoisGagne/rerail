@@ -1,0 +1,12 @@
+diff --git a/src/runtime/ledger/history.ts b/src/runtime/ledger/history.ts
+--- a/src/runtime/ledger/history.ts
++++ b/src/runtime/ledger/history.ts
+@@ -118,7 +118,7 @@
+   /** Completed secret results first: an open call can reuse a completed call's id. */
+   entries(): LedgerEntry[] {
+     const entries: LedgerEntry[] = [...this.#rules, ...this.#calls.values(), ...this.#results.values()];
+-    for (const toolCallId of this.#secrets) entries.push({ type: "secret-call", toolCallId });
++    for (const toolCallId of this.#secrets) entries.unshift({ type: "secret-call", toolCallId });
+     if (this.#tracking) entries.push({ type: "hud-tracking-start" });
+     if (this.#owed) entries.push(this.#owed);
+     return entries;

@@ -1,0 +1,12 @@
+diff --git a/src/runtime/ledger/history.ts b/src/runtime/ledger/history.ts
+--- a/src/runtime/ledger/history.ts
++++ b/src/runtime/ledger/history.ts
+@@ -111,7 +111,7 @@
+     if (entry.type === "turn") this.turn += 1;
+     else {
+       if (entry.type === "rule-match") this.turn = Math.max(this.turn, entry.turn);
+-      this.#rules.push(entry);
++      if (entry.type !== "rule-match") this.#rules.push(entry);
+     }
+   }
+ 

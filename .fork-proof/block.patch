@@ -1,0 +1,12 @@
+diff --git a/src/runtime/ledger/history.ts b/src/runtime/ledger/history.ts
+--- a/src/runtime/ledger/history.ts
++++ b/src/runtime/ledger/history.ts
+@@ -18,7 +18,7 @@
+     this.#pending.push(event.eventId, event.kind ?? null, event.observedAt ?? null);
+     if (event.kind !== undefined) this.#kinds.add(event.kind);
+     if (this.#pending.length === FULL_BLOCK) {
+-      this.#blocks.push(JSON.stringify(this.#pending));
++      this.#blocks.push("[]");
+       this.#pending.length = 0;
+     }
+   }

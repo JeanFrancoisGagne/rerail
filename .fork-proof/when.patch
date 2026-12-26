@@ -1,0 +1,12 @@
+diff --git a/src/runtime/ledger/history.ts b/src/runtime/ledger/history.ts
+--- a/src/runtime/ledger/history.ts
++++ b/src/runtime/ledger/history.ts
+@@ -15,7 +15,7 @@
+   readonly #kinds = new Set<string>();
+ 
+   add(event: Event): void {
+-    this.#pending.push(event.eventId, event.kind ?? null, event.observedAt ?? null);
++    this.#pending.push(event.eventId, event.kind ?? null, null);
+     if (event.kind !== undefined) this.#kinds.add(event.kind);
+     if (this.#pending.length === FULL_BLOCK) {
+       this.#blocks.push(JSON.stringify(this.#pending));

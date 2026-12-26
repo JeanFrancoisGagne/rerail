@@ -1,0 +1,12 @@
+diff --git a/src/runtime/ledger/history.ts b/src/runtime/ledger/history.ts
+--- a/src/runtime/ledger/history.ts
++++ b/src/runtime/ledger/history.ts
+@@ -134,7 +134,7 @@
+ 
+   #safe(entry: LedgerEntry): boolean {
+     const value = entry.type === "policy-call" ? this.#original.get(entry) ?? entry : entry;
+-    return SESSION_LEDGER.form(value) === value;
++    return SESSION_LEDGER.form(value) !== null;
+   }
+ 
+   /** An old ledger can predate a redaction. Never copy a secret or silently change what that ledger restores. */
