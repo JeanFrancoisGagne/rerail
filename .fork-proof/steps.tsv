@@ -1,0 +1,11 @@
+# #1909 before and after: main's copy of each changed test file runs beside the head's (put-main.sh). Measurements only.
+put-main	120	-	bash "$STEP_FILES/put-main.sh"
+count	1800	put-main	bash "$STEP_FILES/sync-steps.sh" count test/engine/audit/audit-rule-provenance.main.test.ts test/engine/audit/audit-rule-provenance.test.ts test/engine/audit/audit-history.test.ts test/daemon/rule-provenance-move.test.ts test/engine/audit/damaged-audit-controls.test.ts test/engine/audit/damaged-list-pages.test.ts test/engine/audit/audit-store.test.ts test/engine/storage/database-baseline.test.ts
+late200	1200	put-main	bash "$STEP_FILES/sync-steps.sh" late 200 named.txt test/engine/audit/audit-rule-provenance.main.test.ts test/engine/audit/audit-rule-provenance.test.ts test/engine/audit/audit-history.test.ts
+late100	900	put-main	bash "$STEP_FILES/sync-steps.sh" late 100 named.txt test/engine/audit/audit-rule-provenance.main.test.ts test/engine/audit/audit-rule-provenance.test.ts test/engine/audit/audit-history.test.ts
+late0	900	put-main	bash "$STEP_FILES/sync-steps.sh" late 0 named.txt test/engine/audit/audit-rule-provenance.main.test.ts test/engine/audit/audit-rule-provenance.test.ts test/engine/audit/audit-history.test.ts
+search200	2400	count	bash "$STEP_FILES/sync-steps.sh" search count
+build	900	put-main	npm run build:js
+cost1	1800	build	bash "$STEP_FILES/sync-steps.sh" plain test/engine/audit/audit-rule-provenance.main.test.ts test/engine/audit/audit-rule-provenance.test.ts test/hosts/omp/extension.main.test.ts test/hosts/omp/extension.test.ts
+cost2	1800	build	bash "$STEP_FILES/sync-steps.sh" plain test/engine/audit/audit-rule-provenance.main.test.ts test/engine/audit/audit-rule-provenance.test.ts test/hosts/omp/extension.main.test.ts test/hosts/omp/extension.test.ts
+cost3	1800	build	bash "$STEP_FILES/sync-steps.sh" plain test/engine/audit/audit-rule-provenance.main.test.ts test/engine/audit/audit-rule-provenance.test.ts test/hosts/omp/extension.main.test.ts test/hosts/omp/extension.test.ts
