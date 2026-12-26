@@ -1082,9 +1082,13 @@ jobs:
           for (const pair of process.env.PACKS.trim().split(/\s+/)) {
             const [pack, tool] = pair.split('/');
             const args = pair === 'all' ? [] : ['--pack', pack, '--tool', tool];
-            const { key } = JSON.parse(node([fixtures, 'cache', ...args]));
-            const found = node(['scripts/check/ci/trusted-artifact.mjs', key, 'main'], upstream);
-            const [id] = found.trim().split(/\s+/);
+            // Main keeps a set of its own for some tools and one of every archive. A tool's set can have expired: take all.
+            const artifact = set => {
+              const { key } = JSON.parse(node([fixtures, 'cache', ...set]));
+              return { key, id: node(['scripts/check/ci/trusted-artifact.mjs', key, 'main'], upstream).trim().split(/\s+/)[0] };
+            };
+            let { key, id } = artifact(args);
+            if (!/^\d+$/.test(id)) ({ key, id } = artifact([]));
             if (!/^\d+$/.test(id)) throw new Error(`No trusted main artifact for ${pair}: ${key}`);
             node(['scripts/check/ci/download-artifact.mjs', '--id', id, '--only', archives, '--dest', archives], upstream);
             process.stdout.write(node([fixtures, 'pull', ...args]));
@@ -1813,6 +1817,7 @@ jobs:
             ''|.|..|*[!a-zA-Z0-9_.+-]*) exit 1 ;;
           esac
           test ! -L .fork-proof && test ! -L ".fork-proof/$PROOF_SCRIPT" && test -f ".fork-proof/$PROOF_SCRIPT"
+          if [ -f .fork-proof/all-pack-data ]; then echo "packs=all" >> "$GITHUB_OUTPUT"; fi
 
       - id: lfs
         if: inputs.proof_os == 'linux'
@@ -1863,6 +1868,16 @@ jobs:
 
       - id: deps
         uses: ./.github/actions/node-deps
+
+      # Only a proof that ships a file of this name reads the packs' test data, some 300 MB.
+      - id: pack-data
+        name: Restore and verify all pack test data
+        if: steps.verify.outputs.packs == 'all'
+        shell: node {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKS: all
+        run: *restore-packs
 
       - id: check-proof
         name: Run the proof script
