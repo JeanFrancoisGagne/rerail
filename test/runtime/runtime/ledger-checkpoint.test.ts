@@ -18,19 +18,25 @@ vi.mock("node:fs/promises", async original => {
   return { ...fs, default: fs };
 });
 
-async function sessionWith(history: string) {
+async function ledgerWith(history: string) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "rerail-reopen-")));
+  onTestFinished(() => removeFolder(root));
   const session = { host: "claude-code" as const, sessionId: "long", cwd: root };
-  const storageRoot = join(root, ".rerail", "sessions"), databasePath = join(root, "rerail.sqlite");
+  const storageRoot = join(root, ".rerail", "sessions");
   const path = join(sessionDirectory(storageRoot, session.sessionId), "events.jsonl");
   const checkpoint = join(dirname(path), "checkpoint.json");
-  const live = new Set<sessions.RerailRuntime>();
-  onTestFinished(async () => {
-    for (const held of live) await held.dispose();
-    await removeFolder(root);
-  });
   await mkdir(dirname(path), { recursive: true });
   await writeFile(path, history);
+  const open = () => sessions.readOpeningLedger(path, session.host);
+  async function save() { await (await open()).appendState.checkpoint?.save(); }
+  return { root, session, storageRoot, path, checkpoint, open, save };
+}
+
+async function sessionWith(history: string) {
+  const { root, session, storageRoot, path, checkpoint } = await ledgerWith(history);
+  const databasePath = join(root, "rerail.sqlite");
+  const live = new Set<sessions.RerailRuntime>();
+  onTestFinished(async () => { for (const held of live) await held.dispose(); });
   function start(startGate = false) {
     let kept: sessions.SessionSuspension | undefined;
     const runtime = new sessions.RerailRuntime({
@@ -131,7 +137,7 @@ it("restores calls and rule changes against today's catalog and takes an older w
     { type: "secret-call", toolCallId: "waiting" }, { type: "rule-mutation", mutation: { operation: "upsert", rule: rule("local"), replace: false } },
     { type: "rule-match", ruleId: "local", turn: 4 }, { type: "turn", eventId: "old" }, owed("before"),
   );
-  const at = await sessionWith(history);
+  const at = await sessionWith(event("prefix") + history);
   await at.pause();
   await at.stop();
   const saved = await readFile(at.checkpoint, "utf8");
@@ -146,7 +152,10 @@ it("restores calls and rule changes against today's catalog and takes an older w
   ));
   expect((await compareWithFull(at.path)).turn).toBe(6);
   const restarted = at.start();
+  const parsed = vi.spyOn(JSON, "parse");
+  onTestFinished(() => parsed.mockRestore());
   await restarted.openSession(at.session);
+  expect(parsed.mock.calls.map(([text]) => text)).not.toContain(event("prefix").trimEnd());
   expect(await restarted.manageRules("long", { action: "list" })).toMatchObject({ rules: expect.arrayContaining([
     expect.objectContaining({ rule: expect.objectContaining({ id: "new-rule" }) }),
     expect.objectContaining({ rule: expect.objectContaining({ id: "local" }), lastDeliveredTurn: 4 }),
@@ -194,9 +203,8 @@ it("keeps the previous checkpoint when a close stops before rename, with the new
 });
 
 it("uses the ledger after Scrub clears the checkpoint, even if the old file returns after an equal-size rewrite", async () => {
-  const at = await sessionWith(event("before"));
-  await at.pause();
-  await at.stop();
+  const at = await ledgerWith(event("before"));
+  await at.save();
   const saved = await readFile(at.checkpoint, "utf8");
   // Scrub passes the parsed record to its registered writer. An older daemon can still publish its own copy.
   await records.writeRecord(records.SESSION_CHECKPOINT, at.checkpoint, JSON.parse(saved));
@@ -209,8 +217,8 @@ it("uses the ledger after Scrub clears the checkpoint, even if the old file retu
 it("reads through a missing, torn, newer, changed or unreadable checkpoint and keeps the cut byte offset", async () => {
   const warnings = vi.spyOn(process.stderr, "write").mockReturnValue(true);
   onTestFinished(() => warnings.mockRestore());
-  const at = await sessionWith(`\nbroken\n${event("é")}`);
-  await at.pause();
+  const at = await ledgerWith(`\nbroken\n${event("é")}`);
+  await at.save();
   const saved = await readFile(at.checkpoint, "utf8");
   await appendFile(at.path, event("tail") + '{"type":');
   const parsed = vi.spyOn(JSON, "parse");
@@ -231,19 +239,21 @@ it("reads through a missing, torn, newer, changed or unreadable checkpoint and k
   await compareWithFull(at.path);
 });
 
-it("leaves a legacy preimage that needs redaction in the ledger alone", async () => {
-  const text = `ghp_${"a1b2c3d4e".repeat(4)}`;
-  const at = await sessionWith(linesOf({
-    type: "policy-call", toolName: "Edit", toolCallId: "waiting", paths: ["a.py"], preimages: { "a.py": { text } },
+it.each([
+  { reason: "secret in text", image: { text: `ghp_${"a1b2c3d4e".repeat(4)}` } },
+  { reason: "secret target", image: { text: "ordinary text", secretTarget: true } },
+])("leaves a legacy preimage in the ledger alone: $reason", async ({ image }) => {
+  const at = await ledgerWith(linesOf({
+    type: "policy-call", toolName: "Edit", toolCallId: "waiting", paths: ["a.py"], preimages: { "a.py": image },
   }));
-  await at.pause();
+  await at.save();
   await expect(stat(at.checkpoint)).rejects.toMatchObject({ code: "ENOENT" });
   await compareWithFull(at.path);
 });
 
 it("leaves a second writer's bytes in the tail even when the first writer appends again", async () => {
-  const at = await sessionWith(event("first"));
-  const open = () => sessions.readOpeningLedger(at.path, "claude-code");
+  const at = await ledgerWith(event("first"));
+  const { open } = at;
   const [a, b] = await Promise.all([open(), open()]);
   await records.appendRecordLine(records.SESSION_LEDGER, at.path, { type: "event", eventId: "other" }, b.appendState);
   await b.appendState.checkpoint?.save();

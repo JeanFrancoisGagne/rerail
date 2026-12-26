@@ -1,1 +1,1 @@
-When a hook wakes a paused session, Rerail checks the saved ledger bytes and parses only the lines added since the pause. It still remembers every event ID, so even an old hook delivered again after a restart counts only once.
+When a hook wakes a paused session with a matching checkpoint, Rerail parses only the ledger lines added since that checkpoint. It still remembers every event ID, so even an old hook delivered again after a restart counts only once.

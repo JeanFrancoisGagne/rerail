@@ -152,7 +152,7 @@ export class LedgerReader {
     // A future owed format warns on each read. Leave it in the tail so the warning survives a pause.
     const entry = this.#parse(value, () => { this.#complete = false; });
     if (!entry || (this.#owedOnly && entry.type !== "owed")) return;
-    this.#history.add(entry);
+    this.#history.take(entry, value);
     if (entry.type === "event") this.#events.push(entry);
   }
 

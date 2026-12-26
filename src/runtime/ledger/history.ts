@@ -4,11 +4,12 @@ import { SESSION_LEDGER } from "../session-records.js";
 
 type Event = Extract<LedgerEntry, { type: "event" }>;
 type Call = Extract<LedgerEntry, { type: "policy-call" }>;
+const FULL_BLOCK = 3 * 1024;
 
 /** Flat triples keep event order, including repeated ids and legacy events without a kind or time.
  * Seal a block at a time so closing a session never has to clone a whole array of event objects to a worker. */
 class Events {
-  readonly blocks: string[] = [];
+  readonly #blocks: string[] = [];
   readonly #pending: (string | number | null)[] = [];
   // not checkout-keyed: event kinds in one session
   readonly #kinds = new Set<string>();
@@ -16,13 +17,14 @@ class Events {
   add(event: Event): void {
     this.#pending.push(event.eventId, event.kind ?? null, event.observedAt ?? null);
     if (event.kind !== undefined) this.#kinds.add(event.kind);
-    if (this.#pending.length === 3 * 1024) this.finish();
+    if (this.#pending.length === FULL_BLOCK) {
+      this.#blocks.push(JSON.stringify(this.#pending));
+      this.#pending.length = 0;
+    }
   }
 
-  finish(): void {
-    if (!this.#pending.length) return;
-    this.blocks.push(JSON.stringify(this.#pending));
-    this.#pending.length = 0;
+  snapshot(): string[] {
+    return this.#pending.length ? [...this.#blocks, JSON.stringify(this.#pending)] : this.#blocks;
   }
 
   /** Expand only the event triples for the open's duplicate and lost-row checks. */
@@ -30,15 +32,22 @@ class Events {
     const events: Event[] = [];
     for (const block of blocks) {
       const fields: unknown = JSON.parse(block);
-      if (!Array.isArray(fields)) throw new Error("Invalid event block");
-      for (let i = 0; i < fields.length; i += 3) {
-        const event = eventOf(fields[i], fields[i + 1], fields[i + 2]);
-        if (event.kind !== undefined) this.#kinds.add(event.kind);
-        events.push(event);
-      }
-      this.blocks.push(block);
+      if (!Array.isArray(fields) || this.#pending.length) throw new Error("Invalid event block");
+      this.#unpack(fields, block, events);
     }
     return events;
+  }
+
+  #unpack(fields: readonly unknown[], block: string, events: Event[]): void {
+    // Reuse full blocks. Continue the last short block rather than adding a block per pause.
+    const full = fields.length === FULL_BLOCK;
+    if (full) this.#blocks.push(block);
+    for (let i = 0; i < fields.length; i += 3) {
+      const event = eventOf(fields[i], fields[i + 1], fields[i + 2]);
+      if (!full) this.add(event);
+      else if (event.kind !== undefined) this.#kinds.add(event.kind);
+      events.push(event);
+    }
   }
 
   safe(): boolean {
@@ -115,11 +124,23 @@ export class HookHistory {
     return entries;
   }
 
+  // The replay schema drops secretTarget. Check the original while its call is pending, not the stripped value.
+  readonly #original = new WeakMap<Call, unknown>();
+
+  take(entry: LedgerEntry, original: unknown): void {
+    if (entry.type === "policy-call") this.#original.set(entry, original);
+    this.add(entry);
+  }
+
+  #safe(entry: LedgerEntry): boolean {
+    const value = entry.type === "policy-call" ? this.#original.get(entry) ?? entry : entry;
+    return SESSION_LEDGER.form(value) === value;
+  }
+
   /** An old ledger can predate a redaction. Never copy a secret or silently change what that ledger restores. */
   snapshot() {
     const entries = this.entries();
-    if (!this.events.safe() || entries.some(entry => SESSION_LEDGER.form(entry) !== entry)) return undefined;
-    this.events.finish();
-    return { entries, events: this.events.blocks, turn: this.turn, samples: this.samples, edited: this.edited };
+    if (!this.events.safe() || !entries.every(entry => this.#safe(entry))) return undefined;
+    return { entries, events: this.events.snapshot(), turn: this.turn, samples: this.samples, edited: this.edited };
   }
 }
