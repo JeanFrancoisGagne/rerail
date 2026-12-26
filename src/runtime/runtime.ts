@@ -3470,7 +3470,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     const { entries, lines, appendState, samples, edited, turn } = await readOpeningLedger(path, session.host);
     // The ledger marker survives a database reset. Never mistake resumed or reset history for a fresh session.
     // With no DB, ledger, or native replay history, this is the session's first observed Rerail participation.
-    const completeTracking = unrecorded && lines === 0 && (this.#nativeSession?.turn ?? 0) === 0;
+    const completeTracking = unrecorded && lines === 0 && (!this.#nativeSession || this.#nativeSession.turn === 0);
     if (!entries.some(entry => entry.type === "hud-tracking-start")) {
       await appendLedgerEntry(path, { type: "hud-tracking-start" }, appendState);
     }
