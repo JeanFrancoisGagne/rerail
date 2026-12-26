@@ -1,0 +1,8 @@
+build	900	-	npm run build:js
+src	300	build	bash "$STEP_FILES/verify-source.sh" HEAD
+main-k40-1	1800	build	bash "$STEP_FILES/probe-patch.sh" red-main.patch bash "$STEP_FILES/size.sh" main-k40-1 40960 add-commit
+head-k40-1	1800	build	bash "$STEP_FILES/size.sh" head-k40-1 40960 add-commit
+main-k40-2	1800	build	bash "$STEP_FILES/probe-patch.sh" red-main.patch bash "$STEP_FILES/size.sh" main-k40-2 40960 add-commit
+head-k40-2	1800	build	bash "$STEP_FILES/size.sh" head-k40-2 40960 add-commit
+main-switch-1	2400	build	bash "$STEP_FILES/probe-patch.sh" red-main.patch bash "$STEP_FILES/size.sh" main-switch-1 40960 add-commit,switch
+head-switch-1	2400	build	bash "$STEP_FILES/size.sh" head-switch-1 40960 add-commit,switch
