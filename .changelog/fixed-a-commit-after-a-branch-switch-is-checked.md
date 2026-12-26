@@ -1,0 +1,1 @@
+Rerail now checks and steers a file an agent writes and commits in the same command that switches branches, pulls or rebases, in the session's folder and in other worktrees: it took that file for Git's checkout. A file the switch wrote that the agent then changes and commits is measured from what Git wrote.

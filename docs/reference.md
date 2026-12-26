@@ -843,7 +843,7 @@ If nothing matches, the edit reports its whole file, as `touched-files` does, un
 <details>
 <summary>What counts as Git's write</summary>
 
-- a file that now holds exactly its `HEAD` blob after anything but a commit moved `HEAD` (a checkout, switch, pull, merge, rebase, reset), or with `HEAD` where it was (`git restore`, `git stash`);
+- a file that now holds exactly its blob in the commit Git's last move of `HEAD` left, when anything but a commit moved `HEAD` (a checkout, switch, pull, merge, rebase, reset), even if the same command committed after it; or its `HEAD` blob with `HEAD` where it was (`git restore`, `git stash`);
 - a file that now holds exactly the blob a branch or remote-tracking branch has at its path (`git show origin/main:path > path`, `git checkout main -- path`, `git restore --source main path`), unless that branch's tip is a commit made since Rerail last looked;
 - a file a move removed;
 - the files a merge or rebase wrote when it stopped on a conflict (a later edit to one is an edit, even if the file still holds its side of the conflict);

@@ -16,7 +16,7 @@ import { endProcessTree } from "../../src/engine/child-process.js";
 import {
   askedInThread, findGit, gitBehindLauncher, gitBranchTips, gitCandidates, gitCommitsBetween, gitCrlfPaths, gitExcludeFiles, gitExecutable, gitHead, gitHome, gitIgnoreAndConfigFiles, gitStartCounts,
   gitInstalled, gitLook, gitModifiedOrUntrackedListing, gitModifiedOrUntrackedPaths, GitReads, GitUnavailableError, gitUnmergedReader,
-  gitHeldAtTips, gitStartEnvironment, headMovedOnlyByCommits, ProcessGit, readGitBlobIds, readGitBlobs, runGit, runGitAsync, searchGitFrom,
+  commitGitWroteSince, gitHeldAtTips, gitStartEnvironment, ProcessGit, readGitBlobIds, readGitBlobs, runGit, runGitAsync, searchGitFrom,
 } from "../../src/engine/git.js";
 import { resetGitStartCounts } from "../../src/engine/git-start.js";
 import type { BranchTip, GitPathProbe, GitProbe } from "../../src/engine/git.js";
@@ -321,7 +321,7 @@ describe("runGit", () => {
   });
 });
 
-describe("gitHead and headMovedOnlyByCommits", () => {
+describe("gitHead and commitGitWroteSince", () => {
   it("names no commit outside a repository, or where nothing is committed yet", async () => {
     const root = await mkdtemp(join(tmpdir(), "rerail-git-head-"));
     roots.push(root);
@@ -348,30 +348,33 @@ describe("gitHead and headMovedOnlyByCommits", () => {
     git(root, "config", "log.showSignature", "true");
     git(root, "config", "gpg.program", program.replaceAll("\\", "/"));
 
-    await expect(headMovedOnlyByCommits(root, from)).resolves.toBe(true);
+    await expect(commitGitWroteSince(root, from)).resolves.toBeUndefined();
     expect(existsSync(marker)).toBe(false);
   });
 
-  it("tells commits from anything else that moved HEAD since a commit", async () => {
+  it("names the commit the newest move since a commit that was not a commit left, and none when only commits moved HEAD", async () => {
     const root = await repository({ "a.py": "1\n" });
     const seed = (await gitHead(root))!;
     git(root, "commit", "--quiet", "--allow-empty", "-m", "two");
     git(root, "commit", "--quiet", "--allow-empty", "--amend", "-m", "two again");
-    expect(await headMovedOnlyByCommits(root, seed)).toBe(true);
+    expect(await commitGitWroteSince(root, seed)).toBeUndefined();
     const committed = (await gitHead(root))!;
     git(root, "reset", "--quiet", "--soft", seed);
-    expect(await headMovedOnlyByCommits(root, committed)).toBe(false);
-    // A commit after the move does not hide it.
+    expect(await commitGitWroteSince(root, committed)).toBe(seed);
+    // A commit after the move does not hide it, nor take its place.
     git(root, "commit", "--quiet", "--allow-empty", "-m", "three");
-    expect(await headMovedOnlyByCommits(root, committed)).toBe(false);
+    expect(await commitGitWroteSince(root, committed)).toBe(seed);
   });
 
-  it("goes by HEAD's newest move for a checkout not seen before, and takes a commit it cannot find as moved", async () => {
+  it("goes by HEAD's newest move for a checkout not seen before, and answers HEAD where the reflog cannot show the moves", async () => {
     const root = await repository({ "a.py": "1\n" });
-    expect(await headMovedOnlyByCommits(root, undefined)).toBe(true);
+    expect(await commitGitWroteSince(root, undefined)).toBeUndefined();
     git(root, "switch", "--quiet", "-c", "other");
-    expect(await headMovedOnlyByCommits(root, undefined)).toBe(false);
-    expect(await headMovedOnlyByCommits(root, "0".repeat(40))).toBe(false);
+    expect(await commitGitWroteSince(root, undefined)).toBe(await gitHead(root));
+    expect(await commitGitWroteSince(root, "0".repeat(40))).toBe("HEAD");
+    // With no log of `HEAD` Git reads its branch's instead, so only no logs at all leave it none.
+    await removeFolder(join(root, ".git", "logs"));
+    expect(await commitGitWroteSince(root, undefined)).toBe("HEAD");
   });
 });
 
@@ -1320,7 +1323,7 @@ describe("gitUnmergedReader", () => {
     const first = await read(root);
     await gitHead(root);
     await readGitBlobs(root, [":2:./a.py", ":3:./a.py", "HEAD:./a.py"], { maxBlobBytes: 1024 });
-    await headMovedOnlyByCommits(root, undefined);
+    await commitGitWroteSince(root, undefined);
     expect(await read(root)).toBe(first);
   });
 

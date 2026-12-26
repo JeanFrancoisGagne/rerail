@@ -8,7 +8,7 @@ import { RepositoryClaims } from "../../../../src/engine/code-rule/attribution/c
 import type { CodeRuleEditBatch } from "../../../../src/engine/code-rule/code-rule.js";
 import { effectOf } from "../../../support/engine/tool-effects.js";
 import { asyncGitCalls, batchWrites, discovery } from "./support/bridge-mocks.js";
-import { auditor, awaitClockAfter, checkoutsAt, commitAll, createBridge, directories, git, gitReads, listsBranches, modifyDeleteBranches, nestedCheckout, opened, passes, readsHead, registerBridgeCleanup, response, shell, twoBranches, whileVerdictsRead, workingIn, workspace } from "./support/bridge-harness.js";
+import { auditor, awaitClockAfter, checkoutsAt, commitAll, createBridge, directories, git, gitReads, listsBranches, modifyDeleteBranches, nestedCheckout, opened, passes, readsHead, registerBridgeCleanup, repositoryPath, response, shell, shellInWorktree, twoBranches, whileVerdictsRead, withWorktree, workingIn, workspace } from "./support/bridge-harness.js";
 
 vi.mock("../../../../src/engine/git-head-reader.js", async importOriginal => (await import("./support/bridge-mocks.js")).mockGitHeadReader(await importOriginal()));
 vi.mock("../../../../src/engine/git-crlf-reader.js", async importOriginal => (await import("./support/bridge-mocks.js")).mockGitCrlfReader(await importOriginal()));
@@ -131,12 +131,23 @@ describe("CodeRuleBridge and Git's own writes", () => {
     ["checkout", ["checkout", "--quiet", "other"]],
     ["switch", ["switch", "--quiet", "other"]],
     ["a fast-forward merge", ["merge", "--quiet", "--ff-only", "other"]],
+    ["a pull", ["pull", "--quiet", "--ff-only", ".", "other"]],
     ["a rebase", ["rebase", "--quiet", "other"]],
     ["a hard reset", ["reset", "--quiet", "--hard", "other"]],
   ])("audits nothing %s rewrote", async (_name, command) => {
     const root = await twoBranches();
     const { bridge, auditGeneratedEdits } = await opened(root);
     await expect(shell(bridge, () => git(root, ...command))).resolves.toEqual([]);
+    expect(auditGeneratedEdits).not.toHaveBeenCalled();
+  });
+
+  it("audits nothing a switch wrote when its command then commits no file of its own", async () => {
+    const root = await twoBranches();
+    const { bridge, auditGeneratedEdits } = await opened(root);
+    await expect(shell(bridge, () => {
+      git(root, "switch", "--quiet", "other");
+      git(root, "commit", "--quiet", "--allow-empty", "-m", "empty");
+    })).resolves.toEqual([]);
     expect(auditGeneratedEdits).not.toHaveBeenCalled();
   });
 
@@ -233,6 +244,54 @@ describe("CodeRuleBridge and Git's own writes", () => {
     });
     expect(auditGeneratedEdits.mock.calls.map(([, batch]) => batch.edits)).toEqual([
       [{ path: "src/a.py", language: "python", previousText: "old\n", generatedText: "old\nmine\n" }],
+    ]);
+  });
+
+  // The file holds `HEAD`'s blob, as one the switch wrote would, but the branch's tip the switch wrote has no such file.
+  it.each([
+    ["a switch", ["switch", "--quiet", "other"]],
+    ["a switch to a new branch", ["switch", "--quiet", "-c", "mine", "other"]],
+  ])("audits a file written and committed in the command that made %s", async (_name, command) => {
+    const root = await twoBranches();
+    const { bridge, auditGeneratedEdits } = await opened(root);
+    await shell(bridge, async () => {
+      git(root, ...command);
+      await writeFile(join(root, "src", "mine.py"), "violation\nmine\n");
+      git(root, "add", "src/mine.py");
+      git(root, "commit", "--quiet", "-m", "mine");
+    });
+    expect(auditGeneratedEdits.mock.calls.map(([, batch]) => batch.edits)).toEqual([
+      [{ path: "src/mine.py", language: "python", generatedText: "violation\nmine\n" }],
+    ]);
+  });
+
+  it("audits a file written and committed in a worktree outside the session's folder by the command that switched its branch", async () => {
+    const root = await twoBranches();
+    git(root, "branch", "w");
+    const { worktree, extra, checkouts } = await withWorktree(root, join(await workspace(), "w"), "w");
+    const { bridge, auditGeneratedEdits } = await opened(root, extra, { checkouts });
+    const path = join(worktree, "src", "mine.py");
+    await shellInWorktree(bridge, async () => {
+      git(worktree, "switch", "--quiet", "other");
+      await writeFile(path, "violation\nmine\n");
+      git(worktree, "add", "src/mine.py");
+      git(worktree, "commit", "--quiet", "-m", "mine");
+    }, worktree);
+    expect(auditGeneratedEdits.mock.calls.map(([, batch]) => batch.edits)).toEqual([
+      [{ path: repositoryPath(root, path), language: "python", generatedText: "violation\nmine\n" }],
+    ]);
+  });
+
+  it("audits a file deleted and the deletion committed in the command that switched branches", async () => {
+    const root = await twoBranches();
+    const { bridge, auditGeneratedEdits } = await opened(root);
+    await shell(bridge, () => {
+      git(root, "switch", "--quiet", "other");
+      git(root, "rm", "--quiet", "src/a.py");
+      git(root, "commit", "--quiet", "-m", "mine");
+    });
+    expect(auditGeneratedEdits.mock.calls.map(([, batch]) => batch.edits)).toEqual([
+      [{ path: "src/a.py", language: "python", previousReadError: "Source was deleted without a captured preimage", deleted: true }],
     ]);
   });
 
@@ -383,12 +442,16 @@ describe("CodeRuleBridge and Git's own writes", () => {
     expect(asyncGitCalls.args.slice(close.gitStarted)).toEqual([]);
   });
 
-  it("measures a file written in the command that moved the checkout from what Git wrote", async () => {
+  it.each([
+    ["", () => undefined],
+    [" and committed", (root: string) => git(root, "commit", "--quiet", "-am", "mine")],
+  ])("measures a file written%s in the command that moved the checkout from what Git wrote", async (_name, after) => {
     const root = await twoBranches();
     const { bridge, auditGeneratedEdits } = await opened(root);
     await shell(bridge, async () => {
       git(root, "checkout", "--quiet", "other");
       await writeFile(join(root, "src", "a.py"), "old\nviolation\nmine\n");
+      after(root);
     });
     expect(auditGeneratedEdits.mock.calls.map(([, batch]) => batch.edits)).toEqual([
       [{ path: "src/a.py", language: "python", previousText: "old\nviolation\n", generatedText: "old\nviolation\nmine\n" }],

@@ -1608,22 +1608,25 @@ export async function gitIgnoreAndConfigFiles(
   return { excludeFiles, configFiles };
 }
 
-/** How far back {@link headMovedOnlyByCommits} looks: a window longer than this is no agent's one command. */
+/** How far back {@link commitGitWroteSince} looks: a window longer than this is no agent's one command. */
 const MAX_REFLOG_ENTRIES = 256;
 /** The reflog subject of `git commit` in all its forms (`commit (amend): …`, `commit (merge): …`). */
 const COMMIT_SUBJECT = /^commit(?: \([^)]*\))?: /u;
 
 /**
- * Whether everything that moved `HEAD` in `cwd` since it named `from` was a commit, which leaves the working tree as it
- * found it, by `HEAD`'s reflog. Anything else there (a checkout, pull, merge, rebase, reset, cherry-pick) wrote files, and
- * so did a move the reflog cannot show (`from` is not in it). With no `from`, `HEAD`'s newest move is all there is to go by.
+ * The commit whose files Git last wrote into `cwd` since `HEAD` named `from`, by `HEAD`'s reflog: the one its newest
+ * move there that was not a commit left (`checkout: moving from main to two` names `two`'s tip; a pull, merge, rebase,
+ * reset, cherry-pick or revert names the commit it ended on), though commits followed it. A commit leaves the working
+ * tree as it found it, so with only commits since there is none. A move the reflog cannot show (`from` is not in it, or
+ * there is no reflog) answers `HEAD`. With no `from`, `HEAD`'s newest move is all there is to go by.
  */
-export async function headMovedOnlyByCommits(cwd: string, from: string | undefined, options: GitReadOptions = {}): Promise<boolean> {
+export async function commitGitWroteSince(cwd: string, from: string | undefined, options: GitReadOptions = {}): Promise<string | undefined> {
   const reflog = await gitOutput(cwd, ["reflog", "show", "-n", String(MAX_REFLOG_ENTRIES), "--format=%H %gs", "HEAD"], options.signal, "read-history");
-  if (reflog === undefined) return false;
-  const entries = reflog.split("\n");
-  const moves = from === undefined ? 1 : entries.findIndex(entry => entry.startsWith(`${from} `));
-  return moves > 0 && entries.slice(0, moves).every(entry => COMMIT_SUBJECT.test(entry.slice(entry.indexOf(" ") + 1)));
+  const entries = reflog === undefined || reflog === "" ? [] : reflog.split("\n");
+  const moves = from === undefined ? Math.min(entries.length, 1) : entries.findIndex(entry => entry.startsWith(`${from} `));
+  if (moves <= 0) return "HEAD";
+  const written = entries.slice(0, moves).find(entry => !COMMIT_SUBJECT.test(entry.slice(entry.indexOf(" ") + 1)));
+  return written?.slice(0, written.indexOf(" "));
 }
 
 /** A branch's tip ({@link gitBranchTips}): its commit, and the commit's root tree where Git listed it with the tip. */
