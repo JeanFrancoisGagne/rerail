@@ -1,0 +1,89 @@
+diff --git a/test/engine/attribution/provenance.test.ts b/test/engine/attribution/provenance.test.ts
+index 6318e73e4fcf..b001f4099388 100644
+--- a/test/engine/attribution/provenance.test.ts
++++ b/test/engine/attribution/provenance.test.ts
+@@ -9,6 +9,7 @@ import { writeFile } from "node:fs/promises";
+ import { join } from "node:path";
+ import { afterEach, describe, expect, it } from "vitest";
+ import { BREAKS, type Scene, scene } from "./support/attribution-scene.js";
++import "./support/late-check.probe.js";
+ import { after } from "./support/slices.js";
+ 
+ let open: Scene | undefined;
+diff --git a/test/engine/attribution/support/late-check.probe.ts b/test/engine/attribution/support/late-check.probe.ts
+new file mode 100644
+index 000000000000..7dc70dff2836
+--- /dev/null
++++ b/test/engine/attribution/support/late-check.probe.ts
+@@ -0,0 +1,35 @@
++/**
++ * Probe, not for the repository: holds the check of each write the six cases of #1910 make past the 1 s a hook's tool
++ * result waits for it (HOOK_EDIT_CHECK_MS, src/runtime/runtime.ts:144), as the issue's late-steer.probe.test.ts does.
++ * The stand-in sits at the engine call the check makes (src/engine/code-rule/code-rule-enforcer.ts:2798-2799): the
++ * inline apply is refused, as when another apply holds the engine's slot, and the buffered apply answers 1,500 ms late.
++ * Each case file that imports it holds every apply naming one of the cases' files, in every case it runs.
++ */
++import { setTimeout as delay } from "node:timers/promises";
++import { afterEach, beforeEach, type MockInstance, vi } from "vitest";
++import { loadNativeBinding } from "../../../../src/engine/native/native.js";
++
++const HELD = ["own.py", "named.py", "sub.py"];
++const HOLD_MS = 1_500;
++const spies: MockInstance[] = [];
++
++beforeEach(() => {
++  const prototype = loadNativeBinding().CodeRuleDslWorkspace.prototype;
++  const tryApply = prototype.tryApply;
++  const applyBufferAsync = prototype.applyBufferAsync;
++  const names = (request: string | Buffer) => HELD.some(name => request.includes(name));
++  spies.push(vi.spyOn(prototype, "tryApply").mockImplementation(function (this: unknown, json: string) {
++    return names(json) ? null : (Reflect.apply(tryApply, this, [json]) as string | null);
++  }));
++  spies.push(vi.spyOn(prototype, "applyBufferAsync").mockImplementation(async function (this: unknown, request: Buffer) {
++    if (names(request)) {
++      console.log(`HOLD ${HOLD_MS} ms`);
++      await delay(HOLD_MS);
++    }
++    return (await Reflect.apply(applyBufferAsync, this, [request])) as string;
++  }));
++});
++
++afterEach(() => {
++  for (const spy of spies.splice(0)) spy.mockRestore();
++});
+diff --git a/test/engine/attribution/unattributed.test.ts b/test/engine/attribution/unattributed.test.ts
+index 30a4ee7a0466..5d644cd1c928 100644
+--- a/test/engine/attribution/unattributed.test.ts
++++ b/test/engine/attribution/unattributed.test.ts
+@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
+ import { SqliteAuditStore } from "../../../src/engine/audit/audit-store.js";
+ import type { CodeRuleViolation } from "../../../src/engine/code-rule/code-rule.js";
+ import { BREAKS, CLEAN, git, RULE, type Scene, scene } from "./support/attribution-scene.js";
++import "./support/late-check.probe.js";
+ import { after } from "./support/slices.js";
+ 
+ let open: Scene | undefined;
+diff --git a/test/engine/attribution/watched-checkouts.test.ts b/test/engine/attribution/watched-checkouts.test.ts
+index 6cbee4c4b237..b39b424f2b71 100644
+--- a/test/engine/attribution/watched-checkouts.test.ts
++++ b/test/engine/attribution/watched-checkouts.test.ts
+@@ -9,6 +9,7 @@ import { opendir, readFile, writeFile } from "node:fs/promises";
+ import { join, sep } from "node:path";
+ import { afterEach, describe, expect, it, vi } from "vitest";
+ import { BREAKS, CLEAN, type Scene, type SceneOptions, type SceneSession, scene } from "./support/attribution-scene.js";
++import "./support/late-check.probe.js";
+ import { after } from "./support/slices.js";
+ import { sessionDirectory } from "../../../src/runtime/index.js";
+ 
+diff --git a/test/engine/attribution/who-wrote-it.test.ts b/test/engine/attribution/who-wrote-it.test.ts
+index c4aa642d5039..1b8319a4bd7c 100644
+--- a/test/engine/attribution/who-wrote-it.test.ts
++++ b/test/engine/attribution/who-wrote-it.test.ts
+@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
+ import { CheckoutCodeRuleRouter } from "../../../src/engine/code-rule/checkout-code-rule-router.js";
+ import { shellWord } from "../../../src/engine/command-line.js";
+ import { BREAKS, CLEAN, RULE, type Scene, type SceneOptions, scene } from "./support/attribution-scene.js";
++import "./support/late-check.probe.js";
+ import { after } from "./support/slices.js";
+ 
+ let open: Scene | undefined;

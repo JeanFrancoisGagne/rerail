@@ -1,0 +1,13 @@
+diff --git a/src/runtime/runtime.ts b/src/runtime/runtime.ts
+index 6b20d95c4e51..dead2fe20b8c 100644
+--- a/src/runtime/runtime.ts
++++ b/src/runtime/runtime.ts
+@@ -3059,7 +3059,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
+           const pending: PendingSteer = {
+             delivery: {
+               sessionId,
+-              ...(agentId === undefined ? {} : { agentId }),
++              ...(agentId === undefined || content.length > 0 ? {} : { agentId }),
+               requested,
+               mechanism: ADAPTER_CAPABILITIES[activeState.descriptor.host].delivery[requested],
+               content,

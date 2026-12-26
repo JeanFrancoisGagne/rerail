@@ -1,0 +1,13 @@
+diff --git a/src/runtime/runtime.ts b/src/runtime/runtime.ts
+index 6b20d95c4e51..823769e22187 100644
+--- a/src/runtime/runtime.ts
++++ b/src/runtime/runtime.ts
+@@ -4292,7 +4292,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
+    * collects the pending steers meanwhile takes the steer into its own reply, not the background.
+    */
+   #pendSteer(state: RuntimeSessionState, pending: PendingSteer, metadata: SteerMetadata | undefined): PlacedSteer {
+-    state.pendingSteers.push(pending);
++    state.pendingSteers.push(pending, { ...pending });
+     this.#announceDeliveries(state);
+     return { boundaryDelivery: this.#deliverInBackground(state, pending, metadata) };
+   }

@@ -1,0 +1,13 @@
+diff --git a/src/engine/code-rule/attribution/claims.ts b/src/engine/code-rule/attribution/claims.ts
+index e55dac09c293..0ec61e71536f 100644
+--- a/src/engine/code-rule/attribution/claims.ts
++++ b/src/engine/code-rule/attribution/claims.ts
+@@ -160,7 +160,7 @@ export class RepositoryClaims {
+       const tier = atHome(key) ? 2 : 3;
+       if (call.kind === "edit") {
+         // An edit tool writes only the files it names: one whose result did not check it claims them by time alone.
+-        if (call.named.includes(change.path)) rank[call.end !== undefined && call.outcome === "ok" ? 0 : tier]!.set(key, call.agent);
++        if (call.named.includes(change.path)) rank[call.end !== undefined && call.outcome === "ok" ? 3 : tier]!.set(key, call.agent);
+         continue;
+       }
+       // A call that names no folder runs in its agent's home.

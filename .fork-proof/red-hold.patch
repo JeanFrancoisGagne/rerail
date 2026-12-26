@@ -1,0 +1,160 @@
+diff --git a/test/engine/attribution/provenance.test.ts b/test/engine/attribution/provenance.test.ts
+index 6318e73e4fcf..88216853de34 100644
+--- a/test/engine/attribution/provenance.test.ts
++++ b/test/engine/attribution/provenance.test.ts
+@@ -9,6 +9,7 @@ import { writeFile } from "node:fs/promises";
+ import { join } from "node:path";
+ import { afterEach, describe, expect, it } from "vitest";
+ import { BREAKS, type Scene, scene } from "./support/attribution-scene.js";
++import "./support/late-check.probe.js";
+ import { after } from "./support/slices.js";
+ 
+ let open: Scene | undefined;
+@@ -23,11 +24,11 @@ async function opened(): Promise<Scene> {
+ }
+ 
+ describe("a subagent's change", () => {
+-  it("made with its edit tool steers the subagent by its stop, not the agent that dispatched it", { timeout: 60_000 }, async () => {
++  it("made with its edit tool steers the subagent at the write's result, not the agent that dispatched it", { timeout: 60_000 }, async () => {
+     const s = await opened();
+     const o = await s.session("o", s.main);
+     const { subagent, done } = await o.dispatch("sub");
+-    expect([...(await subagent.write(join(s.main, "src", "sub.py"), BREAKS)).steers, ...(await subagent.stop()).steers]).toHaveLength(1);
++    expect((await subagent.write(join(s.main, "src", "sub.py"), BREAKS)).steers).toHaveLength(1);
+     expect([...(await done()).steers, ...(await o.next()).steers, ...(await o.turnEnd()).steers]).toEqual([]);
+   });
+ 
+diff --git a/test/engine/attribution/support/late-check.probe.ts b/test/engine/attribution/support/late-check.probe.ts
+new file mode 100644
+index 000000000000..7dc70dff2836
+--- /dev/null
++++ b/test/engine/attribution/support/late-check.probe.ts
+@@ -0,0 +1,35 @@
++/**
++ * Probe, not for the repository: holds the check of each write the six cases of #1910 make past the 1 s a hook's tool
++ * result waits for it (HOOK_EDIT_CHECK_MS, src/runtime/runtime.ts:144), as the issue's late-steer.probe.test.ts does.
++ * The stand-in sits at the engine call the check makes (src/engine/code-rule/code-rule-enforcer.ts:2798-2799): the
++ * inline apply is refused, as when another apply holds the engine's slot, and the buffered apply answers 1,500 ms late.
++ * Each case file that imports it holds every apply naming one of the cases' files, in every case it runs.
++ */
++import { setTimeout as delay } from "node:timers/promises";
++import { afterEach, beforeEach, type MockInstance, vi } from "vitest";
++import { loadNativeBinding } from "../../../../src/engine/native/native.js";
++
++const HELD = ["own.py", "named.py", "sub.py"];
++const HOLD_MS = 1_500;
++const spies: MockInstance[] = [];
++
++beforeEach(() => {
++  const prototype = loadNativeBinding().CodeRuleDslWorkspace.prototype;
++  const tryApply = prototype.tryApply;
++  const applyBufferAsync = prototype.applyBufferAsync;
++  const names = (request: string | Buffer) => HELD.some(name => request.includes(name));
++  spies.push(vi.spyOn(prototype, "tryApply").mockImplementation(function (this: unknown, json: string) {
++    return names(json) ? null : (Reflect.apply(tryApply, this, [json]) as string | null);
++  }));
++  spies.push(vi.spyOn(prototype, "applyBufferAsync").mockImplementation(async function (this: unknown, request: Buffer) {
++    if (names(request)) {
++      console.log(`HOLD ${HOLD_MS} ms`);
++      await delay(HOLD_MS);
++    }
++    return (await Reflect.apply(applyBufferAsync, this, [request])) as string;
++  }));
++});
++
++afterEach(() => {
++  for (const spy of spies.splice(0)) spy.mockRestore();
++});
+diff --git a/test/engine/attribution/unattributed.test.ts b/test/engine/attribution/unattributed.test.ts
+index 30a4ee7a0466..99453c3accc6 100644
+--- a/test/engine/attribution/unattributed.test.ts
++++ b/test/engine/attribution/unattributed.test.ts
+@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
+ import { SqliteAuditStore } from "../../../src/engine/audit/audit-store.js";
+ import type { CodeRuleViolation } from "../../../src/engine/code-rule/code-rule.js";
+ import { BREAKS, CLEAN, git, RULE, type Scene, scene } from "./support/attribution-scene.js";
++import "./support/late-check.probe.js";
+ import { after } from "./support/slices.js";
+ 
+ let open: Scene | undefined;
+@@ -49,10 +50,9 @@ describe("a change no session made", () => {
+   after("figures", "unattributed")("stays out of the rule's figures, and is listed apart in its history", { timeout: 60_000 }, async () => {
+     const s = await opened();
+     const a = await s.session("a", s.main);
+-    const written = await a.write(join(s.main, "src", "own.py"), BREAKS);
++    expect((await a.write(join(s.main, "src", "own.py"), BREAKS)).steers).toHaveLength(1);
+     await s.personWrites(join(s.main, "src", "person.py"), BREAKS);
+-    // A check that outlasts the write's one-second wait steers at the turn's end.
+-    expect([...written.steers, ...(await a.turnEnd()).steers]).toHaveLength(1);
++    await a.turnEnd();
+     await a.next();
+     expect(s.activity()).toMatchObject({ violations: 1, loggedViolations: 0, sessions: 1, unattributedViolations: 1 });
+     expect(s.history().map(entry => [entry.violation.path, entry.sessionId, entry.attribution]).sort()).toEqual([
+diff --git a/test/engine/attribution/watched-checkouts.test.ts b/test/engine/attribution/watched-checkouts.test.ts
+index 6cbee4c4b237..5ddbccdd6411 100644
+--- a/test/engine/attribution/watched-checkouts.test.ts
++++ b/test/engine/attribution/watched-checkouts.test.ts
+@@ -9,6 +9,7 @@ import { opendir, readFile, writeFile } from "node:fs/promises";
+ import { join, sep } from "node:path";
+ import { afterEach, describe, expect, it, vi } from "vitest";
+ import { BREAKS, CLEAN, type Scene, type SceneOptions, type SceneSession, scene } from "./support/attribution-scene.js";
++import "./support/late-check.probe.js";
+ import { after } from "./support/slices.js";
+ import { sessionDirectory } from "../../../src/runtime/index.js";
+ 
+@@ -118,10 +119,8 @@ describe("the checkouts the engine watches", () => {
+   after("registered")("take in a checkout at the first file an edit tool names there", { timeout: 60_000 }, async () => {
+     const s = await opened();
+     const a = await s.session("a", s.main);
+-    const written = await a.write(join(s.worktrees[2], "src", "named.py"), BREAKS);
++    expect((await a.write(join(s.worktrees[2], "src", "named.py"), BREAKS)).steers).toHaveLength(1);
+     expect(s.watched()).toEqual([s.main, s.worktrees[2]]);
+-    // A check that outlasts the write's one-second wait steers at the turn's end.
+-    expect([...written.steers, ...(await a.turnEnd()).steers]).toHaveLength(1);
+   });
+ 
+   after("registered")("let a checkout go when the last session working in it ends", { timeout: 90_000 }, async () => {
+diff --git a/test/engine/attribution/who-wrote-it.test.ts b/test/engine/attribution/who-wrote-it.test.ts
+index c4aa642d5039..49417b7cf6d5 100644
+--- a/test/engine/attribution/who-wrote-it.test.ts
++++ b/test/engine/attribution/who-wrote-it.test.ts
+@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
+ import { CheckoutCodeRuleRouter } from "../../../src/engine/code-rule/checkout-code-rule-router.js";
+ import { shellWord } from "../../../src/engine/command-line.js";
+ import { BREAKS, CLEAN, RULE, type Scene, type SceneOptions, scene } from "./support/attribution-scene.js";
++import "./support/late-check.probe.js";
+ import { after } from "./support/slices.js";
+ 
+ let open: Scene | undefined;
+@@ -26,11 +27,11 @@ async function opened(options?: SceneOptions): Promise<Scene> {
+ }
+ 
+ describe("a change made with an edit tool", () => {
+-  it("steers its session by its turn's end, from one audit of its own", { timeout: 60_000 }, async () => {
++  it("steers its session at the write's result, from one audit of its own", { timeout: 60_000 }, async () => {
+     const s = await opened();
+     const a = await s.session("a", s.main);
+     const file = join(s.main, "src", "own.py");
+-    expect([...(await a.write(file, BREAKS)).steers, ...(await a.turnEnd()).steers]).toHaveLength(1);
++    expect((await a.write(file, BREAKS)).steers).toHaveLength(1);
+     expect(s.auditsOf(file)).toEqual([expect.objectContaining({ sessionId: "a", mode: "steer" })]);
+   });
+ 
+@@ -40,7 +41,7 @@ describe("a change made with an edit tool", () => {
+     const b = await s.session("b", s.main);
+     const file = join(s.main, "src", "named.py");
+     const command = await b.shell("sleep 8; echo done");
+-    expect([...(await a.write(file, BREAKS)).steers, ...(await a.turnEnd()).steers]).toHaveLength(1);
++    expect((await a.write(file, BREAKS)).steers).toHaveLength(1);
+     const told = [await command.end(), await b.turnEnd(), await b.next()];
+     expect(told.flatMap(answer => answer.steers)).toEqual([]);
+     expect(s.auditsOf(file)).toEqual([expect.objectContaining({ sessionId: "a", mode: "steer" })]);
+@@ -52,7 +53,7 @@ describe("a change made with an edit tool", () => {
+     const b = await s.session("b", s.main);
+     const file = join(s.worktrees[0], "src", "named.py");
+     const command = await b.shell("sleep 8; echo done", { cwd: s.worktrees[0] });
+-    expect([...(await a.write(file, BREAKS)).steers, ...(await a.turnEnd()).steers]).toHaveLength(1);
++    expect((await a.write(file, BREAKS)).steers).toHaveLength(1);
+     const told = [await command.end(), await b.turnEnd(), await b.next()];
+     expect(told.flatMap(answer => answer.steers)).toEqual([]);
+     expect(s.auditsOf(file)).toEqual([expect.objectContaining({ sessionId: "a", mode: "steer" })]);
