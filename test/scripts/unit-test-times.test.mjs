@@ -1,5 +1,9 @@
-import { describe, expect, it, vi } from "vitest";
-import { jobLog, latestUnitRuns, main, parseUnitLog, runJobs, unitJob, unitTestTimes } from "../../scripts/generate/tests/unit-test-times.mjs";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { jobLog, latestUnitRuns, main, parseUnitLog, readTimes, runJobs, unitJob, unitTestTimes } from "../../scripts/generate/tests/unit-test-times.mjs";
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 /** A unit test job's log as the Actions API returns it: a timestamp before each line, vitest's colours kept. */
 function actionsLog(lines) {
@@ -31,6 +35,7 @@ const WINDOWS_SHARD_ONE = actionsLog([
   '\u001b[36;1mnode_modules/.bin/vitest run --dir test --shard=1/5 "$@"\u001b[0m',
   "env:",
   "  TESTS: ",
+  "  UNIT: all",
   "##[endgroup]",
   " \u001b[32m✓\u001b[39m test/engine/a.test.ts \u001b[2m(45 tests)\u001b[22m\u001b[33m 353000\u001b[2mms\u001b[22m\u001b[39m",
   "\u001b[2m   Duration \u001b[22m 300.00s\u001b[2m (tests 91%)\u001b[22m",
@@ -43,6 +48,34 @@ const JOB_LOG = "repos/{owner}/{repo}/actions/jobs/7/logs";
 
 function jobsListing(...jobs) {
   return `${jobs.map((job) => JSON.stringify(job)).join("\n")}\n`;
+}
+
+/** A first shard's log of a run that select-tests gave some files: the suite ran `file` alone, then the coverage gate. */
+function selectionLog(file, ms) {
+  return actionsLog([
+    '##[group]Run read -ra tests <<< "$TESTS"',
+    'npm test -- "${some[@]}" --shard=1/1 "${tests[@]}"',
+    "env:",
+    `  TESTS: ${file}`,
+    "  UNIT: some",
+    "##[endgroup]",
+    ` \u001b[32m✓\u001b[39m ${file} \u001b[2m(2 tests)\u001b[22m ${ms}ms`,
+    "\u001b[2m   Duration \u001b[22m 1.00s",
+    "##[group]Run npm run test:coverage:lint-config",
+    "\u001b[2m   Duration \u001b[22m 9.00s",
+  ]);
+}
+
+/** A times file as the generator writes it. */
+const timesFile = (times) => `export const UNIT_TEST_TIMES: TestTimes = ${JSON.stringify(times, null, 2)};\n`;
+
+/** Whether `path` asks for ci.yml's successful pull request runs by the merge queue's bot, at any page size, and no less. */
+function queueRuns(path) {
+  const [where, query] = path.split("?");
+  const parameters = new URLSearchParams(query);
+  const asked = ["event", "actor", "status"].map((name) => parameters.get(name));
+  return where === "repos/{owner}/{repo}/actions/workflows/ci.yml/runs" && asked.join(" ") === "pull_request mergify[bot] success"
+    && [...parameters.keys()].sort().join(" ") === "actor event per_page status";
 }
 
 describe("unit-test-times", () => {
@@ -124,6 +157,7 @@ describe("unit-test-times", () => {
           ],
         });
       }
+      if (path.includes("event=pull_request")) return JSON.stringify({ workflow_runs: [] });
       if (path.endsWith("/101/jobs")) return jobsListing({ id: 1, name: "Unit tests (1/8)", conclusion: "success" });
       if (path.endsWith("/202/jobs")) return jobsListing({ id: 2, name: "Build", conclusion: "success" });
       if (path.endsWith("/201/jobs")) return jobsListing({ id: 3, name: "Unit tests (Windows, 1/16)", conclusion: "success" });
@@ -137,6 +171,69 @@ describe("unit-test-times", () => {
 
     const emptyGh = vi.fn((args) => (args[0].includes("/runs?") ? JSON.stringify({ workflow_runs: [] }) : ""));
     expect(() => main([], emptyGh)).toThrow(/gh workflow run ci\.yml --ref main/u);
+  });
+
+  it("reads the merge queue's runs whose tree reached main, beside main's own", () => {
+    const gh = vi.fn((args) => {
+      const path = args[0] === "--paginate" ? args[1] : args[0];
+      if (queueRuns(path)) {
+        return JSON.stringify({
+          workflow_runs: [
+            { id: 303, created_at: "2026-12-22T03:00:00Z", head_branch: "mergify/merge-queue/a", head_commit: { tree_id: "landed" } },
+            { id: 302, created_at: "2026-12-22T02:00:00Z", head_branch: "mergify/merge-queue/b", head_commit: { tree_id: "dropped" } },
+            { id: 301, created_at: "2026-12-22T01:00:00Z", head_branch: "a-pull-request", head_commit: { tree_id: "landed" } },
+          ],
+        });
+      }
+      if (path.includes("/runs?")) return JSON.stringify({ workflow_runs: [{ id: 101, created_at: "2026-12-20T01:00:00Z" }] });
+      if (path.startsWith("repos/{owner}/{repo}/commits?sha=main")) return JSON.stringify([{ commit: { tree: { sha: "landed" } } }]);
+      return jobsListing({ id: 1, name: "Unit tests (1/8)", conclusion: "success" });
+    });
+
+    expect(latestUnitRuns(3, gh).map(({ run }) => run)).toEqual(["303", "101"]);
+  });
+
+  it("keeps the table's row for a file the named runs did not run, and its first shard's step when they ran a selection", () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const ran = "test/ran.test.ts";
+    const alsoRan = "test/also-ran.test.ts";
+    const notRun = "test/not-run.test.ts";
+    const answers = new Map([
+      ["--paginate repos/{owner}/{repo}/actions/runs/11/jobs --jq .jobs[] | tojson", jobsListing({ id: 1, name: "Unit tests (1/1)", conclusion: "success" })],
+      ["--paginate repos/{owner}/{repo}/actions/runs/12/jobs --jq .jobs[] | tojson", jobsListing({ id: 2, name: "Unit tests (1/1)", conclusion: "success" })],
+      ["repos/{owner}/{repo}/actions/jobs/1/logs --allow-escape-sequences", selectionLog(ran, 12)],
+      ["repos/{owner}/{repo}/actions/jobs/2/logs --allow-escape-sequences", selectionLog(alsoRan, 24)],
+    ]);
+    const previous = {
+      linux: { firstShardExtraMs: 50, files: { [ran]: 10, [alsoRan]: 20, [notRun]: 30 } },
+      win32: { firstShardExtraMs: 70, files: { [notRun]: 40 } },
+    };
+    const written = [];
+
+    const file = { read: () => timesFile(previous), write: (text) => written.push(text) };
+    main(["11", "12"], (args) => answers.get(args.join(" ")), file, () => [ran, alsoRan, notRun]);
+
+    expect(written.map(readTimes)).toEqual([{
+      linux: { firstShardExtraMs: 50, files: { [ran]: 12, [alsoRan]: 24, [notRun]: 30 } },
+      win32: { firstShardExtraMs: 70, files: { [notRun]: 40 } },
+    }]);
+  });
+
+  // The checkout has test/scripts/ensure-sqlite.test.mjs, and vitest.config.ts excludes it, so no run times it again.
+  it("drops the row of a file the checkout has but no unit run collects", () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const ran = "test/scripts/unit-test-times.test.mjs";
+    const excluded = "test/scripts/ensure-sqlite.test.mjs";
+    const answers = new Map([
+      ["--paginate repos/{owner}/{repo}/actions/runs/11/jobs --jq .jobs[] | tojson", jobsListing({ id: 1, name: "Unit tests (1/1)", conclusion: "success" })],
+      ["repos/{owner}/{repo}/actions/jobs/1/logs --allow-escape-sequences", selectionLog(ran, 12)],
+    ]);
+    const written = [];
+    const file = { read: () => timesFile({ linux: { firstShardExtraMs: 50, files: { [ran]: 10, [excluded]: 30 } } }), write: (text) => written.push(text) };
+
+    main(["11"], (args) => answers.get(args.join(" ")), file, () => [ran]);
+
+    expect(written.map(readTimes)).toEqual([{ linux: { firstShardExtraMs: 50, files: { [ran]: 12 } } }]);
   });
 
   it("knows the unit test jobs by name, and each one's platform and shard", () => {
@@ -160,12 +257,23 @@ describe("unit-test-times", () => {
     expect(log.extraMs).toBe(60000);
   });
 
+  it("reads a suite step that echoes UNIT: all as a run of every file, and one that echoes UNIT: some as a selection", () => {
+    expect(parseUnitLog(WINDOWS_SHARD_ONE).selected).toBe(false);
+    expect(parseUnitLog(selectionLog("test/a.test.ts", 1)).selected).toBe(true);
+  });
+
   it("refuses a platform whose jobs give no test file's time, rather than writing it with none", () => {
     const jobs = [
       { platform: "linux", shard: 1, log: { files: new Map([["a.test.ts", 5]]), suiteMs: 5, extraMs: 0 } },
       { platform: "win32", shard: 1, log: { files: new Map(), suiteMs: 0, extraMs: 0 } },
     ];
     expect(() => unitTestTimes(jobs, () => true)).toThrow(/win32/u);
+    const previous = { win32: { firstShardExtraMs: 0, files: { "test/a.test.ts": 5 } } };
+    expect(() => unitTestTimes(jobs, () => true, previous)).toThrow(/win32/u);
+  });
+
+  it("names the times file when it holds no table", () => {
+    expect(() => readTimes("export const TIMES = {};\n")).toThrow("test/support/shards/unit-test-times.generated.ts holds no `export const UNIT_TEST_TIMES: TestTimes = {...};`");
   });
 
   it("keeps each file's median per platform, the files the checkout has, and the extra step as test-file time", () => {

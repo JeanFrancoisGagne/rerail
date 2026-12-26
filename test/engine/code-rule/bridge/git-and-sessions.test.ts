@@ -120,6 +120,12 @@ describe("CodeRuleBridge and Git's own writes under core.autocrlf", () => {
   });
 });
 
+/** The blobs each `cat-file --batch` asked for so far, sorted, one list a process: the branch check's reads of trees left out. */
+function blobsAsked(): string[][] {
+  const asked = batchWrites().filter(({ form, writes }) => form === "--batch" && writes[0]?.[0]?.endsWith(":./") !== true);
+  return asked.map(({ writes }) => writes.flat().sort());
+}
+
 describe("CodeRuleBridge and Git's own writes", () => {
   it.each([
     ["checkout", ["checkout", "--quiet", "other"]],
@@ -558,6 +564,7 @@ describe("CodeRuleBridge and Git's own writes", () => {
     }
     await awaitClockAfter(join(root, "src", "c.py"), join(root, "src", "both.py"));
     const { bridge, auditGeneratedEdits } = await opened(root);
+    asyncGitCalls.args.length = 0;
     asyncGitCalls.failing = "--unmerged";
     try {
       await shell(bridge, () => { try { git(root, "merge", "--quiet", "other"); } catch { /* The conflict is the point. */ } });
@@ -819,9 +826,18 @@ describe("CodeRuleBridge and Git's own writes", () => {
       checkouts.register(worktree);
     });
     await bridge.settleWorktreeWalk();
-    const asked = batchWrites().filter(({ form }) => form === "--batch").flatMap(({ writes }) => writes.flat());
-    expect(asked.filter(revision => /^(?:HEAD)?:/u.test(revision)).sort()).toEqual([
+    expect(blobsAsked().flat().sort()).toEqual([
       ":2:./src/a.py", ":2:./src/new.py", ":2:./src/own.py", ":3:./src/a.py", ":3:./src/new.py", ":3:./src/own.py",
+    ]);
+  });
+
+  // The process that asks for the conflict stages is the verdict's; another looks for the text the session's edit replaced.
+  it("reads the verdict of a file a shell command wrote without its index blob where Git lists no unmerged entry", async () => {
+    const root = await twoBranches();
+    const { bridge } = await opened(root);
+    await shell(bridge, () => writeFile(join(root, "src", "a.py"), "old\nmine\n"));
+    expect(blobsAsked().filter(asked => asked.some(revision => revision.startsWith(":2:")))).toEqual([
+      [":2:./src/a.py", ":3:./src/a.py", "HEAD:./src/a.py"],
     ]);
   });
 
