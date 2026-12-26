@@ -1173,13 +1173,13 @@ async function writeOwed(suspension: SessionSuspension, steer: UnheldSteer): Pro
     const scope = await sessionScope(descriptor, steer.files);
     const digests: FileDigests = Object.fromEntries(await Promise.all(steer.files.map(async (file, index) => [scope[index]!, await fileDigest(file)] as const)));
     const { entries, appendState } = await readOpeningLedger(ledgerPath, "owed");
-    const owed = entries.findLast((entry): entry is OwedEntry => entry.type === "owed");
-    const kept = owed?.steers ?? [];
+    const owed = entries.findLast((entry): entry is OwedEntry => entry.type === "owed") ?? { steers: [], findings: [] };
+    const kept = owed.steers;
     const added = unheldDeliveries(descriptor, steer)
       .map((delivery): OwedSteer => ({ delivery, scope, digests }))
       .filter(added => !kept.some(other => JSON.stringify([other.delivery, other.scope]) === JSON.stringify([added.delivery, added.scope])));
     if (added.length === 0) return;
-    await appendLedgerEntry(ledgerPath, { type: "owed", steers: [...kept, ...added], findings: owed?.findings ?? [] }, appendState);
+    await appendLedgerEntry(ledgerPath, { type: "owed", steers: [...kept, ...added], findings: owed.findings }, appendState);
   } catch (error) {
     process.stderr.write(`rerail: could not keep a steer for session ${descriptor.sessionId}: ${error instanceof Error ? error.message : String(error)}\n`);
   }

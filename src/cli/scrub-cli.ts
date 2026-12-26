@@ -781,14 +781,18 @@ async function scrubWhole(store: WholeStore | undefined, path: string, report: S
     if (leftToItsWriter(path, report)) return;
     const outcome = await underHookLock(store, path, () => rewriteWhole(store, path));
     if (Buffer.isBuffer(outcome)) return countLines(report, await rewriteLineCopy(path, outcome));
-    if (outcome === "scrubbed") {
-      report.pendingFiles += 1;
-      if (store === undefined) reportCopy(path);
-    }
+    if (outcome === "scrubbed") countWhole(store, path, report);
     if (outcome === "no JSON") report.damaged.push(path);
   } catch (error) {
     report.skipped.push(`${path} (${message(error)})`);
   }
+}
+
+function countWhole(store: WholeStore | undefined, path: string, report: SessionFilesReport): void {
+  // Scrub discards a session checkpoint. It is neither a held steer file nor a rewritten ledger line.
+  if (store?.folder === "session") return;
+  report.pendingFiles += 1;
+  if (store === undefined) reportCopy(path);
 }
 
 function reportCopy(path: string): void {

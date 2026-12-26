@@ -4,7 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import * as sessions from "../../../src/runtime/runtime.js";
 import { sessionDirectory } from "../../../src/runtime/session-paths.js";
-import { appendRecordLine, SESSION_CHECKPOINT, SESSION_LEDGER, writeRecord } from "../../../src/runtime/session-records.js";
+import * as records from "../../../src/runtime/session-records.js";
 import { SqliteSessionReader } from "../../../src/runtime/session-store.js";
 import { withExperiments } from "../../support/environment/experiments.js";
 import { watchFileCalls } from "../../support/platform/durable-writes.js";
@@ -199,7 +199,7 @@ it("uses the ledger after Scrub clears the checkpoint, even if the old file retu
   await at.stop();
   const saved = await readFile(at.checkpoint, "utf8");
   // Scrub passes the parsed record to its registered writer. An older daemon can still publish its own copy.
-  await writeRecord(SESSION_CHECKPOINT, at.checkpoint, JSON.parse(saved));
+  await records.writeRecord(records.SESSION_CHECKPOINT, at.checkpoint, JSON.parse(saved));
   await writeFile(at.path, (await readFile(at.path, "utf8")).replace("before", "edited"));
   await compareWithFull(at.path);
   await writeFile(at.checkpoint, saved);
@@ -207,13 +207,23 @@ it("uses the ledger after Scrub clears the checkpoint, even if the old file retu
 });
 
 it("reads through a missing, torn, newer, changed or unreadable checkpoint and keeps the cut byte offset", async () => {
-  const at = await sessionWith(event("é"));
+  const warnings = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+  onTestFinished(() => warnings.mockRestore());
+  const at = await sessionWith(`\nbroken\n${event("é")}`);
   await at.pause();
   const saved = await readFile(at.checkpoint, "utf8");
   await appendFile(at.path, event("tail") + '{"type":');
+  const parsed = vi.spyOn(JSON, "parse");
+  onTestFinished(() => parsed.mockRestore());
   for (const text of [saved, saved.slice(0, -1), saved.replace('"version":1', '"version":2'), saved.replace("é", "x")]) {
     await writeFile(at.checkpoint, text);
+    parsed.mockClear();
+    warnings.mockClear();
     await compareWithFull(at.path);
+    const note = `rerail: line 2 of ${at.path} is no JSON: Rerail read the file's other lines and left the file as it is\n`;
+    expect(warnings.mock.calls).toEqual([[note], [note]]);
+    // The full reader always parses this line. The opening reader must do so only on fallback.
+    expect(parsed.mock.calls.filter(([line]) => line === event("é").trimEnd())).toHaveLength(text === saved ? 1 : 2);
   }
   await unlink(at.checkpoint);
   await compareWithFull(at.path);
@@ -221,18 +231,28 @@ it("reads through a missing, torn, newer, changed or unreadable checkpoint and k
   await compareWithFull(at.path);
 });
 
+it("leaves a legacy preimage that needs redaction in the ledger alone", async () => {
+  const text = `ghp_${"a1b2c3d4e".repeat(4)}`;
+  const at = await sessionWith(linesOf({
+    type: "policy-call", toolName: "Edit", toolCallId: "waiting", paths: ["a.py"], preimages: { "a.py": { text } },
+  }));
+  await at.pause();
+  await expect(stat(at.checkpoint)).rejects.toMatchObject({ code: "ENOENT" });
+  await compareWithFull(at.path);
+});
+
 it("leaves a second writer's bytes in the tail even when the first writer appends again", async () => {
   const at = await sessionWith(event("first"));
   const open = () => sessions.readOpeningLedger(at.path, "claude-code");
   const [a, b] = await Promise.all([open(), open()]);
-  await appendRecordLine(SESSION_LEDGER, at.path, { type: "event", eventId: "other" }, b.appendState);
+  await records.appendRecordLine(records.SESSION_LEDGER, at.path, { type: "event", eventId: "other" }, b.appendState);
   await b.appendState.checkpoint?.save();
   const other = JSON.stringify({ type: "event", eventId: "other" });
   const parsed = vi.spyOn(JSON, "parse");
   onTestFinished(() => parsed.mockRestore());
   expect((await open()).entries).toEqual(["first", "other"].map(eventId => ({ type: "event", eventId })));
   expect(parsed.mock.calls.map(([text]) => text)).not.toContain(other);
-  await appendRecordLine(SESSION_LEDGER, at.path, { type: "event", eventId: "last" }, a.appendState);
+  await records.appendRecordLine(records.SESSION_LEDGER, at.path, { type: "event", eventId: "last" }, a.appendState);
   await a.appendState.checkpoint?.save();
   parsed.mockClear();
   await open();
