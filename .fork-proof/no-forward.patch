@@ -1,0 +1,13 @@
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+index 3e614fdebccd..24dcc568b53d 100644
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -835,7 +835,7 @@ export class WorktreeWalks {
+       peerSources: this.#readPeers,
+       forgetIndexes: roots => this.#looks.forgetIndexes(roots),
+       request: () => this.#request(watching),
+-      queuedBehind: ahead => queuedBehind(watching, ahead),
++      queuedBehind: () => undefined,
+       pending: () => !watching.closed && watching.answered < watching.asked,
+       settled: () => this.#settled(watching),
+       close: () => this.#unwatch(watching),

@@ -1,0 +1,13 @@
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+index 3e614fdebccd..da5499532a46 100644
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -1384,7 +1384,7 @@ export class WorktreeWalks {
+     try {
+       for (let next = watching.waiting.shift(); next !== undefined && !watching.closed; next = watching.waiting.shift()) {
+         watching.takingPart = next.walk;
+-        await next.walk.take(next.found, read => this.#inTurn(read)).catch(() => undefined);
++        await Promise.resolve();
+         watching.answered = Math.max(watching.answered, next.answers);
+       }
+     } finally {

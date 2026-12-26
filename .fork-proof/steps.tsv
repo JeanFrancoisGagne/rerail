@@ -1,0 +1,37 @@
+build	900	-	npm run build:js
+source	300	build	bash "$STEP_FILES/verify-source.sh" HEAD
+green-1	900	source	npx vitest run test/engine/code-rule/worktree-walks/worktree-walks.test.ts --maxWorkers=2 --reporter=default --reporter=json --outputFile="$STEP_OUT.json"
+green-2	900	green-1	npx vitest run test/engine/code-rule/worktree-walks/worktree-walks.test.ts --maxWorkers=2 --reporter=default --reporter=json --outputFile="$STEP_OUT.json"
+green-3	900	green-1	npx vitest run test/engine/code-rule/worktree-walks/worktree-walks.test.ts --maxWorkers=2 --reporter=default --reporter=json --outputFile="$STEP_OUT.json"
+red-rewrite	900	green-1	bash "$STEP_FILES/case.sh" red-rewrite.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts rewrite.txt failed 1 --line worktree-walks.test.ts:435
+no-first-commits	900	green-1	bash "$STEP_FILES/case.sh" no-first-commits.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts addition.txt failed 1 --line worktree-walks.test.ts:435
+no-first-revision	900	green-1	bash "$STEP_FILES/case.sh" no-first-revision.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts rewrite.txt failed 1 --line worktree-walks.test.ts:435
+no-first-removal	900	green-1	bash "$STEP_FILES/case.sh" no-first-removal.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts removal.txt failed 1 --line worktree-walks.test.ts:435
+no-first-match	900	green-1	bash "$STEP_FILES/case.sh" no-first-match.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts addition.txt failed 1 --line worktree-walks.test.ts:435
+no-first-text	900	green-1	bash "$STEP_FILES/case.sh" no-first-text.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts rewrite.txt failed 1 --line worktree-walks.test.ts:435
+red-hook	900	green-1	bash "$STEP_FILES/case.sh" red-hook.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts hook.txt failed 1
+red-main	900	green-1	bash "$STEP_FILES/case.sh" red-main.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts table.txt failed 2
+no-reader	900	green-1	bash "$STEP_FILES/case.sh" no-reader.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts hook.txt failed 1
+no-work	900	green-1	bash "$STEP_FILES/case.sh" no-work.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts table.txt failed 2
+no-limit	900	green-1	bash "$STEP_FILES/case.sh" no-limit.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts hook.txt failed 1
+no-count	900	green-1	bash "$STEP_FILES/case.sh" no-count.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts hook.txt failed 1
+no-notice	900	green-1	bash "$STEP_FILES/case.sh" no-notice.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts hook.txt failed 1
+no-forward	900	green-1	bash "$STEP_FILES/case.sh" no-forward.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts hook.txt failed 1
+no-ahead	900	green-1	bash "$STEP_FILES/case.sh" no-ahead.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts hook.txt failed 1
+no-start	900	green-1	bash "$STEP_FILES/case.sh" no-start.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts hook.txt failed 1
+no-resume	900	green-1	bash "$STEP_FILES/case.sh" no-resume.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts hook.txt failed 1
+no-alarm	900	green-1	bash "$STEP_FILES/case.sh" no-alarm.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts hook.txt failed 1
+no-take	900	green-1	bash "$STEP_FILES/case.sh" no-take.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts table.txt failed 2
+chained	900	green-1	bash "$STEP_FILES/case.sh" chained.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts queue.txt failed 2 --line worktree-walks.test.ts:343
+pending	900	green-1	bash "$STEP_FILES/case.sh" pending.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts queue.txt failed 2 --line worktree-walks.test.ts:343
+no-stop	900	green-1	bash "$STEP_FILES/case.sh" no-stop.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts queue.txt failed 2 --line worktree-walks.test.ts:343
+no-charge	900	green-1	bash "$STEP_FILES/case.sh" no-charge.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts two.txt failed 1 --line worktree-walks.test.ts:345
+first-end	900	green-1	bash "$STEP_FILES/case.sh" first-end.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts gap.txt failed 1 --line worktree-walks.test.ts:370
+last-only	900	green-1	bash "$STEP_FILES/case.sh" last-only.patch test/engine/code-rule/worktree-walks/worktree-walks.test.ts gap.txt failed 1 --line worktree-walks.test.ts:370
+no-injection	900	green-1	bash "$STEP_FILES/whole.sh" no-injection.patch
+restored	300	green-1	bash "$STEP_FILES/verify-source.sh" HEAD
+walks	2400	green-1	npx vitest run test/engine/code-rule/worktree-walks --maxWorkers=2 --reporter=default --reporter=json --outputFile="$STEP_OUT.json"
+bridge	2400	green-1	npx vitest run test/engine/code-rule/bridge --maxWorkers=2 --reporter=default --reporter=json --outputFile="$STEP_OUT.json"
+imp-head	4800	restored	npx vitest run --maxWorkers=2 $(cat "$STEP_FILES/importers.txt")
+imp-base	4800	imp-head	bash "$STEP_FILES/probe-patch.sh" base-tests.patch npx vitest run --maxWorkers=2 $(cat "$STEP_FILES/importers.txt")
+verified	300	imp-head	bash "$STEP_FILES/verify-source.sh" HEAD

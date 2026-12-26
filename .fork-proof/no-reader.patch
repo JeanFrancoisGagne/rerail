@@ -1,0 +1,13 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index d94a7913562e..818127944385 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -5615,7 +5615,7 @@ export class CodeRuleBridge {
+     const run = async (target: CodeRuleBridge, handed: readonly CodeRuleEdit[], work: () => Promise<void>): Promise<void> => {
+       try {
+         // The target owns the lane, but it is the reader's take that waits for it.
+-        await target.#enqueue(work, walk.inSession ? undefined : discovery.worktrees.watch);
++        await target.#enqueue(work);
+       } catch (error) {
+         failure ??= error;
+         // A rejected evaluator submission is not an observation we have enforced: the next walk finds these again.

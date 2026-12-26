@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -582,7 +582,7 @@
+  * brought it (`GitBlobs.firstPart`); while a merge is stopped, one holding its index blob.
+  */
+ function holdsGitBlob(view: GitView, path: string, after: string): boolean {
+-  return (!view.committed && holdsBlob(view, path, `HEAD:./${path}`, after) && heldAtFirstPart(view, path, after))
++  return (!view.committed && holdsBlob(view, path, `HEAD:./${path}`, after))
+     || (view.stopped && holdsBlob(view, path, `:./${path}`, after));
+ }
+ /** Whether the file held its blob as the first part of a look in parts read `HEAD` too, where one did (`GitBlobs.firstPart`). */

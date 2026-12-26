@@ -1,0 +1,10 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -540,7 +540,6 @@
+   revisions.push(`:2:./${path}`, `:3:./${path}`);
+   if (!ask.committed) revisions.push(`HEAD:./${path}`);
+   if (ask.before !== undefined) revisions.push(`${ask.before}:./${path}`);
+-  if (ask.firstPart !== undefined) revisions.push(`${ask.firstPart}:./${path}`);
+   return revisions;
+ }
+ /** Whether a file at `path` whose bytes have `digest` holds the blob `revision` names, in either form (`heldAs`). */

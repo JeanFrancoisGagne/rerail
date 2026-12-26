@@ -1,0 +1,13 @@
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+index 3e614fdebccd..df109261d9da 100644
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -1101,7 +1101,7 @@ export class WorktreeWalks {
+         if (left <= 0) expired.resolve();
+       });
+     };
+-    if (ahead !== undefined) watching.countWait(ahead);
++    void ahead;
+     await Promise.race([taking, expired.promise]);
+     watching.countWait = undefined;
+   }

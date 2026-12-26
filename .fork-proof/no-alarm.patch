@@ -1,0 +1,13 @@
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+index 3e614fdebccd..fcd6aa0064f1 100644
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -1094,7 +1094,7 @@ export class WorktreeWalks {
+     let left = this.#takeWaitMs;
+     watching.countWait = previous => {
+       const start = pacingNow();
+-      const timer = setTimeout(expired.resolve, Math.ceil(left)).unref();
++      const timer = setTimeout(() => undefined, Math.ceil(left)).unref();
+       void previous.then(() => {
+         clearTimeout(timer);
+         left -= pacingNow() - start;

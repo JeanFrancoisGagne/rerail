@@ -1,0 +1,13 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index d94a7913562e..7b5c033ddb40 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -6952,7 +6952,7 @@ export class CodeRuleBridge {
+ 
+   async #enqueue<T>(operation: () => Promise<T>, take?: WorktreeWatch): Promise<T> {
+     if (this.#queued > 0) take?.queuedBehind(this.#queue);
+-    this.#queued++;
++
+     const pending = this.#queue.then(operation, operation);
+     const done = (): void => { this.#queued--; };
+     this.#queue = pending.then(done, done);

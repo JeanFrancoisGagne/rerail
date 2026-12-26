@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -570,7 +570,7 @@
+  * (`GitBlobs.firstPart`); while a merge is stopped, so was one the index no longer has.
+  */
+ function removedByGit(view: GitView, path: string): boolean {
+-  return (view.moved && !view.committed && !view.blobs.has(`HEAD:./${path}`) && !atFirstPart(view, path))
++  return (view.moved && !view.committed && !view.blobs.has(`HEAD:./${path}`))
+     || (view.stopped && !view.blobs.has(`:./${path}`));
+ }
+ /** Whether `HEAD` as the first part of a look in parts read it (`GitBlobs.firstPart`) held a file at `path`. */

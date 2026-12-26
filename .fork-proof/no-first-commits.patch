@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -494,7 +494,7 @@
+  * of a look in parts read it where only commits did (`GitBlobs.firstPart`); undefined when Git cannot list them.
+  */
+ async function commitsMade(git: GitReads, checkout: string, view: GitBlobs): Promise<string[] | undefined> {
+-  if (!view.committed && view.firstPart === undefined) return [];
++  if (!view.committed) return [];
+   const since = view.committed ? view.before : view.firstPart;
+   const commits = since === undefined ? [view.head] : await git.run(signal => gitCommitsBetween(checkout, since, view.head, { signal }));
+   return commits.length === 0 ? undefined : commits;

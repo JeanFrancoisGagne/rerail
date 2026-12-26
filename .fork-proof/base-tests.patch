@@ -1,0 +1,1312 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index d94a7913562..85f8f9a7194 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -68,7 +68,7 @@ import { ToolCallWindows } from "./tool-call-windows.js";
+ import { capturedOtherThanMade, placesBeforeWrite, type ReportedPreimage, reportedText, textBeforeWrite, unprovenCaptureBefore } from "./tool-result/reported-preimage.js";
+ import { type LentBytes, WalkReadBuffers } from "./walk-read-buffers.js";
+ import {
+-  type FirstListing, type ReadTurn, stampedSince, tellTakeTurn, type TextRoom, unwrittenSinceWalk, type WatcherWalk, WORKTREE_FULL_WALK_MS, type WorktreeFindings,
++  type FirstListing, type ReadTurn, stampedSince, tellTakeTurn, unwrittenSinceWalk, type WatcherWalk, WORKTREE_FULL_WALK_MS, type WorktreeFindings,
+   type WorktreeScan,
+   type WorktreeScanned, type WorktreeSnapshot, WorktreeView, type WorktreeWalk, WorktreeWalks, type WorktreeWatch,
+ } from "./worktree-walks.js";
+@@ -343,13 +343,6 @@ interface GitBlobs {
+   readonly committed: boolean;
+   /** `HEAD` as the last walk saw it, when it moved since. */
+   readonly before: string | undefined;
+-  /**
+-   * In a later part of a look in parts, where more than commits moved `HEAD` since the last walk: the `HEAD` the look's
+-   * first part read, when only commits moved it since then (`headOfFirstPart`). A file holding a blob one of those
+-   * commits brought, or missing one they removed, is the committer's, as the walk after one walk of the whole worktree
+-   * would judge it.
+-   */
+-  readonly firstPart: string | undefined;
+   /** The changes whose blobs a checkout writes with CRLF line breaks, each with the rule it writes them by (`gitCrlfPaths`). */
+   readonly crlf: ReadonlyMap<string, CrlfRule>;
+   /** The index's unmerged entries now (`gitUnmergedReader`); undefined when Git could not list them. */
+@@ -364,7 +357,7 @@ interface GitView extends GitBlobs {
+ /** What a reading knows of a checkout's Git before it reads a blob: `HEAD`, how it moved, the unmerged entries. */
+ type GitState = Omit<GitBlobs, "blobs" | "crlf">;
+ /** Which blobs a reading asks of each change (`gitRevisions`): the index's too once a merge is known stopped. */
+-type BlobAsk = Pick<GitState, "committed" | "before" | "firstPart"> & { readonly index: boolean };
++type BlobAsk = Pick<GitState, "committed" | "before"> & { readonly index: boolean };
+ /**
+  * A reading of `checkout`'s Git for `named`, its changes there. The index's blobs are read only while a merge is
+  * stopped: where the entries cannot say before the read (`stoppedByEntries`) and the blobs then show a merge stopped
+@@ -396,18 +389,7 @@ async function readGitState(discovery: SourceDiscovery, checkout: string): Promi
+   const moved = from !== head;
+   const committed = moved && await git.run(signal => headMovedOnlyByCommits(checkout, from, { signal }));
+   const before = from === head ? undefined : from;
+-  const firstPart = await headOfFirstPart(discovery, checkout, { head, committed });
+-  return { head, moved, committed, before, firstPart, ...unmerged };
+-}
+-/**
+- * `GitBlobs.firstPart`: in a later part of a look in parts (`SourceDiscovery.lookHeads`) that finds `HEAD` moved by more
+- * than commits since the last walk, the `HEAD` the look's first part read, when only commits moved it since; Git is
+- * asked only when `HEAD` moved since that part.
+- */
+-async function headOfFirstPart(discovery: SourceDiscovery, checkout: string, { head, committed }: Pick<GitState, "head" | "committed">): Promise<string | undefined> {
+-  const first = discovery.lookHeads.get(checkout);
+-  if (committed || first === undefined || first === head) return undefined;
+-  return await discovery.git.run(signal => headMovedOnlyByCommits(checkout, first, { signal })) ? first : undefined;
++  return { head, moved, committed, before, ...unmerged };
+ }
+ /** The blobs `ask` names of each of `paths` (`gitRevisions`), by one `git cat-file --batch`. */
+ function askedBlobs(discovery: SourceDiscovery, checkout: string, paths: readonly string[], ask: BlobAsk): Promise<Map<string, Buffer>> {
+@@ -489,14 +471,11 @@ function stoppedByEntries({ unmerged, unmergedBefore }: Pick<GitState, "unmerged
+ function stoppedByConflicts(view: GitBlobs, named: ReadonlyArray<{ path: string; prior: string | undefined }>): boolean {
+   return named.some(({ path, prior }) => conflictedByGit(view, path, prior));
+ }
+-/**
+- * The commits that moved `HEAD` since the last walk: none when something else moved it, but those since the first part
+- * of a look in parts read it where only commits did (`GitBlobs.firstPart`); undefined when Git cannot list them.
+- */
++/** The commits that moved `HEAD` since the last walk: none when something else moved it, undefined when Git cannot list them. */
+ async function commitsMade(git: GitReads, checkout: string, view: GitBlobs): Promise<string[] | undefined> {
+-  if (!view.committed && view.firstPart === undefined) return [];
+-  const since = view.committed ? view.before : view.firstPart;
+-  const commits = since === undefined ? [view.head] : await git.run(signal => gitCommitsBetween(checkout, since, view.head, { signal }));
++  if (!view.committed) return [];
++  const { before, head } = view;
++  const commits = before === undefined ? [head] : await git.run(signal => gitCommitsBetween(checkout, before, head, { signal }));
+   return commits.length === 0 ? undefined : commits;
+ }
+ /** A walk's change in one checkout: its path there and, when its text was not captured, the digest it had before. */
+@@ -532,15 +511,13 @@ async function headStill(discovery: SourceDiscovery, checkout: string, head: str
+ /**
+  * The revisions of `path` whose blobs a reading's verdicts can read: the index's only while a merge is stopped
+  * (`ask.index`); both conflict stages, which hold a blob only for a path the index has unmerged, so asking costs a line
+- * of Git's output for any other; `HEAD`'s unless only commits moved it; when `HEAD` moved, its blob at `before`; and its
+- * blob at `firstPart` where a later part of a look in parts has one.
++ * of Git's output for any other; `HEAD`'s unless only commits moved it; and, when `HEAD` moved, its blob at `before`.
+  */
+ function gitRevisions(path: string, ask: BlobAsk): string[] {
+   const revisions = ask.index ? [`:./${path}`] : [];
+   revisions.push(`:2:./${path}`, `:3:./${path}`);
+   if (!ask.committed) revisions.push(`HEAD:./${path}`);
+   if (ask.before !== undefined) revisions.push(`${ask.before}:./${path}`);
+-  if (ask.firstPart !== undefined) revisions.push(`${ask.firstPart}:./${path}`);
+   return revisions;
+ }
+ /** Whether a file at `path` whose bytes have `digest` holds the blob `revision` names, in either form (`heldAs`). */
+@@ -565,41 +542,24 @@ function conflictSeenBefore(view: GitBlobs, path: string): boolean {
+   const entries = view.unmerged?.get(path);
+   return entries !== undefined && view.unmergedBefore?.get(path) === entries;
+ }
+-/**
+- * A file a move left absent from `HEAD` was removed by it, unless a commit since the first part of a look in parts did
+- * (`GitBlobs.firstPart`); while a merge is stopped, so was one the index no longer has.
+- */
++/** A file a move left absent from `HEAD` was removed by it; while a merge is stopped, so was one the index no longer has. */
+ function removedByGit(view: GitView, path: string): boolean {
+-  return (view.moved && !view.committed && !view.blobs.has(`HEAD:./${path}`) && !atFirstPart(view, path))
+-    || (view.stopped && !view.blobs.has(`:./${path}`));
++  return (view.moved && !view.committed && !view.blobs.has(`HEAD:./${path}`)) || (view.stopped && !view.blobs.has(`:./${path}`));
+ }
+-/** Whether `HEAD` as the first part of a look in parts read it (`GitBlobs.firstPart`) held a file at `path`. */
+-function atFirstPart(view: GitBlobs, path: string): boolean {
+-  return view.firstPart !== undefined && view.blobs.has(`${view.firstPart}:./${path}`);
+-}
+-/**
+- * A file holding `HEAD`'s blob, unless only commits moved `HEAD`, or a commit since the first part of a look in parts
+- * brought it (`GitBlobs.firstPart`); while a merge is stopped, one holding its index blob.
+- */
++/** A file holding `HEAD`'s blob, unless only commits moved `HEAD`; while a merge is stopped, one holding its index blob. */
+ function holdsGitBlob(view: GitView, path: string, after: string): boolean {
+-  return (!view.committed && holdsBlob(view, path, `HEAD:./${path}`, after) && heldAtFirstPart(view, path, after))
+-    || (view.stopped && holdsBlob(view, path, `:./${path}`, after));
+-}
+-/** Whether the file held its blob as the first part of a look in parts read `HEAD` too, where one did (`GitBlobs.firstPart`). */
+-function heldAtFirstPart(view: GitBlobs, path: string, after: string): boolean {
+-  return view.firstPart === undefined || holdsBlob(view, path, `${view.firstPart}:./${path}`, after);
++  return (!view.committed && holdsBlob(view, path, `HEAD:./${path}`, after)) || (view.stopped && holdsBlob(view, path, `:./${path}`, after));
+ }
+ /**
+- * When the file held its blob at `before`, measure the edit from the text Git put there, in the file's line breaks.
+- * A commit since the first part can make the edit itself `HEAD`'s text. Use that part's blob instead. When only
+- * commits moved `HEAD` since `before`, `gitRevisions` asks for neither blob and the edit starts at `before`.
++ * The text the change was made from, when it held the file's blob at `before`: `HEAD`'s, unless only commits moved it,
++ * else that one, in the line breaks the file held it in.
+  */
+ function movedFromText(view: GitBlobs, path: string, prior: string | undefined): GitVerdict | undefined {
+   if (view.before === undefined) return undefined;
+-  const before = view.blobs.get(`${view.before}:./${path}`);
+-  const form = heldAs(before, prior, view.crlf.get(path));
++  const form = heldAs(view.blobs.get(`${view.before}:./${path}`), prior, view.crlf.get(path));
+   if (form === undefined) return undefined;
+-  const previous = view.blobs.get(`${view.firstPart ?? "HEAD"}:./${path}`) ?? before;
++  const earlier = view.committed ? undefined : view.blobs.get(`HEAD:./${path}`);
++  const previous = earlier ?? view.blobs.get(`${view.before}:./${path}`);
+   return previous === undefined ? undefined : { previousText: textAs(previous, form) };
+ }
+ /** The read error of a file too large to be a source or holding binary data, found once it was read. */
+@@ -680,44 +640,10 @@ function undatedRead(previous: ObservedSource | undefined, bytes: Buffer, at: nu
+  */
+ function observedText(walk: SourceWalk, stamped: StampedSource, previous: ObservedSource | undefined, read: LentBytes): Source {
+   const digest = sha256(read.bytes);
+-  const changed = previous?.digest !== digest && mayKeepText(walk, stamped, previous);
++  const changed = previous?.digest !== digest
++    && (changedSinceStart(walk.discovery, stamped) || (walk.captureChanges && !firstSightIsBaseline(walk, stamped.path, previous)));
+   return { ...stamped, digest, ...(changed ? { text: read.text() } : {}) };
+ }
+-/**
+- * Whether a walk keeps the text of a file whose digest is new to it (`observedText`): one stamped since the session's
+- * start, or one a walk that captures changes sees that is no first sight of a baseline.
+- */
+-function mayKeepText(walk: SourceWalk, stamped: StampedSource, previous: ObservedSource | undefined): boolean {
+-  return changedSinceStart(walk.discovery, stamped) || (walk.captureChanges && !firstSightIsBaseline(walk, stamped.path, previous));
+-}
+-/**
+- * Reads a file through `lend` within another worktree's room for text (`SourceWalk.textRoom`): a file whose text the walk
+- * may keep (`mayKeepText`, by its stamp before the read) takes room for its size first, and one that does not fit is not
+- * read at all: the walk keeps what it saw of the file before and leaves the file to the next walk (`SourceScan.partial`),
+- * whose read every session judges, as a file written before a walk's read is. What a read kept no text in goes back.
+- */
+-async function lendInRoom(
+-  walk: SourceWalk,
+-  { stamped, previous, size }: { readonly stamped: StampedSource; readonly previous: ObservedSource | undefined; readonly size: number },
+-  lend: () => Promise<Source | undefined>,
+-): Promise<Source | undefined> {
+-  const room = walk.textRoom;
+-  if (room === undefined || !mayKeepText(walk, stamped, previous)) return await lend();
+-  if (!room.take(size)) return leftForRoom(walk, previous);
+-  let kept = false;
+-  try {
+-    const source = await lend();
+-    kept = source?.text !== undefined;
+-    return source;
+-  } finally {
+-    if (!kept) room.give(size);
+-  }
+-}
+-/** What a walk keeps of a file it leaves to the next walk for room (`lendInRoom`): what it saw before, none for a new file. */
+-function leftForRoom(walk: SourceWalk, previous: ObservedSource | undefined): ObservedSource | undefined {
+-  walk.scan.partial = true;
+-  return previous;
+-}
+ /**
+  * `observedText`, but with no text of a file the walk's first listing leaves to every session's snapshot
+  * (`FirstListing.leaves`) and that the walk read with no write since it began (`unwrittenSinceWalk`): Git listed the
+@@ -1321,11 +1247,6 @@ interface SourceDiscovery {
+   readonly reported: Map<string, string>;
+   /** Each checkout's `HEAD` when the last walk that finished began, by its root: what the next walk's changes followed. */
+   readonly heads: Map<string, string>;
+-  /**
+-   * Each checkout's `HEAD` as the first part of a look in parts the session took began (`WalkStart.partial`), by its
+-   * root, until a part reads its worktree whole: `heads` keeps the one before the look meanwhile (`heldWhole`).
+-   */
+-  readonly lookHeads: Map<string, string>;
+   /**
+    * Every Git read the session's walks and ignore rules start, which `close` stops and waits out: a walk is never waited
+    * for, and on Windows a Git it left running would hold the checkout after the session ended.
+@@ -1432,8 +1353,6 @@ export interface SourceScan {
+    * walk did not see every file, and another worktree's read is tried again.
+    */
+   gaveUp?: true;
+-  /** Another worktree's read left files whose text it may keep to the next walk, for room (`lendInRoom`). */
+-  partial?: true;
+   readonly errors: ScanError[];
+   /** Files too large to read, by path (`SourceDiscovery.unread`); left out of `errors`. */
+   readonly unread: Map<string, { readonly stamp: string; readonly readError: string }>;
+@@ -1541,8 +1460,6 @@ interface SourceWalk {
+   readonly withdrawn: Set<string>;
+   /** For another worktree's read, Git's listing for the sessions it shows the worktree first (`WorktreeScan.firstListing`). */
+   readonly firstListing?: FirstListing | undefined;
+-  /** For another worktree's read, the walk's room for the text it keeps (`WorktreeScan.textRoom`). */
+-  readonly textRoom?: TextRoom | undefined;
+ }
+ /** What a walk of `SourceDiscovery` compares its scan with, all read before it started. */
+ interface WalkStart {
+@@ -1567,12 +1484,6 @@ interface WalkStart {
+    * and those that may differ.
+    */
+   readonly listedAtFirstSight?: ReadonlyMap<string, HeadListing>;
+-  /**
+-   * In a take of the other worktrees' walk, the worktrees (session-relative) whose read left files to the next walk for
+-   * room (`WorktreeFindings.partial`): the take ends no first sight of one (`firstSightsEnded`), and keeps no `HEAD` or
+-   * unmerged entries of its checkouts (`heldWhole`), so each part is judged as one reading of the whole worktree would be.
+-   */
+-  readonly partial?: ReadonlySet<string>;
+   /**
+    * `ToolCallWindows.ends` as the walk started: a command that ended since may have been writing what the walk read
+    * (`ToolCallWindows.commandSince`).
+@@ -2340,49 +2251,20 @@ function withinRoots(roots: ReadonlySet<string>, path: string): boolean {
+ }
+ /** Lets go of the `HEAD` and unmerged entries the walks kept of each checkout that is, or lies inside, one of `worktrees`. */
+ function forgetSnapshots(discovery: SourceDiscovery, worktrees: ReadonlySet<string>): void {
+-  for (const snapshots of [discovery.heads, discovery.lookHeads, discovery.unmerged]) {
++  for (const snapshots of [discovery.heads, discovery.unmerged]) {
+     for (const root of [...snapshots.keys()]) if (withinRoots(worktrees, sessionPath(discovery.root, root))) snapshots.delete(root);
+   }
+ }
+ /**
+  * Whether `walk` keeps what it read of the Git of the checkout at `root` as what the next walk is judged from. The
+  * session folder's walk keeps all it read. The walk of the other worktrees keeps only what it read of a checkout in one
+- * of its worktrees that the session walked for the whole walk and that it read whole (`heldWhole`).
++ * of its worktrees that the session walked for the whole walk (`walkHeld`).
+  */
+ function walkKeeps(discovery: SourceDiscovery, walk: WalkStart, root: string): boolean {
+   if (walk.inSession) return true;
+-  const worktree = walkedWorktree(discovery, walk, root);
+-  return worktree !== undefined && heldWhole(discovery, walk, worktree);
+-}
+-/** The worktree of the walk of the other worktrees `walk` (session-relative) that is, or holds, the checkout at `root`. */
+-function walkedWorktree(discovery: SourceDiscovery, walk: WalkStart, root: string): string | undefined {
+   const path = sessionPath(discovery.root, root);
+-  return walk.worktrees.has(path) ? path : rootHolding(walk.worktrees, path);
+-}
+-/**
+- * Whether `walk`, a part of a look in parts, read the checkout at `root` in a worktree it left files of to the next walk
+- * (`WalkStart.partial`) and that the session walked for the whole walk (`walkHeld`).
+- */
+-function partOfLook(discovery: SourceDiscovery, walk: WalkStart, root: string): boolean {
+-  const worktree = walk.inSession ? undefined : walkedWorktree(discovery, walk, root);
+-  return worktree !== undefined && walk.partial?.has(worktree) === true && walkHeld(discovery, walk, worktree);
+-}
+-/**
+- * `walkHeld`, for a worktree whose read left no file to the next walk (`WalkStart.partial`): the later parts are judged
+- * from the `HEAD` and unmerged entries the first was, as one reading of the whole worktree would judge them. A part's
+- * reading that kept them would read `HEAD` as unmoved in the next, and take a file a command wrote and committed, which
+- * holds `HEAD`'s blob, for Git's.
+- */
+-function heldWhole(discovery: SourceDiscovery, walk: WalkStart, worktree: string): boolean {
+-  return walk.partial?.has(worktree) !== true && walkHeld(discovery, walk, worktree);
+-}
+-/** The worktrees whose first sight the take of `walk` ends: each the session walked for the whole walk, read whole (`WalkStart.partial`). */
+-function firstSightsEnded(walk: WalkStart, gone: ReadonlySet<string>): string[] {
+-  return [...walk.worktrees].filter(worktree => !gone.has(worktree) && walk.partial?.has(worktree) !== true);
+-}
+-/** The worktrees of `found` (each physical) whose read left files to the next walk (`WorktreeFindings.partial`), as `root`'s session names them. */
+-function partialWorktrees(root: string, found: ReadonlyMap<string, WorktreeFindings>): Set<string> {
+-  return new Set([...found].filter(([, findings]) => findings.partial === true).map(([worktree]) => sessionPath(root, worktree)));
++  const worktree = walk.worktrees.has(path) ? path : rootHolding(walk.worktrees, path);
++  return worktree !== undefined && walkHeld(discovery, walk, worktree);
+ }
+ /**
+  * Whether the session walked `worktree`, one of the worktrees `walk` of the other worktrees read, for the whole walk: it
+@@ -2403,20 +2285,6 @@ function keepWalkedGit(discovery: SourceDiscovery, walk: WalkStart, scan: Source
+   keepEach(discovery.unmerged, walk.unmerged, keeps);
+   // Kept after the audit: a checkout this walk was the first to pass is judged as one no walk has read (`stoppedByEntries`).
+   keepEach(discovery.unmerged, scan.unmerged, root => keeps(root) && !discovery.unmerged.has(root));
+-  keepLookHeads(discovery, walk);
+-}
+-/**
+- * Keeps the `HEAD` the first part of a look in parts read of each checkout it read in part (`partOfLook`), which the
+- * later parts are judged by (`GitBlobs.firstPart`), and lets go of it once a walk of the other worktrees keeps the
+- * checkout's `HEAD` (`walkKeeps`), whether or not Git said what `HEAD` was then.
+- */
+-function keepLookHeads(discovery: SourceDiscovery, walk: WalkStart): void {
+-  for (const root of [...discovery.lookHeads.keys()]) if (endsLook(discovery, walk, root)) discovery.lookHeads.delete(root);
+-  for (const [root, head] of walk.heads) if (partOfLook(discovery, walk, root)) discovery.lookHeads.set(root, discovery.lookHeads.get(root) ?? head);
+-}
+-/** Whether `walk` is one of the other worktrees that keeps what it read of the checkout at `root` (`walkKeeps`). */
+-function endsLook(discovery: SourceDiscovery, walk: WalkStart, root: string): boolean {
+-  return !walk.inSession && walkKeeps(discovery, walk, root);
+ }
+ /** Puts into `into` each entry of `from` whose root `keep` takes. */
+ function keepEach<T>(into: Map<string, T>, from: ReadonlyMap<string, T>, keep: (root: string) => boolean): void {
+@@ -2824,8 +2692,6 @@ export class CodeRuleBridge {
+   #claimant: string | undefined;
+   #revision = 0;
+   #queue: Promise<void> = Promise.resolve();
+-  /** Calls on this session's lane, including the one running. */
+-  #queued = 0;
+   #discovery: SourceDiscovery | undefined;
+   /** The reader state a `close` is leaving, so a second `close` meanwhile does nothing. */
+   #closing: SourceDiscovery | undefined;
+@@ -3129,7 +2995,7 @@ export class CodeRuleBridge {
+       startedAt: from.since, walkedFrom: from.since, root, commonGit: from.commonGit, cancelled: false, idle: undefined, baselineComplete: false, requested: undefined,
+       wholeAsked: false, wholePreparing: false, observed: this.#resumedObservations(root, from.commonGit), view: this.#detached.view,
+       versions: new Map(), rewinding: new Map(), baselineRoots: new Set(), withdrawn: new Set(), worktrees: worktreeDiscovery(), gaps: [], unread: new Map(), reported: new Map(), pendingReported: false,
+-      heads: new Map(from.gitSeen.heads), lookHeads: new Map(), git: new GitReads(), unmerged: new Map(from.gitSeen.unmerged), passedCheckouts: new Set(from.gitSeen.passedCheckouts),
++      heads: new Map(from.gitSeen.heads), git: new GitReads(), unmerged: new Map(from.gitSeen.unmerged), passedCheckouts: new Set(from.gitSeen.passedCheckouts),
+       readUnmerged: gitUnmergedReader(), toolCalls: this.#unwatched,
+       late: new Set(), askingAgain: new Map(), listingsAgain: new Set(), listingSlots: { free: LISTINGS_AGAIN_AT_ONCE, waiting: [] },
+       // A write no notice tells of is found by a whole walk at the first command result ten minutes after the last
+@@ -5089,7 +4955,6 @@ export class CodeRuleBridge {
+       held: request.held,
+       withdrawn: request.withdrawn,
+       firstListing: request.firstListing,
+-      textRoom: request.textRoom,
+     });
+     // The lookup identifies string peers. #checkoutStands checks .git after Git answers so the files of a removed
+     // worktree don't count as edits.
+@@ -5220,7 +5085,6 @@ export class CodeRuleBridge {
+     const walk: WalkStart = {
+       inSession: false, baseline: false, checkpoint: "edit", worktrees: new Set(snapshots.keys()), previous, versions: start.versions,
+       heads, unmerged, callsEnded: start.callsEnded, commandSince, observedAt, listed: start.listed, listedAtFirstSight,
+-      partial: partialWorktrees(discovery.root, found),
+     };
+     const views = await this.#readTakenTexts(discovery, walk, scan, found);
+     // Not this take's: the reader keeps what it saw of them (`#takeSnapshots`).
+@@ -5614,8 +5478,7 @@ export class CodeRuleBridge {
+     let failure: unknown;
+     const run = async (target: CodeRuleBridge, handed: readonly CodeRuleEdit[], work: () => Promise<void>): Promise<void> => {
+       try {
+-        // The target owns the lane, but it is the reader's take that waits for it.
+-        await target.#enqueue(work, walk.inSession ? undefined : discovery.worktrees.watch);
++        await target.#enqueue(work);
+       } catch (error) {
+         failure ??= error;
+         // A rejected evaluator submission is not an observation we have enforced: the next walk finds these again.
+@@ -5885,7 +5748,7 @@ export class CodeRuleBridge {
+     worktrees.walkedFrom = walk.observedAt;
+     // A worktree the session walks again at its path since the walk began is new to it: its first walk is to come.
+     const gone = new Set([...walk.worktrees].filter(worktree => !walkHeld(discovery, walk, worktree)));
+-    for (const worktree of firstSightsEnded(walk, gone)) worktrees.fresh.delete(worktree);
++    for (const worktree of walk.worktrees) if (!gone.has(worktree)) worktrees.fresh.delete(worktree);
+     // A part of a take (`#applyTake`) replaces the unread subtrees of its own worktree, a worktree nested in it aside;
+     // the others' wait for their parts.
+     const others = [...worktrees.baselineRoots].filter(root => !walk.worktrees.has(heldBy(worktrees.roots, root) ?? ""));
+@@ -6549,9 +6412,9 @@ export class CodeRuleBridge {
+     await listedBeforeRead(walk, modifiedAt);
+     const unread = await unreadFile(location, info);
+     if (unread !== undefined) return { ...stamped, modifiedAt, ...unread };
+-    return await lendInRoom(walk, { stamped: { ...stamped, modifiedAt }, previous, size: info.size }, async () => await walk.buffers.lend(
++    return await walk.buffers.lend(
+       location.absolute, info.size, async read => await this.#readObservedFile(walk, location, { ...stamped, modifiedAt }, previous, read),
+-    ));
++    );
+   }
+ 
+   async #readObservedFile(
+@@ -6949,13 +6812,9 @@ export class CodeRuleBridge {
+     if (this.#sessionId === undefined) throw new Error("Policy workspace is not open");
+     return this.#sessionId;
+   }
+-
+-  async #enqueue<T>(operation: () => Promise<T>, take?: WorktreeWatch): Promise<T> {
+-    if (this.#queued > 0) take?.queuedBehind(this.#queue);
+-    this.#queued++;
++  async #enqueue<T>(operation: () => Promise<T>): Promise<T> {
+     const pending = this.#queue.then(operation, operation);
+-    const done = (): void => { this.#queued--; };
+-    this.#queue = pending.then(done, done);
++    this.#queue = pending.then(() => undefined, () => undefined);
+     return await pending;
+   }
+ }
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+index 3e614fdebcc..40290c80c55 100644
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -33,53 +33,10 @@ import { SharedTreeWatch, WorktreeNotices, type WorktreeRead } from "./worktree-
+  * The least time between two walks of the other worktrees that answer one session's asks, which take time per worktree
+  * and nothing waits for; after a walk that took longer than this, the session waits as long as it took. So no session
+  * keeps walks going more than half the time, as when each session walked them on its own, and one session's walk never
+- * holds back another's. A look in parts (`TextRoom`) counts as one walk: each part reads on after `#taken`, and
+- * the gap follows the last part, at least as long as the whole look.
++ * holds back another's.
+  */
+ export const WORKTREE_WALK_GAP_MS = 5_000;
+ 
+-/**
+- * The most bytes of text one walk keeps at once (`TextRoom`), over every worktree it reads. A walk keeps the text of each
+- * file a session may take as an edit until every session has taken it, and sessions take every file of a worktree a
+- * command added and committed in: 11,000 files of 40 KB held 450 MB of text at once.
+- */
+-const WALK_TEXT_BYTES = 64 * 1024 * 1024;
+-
+-/**
+- * How long the next part waits for each session's take behind other calls on a lane (`#taken`). The take's own
+- * reads, Git checks and audits cost none of this time. A session still queued when time runs out keeps each part
+- * it has not taken (`#deliver`), over the room if it must.
+- */
+-const TAKE_WAIT_MS = 1_000;
+-
+-/**
+- * The room one walk has for the text it keeps (`WALK_TEXT_BYTES`), shared by its reads of every worktree. A read takes
+- * room for a file before it reads one whose text it may keep, and gives back what it did not keep; a file that does not
+- * fit is left to the next walk. It starts without a gap once each session this walk was for has taken it or spent
+- * `TAKE_WAIT_MS` queued behind other calls. The first file always fits, so each walk reads on.
+- */
+-export class TextRoom {
+-  readonly #bytes: number;
+-  #left: number;
+-
+-  constructor(bytes: number) {
+-    this.#bytes = bytes;
+-    this.#left = bytes;
+-  }
+-
+-  /** Takes room for a text of at most `bytes`; false, taking none, when they do not fit beside the text already kept. */
+-  take(bytes: number): boolean {
+-    if (bytes > this.#left && this.#left < this.#bytes) return false;
+-    this.#left -= bytes;
+-    return true;
+-  }
+-
+-  /** Gives back room a read took (`take`) and kept no text in. */
+-  give(bytes: number): void {
+-    this.#left += bytes;
+-  }
+-}
+-
+ /**
+  * The clock the walks are paced by (`WORKTREE_WALK_GAP_MS`): the one the pause's own timer runs on, not the time of day,
+  * so a pause counts what its timer counts. On Linux it stands still while the system is suspended, so a suspend inside a
+@@ -195,11 +152,6 @@ export interface WorktreeFindings {
+   readonly errors: readonly ScanError[];
+   /** The unlisted files it found too large to read, with their stamps. */
+   readonly unread: ReadonlyMap<string, { readonly stamp: string; readonly readError: string }>;
+-  /**
+-   * The walk left files whose text it may keep to the next walk, for room (`TextRoom`): each session's first sight of the
+-   * worktree, and the `HEAD` and unmerged entries it keeps of the worktree's checkouts, wait for a read that leaves none.
+-   */
+-  readonly partial?: true | undefined;
+ }
+ 
+ /**
+@@ -257,8 +209,6 @@ export interface WorktreeScan {
+   readonly skip: ReadonlySet<string>;
+   /** For a read of a worktree the walks never read, that shows sessions the worktree first: Git's listing of it (`FirstListing`). */
+   readonly firstListing?: FirstListing | undefined;
+-  /** The walk's room for the text it keeps, shared by its reads of every worktree (`TextRoom`). */
+-  readonly textRoom?: TextRoom | undefined;
+ }
+ 
+ /**
+@@ -359,12 +309,9 @@ export interface WorktreeWatch {
+   /**
+    * Asks for a walk, which reads the session's worktrees and those of every session sharing one with them. It starts
+    * once the last walk that answered this session's asks has been over for the gap (`WORKTREE_WALK_GAP_MS`), whatever
+-   * walk another session had; one asked for while a walk runs starts as that walk ends, or once that gap is over, and
+-   * one asked for while a look in parts reads on takes part in its next part (`TextRoom`).
++   * walk another session had; one asked for while a walk runs starts as that walk ends, or once that gap is over.
+    */
+   request(): void;
+-  /** The take queued work on a session's lane. `ahead` resolves when the last call ahead of it ends, even on failure. */
+-  queuedBehind(ahead: Promise<void>): void;
+   /** Whether a walk the session asked for has yet to be taken. */
+   pending(): boolean;
+   /**
+@@ -388,42 +335,21 @@ interface Watching {
+   answered: number;
+   /** When a walk may next begin for its asks, on `pacingNow`: the gap after the last walk that answered one (`WORKTREE_WALK_GAP_MS`). */
+   nextWalkAt: number;
+-  /**
+-   * Taking walks, one after the other; those it has yet to take wait in `waiting`, the newest replacing an older one
+-   * that is no part of a look in parts (`Delivery.part`).
+-   */
++  /** Taking walks, one after the other; the newest it has yet to take waits in `waiting`, replacing any older. */
+   taking: Promise<void> | undefined;
+-  waiting: Delivery[];
+-  /** Whether the last walk handed to it left files to the next for room (`partialRoots`). */
+-  leftForRoom: boolean;
++  waiting: { readonly walk: WatcherWalk; readonly found: WorktreeWalk; readonly answers: number } | undefined;
+   /** Its part in the walk it is taking now (`taking`): it takes that walk before any that begins meanwhile. */
+   takingPart: WatcherWalk | undefined;
+-  /** Calls ahead of the take on a lane, if any. A take hands one share at a time, so it waits on only one lane. */
+-  ahead: Promise<void> | undefined;
+-  /** Counts time behind those calls while the next part waits for this session (`#taken`). */
+-  countWait: ((ahead: Promise<void>) => void) | undefined;
+   /** The worktrees it watched as the last walk began. */
+   worktrees: ReadonlySet<string>;
+   closed: boolean;
+ }
+ 
+-/** A walk handed to a session to take (`Watching.waiting`). */
+-interface Delivery {
+-  readonly walk: WatcherWalk;
+-  readonly found: WorktreeWalk;
+-  readonly answers: number;
+-  /**
+-   * A part of a look in parts: its walk left files to the next for room, or read on after one that did. No later walk
+-   * holds its texts again, so a newer walk never replaces it (`#deliver`).
+-   */
+-  readonly part: boolean;
+-}
+-
+ /** What the last read of a worktree found, kept to hand to sessions while nothing tells of a change there. */
+ interface Kept {
+   readonly commonGit: string | undefined;
+-  readonly findings: Omit<WorktreeFindings, "texts" | "listed" | "byHead" | "inner" | "partial">;
+-  /** Whether the read left something to try again: a folder it could not list, a file it could not read, or files it left for room (`readAgain`). */
++  readonly findings: Omit<WorktreeFindings, "texts" | "listed" | "byHead" | "inner">;
++  /** Whether the read left something to try again: a folder it could not list, or a file it could not read. */
+   readonly retry: boolean;
+   /** The other worktrees and sessions' checkouts inside it that the read left out (`leftOut`), one per line. */
+   readonly skipped: string;
+@@ -457,8 +383,6 @@ interface WalkBegun {
+   readonly walking: ReadonlyMap<Watching, WatcherWalk>;
+   /** The worktrees whose checkouts' changed files the walk lists, each with when its earliest first seer opened (`firstSeenIn`). */
+   readonly firstSeen: ReadonlyMap<string, number>;
+-  /** The walk's room for the text it keeps (`TextRoom`). */
+-  readonly room: TextRoom;
+ }
+ 
+ /**
+@@ -559,24 +483,6 @@ function retried(scan: SourceScan): boolean {
+   return false;
+ }
+ 
+-/** Whether the next walk reads a worktree again: the read left files for room (`SourceScan.partial`), or must be tried again (`retried`). */
+-function readAgain(scan: SourceScan): boolean {
+-  return scan.partial === true || retried(scan);
+-}
+-
+-/** The worktrees a walk left files of to the next walk, for room (`WorktreeFindings.partial`). */
+-function partialRoots(walk: WorktreeWalk): Set<string> {
+-  if ("error" in walk) return new Set();
+-  return new Set([...walk.found].filter(([, findings]) => findings.partial === true).map(([root]) => root));
+-}
+-
+-/** Remember a queue wait even if the walk has not left files for the next: a later part can find it still waiting. */
+-function queuedBehind(watching: Watching, ahead: Promise<void>): void {
+-  watching.ahead = ahead;
+-  watching.countWait?.(ahead);
+-  void ahead.then(() => { watching.ahead = undefined; });
+-}
+-
+ /** What a walk's Git lists of a worktree's checkouts for a session's first sight of it (`WorktreeFindings`). */
+ type FirstSightListings = Pick<WorktreeFindings, "listed" | "byHead">;
+ 
+@@ -755,10 +661,6 @@ export class WorktreeWalks {
+   readonly #fullWalkMs: number;
+   readonly #notices: WorktreeNotices;
+   readonly #looks: WorktreeLooks;
+-  /** The most text one walk keeps at once (`WALK_TEXT_BYTES`). */
+-  readonly #textBytes: number;
+-  /** The time each session's take may spend queued before the next part reads on (`TAKE_WAIT_MS`). */
+-  readonly #takeWaitMs: number;
+   /** Every session watching, in the order they started: a worktree is read through the first that watches it. */
+   readonly #watching: Watching[] = [];
+   readonly #kept = new Map<string, Kept>();
+@@ -795,9 +697,7 @@ export class WorktreeWalks {
+    * `notices`: none by default, so every worktree is read on every walk; `RepositoryWorktreeWalks` gives each walk the
+    * engine's. `looks`: what each walk looks at in a watched worktree (`WorktreeLooks`). `onWatching`: told `true` as a
+    * first session starts watching, and `false` as the last stops. `sessionWatch`: a watch of a session folder through
+-   * the engine watch the notices come from, none by default (`sessionWatch()`). `textBytes`: the most text one walk keeps
+-   * at once, `WALK_TEXT_BYTES` by default. `takeWaitMs`: how long the next part waits for each session's take behind
+-   * other calls, `TAKE_WAIT_MS` by default.
++   * the engine watch the notices come from, none by default (`sessionWatch()`).
+    */
+   constructor(options: {
+     gapMs?: number;
+@@ -806,15 +706,11 @@ export class WorktreeWalks {
+     looks?: WorktreeLooks;
+     onWatching?: (watching: boolean) => void;
+     sessionWatch?: () => TreeWatch | undefined;
+-    textBytes?: number;
+-    takeWaitMs?: number;
+   } = {}) {
+     this.#gapMs = options.gapMs ?? WORKTREE_WALK_GAP_MS;
+     this.#fullWalkMs = options.fullWalkMs ?? WORKTREE_FULL_WALK_MS;
+     this.#notices = options.notices ?? new WorktreeNotices();
+     this.#looks = options.looks ?? new WorktreeLooks();
+-    this.#textBytes = options.textBytes ?? WALK_TEXT_BYTES;
+-    this.#takeWaitMs = options.takeWaitMs ?? TAKE_WAIT_MS;
+     this.#onWatching = options.onWatching;
+     this.#sessionWatch = options.sessionWatch;
+   }
+@@ -826,8 +722,8 @@ export class WorktreeWalks {
+ 
+   watch(watcher: WorktreeWatcher): WorktreeWatch {
+     const watching: Watching = {
+-      watcher, requested: false, asked: 0, answered: 0, nextWalkAt: 0, taking: undefined, waiting: [], leftForRoom: false,
+-      takingPart: undefined, ahead: undefined, countWait: undefined, worktrees: new Set(), closed: false,
++      watcher, requested: false, asked: 0, answered: 0, nextWalkAt: 0, taking: undefined, waiting: undefined, takingPart: undefined,
++      worktrees: new Set(), closed: false,
+     };
+     this.#watching.push(watching);
+     if (this.#watching.length === 1) this.#onWatching?.(true);
+@@ -835,7 +731,6 @@ export class WorktreeWalks {
+       peerSources: this.#readPeers,
+       forgetIndexes: roots => this.#looks.forgetIndexes(roots),
+       request: () => this.#request(watching),
+-      queuedBehind: ahead => queuedBehind(watching, ahead),
+       pending: () => !watching.closed && watching.answered < watching.asked,
+       settled: () => this.#settled(watching),
+       close: () => this.#unwatch(watching),
+@@ -886,9 +781,9 @@ export class WorktreeWalks {
+   }
+ 
+   /**
+-   * Waits until a session asking for a walk may have one, then walks, or looks in parts (`#look`); returns without one
+-   * once none is left asking. The walk starts when its timer fires, as timed: only a wake before it (an ask already due,
+-   * a session gone) times it again. However it ends, the reread and the notices are timed again.
++   * Waits until a session asking for a walk may have one, then walks; returns without one once none is left asking. The
++   * walk starts when its timer fires, as timed: only a wake before it (an ask already due, a session gone) times it
++   * again. However it ends, the reread and the notices are timed again.
+    */
+   async #walkWhenDue(): Promise<void> {
+     try {
+@@ -897,10 +792,10 @@ export class WorktreeWalks {
+       }
+       if (this.#dueAt() === undefined) return;
+       const startedAt = pacingNow();
+-      const askers = new Set<Watching>();
++      let askers: readonly Watching[] = [];
+       this.#walking = true;
+       try {
+-        await this.#look(askers);
++        askers = await this.#walkOnce();
+       } finally {
+         this.#walking = false;
+         const end = pacingNow();
+@@ -1014,7 +909,7 @@ export class WorktreeWalks {
+     if (watching.closed) return;
+     watching.closed = true;
+     watching.requested = false;
+-    watching.waiting = [];
++    watching.waiting = undefined;
+     this.#watching.splice(this.#watching.indexOf(watching), 1);
+     this.#forget(this.#watching.map(other => other.worktrees));
+     // A walk timed for its ask alone is called off; one timed for another session's waits on.
+@@ -1037,22 +932,8 @@ export class WorktreeWalks {
+     this.#looks.retain(roots);
+   }
+ 
+-  /**
+-   * One look: a walk, then each walk that reads on after one that left files to the next for room (`#readOnOnceTaken`),
+-   * with no gap between them. Its parts read each file once, as one walk with room for all would, so the gap after the
+-   * look counts them as one walk (`#walkWhenDue`). Adds the sessions that asked for any of them to `askers`.
+-   */
+-  async #look(askers: Set<Watching>): Promise<void> {
+-    let readOn: boolean;
+-    do readOn = await this.#walkOnce(askers);
+-    while (readOn);
+-  }
+-
+-  /**
+-   * One walk, for every session asking and every session sharing a worktree with one; adds the sessions that asked to
+-   * `askers`. Whether the next walk reads on at once (`#readOnOnceTaken`).
+-   */
+-  async #walkOnce(askers: Set<Watching>): Promise<boolean> {
++  /** One walk, for every session asking and every session sharing a worktree with one; returns the sessions that asked. */
++  async #walkOnce(): Promise<Watching[]> {
+     // A request during checkout lookup belongs to the next walk, as one during a scan does.
+     const requested = new Set(this.#watching.filter(watching => watching.requested));
+     const answers = new Map(this.#watching.map(watching => [watching, watching.asked]));
+@@ -1060,50 +941,12 @@ export class WorktreeWalks {
+     if (preparing.length > 0) await Promise.all(preparing);
+     const starts = this.#start(answers);
+     this.#forget([...starts.values()].map(walk => walk.worktrees));
+-    for (const watching of [...starts.keys()].filter(started => requested.has(started))) askers.add(watching);
++    const askers = [...starts.keys()].filter(watching => requested.has(watching));
+     const walking = this.#walkers(starts, requested);
+-    if (walking.size === 0) return false;
++    if (walking.size === 0) return askers;
+     const found = await this.#read(walking);
+-    const partial = partialRoots(found);
+-    for (const [watching, walk] of walking) this.#deliver(watching, { walk, found, answers: answers.get(watching)! }, partial.size > 0);
+-    return await this.#readOnOnceTaken(partial, walking);
+-  }
+-
+-  /**
+-   * After a walk that left files of the worktrees `partial` to the next for room (`TextRoom`): asks the next walk for
+-   * every session watching one of them. Wait for each session this walk was for to let go of its texts, up to the
+-   * limit on time queued behind other calls (`#taken`). Whether the next walk reads on (`#look`): one
+-   * that finds no session asking, each having closed meanwhile, reads nothing and ends the look.
+-   */
+-  async #readOnOnceTaken(partial: ReadonlySet<string>, walking: ReadonlyMap<Watching, WatcherWalk>): Promise<boolean> {
+-    if (partial.size === 0) return false;
+-    for (const watching of this.#watching) if ([...watching.worktrees].some(root => partial.has(root))) this.#request(watching);
+-    await Promise.all([...walking.keys()].map(async watching => await this.#taken(watching)));
+-    return true;
+-  }
+-
+-  /**
+-   * Wait out the take's own work. Only time queued behind another caller counts against this part's wait, across
+-   * all the shares the take hands out. If a hook still holds the lane, read on and leave the session its parts in
+-   * order (`#deliver`). A take that returns without reading, as a session closes, ends the wait at once.
+-   */
+-  async #taken(watching: Watching): Promise<void> {
+-    const { taking, ahead } = watching;
+-    if (taking === undefined) return;
+-    const expired = Promise.withResolvers<void>();
+-    let left = this.#takeWaitMs;
+-    watching.countWait = previous => {
+-      const start = pacingNow();
+-      const timer = setTimeout(expired.resolve, Math.ceil(left)).unref();
+-      void previous.then(() => {
+-        clearTimeout(timer);
+-        left -= pacingNow() - start;
+-        if (left <= 0) expired.resolve();
+-      });
+-    };
+-    if (ahead !== undefined) watching.countWait(ahead);
+-    await Promise.race([taking, expired.promise]);
+-    watching.countWait = undefined;
++    for (const [watching, walk] of walking) this.#deliver(watching, { walk, found, answers: answers.get(watching)! });
++    return askers;
+   }
+ 
+   /** Each open session's part in the walk beginning now; one that cannot say has its request dropped. */
+@@ -1155,7 +998,7 @@ export class WorktreeWalks {
+       const skip = leftOut(roots, walking.values());
+       // Every notice the system queued before the walk began counts in it.
+       this.#notices.collect();
+-      const begun: WalkBegun = { checkouts, inner, observedAt, skip, files: this.#looks.begin(), walking, firstSeen, room: new TextRoom(this.#textBytes) };
++      const begun: WalkBegun = { checkouts, inner, observedAt, skip, files: this.#looks.begin(), walking, firstSeen };
+       const found = new Map<string, WorktreeFindings>();
+       for (const root of roots) {
+         // Every session watching it closed meanwhile: watching it now would hold it for nobody.
+@@ -1272,11 +1115,11 @@ export class WorktreeWalks {
+     };
+     if (this.#watched(root)) {
+       this.#kept.set(root, {
+-        commonGit: scan.strings?.commonGit, findings, retry: readAgain(scan), skipped: state.skipped, look: state.look, readAt, trackedIgnored: state.trackedIgnored,
++        commonGit: scan.strings?.commonGit, findings, retry: retried(scan), skipped: state.skipped, look: state.look, readAt, trackedIgnored: state.trackedIgnored,
+       });
+       this.#owed.delete(root);
+     }
+-    return { ...findings, texts, partial: scan.partial, ...listings };
++    return { ...findings, texts, ...listings };
+   }
+ 
+   /** Observations still held for other linked checkouts of the same repository. */
+@@ -1331,7 +1174,6 @@ export class WorktreeWalks {
+       observedAt: read.observedAt,
+       skip: begun.skip,
+       firstListing: this.#firstListing(own, begun, read.head, watchers),
+-      textRoom: begun.room,
+     };
+     for (const walk of watchers) {
+       const scan = await walk.scan(request);
+@@ -1369,20 +1211,17 @@ export class WorktreeWalks {
+     return { previous: kept.snapshot.sources, captureChanges: true, baselineRoots: kept.failedRoots };
+   }
+ 
+-  /** Hands `watching` a walk to take; `partial` when the walk left files to the next for room (`partialRoots`). */
+-  #deliver(watching: Watching, delivery: Omit<Delivery, "part">, partial: boolean): void {
++  #deliver(watching: Watching, delivery: NonNullable<Watching["waiting"]>): void {
+     if (watching.closed) return;
+-    // A session still taking an earlier walk takes only the newest after it: what changed since its snapshot is all
+-    // there, but for the texts of each part of a look in parts, which no later walk reads again.
+-    if (watching.waiting.at(-1)?.part === false) watching.waiting.pop();
+-    watching.waiting.push({ ...delivery, part: partial || watching.leftForRoom });
+-    watching.leftForRoom = partial;
++    // A session still taking an earlier walk takes only the newest after it: what changed since its snapshot is all there.
++    watching.waiting = delivery;
+     watching.taking ??= this.#takeAll(watching);
+   }
+ 
+   async #takeAll(watching: Watching): Promise<void> {
+     try {
+-      for (let next = watching.waiting.shift(); next !== undefined && !watching.closed; next = watching.waiting.shift()) {
++      for (let next = watching.waiting; next !== undefined && !watching.closed; next = watching.waiting) {
++        watching.waiting = undefined;
+         watching.takingPart = next.walk;
+         await next.walk.take(next.found, read => this.#inTurn(read)).catch(() => undefined);
+         watching.answered = Math.max(watching.answered, next.answers);
+diff --git a/test/engine/code-rule/worktree-walks/worktree-walks.test.ts b/test/engine/code-rule/worktree-walks/worktree-walks.test.ts
+index f925ca4e155..d779e2e0736 100644
+--- a/test/engine/code-rule/worktree-walks/worktree-walks.test.ts
++++ b/test/engine/code-rule/worktree-walks/worktree-walks.test.ts
+@@ -1,12 +1,10 @@
+ import { subscribe, unsubscribe } from "node:diagnostics_channel";
+ import { mkdir, writeFile } from "node:fs/promises";
+ import { setImmediate as immediate } from "node:timers/promises";
+-import { basename, dirname, join, resolve, sep } from "node:path";
++import { dirname, join, resolve } from "node:path";
+ import { describe, expect, it, vi } from "vitest";
+ import { CodeRuleBridge, type SourceObservationCache } from "../../../../src/engine/code-rule/code-rule-bridge.js";
+-import { WorktreeNotices } from "../../../../src/engine/code-rule/worktree-notices.js";
+-import { sameObservation, TextRoom, WorktreeWalks, type ReadTurn, type WatcherWalk, type WorktreeWatcher } from "../../../../src/engine/code-rule/worktree-walks.js";
+-import { StampTreeWatch } from "./support/stamp-tree-watch.js";
++import { sameObservation, WorktreeWalks, type ReadTurn, type WatcherWalk, type WorktreeWatcher } from "../../../../src/engine/code-rule/worktree-walks.js";
+ import { counted } from "./support/worktree-walks-mocks.js";
+ import { effectOf } from "../../../support/engine/tool-effects.js";
+ import { attributed, audited, audits, awaitClockAfter, daemonOf, daemons, declaring, edits, git, holdListing, holdOpening, listings, opened, reads, registerWorktreeWalksCleanup, releases, repository, session, shell, texts, turn, within, type Rules, type Session } from "./support/worktree-walks-harness.js";
+@@ -20,18 +18,6 @@ vi.setConfig({ testTimeout: 60_000 });
+ 
+ registerWorktreeWalksCleanup();
+ 
+-/** The files `twoBranches` commits in `src/`, each `TWO_BRANCH_FILE_BYTES` long on both branches. */
+-const TWO_BRANCH_FILES = ["f0.py", "f1.py", "f2.py", "f3.py", "f4.py", "f5.py"];
+-const TWO_BRANCH_FILE_BYTES = 23;
+-/** The files a command of `commandLook` writes in the worktree's `src/`, each `TWO_BRANCH_FILE_BYTES` long. */
+-const COMMAND_FILES = ["h0.py", "h1.py", "h2.py", "h3.py", "h4.py", "h5.py"];
+-/** Files of the same size another writer leaves in the worktree's `src/` before the command (`CommandLook.others`). */
+-const OTHER_FILES = ["g0.py", "g1.py", "g2.py", "g3.py", "g4.py", "g5.py"];
+-/** A queue wait past the file's `testTimeout`, so the next part has to wait for every take. */
+-const UNREACHED_WAIT_MS = 600_000;
+-/** Files under `src/` a walk reads one after another: each in a folder of its own, below the one before. */
+-const CHAIN_FILES = ["c0/f6.py", "c0/c1/f7.py", "c0/c1/c2/f8.py"];
+-
+ describe("WorktreeWalks", () => {
+   it("holds one observation of each file of the worktrees its sessions watch, however many sessions watch them", async () => {
+     const { checkouts, worktrees } = await repository();
+@@ -223,218 +209,6 @@ describe("WorktreeWalks", () => {
+       .toEqual({ reads: unwritten.map(() => 1), kept });
+   });
+ 
+-  // A walk keeps each text a session may take until every session has taken it, and a session takes every file of a
+-  // worktree Git added since it opened once a command commits there, and every file a branch switch rewrote. With room
+-  // for two files' text, the walk reads two, leaves the rest unread for the next walk, which begins once the session has
+-  // taken this one, however long its own work lasts, and the session judges each part from the HEAD it judged the
+-  // first from, its first sight of a new worktree open until the last: each file is read once and judged as one walk with
+-  // room for all judges it, the files the command wrote and committed as its own, those another writer wrote before it as
+-  // that writer's first sight.
+-  it.each<CommandLook>([
+-    {
+-      command: "writes and commits in a worktree Git added since the session opened", known: false, others: OTHER_FILES,
+-      read: ["a.py", ...TWO_BRANCH_FILES, ...OTHER_FILES, ...COMMAND_FILES],
+-      run: worktree => {
+-        git(worktree, "add", ...COMMAND_FILES.map(name => `src/${name}`));
+-        git(worktree, "commit", "--quiet", "-m", "written");
+-      },
+-    },
+-    {
+-      command: "writes and switches the branch of a worktree the session knows", known: true, others: [], read: [...TWO_BRANCH_FILES, ...COMMAND_FILES],
+-      run: worktree => git(worktree, "switch", "--quiet", "two"),
+-    },
+-  ])("stays within two files' worth of text after a command $command, and judges each file as one walk would", async command => {
+-    const whole = await commandLook(command);
+-    const { held, reads, edits } = await commandLook(command, 2 * TWO_BRANCH_FILE_BYTES);
+-    expect(held).toBeGreaterThan(TWO_BRANCH_FILE_BYTES);
+-    expect(held).toBeLessThanOrEqual(2 * TWO_BRANCH_FILE_BYTES);
+-    expect({ reads, edits }).toEqual({ reads: whole.reads, edits: whole.edits });
+-  });
+-
+-  // Room is taken only for a text a walk may keep, and given back once a read kept none, so a walk that keeps no text
+-  // reads a worktree whole however small its room. The second session's takes are held and the walks wait for every
+-  // take, so a walk that left a file to the next would not end, and the next part would not read that file: the first
+-  // walk of a worktree the sessions' commands make them watch reads files older than both at once, and a later one reads
+-  // files a command rewrote with the text they had, one after another.
+-  it("reads a worktree whole in each walk that keeps no text, with room for two files' text", async () => {
+-    const { main, checkouts, worktrees: [worktree, other] } = await repository(["w", "v"]);
+-    const files = [...TWO_BRANCH_FILES, ...CHAIN_FILES].map(name => join(worktree!, "src", name));
+-    await writeSame(files);
+-    const walks = new WorktreeWalks({ gapMs: 0, textBytes: 2 * TWO_BRANCH_FILE_BYTES, takeWaitMs: UNREACHED_WAIT_MS });
+-    const takes = heldTakes(walks);
+-    const first = await session(main, checkouts, walks, { works: [main] });
+-    const second = await session(other!, checkouts, takes.walks, { works: [other!] });
+-    takes.hold();
+-    await shell(second.bridge, "shell-1", () => undefined, worktree);
+-    await shell(first.bridge, "shell-2", () => undefined, worktree);
+-    await turn(first);
+-    const firstSight = files.map(file => reads.get(file));
+-    await shell(first.bridge, "shell-3", async () => await writeSame(files.slice(TWO_BRANCH_FILES.length)), worktree);
+-    // A walk that left a file waits for the held take past the case's time-out, the file unread.
+-    await turn(first);
+-    expect({ firstSight, reads: files.map(file => reads.get(file)), audits: audited(first) })
+-      .toEqual({ firstSight: files.map(() => 1), reads: files.map((_, index) => index < TWO_BRANCH_FILES.length ? 1 : 2), audits: [] });
+-  });
+-
+-  // A read takes room before it reads a file whose text it may keep, and gives back what it kept no text in, as for a
+-  // file Git's listing names at HEAD; the first text always fits, so each walk reads on.
+-  it("fits a text in a walk's room beside the texts taken and not given back, and always the first", () => {
+-    const room = new TextRoom(2 * TWO_BRANCH_FILE_BYTES);
+-    const fits = [room.take(TWO_BRANCH_FILE_BYTES), room.take(TWO_BRANCH_FILE_BYTES), room.take(TWO_BRANCH_FILE_BYTES)];
+-    room.give(TWO_BRANCH_FILE_BYTES);
+-    fits.push(room.take(TWO_BRANCH_FILE_BYTES), new TextRoom(TWO_BRANCH_FILE_BYTES).take(2 * TWO_BRANCH_FILE_BYTES));
+-    expect(fits).toEqual([true, true, false, true, true]);
+-  });
+-
+-  // The Write result occupies the second session's lane. Its take can read, but its audits queue behind that result.
+-  // With no time to wait in the queue, the first session finishes both looks before the Write returns.
+-  it("reads on past a hook holding another session's audits and keeps the text of each part for that session", async () => {
+-    const { main, checkouts, worktrees: [w1, w2, w3] } = await repository();
+-    const walks = new WorktreeWalks({ gapMs: 0, textBytes: 2 * TWO_BRANCH_FILE_BYTES, takeWaitMs: 0 });
+-    // Both watch `w2`, so each walk is for both; only the held one watches `w3`, so its reader alone hands what changes there.
+-    const first = await session(w1!, checkouts, walks, { works: [w1!, w2!] });
+-    const second = await session(main, checkouts, walks, { works: [main, w2!, w3!] });
+-    const finishWrite = await heldWrite(second, main);
+-    const theirs = await commandWrites(second, w3!, ["b0", "b1", "b2"]);
+-    await commandWrites(first, w2!, ["a0", "a1", "a2"]);
+-    // Each look of the first session ends once every walk it led to has read and been handed out.
+-    const look = async (): Promise<void> => {
+-      await turn(first);
+-      await walks.idle();
+-    };
+-    // A failure bound only: the hook stays held until both looks have finished.
+-    expect(await within(look(), 20_000)).toBe(true);
+-    for (const [index, path] of theirs.entries()) await writeFile(path, twoBranchText(`b${index}`, 1));
+-    await awaitClockAfter(theirs.at(-1)!);
+-    expect(await within(look(), 20_000)).toBe(true);
+-    const beforeRelease = judged(first);
+-    await finishWrite();
+-    await turn(second);
+-    expect({ first: beforeRelease, second: judged(second) }).toEqual({
+-      first: ["a0", "a1", "a2"].map(name => `../w2/src/${name}.py writer ${twoBranchText(name, 0)}`),
+-      second: ["b0", "b1", "b2"].flatMap(name => [1, 0].map(value => `../w3/src/${name}.py ${value === 0 ? "writer" : "unattributed"} ${twoBranchText(name, value)}`)),
+-    });
+-  });
+-
+-  // The bridge reports a 6 ms wait behind a Write result. Even 12 ms into the take's audit, 4 ms of its 10 ms remain.
+-  // Report another wait then and the next part reads on after 4 ms, while the first take still holds two texts.
+-  it.each([
+-    { queue: "one short wait", again: false, parts: 1, files: 2 },
+-    { queue: "two short waits", again: true, parts: 2, files: 3 },
+-  ])("counts only queue time with $queue in one take", async ({ again, parts, files }) => {
+-    const { walks, watch, watcher, seer, main, worktree, takes, held } = await pacedLook();
+-    const begun = vi.spyOn(watcher, "start");
+-    takes.hold();
+-    const paths = await commandWrites(seer, worktree, ["a0", "a1", "a2"]);
+-    await takes.entered;
+-    const finishWrite = await heldWrite(seer, main);
+-    const audit = heldFirstAudit(seer, []);
+-    const queued = vi.spyOn(watch, "queuedBehind");
+-    takes.release();
+-    // Wait for the take's reads to reach the queue without advancing the fake clock.
+-    await vi.waitUntil(() => queued.mock.calls[0], { interval: 0, timeout: 10_000 });
+-    vi.advanceTimersByTime(6);
+-    await finishWrite();
+-    await audit.entered;
+-    await vi.advanceTimersByTimeAsync(12);
+-    const second = Promise.withResolvers<void>();
+-    if (again) watch.queuedBehind(second.promise);
+-    await vi.advanceTimersByTimeAsync(3);
+-    expect(begun).toHaveBeenCalledTimes(1);
+-    await vi.advanceTimersByTimeAsync(1);
+-    expect(begun).toHaveBeenCalledTimes(parts);
+-    // Let both short waits last 6 ms. The last part can finish reading before the second wait ends.
+-    if (again) await walks.idle();
+-    vi.advanceTimersByTime(2);
+-    second.resolve();
+-    audit.release();
+-    await watch.settled();
+-    expect({ read: paths.map(path => reads.get(path)), held: held.most() })
+-      .toEqual({ read: [1, 1, 1], held: files * TWO_BRANCH_FILE_BYTES });
+-  });
+-
+-  // Three 10 ms parts run without a gap. The next look waits the whole 30 ms from the end of the third part.
+-  it("reads on in the next part of a look once the session took the one before, and waits out the gap after the last part", async () => {
+-    const { walks, watch, watcher, seer, worktree } = await pacedLook();
+-    const start = watcher.start.bind(watcher);
+-    const begun = vi.spyOn(watcher, "start").mockImplementation(() => {
+-      vi.advanceTimersByTime(10);
+-      return start();
+-    });
+-    const paths = await commandWrites(seer, worktree, ["a0", "a1", "a2", "a3", "a4", "a5"]);
+-    await walks.idle();
+-    expect(paths.map(path => reads.get(path))).toEqual(paths.map(() => 1));
+-    expect(begun).toHaveBeenCalledTimes(3);
+-    watch.request();
+-    await vi.advanceTimersByTimeAsync(29);
+-    expect(begun).toHaveBeenCalledTimes(3);
+-    await vi.advanceTimersByTimeAsync(1);
+-    expect(begun).toHaveBeenCalledTimes(4);
+-    await watch.settled();
+-  });
+-
+-  // A whole walk of the switch keeps the HEAD it began at. A later part still sees the HEAD before the switch,
+-  // but must measure a rewrite from the switched text, even when a commit has made the rewrite HEAD's own text.
+-  it.each<AfterSwitch>([
+-    {
+-      writer: "another writer", change: "rewrites a file",
+-      judged: name => [{ path: `../w/src/${name}.py`, attribution: "unattributed", previousText: twoBranchText(name, 1), generatedText: twoBranchText(name, 2) }],
+-      run: async (worktree, name) => {
+-        // A write in the last tick of the switch command still belongs to it. Pass that tick outside both checkouts.
+-        const tick = join(dirname(worktree), "tick");
+-        await writeFile(tick, "");
+-        await awaitClockAfter(tick);
+-        const path = join(worktree, "src", `${name}.py`);
+-        await writeFile(path, twoBranchText(name, 2));
+-        await awaitClockAfter(path);
+-      },
+-    },
+-    {
+-      writer: "the agent", change: "rewrites and commits a file", switchedTextToo: true,
+-      judged: name => [{ path: `../w/src/${name}.py`, attribution: "writer", previousText: twoBranchText(name, 1), generatedText: twoBranchText(name, 2) }],
+-      run: async (worktree, name) => {
+-        const path = join(worktree, "src", `${name}.py`);
+-        await writeFile(path, twoBranchText(name, 2));
+-        git(worktree, "commit", "--quiet", "-m", "rewrite", "--", `src/${name}.py`);
+-        await awaitClockAfter(path);
+-      },
+-    },
+-    {
+-      writer: "the agent", change: "writes and commits a file",
+-      judged: () => [{ path: "../w/src/x0.py", attribution: "writer", previousText: undefined, generatedText: twoBranchText("x0", 0) }],
+-      run: async worktree => {
+-        const committed = join(worktree, "src", "x0.py");
+-        await writeFile(committed, twoBranchText("x0", 0));
+-        git(worktree, "add", "src/x0.py");
+-        git(worktree, "commit", "--quiet", "-m", "x0");
+-        await awaitClockAfter(committed);
+-      },
+-    },
+-    {
+-      // A removal holds no text.
+-      writer: "the agent", change: "removes and commits a file",
+-      judged: () => [{ path: "../w/src/a.py", attribution: "writer", previousText: undefined, generatedText: undefined }],
+-      run: async worktree => {
+-        git(worktree, "rm", "--quiet", "src/a.py");
+-        git(worktree, "commit", "--quiet", "-m", "gone");
+-        await awaitClockAfter(join(worktree, "src"));
+-      },
+-    },
+-    {
+-      writer: "the agent", change: "switches to a third branch", judged: () => [],
+-      run: async worktree => {
+-        git(worktree, "switch", "--quiet", "three");
+-        await awaitClockAfter(join(worktree, "src", "y0.py"));
+-      },
+-    },
+-  ])("judges what happens when $writer $change after a branch switch with room for two as with room for all", async change => {
+-    const two = await afterSwitch(change);
+-    const whole = await afterSwitch(change, two.name);
+-    const all = change.switchedTextToo === true ? { ...whole, edits: whole.edits.slice(-1) } : whole;
+-    const expected = { name: two.name, total: TWO_BRANCH_FILES.length, edits: change.judged(two.name) };
+-    expect({ all, two }).toStrictEqual({ all: { ...expected, first: TWO_BRANCH_FILES.length }, two: { ...expected, first: 2 } });
+-  });
+-
+   // The evaluator still holds the text a session's edit left of a file in a worktree Git removed and added again at its
+   // path: its first sight of the new worktree takes the file whatever Git's listing says, so the walk keeps its text.
+   it("holds the text of a file the session edited in a worktree Git removed and added again at its path, read once", async () => {
+@@ -981,261 +755,6 @@ function takeTurns(): { take: () => number[]; stop: () => void } {
+   return { take: () => turns.splice(0), stop: () => unsubscribe("rerail:worktree-walks", listener) };
+ }
+ 
+-/** A Python file defining `name` to return `value`: `TWO_BRANCH_FILE_BYTES` long for a name of two characters and a digit. */
+-function twoBranchText(name: string, value: number): string {
+-  return `def ${name}():\n    return ${value}\n`;
+-}
+-
+-/** Commits `TWO_BRANCH_FILES` on the branch checked out at `main`, and on a new branch `two` each with other text of the same size. */
+-async function twoBranches(main: string): Promise<void> {
+-  const commit = async (value: number): Promise<void> => {
+-    for (const name of TWO_BRANCH_FILES) await writeFile(join(main, "src", name), twoBranchText(name.slice(0, 2), value));
+-    git(main, "add", ".");
+-    git(main, "commit", "--quiet", "-m", `files ${value}`);
+-  };
+-  await commit(0);
+-  git(main, "switch", "--quiet", "-c", "two");
+-  await commit(1);
+-  git(main, "switch", "--quiet", "-");
+-}
+-
+-/** A change while the first take after a switch waits, and what the session audits. */
+-interface AfterSwitch {
+-  readonly writer: "the agent" | "another writer";
+-  readonly change: string;
+-  /** One walk that read the switch whole first takes the switched text for the agent's edit too, as without parts (#1956). */
+-  readonly switchedTextToo?: true;
+-  readonly judged: (name: string) => readonly { path: string; attribution: string; previousText: string | undefined; generatedText: string | undefined }[];
+-  readonly run: (worktree: string, name: string) => Promise<void>;
+-}
+-
+-/**
+- * Switch `w` to `two`, then change it while the first take waits. With room for two, choose a file that part left
+- * unread, whatever order the filesystem listed them in. With room for all, use the same file (`chosen`).
+- */
+-async function afterSwitch({ writer, run }: AfterSwitch, chosen?: string) {
+-  const { main, checkouts } = await repository([]);
+-  const worktree = join(dirname(main), "w");
+-  await twoBranches(main);
+-  git(main, "switch", "--quiet", "-c", "three", "two");
+-  await writeFile(join(main, "src", "y0.py"), twoBranchText("y0", 0));
+-  git(main, "add", ".");
+-  git(main, "commit", "--quiet", "-m", "y0");
+-  git(main, "switch", "--quiet", "-");
+-  git(main, "worktree", "add", "--quiet", "-b", "w", worktree);
+-  checkouts.push(worktree);
+-  const walks = new WorktreeWalks({ gapMs: 0, takeWaitMs: UNREACHED_WAIT_MS, ...(chosen === undefined ? { textBytes: 2 * TWO_BRANCH_FILE_BYTES } : {}) });
+-  const takes = heldTakes(walks);
+-  const seer = await session(main, checkouts, takes.walks);
+-  const read = (file: string): boolean => reads.has(join(worktree, "src", file));
+-  reads.clear();
+-  takes.hold();
+-  await shell(seer.bridge, "shell-1", async () => {
+-    git(worktree, "switch", "--quiet", "two");
+-    for (const name of TWO_BRANCH_FILES) await awaitClockAfter(join(worktree, "src", name));
+-  }, worktree);
+-  const looked = turn(seer);
+-  await takes.entered;
+-  const first = TWO_BRANCH_FILES.filter(read).length;
+-  const name = chosen ?? TWO_BRANCH_FILES.find(file => !read(file))!.slice(0, 2);
+-  if (writer === "the agent") await shell(seer.bridge, "shell-2", () => run(worktree, name), worktree);
+-  else await run(worktree, name);
+-  takes.release();
+-  await looked;
+-  await turn(seer);
+-  const edits = seer.auditGeneratedEdits.mock.calls.flatMap(([, batch]) => batch.edits.map(({ path, previousText, generatedText }) =>
+-    ({ path, attribution: batch.attributed?.attribution, previousText, generatedText })));
+-  return { name, first, total: TWO_BRANCH_FILES.filter(read).length, edits };
+-}
+-
+-/**
+- * A command of a session in the main checkout of a repository of `twoBranches`, run in the worktree `w` of its branch:
+- * it writes `COMMAND_FILES`, then runs `run`. The session knew the worktree before (`known`), else Git added it after the
+- * session opened. Another writer, no command of the session, wrote `others` there before. `read` names the files under
+- * the worktree's `src/` written since or that Git wrote.
+- */
+-interface CommandLook {
+-  readonly command: string;
+-  readonly known: boolean;
+-  readonly others: readonly string[];
+-  readonly read: readonly string[];
+-  readonly run: (worktree: string) => void;
+-}
+-
+-/**
+- * What the session meets after `command`, with walks that take change notices as the daemon's do and whose room for text
+- * is `textBytes` (the default when none): the most text the walks held at once (`heldTexts`), how many times each file
+- * of `read` was read, and each edit the session audited, by path. Even with no time to wait behind another caller, the
+- * walk must wait out the take's own reads, Git verdicts and audits.
+- */
+-async function commandLook({ known, others, read, run }: CommandLook, textBytes?: number) {
+-  const { main, checkouts } = await repository([]);
+-  const worktree = join(dirname(main), "w");
+-  await twoBranches(main);
+-  const added = (): void => {
+-    git(main, "worktree", "add", "--quiet", "-b", "w", worktree);
+-    checkouts.push(worktree);
+-  };
+-  if (known) added();
+-  const watch = new StampTreeWatch();
+-  const notices = new WorktreeNotices({ treeWatch: watch, platform: "darwin" });
+-  const walks = new WorktreeWalks({ gapMs: 0, notices, takeWaitMs: 0, ...(textBytes === undefined ? {} : { textBytes }) });
+-  const held = heldTexts(walks);
+-  const seer = await session(main, checkouts, held.walks);
+-  if (!known) added();
+-  for (const name of others) await writeFile(join(worktree, "src", name), twoBranchText(name.slice(0, 2), 0));
+-  // The command's start is read on the filesystem's clock, and a change stamped in that tick is the command's: each of
+-  // the other writer's files is stamped before it. The folder's stamp would not do: it holds a file's creation, and the
+-  // text written into the file next stamps the file alone.
+-  for (const name of others) await awaitClockAfter(join(worktree, "src", name));
+-  const files = read.map(name => join(worktree, "src", name));
+-  reads.clear();
+-  texts.clear();
+-  held.count(worktree);
+-  // No walk runs while the command does: the notices of the worktree wait until it ended, as in the notices cases.
+-  watch.hold(worktree);
+-  try {
+-    await shell(seer.bridge, "shell-1", async () => {
+-      await walks.idle();
+-      for (const name of COMMAND_FILES) await writeFile(join(worktree, "src", name), twoBranchText(name.slice(0, 2), 0));
+-      run(worktree);
+-      // The walk begins once the filesystem clock has passed the files' stamps, so each holds what it read.
+-      for (const file of files) await awaitClockAfter(file);
+-    }, worktree);
+-    watch.release(worktree);
+-    await turn(seer);
+-  } finally {
+-    watch.release(worktree);
+-  }
+-  const audited = seer.auditGeneratedEdits.mock.calls.flatMap(([, batch]) => batch.edits.map(edit => ({ ...edit, mode: batch.mode, attribution: batch.attributed?.attribution })));
+-  return { held: held.most(), reads: files.map(file => reads.get(file)), edits: audited.sort((left, right) => left.path.localeCompare(right.path)) };
+-}
+-
+-/**
+- * `walks` as a session sees them, measuring, once `count` names a folder, the most text of its files the walks held at
+- * once: what the reads kept (`texts`) and no take has let go of. A take lets go of what was read before it began once it
+- * ends, its audits done, so a part read while the part before is still being taken counts beside it. Read as each take
+- * begins and ends.
+- */
+-function heldTexts(walks: WorktreeWalks): { walks: WorktreeWalks; count: (folder: string) => void; most: () => number } {
+-  const state = { folder: "", taken: 0, most: 0 };
+-  const kept = (): number => [...texts].filter(([file]) => file.startsWith(`${state.folder}${sep}`)).reduce((bytes, [, size]) => bytes + size, 0);
+-  const now = (): number => {
+-    state.most = Math.max(state.most, kept() - state.taken);
+-    return kept();
+-  };
+-  const counted = (walk: WatcherWalk | undefined): WatcherWalk | undefined => walk === undefined ? undefined : {
+-    ...walk,
+-    take: async (taken, turn) => {
+-      const before = now();
+-      try {
+-        await walk.take(taken, turn);
+-      } finally {
+-        now();
+-        state.taken = before;
+-      }
+-    },
+-  };
+-  // The session asks the walks to watch it and for their session watch (`CodeRuleBridge` calls nothing else on them).
+-  const through = {
+-    watch: (watcher: WorktreeWatcher) => walks.watch({ ...watcher, start: () => counted(watcher.start()) }),
+-    sessionWatch: () => walks.sessionWatch(),
+-  } as unknown as WorktreeWalks;
+-  // A session through them is one of the daemon of the sessions given `walks` itself.
+-  daemons.set(through, daemonOf(walks));
+-  const count = (folder: string): void => {
+-    Object.assign(state, { folder, taken: 0, most: 0 });
+-  };
+-  return { walks: through, count, most: () => state.most };
+-}
+-
+-/**
+- * Writes `src/<name>.py` for each of `names` in `worktree` (`twoBranchText`, `TWO_BRANCH_FILE_BYTES` long) from a
+- * command `session` runs there, which the writes are attributed to; returns their paths.
+- */
+-async function commandWrites(session: Session, worktree: string, names: readonly string[]): Promise<string[]> {
+-  const paths = names.map(name => join(worktree, "src", `${name}.py`));
+-  await shell(session.bridge, `shell-${names[0]}`, async () => {
+-    for (const [index, path] of paths.entries()) await writeFile(path, twoBranchText(names[index]!, 0));
+-    await awaitClockAfter(paths.at(-1)!);
+-  }, worktree);
+-  return paths;
+-}
+-
+-/** Writes each of `paths` with `twoBranchText` of its name's first two characters, then waits for the clock past the last. */
+-async function writeSame(paths: readonly string[]): Promise<void> {
+-  for (const path of paths) {
+-    await mkdir(dirname(path), { recursive: true });
+-    await writeFile(path, twoBranchText(basename(path).slice(0, 2), 0));
+-  }
+-  await awaitClockAfter(paths.at(-1)!);
+-}
+-
+-/** Each edit `session` audited, as its path, who the change is attributed to, and its text, in path order. */
+-function judged({ auditGeneratedEdits }: Session): string[] {
+-  return auditGeneratedEdits.mock.calls.flatMap(([, batch]) => batch.edits.map(edit => `${edit.path} ${batch.attributed?.attribution} ${edit.generatedText}`)).sort();
+-}
+-
+-/** Holds a Write on its audit until the returned function lets the result finish. Leave that audit out of `judged`. */
+-async function heldWrite(seer: Session, folder: string): Promise<() => Promise<void>> {
+-  const held = heldFirstAudit(seer, []);
+-  const input = { file_path: join(folder, "src", "hook.py"), content: "hook = 1\n" };
+-  await seer.bridge.begin("write-1", effectOf("write", input), input);
+-  await writeFile(input.file_path, input.content);
+-  const hook = seer.bridge.finish("write-1");
+-  await held.entered;
+-  seer.auditGeneratedEdits.mockClear();
+-  return async () => {
+-    held.release();
+-    await hook;
+-  };
+-}
+-
+-/** Hold each take before its first read from `hold` until `release`. `entered` resolves as the first take is held. */
+-function heldTakes(walks: WorktreeWalks): { walks: WorktreeWalks; hold: () => void; entered: Promise<void>; release: () => void } {
+-  const entered = Promise.withResolvers<void>();
+-  const released = Promise.withResolvers<void>();
+-  releases.push(released.resolve);
+-  const state = { holding: false };
+-  const held = (walk: WatcherWalk | undefined): WatcherWalk | undefined => walk === undefined ? undefined : {
+-    ...walk,
+-    take: async (taken, turn) => {
+-      if (state.holding) {
+-        entered.resolve();
+-        await released.promise;
+-      }
+-      await walk.take(taken, turn);
+-    },
+-  };
+-  // The session asks the walks to watch it and for their session watch (`CodeRuleBridge` calls nothing else on them).
+-  const through = {
+-    watch: (watcher: WorktreeWatcher) => walks.watch({ ...watcher, start: () => held(watcher.start()) }),
+-    sessionWatch: () => walks.sessionWatch(),
+-  } as unknown as WorktreeWalks;
+-  // A session through them is one of the daemon of the sessions given `walks` itself.
+-  daemons.set(through, daemonOf(walks));
+-  return { walks: through, hold: () => { state.holding = true; }, entered: entered.promise, release: released.resolve };
+-}
+-
+-/** A session past its first walk and gap. Only the walks' pacing clock and timers advance by hand, not file stamps. */
+-async function pacedLook() {
+-  const { main, checkouts, worktrees } = await repository(["w"]);
+-  const worktree = worktrees[0]!;
+-  vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+-  const walks = new WorktreeWalks({ gapMs: 5, textBytes: 2 * TWO_BRANCH_FILE_BYTES, takeWaitMs: 10 });
+-  const watching = vi.spyOn(walks, "watch");
+-  const held = heldTexts(walks);
+-  const takes = heldTakes(held.walks);
+-  const seer = await session(main, checkouts, takes.walks);
+-  await walks.idle();
+-  vi.advanceTimersByTime(5);
+-  texts.clear();
+-  held.count(worktree);
+-  const watcher = watching.mock.calls[0]![0];
+-  const watch = watching.mock.results.find(result => result.type === "return")!.value;
+-  return { walks, watch, watcher, seer, main, worktree, takes, held };
+-}
+-
+ /**
+  * `walks` as a session sees them, with the turns they hand its takes watched: once `hold` is called, each read a take
+  * asks a turn for waits for `release` before it asks the walks' own turn; `entered` resolves as the first one asks, and

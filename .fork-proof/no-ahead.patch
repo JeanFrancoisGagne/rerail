@@ -1,0 +1,13 @@
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+index 3e614fdebccd..9daf4cdc2256 100644
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -572,7 +572,7 @@ function partialRoots(walk: WorktreeWalk): Set<string> {
+ 
+ /** Remember a queue wait even if the walk has not left files for the next: a later part can find it still waiting. */
+ function queuedBehind(watching: Watching, ahead: Promise<void>): void {
+-  watching.ahead = ahead;
++
+   watching.countWait?.(ahead);
+   void ahead.then(() => { watching.ahead = undefined; });
+ }

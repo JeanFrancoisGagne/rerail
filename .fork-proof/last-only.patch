@@ -1,0 +1,33 @@
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+index 3e614fdebccd..d6f666eadf5d 100644
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -896,11 +896,11 @@ export class WorktreeWalks {
+         if (!(await this.#sleep(due - pacingNow()))) break;
+       }
+       if (this.#dueAt() === undefined) return;
+-      const startedAt = pacingNow();
++      let startedAt = pacingNow();
+       const askers = new Set<Watching>();
+       this.#walking = true;
+       try {
+-        await this.#look(askers);
++        await this.#look(askers, () => { startedAt = pacingNow(); });
+       } finally {
+         this.#walking = false;
+         const end = pacingNow();
+@@ -1042,9 +1042,12 @@ export class WorktreeWalks {
+    * with no gap between them. Its parts read each file once, as one walk with room for all would, so the gap after the
+    * look counts them as one walk (`#walkWhenDue`). Adds the sessions that asked for any of them to `askers`.
+    */
+-  async #look(askers: Set<Watching>): Promise<void> {
++  async #look(askers: Set<Watching>, starting: () => void): Promise<void> {
+     let readOn: boolean;
+-    do readOn = await this.#walkOnce(askers);
++    do {
++      starting();
++      readOn = await this.#walkOnce(askers);
++    }
+     while (readOn);
+   }
+ 
