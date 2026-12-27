@@ -1684,7 +1684,9 @@ function lastWrite(log: readonly HeadMove[], since: number, fallback: readonly s
     const sides = inputsOf(log, at, resolving);
     if (sides === undefined) {
       resolving = false;
-      sources = inputs([move.commit]);
+      // Changing branches at the same tip leaves the command's files in place. Going back to an earlier
+      // commit checks out its tree, even when the command made that commit too.
+      sources = move.commit === log[at + 1]?.commit ? inputs([move.commit]) : [move.commit];
     } else {
       resolving = move.phase !== undefined && move.phase !== "finish";
       if (sides.length > 0) sources = inputs(sides);
