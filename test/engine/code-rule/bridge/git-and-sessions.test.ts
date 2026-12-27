@@ -594,16 +594,23 @@ describe("CodeRuleBridge and Git's own writes", () => {
     ]);
   });
 
-  // Another command's result can see the merge commit before the command that made it reports its writes.
-  it("keeps the merge inputs for files left to the command that made the commit", async () => {
+  // Another command's result sees the incoming file while the resolution still waits for its writer.
+  it.each(["before", "after"])("keeps the merge inputs when the command began %s the first walk", async when => {
     const root = await ours();
-    const { bridge, auditGeneratedEdits } = await opened(root);
-    await shell(bridge, async () => {
-      expect(() => git(root, "merge", "other")).toThrow();
-      await resolveA(root, mergeCommit);
-      await bridge.begin("shell-2", effectOf("shell", { command: "ls" }), { command: "ls" });
-      await bridge.finish("shell-2");
-    });
+    const auditGeneratedEdits = vi.fn(async (_sessionId: string, batch: CodeRuleEditBatch) => response(batch));
+    const bridge = createBridge(root, auditor(auditGeneratedEdits));
+    const input = { command: "./run.sh" };
+    const effect = effectOf("shell", input);
+    if (when === "before") await bridge.unwatchedCall("merge", { effect });
+    await bridge.openWorkspace("session-1");
+    await bridge.settleWalk();
+    if (when === "after") await bridge.begin("merge", effect, input);
+    expect(() => git(root, "merge", "other")).toThrow();
+    await resolveA(root, mergeCommit);
+    await shell(bridge, () => undefined);
+    if (when === "before") await bridge.unwatchedResult("merge");
+    else await bridge.finish("merge");
+    await bridge.checkpoint("turn");
     expect(auditGeneratedEdits.mock.calls.map(auditBatch)).toEqual([
       { attributed: writtenBy("session-1"), mode: undefined, edits: [resolution("old\nours\n")] },
     ]);
