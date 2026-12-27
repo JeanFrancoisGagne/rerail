@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 import { CodeRuleBridge, type SourceObservationCache } from "../../../../src/engine/code-rule/code-rule-bridge.js";
 import { WorktreeNotices } from "../../../../src/engine/code-rule/worktree-notices.js";
 import { sameObservation, TextRoom, WorktreeWalks, type ReadTurn, type WatcherWalk, type WorktreeWatcher } from "../../../../src/engine/code-rule/worktree-walks.js";
+import { heapInUse } from "../bridge/support/bridge-harness.js";
 import { StampTreeWatch } from "./support/stamp-tree-watch.js";
 import { counted } from "./support/worktree-walks-mocks.js";
 import { effectOf } from "../../../support/engine/tool-effects.js";
@@ -225,25 +226,37 @@ describe("WorktreeWalks", () => {
       .toEqual({ reads: unwritten.map(() => 1), kept });
   });
 
-  it("keeps at most two files of text between Git judgments of a switch in the session folder", async () => {
+  it("keeps at most two files of source text alive as Git judges a switch in the session folder", async () => {
     const { main, checkouts } = await repository([]);
     await twoBranches(main);
     const room = 2 * TWO_BRANCH_FILE_BYTES;
     const seer = await session(main, checkouts, new WorktreeWalks({ gapMs: 0, textBytes: room }));
-    const held: number[] = [];
-    texts.clear();
+    const paths = TWO_BRANCH_FILES.map(name => join(main, "src", name));
+    // Strings cannot be held weakly. Track the sources the reads returned with text, across all parts of the pass.
+    const sources = new Map<WeakRef<object>, number>();
+    const seen = new Set<WeakRef<object>>();
+    let peak = 0;
     reads.clear();
-    counted.beforeBlobs.set(main, () => {
-      held.push([...texts.values()].reduce((sum, bytes) => sum + bytes, 0));
-      texts.clear();
+    for (const path of paths) counted.textSources.set(path, (source, bytes) => sources.set(new WeakRef(source), bytes));
+    counted.beforeBlobs.set(main, async () => {
+      await heapInUse();
+      let held = 0;
+      for (const [source, bytes] of sources) {
+        if (source.deref() === undefined) continue;
+        seen.add(source);
+        held += bytes;
+      }
+      peak = Math.max(peak, held);
     });
     try {
       await shell(seer.bridge, "switch", () => git(main, "switch", "--quiet", "two"));
     } finally {
       counted.beforeBlobs.delete(main);
+      counted.textSources.clear();
     }
-    expect(held).toEqual([room, room, room]);
-    expect(TWO_BRANCH_FILES.map(name => reads.get(join(main, "src", name)))).toEqual([1, 1, 1, 1, 1, 1]);
+    expect(peak).toBeLessThanOrEqual(room);
+    expect([...seen].reduce((sum, source) => sum + sources.get(source)!, 0)).toBe(138);
+    expect(paths.map(path => reads.get(path))).toEqual([1, 1, 1, 1, 1, 1]);
     expect(seer.auditGeneratedEdits).not.toHaveBeenCalled();
   });
 
@@ -525,7 +538,25 @@ describe("WorktreeWalks", () => {
     expect({ all, two }).toStrictEqual({ all: { name: two.name, total, first: total, edits }, two: { name: two.name, total, first: 2, edits } });
   });
 
-  it.each(changes)("judges a session switch when $writer $change with room for two as with room for all", async change => {
+  const besideWrite: SessionChange = {
+    writer: "another writer", change: "commits a rewrite beside a reported Write",
+    judged: name => [
+      { path: "../w/src/a.py", attribution: "writer", previousText: "old\n", generatedText: "mine\n" },
+      { path: `../w/src/${name}.py`, attribution: "unattributed", previousText: twoBranchText(name, 1), generatedText: twoBranchText(name, 2) },
+    ],
+    run: async (main, name, { bridge }) => {
+      const input = { file_path: join(main, "src", "a.py"), content: "mine\n" };
+      await bridge.begin("write", effectOf("write", input), input);
+      await writeFile(input.file_path, input.content);
+      await bridge.finish("write");
+      await awaitClockAfter(input.file_path);
+      const path = join(main, "src", `${name}.py`);
+      await writeFile(path, twoBranchText(name, 2));
+      // Commit after the first judgment, just before the deferred file is read. With room for all, the next turn reads it.
+      counted.heldOpenings.set(path, async () => git(main, "commit", "--quiet", "-am", "both"));
+    },
+  };
+  it.each([...changes, besideWrite])("judges a session switch when $writer $change with room for two as with room for all", async change => {
     const two = await sessionSwitch(change);
     const whole = await sessionSwitch(change, two.name);
     const edits = change.judged(two.name).map(edit => ({ ...edit, path: edit.path.slice("../w/".length) }));
@@ -1153,8 +1184,10 @@ async function threeBranches(main: string): Promise<void> {
   git(main, "switch", "--quiet", "-");
 }
 
-/** The result of the switch waits for the whole pass. An outside writer need not wait; an agent's next call does. */
-async function sessionSwitch({ writer, run }: AfterSwitch, chosen?: string) {
+type SessionChange = Omit<AfterSwitch, "run"> & { run(main: string, name: string, seer: Session): Promise<void> };
+
+/** The result of the switch waits for the whole pass. An outside writer need not wait; an agent's next command does. */
+async function sessionSwitch({ writer, run }: SessionChange, chosen?: string) {
   const { main, checkouts } = await repository([]);
   await threeBranches(main);
   const walks = new WorktreeWalks(chosen === undefined ? { textBytes: 2 * TWO_BRANCH_FILE_BYTES } : {});
@@ -1167,14 +1200,14 @@ async function sessionSwitch({ writer, run }: AfterSwitch, chosen?: string) {
     const read = (file: string): boolean => reads.has(join(main, "src", file));
     first = TWO_BRANCH_FILES.filter(read).length;
     name = chosen ?? (TWO_BRANCH_FILES.find(file => !read(file)) ?? TWO_BRANCH_FILES[0]!).slice(0, 2);
-    if (writer === "another writer") await run(main, name);
+    if (writer === "another writer") await run(main, name, seer);
   });
   try {
     await shell(seer.bridge, "switch", () => git(main, "switch", "--quiet", "two"));
   } finally {
     counted.beforeBlobs.delete(main);
   }
-  if (writer === "the agent") await shell(seer.bridge, "next", () => run(main, name));
+  if (writer === "the agent") await shell(seer.bridge, "next", () => run(main, name, seer));
   await turn(seer);
   return { name, first, edits: switchEdits(seer) };
 }

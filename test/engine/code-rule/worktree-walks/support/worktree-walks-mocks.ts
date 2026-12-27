@@ -20,6 +20,7 @@ import type * as Git from "../../../../../src/engine/git.js";
 export const counted = {
   reads: new Map<string, number>(),
   texts: new Map<string, number>(),
+  textSources: new Map<string, (source: object, bytes: number) => void>(),
   stats: [] as string[],
   held: new Map<string, () => Promise<void>>(),
   heldOpenings: new Map<string, () => Promise<void>>(),
@@ -37,7 +38,7 @@ export function mockWalkReadBuffers(actual: typeof WalkReads): typeof WalkReads 
   class CountedReadBuffers extends actual.WalkReadBuffers {
     override async lend<T>(absolute: string, size: number, use: (read: WalkReads.LentBytes) => Promise<T>): Promise<T> {
       counted.reads.set(absolute, (counted.reads.get(absolute) ?? 0) + 1);
-      return await super.lend(absolute, size, async read => await use({
+      const source = await super.lend(absolute, size, async read => await use({
         bytes: read.bytes,
         text: () => {
           const text = read.text();
@@ -45,6 +46,10 @@ export function mockWalkReadBuffers(actual: typeof WalkReads): typeof WalkReads 
           return text;
         },
       }));
+      if (typeof source === "object" && source !== null && "text" in source && typeof source.text === "string") {
+        counted.textSources.get(absolute)?.(source, Buffer.byteLength(source.text));
+      }
+      return source;
     }
   }
   return { ...actual, WalkReadBuffers: CountedReadBuffers };
