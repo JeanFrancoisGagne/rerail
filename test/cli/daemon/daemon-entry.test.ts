@@ -1,23 +1,28 @@
+import { channel } from "node:diagnostics_channel";
+import { IncomingMessage, ServerResponse } from "node:http";
+import { Socket } from "node:net";
 import { expect, it, vi } from "vitest";
 
 // Observe the request without changing V8 for the test process. Stop before the entry wraps its streams or starts Git.
-const setFlags = vi.hoisted(() => vi.fn(() => { throw new Error("unsupported option"); }));
+const setFlags = vi.hoisted(() => vi.fn());
 vi.mock("node:v8", async original => ({ ...await original<typeof import("node:v8")>(), setFlagsFromString: setFlags }));
 vi.mock("../../../src/cli/daemon-log.js", () => ({ stampLines() { throw new Error("reached daemon logging"); } }));
 
-it.each([
-  { choice: "asks V8 to save memory even if V8 refuses", args: ["--max-old-space-size=512"], requests: [["--memory-saver-mode"]] },
-  { choice: "keeps an explicit opt-out", args: ["--no_memory_saver_mode"], requests: [] },
-  { choice: "leaves frozen flags alone", args: ["--freeze-flags-after-init"], requests: [] },
-])("the daemon $choice", async ({ args, requests }) => {
-  vi.resetModules();
-  setFlags.mockClear();
-  const previous = process.execArgv;
-  process.execArgv = args;
+it("saves memory only between requests, after the last answer has been quiet", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   try {
     await expect(import("../../../src/cli/daemon-entry.js")).rejects.toThrow("reached daemon logging");
-    expect(setFlags.mock.calls).toEqual(requests);
+    const start = channel("http.server.request.start");
+    const response = new ServerResponse(new IncomingMessage(new Socket()));
+    start.publish({ response });
+    vi.advanceTimersByTime(500);
+    expect(setFlags.mock.calls).toEqual([]);
+    response.emit("close");
+    vi.advanceTimersByTime(500);
+    expect(setFlags.mock.calls).toEqual([["--memory-saver-mode"]]);
+    start.publish({ response });
+    expect(setFlags.mock.calls).toEqual([["--memory-saver-mode"], ["--no-memory-saver-mode"]]);
   } finally {
-    process.execArgv = previous;
+    vi.useRealTimers();
   }
 });
