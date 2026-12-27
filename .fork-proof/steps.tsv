@@ -1,0 +1,6 @@
+main1	600	-	bash "$STEP_FILES/verify-source.sh" HEAD && PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" main.patch bash "$STEP_FILES/timing.sh" main1 && bash "$STEP_FILES/verify-source.sh" HEAD
+head1	600	main1	bash "$STEP_FILES/verify-source.sh" HEAD && bash "$STEP_FILES/timing.sh" head1
+main2	600	head1	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" main.patch bash "$STEP_FILES/timing.sh" main2 && bash "$STEP_FILES/verify-source.sh" HEAD
+head2	600	main2	bash "$STEP_FILES/verify-source.sh" HEAD && bash "$STEP_FILES/timing.sh" head2
+main3	600	head2	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" main.patch bash "$STEP_FILES/timing.sh" main3 && bash "$STEP_FILES/verify-source.sh" HEAD
+head3	600	main3	bash "$STEP_FILES/verify-source.sh" HEAD && bash "$STEP_FILES/timing.sh" head3
