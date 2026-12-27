@@ -2435,11 +2435,17 @@ function walkHeld(discovery: SourceDiscovery, walk: WalkStart, worktree: string)
 function walkLost(discovery: SourceDiscovery, walk: WalkStart): Set<string> {
   return new Set([...walk.worktrees].filter(worktree => !walk.inSession && !walkHeld(discovery, walk, worktree)));
 }
-/** Keeps the `HEAD` and unmerged entries a walk read, those it keeps (`walkKeeps`), as what the next walk is judged from. */
+/**
+ * A command running when we read HEAD may already have committed the files left to its result. Even the first
+ * verdict, for a file the command brought in, must not set that commit as their starting point. A command that
+ * began after the read needs this snapshot instead.
+ */
+function keepsSnapshot(discovery: SourceDiscovery, walk: WalkStart, root: string): boolean {
+  return walkKeeps(discovery, walk, root) && !walk.pendingHeads.has(root);
+}
+/** Keeps the `HEAD` and unmerged entries the next walk is judged from. */
 function keepWalkedGit(discovery: SourceDiscovery, walk: WalkStart, scan: SourceScan): void {
-  // A command running when we read HEAD may already have committed the files left to its result. Keep the earlier
-  // snapshot for them. A command that started later still needs this reading as its own starting point.
-  const keeps = (root: string): boolean => walkKeeps(discovery, walk, root) && !walk.pendingHeads.has(root);
+  const keeps = (root: string): boolean => keepsSnapshot(discovery, walk, root);
   keepEach(discovery.unmerged, walk.unmerged, keeps);
   // Kept after the audit: a checkout this walk was the first to pass is judged as one no walk has read (`stoppedByEntries`).
   keepEach(discovery.unmerged, scan.unmerged, root => keeps(root) && !discovery.unmerged.has(root));
@@ -6255,7 +6261,7 @@ export class CodeRuleBridge {
     const standing = await this.#settledReading(discovery, checkout, named, first) ?? first;
     // A re-sync outside the queue (a session folder walk's, or the next walk's as it starts) can let go of the checkout's
     // worktree while Git is read here: what Git said is then no snapshot the session keeps of it (`walkKeeps`).
-    if (walkKeeps(discovery, walk, checkout)) keepFirstSnapshot(discovery, checkout, standing.view);
+    if (keepsSnapshot(discovery, walk, checkout)) keepFirstSnapshot(discovery, checkout, standing.view);
     return standing.verdicts;
   }
 
