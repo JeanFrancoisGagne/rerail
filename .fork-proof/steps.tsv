@@ -1,0 +1,7 @@
+build	900	-	npm run build:js
+source	120	build	bash "$STEP_FILES/verify-source.sh" HEAD
+own-base-1	2700	source	bash "$STEP_FILES/checked-patch.sh" red.patch bash "$STEP_FILES/size.sh" own-base-1 own-switch 11000
+own-head-1	2100	source	bash "$STEP_FILES/verify-source.sh" HEAD && bash "$STEP_FILES/size.sh" own-head-1 own-switch 11000
+own-base-2	2700	source	bash "$STEP_FILES/checked-patch.sh" red.patch bash "$STEP_FILES/size.sh" own-base-2 own-switch 11000
+own-head-2	2100	source	bash "$STEP_FILES/verify-source.sh" HEAD && bash "$STEP_FILES/size.sh" own-head-2 own-switch 11000
+restored	120	build	bash "$STEP_FILES/verify-source.sh" HEAD
