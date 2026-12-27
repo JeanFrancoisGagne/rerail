@@ -591,7 +591,7 @@ describe("CodeRuleBridge and Git's own writes", () => {
   ])("still audits the agent's resolution in a %s committed in one command", async (_name, begin, end) => {
     const batches = await resolvedInOneCommand(begin, end);
     const resolutions = batches.flatMap(({ attributed, mode, edits }) =>
-      edits.filter(edit => edit.path === "src/a.py").map(edit => ({ attributed, mode, edit })));
+      edits.filter(edit => edit.path !== "src/gone.py").map(edit => ({ attributed, mode, edit })));
     expect(resolutions).toEqual([
       { attributed: writtenBy("session-1"), mode: undefined, edit: resolution("old\nours\n") },
     ]);
@@ -672,18 +672,20 @@ describe("CodeRuleBridge and Git's own writes", () => {
     ["cherry-pick", ["cherry-pick", "other"]],
     ["revert", ["revert", "--no-edit", "HEAD^"]],
     ["fast-forward", ["merge", "--ff-only", "b"]],
-  ])("audits the commit before a clean %s in one command, but not Git's changes", async (name, move) => {
+    ["merge back", ["merge", "--no-ff", "--no-edit", "b"]],
+  ])("audits the commit before a clean %s in one command, but not Git's changes", async (_name, move) => {
     const root = await twoBranches();
     const file = join(root, "src", "a.py");
     const combines = move.includes("other");
+    const mergeBack = move.includes("b");
     const { bridge, auditGeneratedEdits } = await opened(root);
     await shell(bridge, async () => {
-      if (name === "fast-forward") git(root, "switch", "-qc", "b");
+      if (mergeBack) git(root, "switch", "-qc", "b");
       if (combines) await writeFile(file, "ours\nold\n");
       await writeFile(join(root, "src", "mine.py"), "mine\n");
       git(root, "add", "src");
       git(root, "commit", "-qm", "wip");
-      if (name === "fast-forward") git(root, "switch", "-q", "main");
+      if (mergeBack) git(root, "switch", "-q", "main");
       git(root, ...move);
     });
     if (combines) expect(await readFile(file, "utf8")).toBe("ours\nold\nviolation\n");
