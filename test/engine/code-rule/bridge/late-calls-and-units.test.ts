@@ -647,6 +647,20 @@ describe("ToolCallWindows", () => {
     expect(windows.commandSince(windows.ends)).toBeUndefined();
   });
 
+  it("orders HEAD reads inside one filesystem tick, even for a command taken from an opening session", () => {
+    const reader = new ToolCallWindows();
+    const opening = new ToolCallWindows();
+    const before = ToolCallWindows.position;
+    opening.begin("shell", 5, { command: true });
+    const during = ToolCallWindows.position;
+    expect(opening.commandAt(before)).toBe(false);
+    expect(opening.commandAt(during)).toBe(true);
+    opening.finish("shell", 5);
+    const after = ToolCallWindows.position;
+    reader.takeFrom(opening);
+    expect([before, during, after].map(at => reader.commandAt(at))).toEqual([false, true, false]);
+  });
+
   it(`keeps the newest ${MAX_FINISHED_CALLS} finished calls`, () => {
     const windows = new ToolCallWindows();
     for (let call = 0; call <= MAX_FINISHED_CALLS; call += 1) {

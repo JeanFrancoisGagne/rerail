@@ -32,7 +32,6 @@ import {
   gitHeldAtTips,
   GitReads,
   gitUnmergedReader,
-  startingIndexReads,
   readGitBlobGroups,
   readGitBlobIds,
   type ChangedPathsListing,
@@ -439,13 +438,12 @@ function addVerdicts(made: GroupVerdicts, views: readonly GitView[], change: Che
     if (verdict !== undefined) made.verdicts[at]!.set(change.edit.path, verdict);
   });
 }
-/** A nested checkout's first verdict can be its first HEAD read. No earlier walk timed it. */
+/** A nested checkout's first verdict can be its first HEAD read. Check the command window here too. */
 async function verdictHead(discovery: SourceDiscovery, checkout: string) {
   const { git, toolCalls } = discovery;
-  const ends = toolCalls.ends;
   const head = await git.run(signal => readGitHead(checkout, { signal }));
   if (head === undefined) return undefined;
-  const pending = !discovery.heads.has(checkout) && toolCalls.commandAt(ends, await filesystemClock());
+  const pending = !discovery.heads.has(checkout) && toolCalls.commandAt(ToolCallWindows.position);
   return { head, pending };
 }
 async function readGitState(discovery: SourceDiscovery, checkout: string): Promise<GitState | undefined> {
@@ -500,29 +498,27 @@ async function gitEntryAbsent(root: string): Promise<boolean> {
     return hasErrorCode(error, "ENOENT") || hasErrorCode(error, "ENOTDIR");
   }
 }
+/** A shared walk brings the position at each read. Only a command open then can have supplied that HEAD. */
+function walkedHeads(calls: ToolCallWindows) {
+  const heads = new Map<string, string>();
+  const pendingHeads = new Set<string>();
+  const takeHead = (root: string, head: string, position: number): void => {
+    heads.set(root, head);
+    if (calls.commandAt(position)) pendingHeads.add(root);
+  };
+  return { heads, pendingHeads, takeHead };
+}
+
 /** `HEAD` of each of `roots` that names a commit, with its unmerged entries put in `unmerged`. */
 async function readHeads(discovery: SourceDiscovery, roots: Iterable<string>, unmerged: Map<string, ReadonlyMap<string, string>>) {
-  const heads = new Map<string, string>();
-  const headTimes = new Map<string, Promise<number>>();
-  const ends = discovery.toolCalls.ends;
+  const { heads, pendingHeads, takeHead } = walkedHeads(discovery.toolCalls);
   for (const root of roots) {
     const head = await discovery.git.run(signal => readGitHead(root, { signal }));
     if (head === undefined) continue;
-    heads.set(root, head);
-    headTimes.set(root, filesystemClock());
+    takeHead(root, head, ToolCallWindows.position);
     await readEntriesInto(discovery, root, unmerged);
   }
-  return { heads, pendingHeads: await pendingHeads(discovery.toolCalls, heads, { headTimes, callsEnded: ends }) };
-}
-
-/** Only the command window at each HEAD read matters here. Files also wait for commands begun before the take. */
-async function pendingHeads(calls: ToolCallWindows, heads: ReadonlyMap<string, string>, { headTimes, callsEnded }: Pick<WorktreeStart, "headTimes" | "callsEnded">): Promise<Set<string>> {
-  const pending = new Set<string>();
-  for (const root of heads.keys()) {
-    const at = await headTimes.get(root);
-    if (at !== undefined && calls.commandAt(callsEnded, at)) pending.add(root);
-  }
-  return pending;
+  return { heads, pendingHeads };
 }
 /** A checkout's unmerged entries now and as the last walk saw them (`keepFirstSnapshot` takes the first ones). */
 async function readUnmergedView(discovery: SourceDiscovery, checkout: string): Promise<Pick<GitBlobs, "unmerged" | "unmergedBefore">> {
@@ -1040,8 +1036,6 @@ interface WorktreeStart {
   /** `WorktreeDiscovery.listed` as the walk began. */
   readonly listed: ReadonlyMap<string, symbol>;
   readonly versions: ReadonlyMap<string, number>;
-  /** The shared walk reads each checkout's unmerged entries as soon as it has its HEAD. */
-  readonly headTimes: ReadonlyMap<string, Promise<number>>;
   /** `ToolCallWindows.ends` as the walk began. */
   readonly callsEnded: number;
 }
@@ -1104,11 +1098,11 @@ function takenErrors(worktree: string, errors: readonly ScanError[], takes: (pat
 function takeCheckouts(
   root: string,
   findings: WorktreeFindings,
-  taken: { readonly heads: Map<string, string>; readonly unmerged: Map<string, ReadonlyMap<string, string>>; readonly passed: SourceScan["unmerged"] },
+  taken: { head: (root: string, head: string, position: number) => void; unmerged: Map<string, ReadonlyMap<string, string>>; passed: SourceScan["unmerged"] },
 ): void {
-  if (findings.head !== undefined) taken.heads.set(root, findings.head);
+  if (findings.head !== undefined) taken.head(root, findings.head, findings.headPosition);
   if (findings.unmerged !== undefined) taken.unmerged.set(root, findings.unmerged);
-  for (const [checkout, head] of findings.inner.heads) taken.heads.set(checkout, head);
+  for (const [checkout, { head, position }] of findings.inner.heads) taken.head(checkout, head, position);
   for (const [checkout, entries] of findings.inner.unmerged) taken.unmerged.set(checkout, entries);
   for (const [checkout, entries] of findings.inner.passed) taken.passed.set(checkout, entries);
 }
@@ -4917,7 +4911,7 @@ export class CodeRuleBridge {
     }
     const start: WorktreeStart = {
       worktrees: new Set(discovery.worktrees.roots), listed: new Map(discovery.worktrees.listed), versions: new Map(discovery.versions),
-      callsEnded: discovery.toolCalls.ends, headTimes: startingIndexReads(filesystemClock),
+      callsEnded: discovery.toolCalls.ends,
     };
     const rules = { current: false };
     return {
@@ -5270,7 +5264,7 @@ export class CodeRuleBridge {
     const leftOut = new Map<string, ObservedSource>();
     const scan = emptyScan();
     const snapshots = new Map<string, WorktreeSnapshot>();
-    const heads = new Map<string, string>();
+    const { heads, pendingHeads, takeHead } = walkedHeads(discovery.toolCalls);
     const unmerged = new Map<string, ReadonlyMap<string, string>>();
     const listedAtFirstSight = new Map<string, HeadListing>();
     const kept = this.#keptWorktreePaths(start.worktrees);
@@ -5278,7 +5272,7 @@ export class CodeRuleBridge {
       const worktree = sessionPath(discovery.root, root);
       if (!start.worktrees.has(worktree)) continue;
       snapshots.set(worktree, findings.snapshot);
-      takeCheckouts(root, findings, { heads, unmerged, passed: scan.unmerged });
+      takeCheckouts(root, findings, { head: takeHead, unmerged, passed: scan.unmerged });
       if (discovery.worktrees.fresh.has(worktree)) takeFirstSightListings(findings, listedAtFirstSight);
       this.#takeFindings(discovery, { root, worktree }, findings, kept.get(worktree) ?? [], { previous, scan, leftOut });
     }
@@ -5287,7 +5281,7 @@ export class CodeRuleBridge {
     const walk: WalkStart = {
       inSession: false, baseline: false, checkpoint: "edit", worktrees: new Set(snapshots.keys()), previous, versions: start.versions,
       heads, unmerged, callsEnded: start.callsEnded, commandSince, observedAt, listed: start.listed, listedAtFirstSight,
-      pendingHeads: await pendingHeads(discovery.toolCalls, heads, start), partial: partialWorktrees(discovery.root, found),
+      pendingHeads, partial: partialWorktrees(discovery.root, found),
     };
     const views = await this.#readTakenTexts(discovery, walk, scan, found);
     // Not this take's: the reader keeps what it saw of them (`#takeSnapshots`).

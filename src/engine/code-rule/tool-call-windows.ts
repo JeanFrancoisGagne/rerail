@@ -5,6 +5,7 @@
  */
 interface RunningCall {
   readonly start: number;
+  readonly startPosition: number;
   readonly command: boolean;
   readonly unwatched: boolean;
   readonly paths: readonly string[];
@@ -13,6 +14,7 @@ interface RunningCall {
 /** A finished tool call's run on the filesystem's clock, from just before it started to just after it ended. */
 interface ToolCallWindow extends RunningCall {
   readonly end: number;
+  readonly endPosition: number;
   /** `ToolCallWindows.ends` once the call ended. */
   readonly ended: number;
 }
@@ -35,6 +37,14 @@ export const MAX_FINISHED_CALLS = 1_000;
  * own (`finishAll`).
  */
 export class ToolCallWindows {
+  static #position = 0;
+
+  /** A shared HEAD reading can reach several readers. Order it against starts and ends across all of them,
+   * including calls an opening session brings later (`takeFrom`). File stamps still use the filesystem clock. */
+  static get position(): number {
+    return ToolCallWindows.#position;
+  }
+
   /** Each call still running, by its id. */
   readonly #running = new Map<string, RunningCall>();
   /** The calls that ended, oldest first. */
@@ -56,7 +66,9 @@ export class ToolCallWindows {
    * `namedAt`.
    */
   begin(toolCallId: string, at: number, { command = false, unwatched = false, paths = [] }: CallBegun = {}): void {
-    if (!this.#running.has(toolCallId)) this.#running.set(toolCallId, { start: at, command, unwatched, paths });
+    if (this.#running.has(toolCallId)) return;
+    const startPosition = ++ToolCallWindows.#position;
+    this.#running.set(toolCallId, { start: at, startPosition, command, unwatched, paths });
   }
 
   /** A call whose start was not seen opened no window, and adds none. Whether one ended. */
@@ -65,7 +77,7 @@ export class ToolCallWindows {
     if (call === undefined) return false;
     this.#running.delete(toolCallId);
     this.#ends += 1;
-    this.#finished.push({ ...call, end: at, ended: this.#ends });
+    this.#finished.push({ ...call, end: at, endPosition: ++ToolCallWindows.#position, ended: this.#ends });
     if (this.#finished.length > MAX_FINISHED_CALLS) this.#finished.shift();
     return true;
   }
@@ -107,10 +119,11 @@ export class ToolCallWindows {
     return this.#finished.some(window => window.start <= stamp && window.end >= stamp && named(window));
   }
 
-  /** A command open at `stamp`, excluding those already finished before the walk even within the same clock tick. */
-  commandAt(ends: number, stamp: number): boolean {
-    for (const call of this.#running.values()) if (call.command && call.start <= stamp) return true;
-    return this.#finished.some(call => call.command && call.ended > ends && call.start <= stamp && call.end >= stamp);
+  /** Whether a command was open at the HEAD read, even if it finished before the reader took the result. */
+  commandAt(position: number): boolean {
+    for (const call of this.#running.values()) if (call.command && call.startPosition <= position) return true;
+    if (position === ToolCallWindows.position) return false;
+    return this.#finished.some(call => call.command && call.startPosition <= position && position < call.endPosition);
   }
 
   /**

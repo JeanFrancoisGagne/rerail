@@ -25,6 +25,7 @@ import { RepositoryClaims } from "./attribution/claims.js";
 import { CheckoutRegistrations } from "./attribution/registrations.js";
 import type { ObservedSource, ScanError, SessionReaders, Source, SourceScan } from "./code-rule-bridge.js";
 import { type ObservedFiles, shareObservation } from "./attribution/observation-strings.js";
+import { ToolCallWindows } from "./tool-call-windows.js";
 import type { TreeWatch } from "./tree-watch.js";
 import { lookMoved, type WalkFiles, type WorktreeLook, WorktreeLooks } from "./worktree-look.js";
 import { SharedTreeWatch, WorktreeNotices, type WorktreeRead } from "./worktree-notices.js";
@@ -174,6 +175,8 @@ export interface WorktreeFindings {
   readonly texts: ReadonlyMap<string, string>;
   /** The worktree's `HEAD` as the walk began; undefined when Git could not say. */
   readonly head: string | undefined;
+  /** This walk's position among tool calls at the HEAD read, even when it reuses the last snapshot. */
+  readonly headPosition: number;
   /** Its index's unmerged entries as the walk began (`gitUnmergedReader`); undefined when Git could not list them. */
   readonly unmerged: ReadonlyMap<string, string> | undefined;
   /** The checkouts that own the files the walk found, each one whose `.git` entry it passed (the worktree's own first). */
@@ -216,7 +219,7 @@ export interface WorktreeFindings {
  */
 export interface InnerCheckouts {
   /** `HEAD` as the walk began, of each one a watching session holds a `HEAD` of (`WatcherWalk.heads`). */
-  readonly heads: ReadonlyMap<string, string>;
+  readonly heads: ReadonlyMap<string, { head: string; position: number }>;
   /**
    * The unmerged entries as the walk began (`gitUnmergedReader`), of each one the last read passed or a watching session
    * holds entries or a `HEAD` of (`WatcherWalk.unmerged`, `WatcherWalk.heads`).
@@ -435,7 +438,7 @@ interface Delivery {
 /** What the last read of a worktree found, kept to hand to sessions while nothing tells of a change there. */
 interface Kept {
   readonly commonGit: string | undefined;
-  readonly findings: Omit<WorktreeFindings, "texts" | "listed" | "byHead" | "inner" | "partial">;
+  readonly findings: Omit<WorktreeFindings, "texts" | "listed" | "byHead" | "inner" | "partial" | "headPosition">;
   /** Whether the read left something to try again: a folder it could not list, a file it could not read, or files it left for room (`readAgain`). */
   readonly retry: boolean;
   /** The other worktrees and sessions' checkouts inside it that the read left out (`leftOut`), one per line. */
@@ -449,7 +452,7 @@ interface Kept {
 }
 
 /** What Git said of a worktree as a walk began: its `HEAD`, its index's unmerged entries and its force-added files. */
-type CheckoutState = Pick<WorktreeFindings, "head" | "unmerged"> & Pick<Kept, "trackedIgnored">;
+type CheckoutState = Pick<WorktreeFindings, "head" | "headPosition" | "unmerged"> & Pick<Kept, "trackedIgnored">;
 
 /** What a walk saw of a worktree before deciding whether to read it. */
 type WorktreeState = CheckoutState & {
@@ -1208,7 +1211,9 @@ export class WorktreeWalks {
     const findings = kept !== undefined && !noticed && !this.#mustRead(root, kept, state)
       ? await this.#keptFindings(root, kept, begun.firstSeen)
       : await this.#readAndKeep(root, begun, state);
-    return findings === undefined ? undefined : { ...findings, inner: await this.#innerFound(root, findings.checkouts, begun.inner.get(root)!) };
+    return findings === undefined ? undefined : {
+      ...findings, headPosition: state.headPosition, inner: await this.#innerFound(root, findings.checkouts, begun.inner.get(root)!),
+    };
   }
 
   /**
@@ -1242,13 +1247,13 @@ export class WorktreeWalks {
    * reader like every other walk's, and the unmerged entries of each. One whose `HEAD` names no commit is left out.
    */
   async #readCheckoutsInside(git: GitReads, checkouts: ReadonlySet<string>, asked: ReadonlySet<string>): Promise<Omit<InnerCheckouts, "passed">> {
-    const heads = new Map<string, string>();
+    const heads = new Map<string, { head: string; position: number }>();
     const unmerged = new Map<string, ReadonlyMap<string, string>>();
     for (const checkout of checkouts) {
       if (asked.has(checkout)) {
         const head = await git.run(signal => readGitHead(checkout, { signal }));
         if (head === undefined) continue;
-        heads.set(checkout, head);
+        heads.set(checkout, { head, position: ToolCallWindows.position });
       }
       const entries = await git.run(signal => this.#looks.readUnmerged(checkout, { signal }));
       if (entries !== undefined) unmerged.set(checkout, entries);
@@ -1281,7 +1286,7 @@ export class WorktreeWalks {
   }
 
   /** Reads `root` and keeps what the read found while a session watches it; undefined when no session could read it. */
-  async #readAndKeep(root: string, begun: WalkBegun, state: WorktreeState): Promise<Omit<WorktreeFindings, "inner"> | undefined> {
+  async #readAndKeep(root: string, begun: WalkBegun, state: WorktreeState): Promise<Omit<WorktreeFindings, "inner" | "headPosition"> | undefined> {
     this.#owed.add(root);
     this.#notices.reading(root);
     const readAt = Date.now();
@@ -1313,7 +1318,7 @@ export class WorktreeWalks {
   }
 
   /** What a walk hands on of a worktree it did not read: what was kept, no text, and Git's listing for a session's first sight. */
-  async #keptFindings(root: string, kept: Kept, firstSeen: ReadonlyMap<string, number>): Promise<Omit<WorktreeFindings, "inner">> {
+  async #keptFindings(root: string, kept: Kept, firstSeen: ReadonlyMap<string, number>): Promise<Omit<WorktreeFindings, "inner" | "headPosition">> {
     const { head, snapshot, checkouts } = kept.findings;
     const listings = await listedFor({ own: new OwnListing(this.#git, root), head, sources: snapshot.sources }, firstSeen, checkouts);
     return { ...kept.findings, texts: new Map(), ...listings };
@@ -1329,13 +1334,14 @@ export class WorktreeWalks {
     const git = this.#git;
     for (const root of roots) {
       const head = await git.run(signal => readGitHead(root, { signal }));
+      const headPosition = ToolCallWindows.position;
       if (head === undefined) {
-        checkouts.set(root, { head, unmerged: undefined, trackedIgnored: undefined });
+        checkouts.set(root, { head, headPosition, unmerged: undefined, trackedIgnored: undefined });
         continue;
       }
       const unmerged = await git.run(signal => this.#looks.readUnmerged(root, { signal }));
       const trackedIgnored = await git.run(signal => this.#looks.readTrackedIgnored(root, { signal }));
-      checkouts.set(root, { head, unmerged, trackedIgnored });
+      checkouts.set(root, { head, headPosition, unmerged, trackedIgnored });
     }
     return checkouts;
   }
