@@ -339,6 +339,8 @@ interface GitBlobs {
   readonly blobs: ReadonlyMap<string, Buffer>;
   /** `HEAD` now. */
   readonly head: string;
+  /** The first verdict read HEAD while a command could still be writing this checkout. */
+  readonly pending: boolean;
   /** `HEAD` moved since the last walk. */
   readonly moved: boolean;
   /** What Git could have written, and which commits can hold the command's own changes. */
@@ -437,19 +439,32 @@ function addVerdicts(made: GroupVerdicts, views: readonly GitView[], change: Che
     if (verdict !== undefined) made.verdicts[at]!.set(change.edit.path, verdict);
   });
 }
-async function readGitState(discovery: SourceDiscovery, checkout: string): Promise<GitState | undefined> {
-  const { git } = discovery;
+/** A nested checkout's first verdict can be its first HEAD read. No earlier walk timed it. */
+async function verdictHead(discovery: SourceDiscovery, checkout: string) {
+  const { git, toolCalls } = discovery;
+  const ends = toolCalls.ends;
   const head = await git.run(signal => readGitHead(checkout, { signal }));
   if (head === undefined) return undefined;
+  const pending = !discovery.heads.has(checkout) && toolCalls.commandAt(ends, await filesystemClock());
+  return { head, pending };
+}
+async function readGitState(discovery: SourceDiscovery, checkout: string): Promise<GitState | undefined> {
+  const reading = await verdictHead(discovery, checkout);
+  if (reading === undefined) return undefined;
+  const { head } = reading;
+  const firstPart = discovery.lookHeads.get(checkout);
   const from = discovery.heads.get(checkout);
   const unmerged = await readUnmergedView(discovery, checkout);
   const moved = from !== head;
-  const before = from === head ? undefined : from;
-  const firstPart = discovery.lookHeads.get(checkout);
+  const before = earlierHead(from ?? firstPart, head);
   const written = moved || (firstPart !== undefined && firstPart !== head)
-    ? await git.run(signal => commitGitWroteSince(checkout, from, { signal, firstPart }))
+    ? await discovery.git.run(signal => commitGitWroteSince(checkout, from, { signal, firstPart }))
     : { sources: ["HEAD"], commitsMade: [] };
-  return { head, moved, written, before, ...unmerged };
+  return { ...reading, moved, written, before, ...unmerged };
+}
+/** A first reading during a command can prove a later move, never that the command's own commit was there before. */
+function earlierHead(first: string | undefined, head: string): string | undefined {
+  return first === head ? undefined : first;
 }
 /**
  * A checkout's unmerged entries now (`SourceDiscovery.readUnmerged`), read through the session's Git reads, which `close`
@@ -1358,10 +1373,7 @@ interface SourceDiscovery {
   readonly reported: Map<string, string>;
   /** Each checkout's `HEAD` before the changes still to judge, including those left to a shell command's result. */
   readonly heads: Map<string, string>;
-  /**
-   * Each checkout's `HEAD` as the first part of a look in parts the session took began (`WalkStart.partial`), by its
-   * root, until a part reads its worktree whole: `heads` keeps the one before the look meanwhile (`heldWhole`).
-   */
+  /** The first HEAD of an unfinished look, either a walk in parts or a command active at the very first read. */
   readonly lookHeads: Map<string, string>;
   /**
    * Every Git read the session's walks and ignore rules start, which `close` stops and waits out: a walk is never waited
@@ -2453,17 +2465,20 @@ function keepWalkedGit(discovery: SourceDiscovery, walk: WalkStart, scan: Source
   keepLookHeads(discovery, walk);
 }
 /**
- * Keeps the `HEAD` the first part of a look in parts read of each checkout it read in part (`partOfLook`), which the
- * later parts can use when the earlier snapshot is out of reach (`commitGitWroteSince`), and lets go of it once a walk of the other worktrees keeps the
- * checkout's `HEAD` (`walkKeeps`), whether or not Git said what `HEAD` was then.
+ * A first reading can come before a switch but during its command. Like the first part of a look in parts, it
+ * bounds a later reflog search without making the commit we read the starting point for the files still to come.
  */
 function keepLookHeads(discovery: SourceDiscovery, walk: WalkStart): void {
   for (const root of [...discovery.lookHeads.keys()]) if (endsLook(discovery, walk, root)) discovery.lookHeads.delete(root);
-  for (const [root, head] of walk.heads) if (partOfLook(discovery, walk, root)) discovery.lookHeads.set(root, discovery.lookHeads.get(root) ?? head);
+  for (const [root, head] of walk.heads) if (startsLook(discovery, walk, root)) discovery.lookHeads.set(root, discovery.lookHeads.get(root) ?? head);
 }
-/** Whether `walk` is one of the other worktrees that keeps what it read of the checkout at `root` (`walkKeeps`). */
+function startsLook(discovery: SourceDiscovery, walk: WalkStart, root: string): boolean {
+  if (partOfLook(discovery, walk, root)) return true;
+  return walk.pendingHeads.has(root) && !discovery.heads.has(root) && walkKeeps(discovery, walk, root);
+}
 function endsLook(discovery: SourceDiscovery, walk: WalkStart, root: string): boolean {
-  return !walk.inSession && walkKeeps(discovery, walk, root);
+  if (walk.inSession && !walk.heads.has(root)) return false;
+  return keepsSnapshot(discovery, walk, root);
 }
 /** Puts into `into` each entry of `from` whose root `keep` takes. */
 function keepEach<T>(into: Map<string, T>, from: ReadonlyMap<string, T>, keep: (root: string) => boolean): void {
@@ -6261,7 +6276,7 @@ export class CodeRuleBridge {
     const standing = await this.#settledReading(discovery, checkout, named, first) ?? first;
     // A re-sync outside the queue (a session folder walk's, or the next walk's as it starts) can let go of the checkout's
     // worktree while Git is read here: what Git said is then no snapshot the session keeps of it (`walkKeeps`).
-    if (keepsSnapshot(discovery, walk, checkout)) keepFirstSnapshot(discovery, checkout, standing.view);
+    if (!standing.view.pending && keepsSnapshot(discovery, walk, checkout)) keepFirstSnapshot(discovery, checkout, standing.view);
     return standing.verdicts;
   }
 
