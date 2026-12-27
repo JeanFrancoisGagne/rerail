@@ -32,8 +32,8 @@ import {
   gitHeldAtTips,
   GitReads,
   gitUnmergedReader,
+  readGitBlobGroups,
   readGitBlobIds,
-  readGitBlobs,
   type ChangedPathsListing,
   type CrlfRule,
   type HeadListing,
@@ -68,7 +68,7 @@ import { ToolCallWindows } from "./tool-call-windows.js";
 import { capturedOtherThanMade, placesBeforeWrite, type ReportedPreimage, reportedText, textBeforeWrite, unprovenCaptureBefore } from "./tool-result/reported-preimage.js";
 import { type LentBytes, WalkReadBuffers } from "./walk-read-buffers.js";
 import {
-  type FirstListing, type ReadTurn, stampedSince, tellTakeTurn, unwrittenSinceWalk, type WatcherWalk, WORKTREE_FULL_WALK_MS, type WorktreeFindings,
+  type FirstListing, type ReadTurn, stampedSince, tellTakeTurn, type TextRoom, unwrittenSinceWalk, type WatcherWalk, WORKTREE_FULL_WALK_MS, type WorktreeFindings,
   type WorktreeScan,
   type WorktreeScanned, type WorktreeSnapshot, WorktreeView, type WorktreeWalk, WorktreeWalks, type WorktreeWatch,
 } from "./worktree-walks.js";
@@ -333,7 +333,7 @@ interface GitVerdict {
 }
 /** What Git holds for a walk's changes in one checkout, as one reading of its verdicts finds it (`#gitVerdicts`). */
 interface GitBlobs {
-  /** Each change's blobs a verdict can read (`gitRevisions`). */
+  /** The blobs a verdict can read (`gitRevisions`) of each change in the group whose verdicts are made now (`readGitView`). */
   readonly blobs: ReadonlyMap<string, Buffer>;
   /** `HEAD` now. */
   readonly head: string;
@@ -359,29 +359,81 @@ interface GitView extends GitBlobs {
 }
 /** What a reading knows of a checkout's Git before it reads a blob: `HEAD`, how it moved, the unmerged entries. */
 type GitState = Omit<GitBlobs, "blobs" | "crlf">;
+/** What a reading's verdicts are made against but the blobs, which come a group at a time (`readGitView`). */
+type GitReadingView = Omit<GitBlobs, "blobs">;
 /** Which blobs a reading asks of each change (`gitRevisions`): the index's too once a merge is known stopped. */
 type BlobAsk = Pick<GitState, "written" | "before"> & { readonly index: boolean };
+/** A change's verdict, from a view that holds its blobs; undefined where it has none (`#gitVerdict`). */
+type VerdictOf = (view: GitView, change: CheckoutEdit) => GitVerdict | undefined;
 /**
- * A reading of `checkout`'s Git for `named`, its changes there. The index's blobs are read only while a merge is
- * stopped: where the entries cannot say before the read (`stoppedByEntries`) and the blobs then show a merge stopped
- * (`stoppedByConflicts`), Git is read again with them, as one reading.
+ * Verdicts and preimages use only blobs small enough to match a source. Once a group reaches 8 MiB,
+ * `readGitBlobGroups` keeps the rest of that file's blobs with it, then starts a new group.
  */
-async function readGitView(discovery: SourceDiscovery, checkout: string, named: readonly CheckoutEdit[]): Promise<GitView | undefined> {
-  const state = await readGitState(discovery, checkout);
-  if (state === undefined) return undefined;
-  const paths = named.map(({ path }) => path);
-  const known = stoppedByEntries(state);
-  const [blobs, crlf] = await Promise.all([
-    askedBlobs(discovery, checkout, paths, { ...state, index: known === true }),
-    discovery.git.run(signal => readGitCrlfPaths(checkout, paths, { signal })),
+const GIT_BLOB_LIMITS = { maxBlobBytes: MAX_SOURCE_BYTES, groupBytes: 8 * 1024 * 1024 };
+/**
+ * A reading of `checkout`'s Git for `named`, its changes there, with their verdicts (`verdictOf`), made from each group
+ * of blobs as Git answers it. The index's blobs are read only while a merge is stopped: where the entries cannot say
+ * before the read (`stoppedByEntries`), the verdicts are made as for no stop, and where the blobs show a conflict wrote
+ * a change (`conflictedByGit`), Git is read again with them, as one reading, and the conflicts that read shows choose
+ * between its verdicts as stopped or not.
+ */
+async function readGitView(
+  discovery: SourceDiscovery,
+  checkout: string,
+  named: readonly CheckoutEdit[],
+  verdictOf: VerdictOf,
+): Promise<VerdictReading | undefined> {
+  // Each group's verdicts read the line endings, so they are known before the first blob.
+  const [state, crlf] = await Promise.all([
+    readGitState(discovery, checkout),
+    discovery.git.run(signal => readGitCrlfPaths(checkout, named.map(({ path }) => path), { signal })),
   ]);
-  const view = { ...state, blobs, crlf };
-  const stopped = known ?? stoppedByConflicts(view, named);
-  if (known !== undefined || !stopped) return { ...view, stopped };
-  // The first read's blobs go before the second's arrive, so a reading never holds two sets of them.
-  blobs.clear();
-  const again = { ...view, blobs: await askedBlobs(discovery, checkout, paths, { ...state, index: true }) };
-  return { ...again, stopped: stoppedByConflicts(again, named) };
+  if (state === undefined) return undefined;
+  const view = { ...state, crlf };
+  const known = stoppedByEntries(state);
+  const first = await groupVerdicts(discovery, checkout, named, { view, index: known === true, stops: [known ?? false], verdictOf });
+  if (known !== undefined || !first.conflicted) return { view, verdicts: first.verdicts[0]! };
+  // The first read's verdicts go before the second's are made, so a reading never holds two sets of them.
+  first.verdicts[0]!.clear();
+  const again = await groupVerdicts(discovery, checkout, named, { view, index: true, stops: [false, true], verdictOf });
+  return { view, verdicts: again.verdicts[again.conflicted ? 1 : 0]! };
+}
+/** What one read of a reading asks of Git and how its verdicts are made (`groupVerdicts`): a set of them for each of `stops`. */
+interface GroupAsk {
+  readonly view: GitReadingView;
+  readonly index: boolean;
+  readonly stops: readonly boolean[];
+  readonly verdictOf: VerdictOf;
+}
+/** The verdicts of a read for each of its stops, and whether a conflict wrote one of its changes (`conflictedByGit`). */
+interface GroupVerdicts {
+  readonly verdicts: Array<Map<string, GitVerdict>>;
+  conflicted: boolean;
+}
+/**
+ * The blobs `ask` names of each of `named` (`gitRevisions`), by one `git cat-file --batch`, and their verdicts, made
+ * from each group of them as it is read (`readGitBlobGroups`), so a reading holds one group's blobs at a time.
+ */
+async function groupVerdicts(discovery: SourceDiscovery, checkout: string, named: readonly CheckoutEdit[], ask: GroupAsk): Promise<GroupVerdicts> {
+  const made: GroupVerdicts = { verdicts: ask.stops.map(() => new Map<string, GitVerdict>()), conflicted: false };
+  let from = 0;
+  const take = (blobs: ReadonlyMap<string, Buffer>, answered: number): void => {
+    const views = ask.stops.map(stopped => ({ ...ask.view, blobs, stopped }));
+    for (const change of named.slice(from, answered)) addVerdicts(made, views, change, ask.verdictOf);
+    from = answered;
+  };
+  const blobAsk = { ...ask.view, index: ask.index };
+  const revisions = named.map(({ path }) => gitRevisions(path, blobAsk));
+  await discovery.git.run(signal => readGitBlobGroups(checkout, revisions, take, { ...GIT_BLOB_LIMITS, signal }));
+  return made;
+}
+/** Puts `change`'s verdict from each of `views` in the set of the same stop, and notes whether a conflict wrote it. */
+function addVerdicts(made: GroupVerdicts, views: readonly GitView[], change: CheckoutEdit, verdictOf: VerdictOf): void {
+  made.conflicted ||= conflictedByGit(views[0]!, change.path, change.prior);
+  views.forEach((view, at) => {
+    const verdict = verdictOf(view, change);
+    if (verdict !== undefined) made.verdicts[at]!.set(change.edit.path, verdict);
+  });
 }
 async function readGitState(discovery: SourceDiscovery, checkout: string): Promise<GitState | undefined> {
   const { git } = discovery;
@@ -390,15 +442,20 @@ async function readGitState(discovery: SourceDiscovery, checkout: string): Promi
   const from = discovery.heads.get(checkout);
   const unmerged = await readUnmergedView(discovery, checkout);
   const moved = from !== head;
-  const written = moved ? await git.run(signal => commitGitWroteSince(checkout, from, { signal })) : "HEAD";
   const before = from === head ? undefined : from;
+  const written = await lastGitWrite(discovery, checkout, head, from);
   return { head, moved, written, before, ...unmerged };
 }
-/** The blobs `ask` names of each of `paths` (`gitRevisions`), by one `git cat-file --batch`. */
-function askedBlobs(discovery: SourceDiscovery, checkout: string, paths: readonly string[], ask: BlobAsk): Promise<Map<string, Buffer>> {
-  const revisions = paths.flatMap(path => gitRevisions(path, ask));
-  // A blob larger than a source could never match its digest: it is skipped, never read into memory.
-  return discovery.git.run(signal => readGitBlobs(checkout, revisions, { maxBlobBytes: MAX_SOURCE_BYTES, signal }));
+/**
+ * The last move that wrote files takes in a commit between parts of a look too: that commit did not write the files.
+ * Where the reflog no longer reaches the last walk, it may still reach the first part. If only commits followed that
+ * part, use the text it saw rather than the text those commits hold.
+ */
+async function lastGitWrite(discovery: SourceDiscovery, checkout: string, head: string, from: string | undefined): Promise<string | undefined> {
+  const written = from === head ? "HEAD" : await discovery.git.run(signal => commitGitWroteSince(checkout, from, { signal }));
+  const firstPart = discovery.lookHeads.get(checkout);
+  if (written !== "HEAD" || firstPart === undefined || firstPart === head) return written;
+  return await discovery.git.run(signal => commitGitWroteSince(checkout, firstPart, { signal })) ?? firstPart;
 }
 /**
  * A checkout's unmerged entries now (`SourceDiscovery.readUnmerged`), read through the session's Git reads, which `close`
@@ -455,7 +512,7 @@ async function readUnmergedView(discovery: SourceDiscovery, checkout: string): P
  * its Git verdicts read. Only that reading leaves one, so each reading of a walk is judged from what the last walk saw,
  * never from an earlier reading's.
  */
-function keepFirstSnapshot(discovery: SourceDiscovery, checkout: string, view: GitBlobs): void {
+function keepFirstSnapshot(discovery: SourceDiscovery, checkout: string, view: GitReadingView): void {
   if (!discovery.heads.has(checkout)) discovery.heads.set(checkout, view.head);
   if (!discovery.unmerged.has(checkout) && view.unmerged !== undefined) discovery.unmerged.set(checkout, view.unmerged);
 }
@@ -464,21 +521,17 @@ function keepFirstSnapshot(discovery: SourceDiscovery, checkout: string, view: G
  * modify/delete conflict can leave its file as it was, so the walk's changes need not name what stopped Git. Undefined
  * with no entries to compare (Git could not list them, or no walk has read this checkout's yet, so a conflict older
  * than the session would read as new): the changes that a conflict wrote are then all there is to go by
- * (`stoppedByConflicts`).
+ * (`conflictedByGit`).
  */
 function stoppedByEntries({ unmerged, unmergedBefore }: Pick<GitState, "unmerged" | "unmergedBefore">): boolean | undefined {
   if (unmerged === undefined || unmergedBefore === undefined) return undefined;
   return [...unmerged].some(([path, entries]) => unmergedBefore.get(path) !== entries);
 }
-/** Whether a conflict wrote one of the walk's changes `named` (`conflictedByGit`). */
-function stoppedByConflicts(view: GitBlobs, named: ReadonlyArray<{ path: string; prior: string | undefined }>): boolean {
-  return named.some(({ path, prior }) => conflictedByGit(view, path, prior));
-}
 /**
  * The commits that moved `HEAD` since Git's last write (`GitBlobs.written`), or since the last walk when only commits
  * moved it: none when Git's last write left `HEAD`, undefined when Git cannot list them.
  */
-async function commitsMade(git: GitReads, checkout: string, view: GitBlobs): Promise<string[] | undefined> {
+async function commitsMade(git: GitReads, checkout: string, view: GitReadingView): Promise<string[] | undefined> {
   const { written, before, head } = view;
   const since = written ?? before;
   if (since === "HEAD" || since === head) return [];
@@ -494,7 +547,7 @@ interface CheckoutEdit {
 /** One reading of a checkout's Git verdicts (`#gitVerdicts`), and the view of Git it was made from. */
 interface VerdictReading {
   readonly verdicts: Map<string, GitVerdict>;
-  readonly view: GitBlobs;
+  readonly view: GitReadingView;
 }
 /**
  * How many readings of a checkout's Git verdicts a walk makes at most, while each finds a change Git's and `HEAD` moved
@@ -577,11 +630,12 @@ function holdsGitBlob(view: GitView, path: string, after: string): boolean {
  */
 function movedFromText(view: GitBlobs, path: string, prior: string | undefined): GitVerdict | undefined {
   if (view.before === undefined) return undefined;
-  const form = heldAs(view.blobs.get(`${view.before}:./${path}`), prior, view.crlf.get(path));
+  const before = view.blobs.get(`${view.before}:./${path}`);
+  const form = heldAs(before, prior, view.crlf.get(path));
   if (form === undefined) return undefined;
   const written = writtenRevision(view, path);
   const earlier = written === undefined ? undefined : view.blobs.get(written);
-  const previous = earlier ?? view.blobs.get(`${view.before}:./${path}`);
+  const previous = earlier ?? before;
   return previous === undefined ? undefined : { previousText: textAs(previous, form) };
 }
 /** The read error of a file too large to be a source or holding binary data, found once it was read. */
@@ -662,9 +716,43 @@ function undatedRead(previous: ObservedSource | undefined, bytes: Buffer, at: nu
  */
 function observedText(walk: SourceWalk, stamped: StampedSource, previous: ObservedSource | undefined, read: LentBytes): Source {
   const digest = sha256(read.bytes);
-  const changed = previous?.digest !== digest
-    && (changedSinceStart(walk.discovery, stamped) || (walk.captureChanges && !firstSightIsBaseline(walk, stamped.path, previous)));
+  const changed = previous?.digest !== digest && mayKeepText(walk, stamped, previous);
   return { ...stamped, digest, ...(changed ? { text: read.text() } : {}) };
+}
+/**
+ * Whether a walk keeps the text of a file whose digest is new to it (`observedText`): one stamped since the session's
+ * start, or one a walk that captures changes sees that is no first sight of a baseline.
+ */
+function mayKeepText(walk: SourceWalk, stamped: StampedSource, previous: ObservedSource | undefined): boolean {
+  return changedSinceStart(walk.discovery, stamped) || (walk.captureChanges && !firstSightIsBaseline(walk, stamped.path, previous));
+}
+/**
+ * Reads a file through `lend` within another worktree's room for text (`SourceWalk.textRoom`): a file whose text the walk
+ * may keep (`mayKeepText`, by its stamp before the read) takes room for its size first, and one that does not fit is not
+ * read at all: the walk keeps what it saw of the file before and leaves the file to the next walk (`SourceScan.partial`),
+ * whose read every session judges, as a file written before a walk's read is. What a read kept no text in goes back.
+ */
+async function lendInRoom(
+  walk: SourceWalk,
+  { stamped, previous, size }: { readonly stamped: StampedSource; readonly previous: ObservedSource | undefined; readonly size: number },
+  lend: () => Promise<Source | undefined>,
+): Promise<Source | undefined> {
+  const room = walk.textRoom;
+  if (room === undefined || !mayKeepText(walk, stamped, previous)) return await lend();
+  if (!room.take(size)) return leftForRoom(walk, previous);
+  let kept = false;
+  try {
+    const source = await lend();
+    kept = source?.text !== undefined;
+    return source;
+  } finally {
+    if (!kept) room.give(size);
+  }
+}
+/** What a walk keeps of a file it leaves to the next walk for room (`lendInRoom`): what it saw before, none for a new file. */
+function leftForRoom(walk: SourceWalk, previous: ObservedSource | undefined): ObservedSource | undefined {
+  walk.scan.partial = true;
+  return previous;
 }
 /**
  * `observedText`, but with no text of a file the walk's first listing leaves to every session's snapshot
@@ -1270,6 +1358,11 @@ interface SourceDiscovery {
   /** Each checkout's `HEAD` when the last walk that finished began, by its root: what the next walk's changes followed. */
   readonly heads: Map<string, string>;
   /**
+   * Each checkout's `HEAD` as the first part of a look in parts the session took began (`WalkStart.partial`), by its
+   * root, until a part reads its worktree whole: `heads` keeps the one before the look meanwhile (`heldWhole`).
+   */
+  readonly lookHeads: Map<string, string>;
+  /**
    * Every Git read the session's walks and ignore rules start, which `close` stops and waits out: a walk is never waited
    * for, and on Windows a Git it left running would hold the checkout after the session ended.
    */
@@ -1375,6 +1468,8 @@ export interface SourceScan {
    * walk did not see every file, and another worktree's read is tried again.
    */
   gaveUp?: true;
+  /** Another worktree's read left files whose text it may keep to the next walk, for room (`lendInRoom`). */
+  partial?: true;
   readonly errors: ScanError[];
   /** Files too large to read, by path (`SourceDiscovery.unread`); left out of `errors`. */
   readonly unread: Map<string, { readonly stamp: string; readonly readError: string }>;
@@ -1482,6 +1577,8 @@ interface SourceWalk {
   readonly withdrawn: Set<string>;
   /** For another worktree's read, Git's listing for the sessions it shows the worktree first (`WorktreeScan.firstListing`). */
   readonly firstListing?: FirstListing | undefined;
+  /** For another worktree's read, the walk's room for the text it keeps (`WorktreeScan.textRoom`). */
+  readonly textRoom?: TextRoom | undefined;
 }
 /** What a walk of `SourceDiscovery` compares its scan with, all read before it started. */
 interface WalkStart {
@@ -1506,6 +1603,12 @@ interface WalkStart {
    * and those that may differ.
    */
   readonly listedAtFirstSight?: ReadonlyMap<string, HeadListing>;
+  /**
+   * In a take of the other worktrees' walk, the worktrees (session-relative) whose read left files to the next walk for
+   * room (`WorktreeFindings.partial`): the take ends no first sight of one (`firstSightsEnded`), and keeps no `HEAD` or
+   * unmerged entries of its checkouts (`heldWhole`), so each part is judged as one reading of the whole worktree would be.
+   */
+  readonly partial?: ReadonlySet<string>;
   /**
    * `ToolCallWindows.ends` as the walk started: a command that ended since may have been writing what the walk read
    * (`ToolCallWindows.commandSince`).
@@ -2273,20 +2376,49 @@ function withinRoots(roots: ReadonlySet<string>, path: string): boolean {
 }
 /** Lets go of the `HEAD` and unmerged entries the walks kept of each checkout that is, or lies inside, one of `worktrees`. */
 function forgetSnapshots(discovery: SourceDiscovery, worktrees: ReadonlySet<string>): void {
-  for (const snapshots of [discovery.heads, discovery.unmerged]) {
+  for (const snapshots of [discovery.heads, discovery.lookHeads, discovery.unmerged]) {
     for (const root of [...snapshots.keys()]) if (withinRoots(worktrees, sessionPath(discovery.root, root))) snapshots.delete(root);
   }
 }
 /**
  * Whether `walk` keeps what it read of the Git of the checkout at `root` as what the next walk is judged from. The
  * session folder's walk keeps all it read. The walk of the other worktrees keeps only what it read of a checkout in one
- * of its worktrees that the session walked for the whole walk (`walkHeld`).
+ * of its worktrees that the session walked for the whole walk and that it read whole (`heldWhole`).
  */
 function walkKeeps(discovery: SourceDiscovery, walk: WalkStart, root: string): boolean {
   if (walk.inSession) return true;
+  const worktree = walkedWorktree(discovery, walk, root);
+  return worktree !== undefined && heldWhole(discovery, walk, worktree);
+}
+/** The worktree of the walk of the other worktrees `walk` (session-relative) that is, or holds, the checkout at `root`. */
+function walkedWorktree(discovery: SourceDiscovery, walk: WalkStart, root: string): string | undefined {
   const path = sessionPath(discovery.root, root);
-  const worktree = walk.worktrees.has(path) ? path : rootHolding(walk.worktrees, path);
-  return worktree !== undefined && walkHeld(discovery, walk, worktree);
+  return walk.worktrees.has(path) ? path : rootHolding(walk.worktrees, path);
+}
+/**
+ * Whether `walk`, a part of a look in parts, read the checkout at `root` in a worktree it left files of to the next walk
+ * (`WalkStart.partial`) and that the session walked for the whole walk (`walkHeld`).
+ */
+function partOfLook(discovery: SourceDiscovery, walk: WalkStart, root: string): boolean {
+  const worktree = walk.inSession ? undefined : walkedWorktree(discovery, walk, root);
+  return worktree !== undefined && walk.partial?.has(worktree) === true && walkHeld(discovery, walk, worktree);
+}
+/**
+ * `walkHeld`, for a worktree whose read left no file to the next walk (`WalkStart.partial`): the later parts are judged
+ * from the `HEAD` and unmerged entries the first was, as one reading of the whole worktree would judge them. A part's
+ * reading that kept them would read `HEAD` as unmoved in the next, and take a file a command wrote and committed, which
+ * holds `HEAD`'s blob, for Git's.
+ */
+function heldWhole(discovery: SourceDiscovery, walk: WalkStart, worktree: string): boolean {
+  return walk.partial?.has(worktree) !== true && walkHeld(discovery, walk, worktree);
+}
+/** The worktrees whose first sight the take of `walk` ends: each the session walked for the whole walk, read whole (`WalkStart.partial`). */
+function firstSightsEnded(walk: WalkStart, gone: ReadonlySet<string>): string[] {
+  return [...walk.worktrees].filter(worktree => !gone.has(worktree) && walk.partial?.has(worktree) !== true);
+}
+/** The worktrees of `found` (each physical) whose read left files to the next walk (`WorktreeFindings.partial`), as `root`'s session names them. */
+function partialWorktrees(root: string, found: ReadonlyMap<string, WorktreeFindings>): Set<string> {
+  return new Set([...found].filter(([, findings]) => findings.partial === true).map(([worktree]) => sessionPath(root, worktree)));
 }
 /**
  * Whether the session walked `worktree`, one of the worktrees `walk` of the other worktrees read, for the whole walk: it
@@ -2307,6 +2439,20 @@ function keepWalkedGit(discovery: SourceDiscovery, walk: WalkStart, scan: Source
   keepEach(discovery.unmerged, walk.unmerged, keeps);
   // Kept after the audit: a checkout this walk was the first to pass is judged as one no walk has read (`stoppedByEntries`).
   keepEach(discovery.unmerged, scan.unmerged, root => keeps(root) && !discovery.unmerged.has(root));
+  keepLookHeads(discovery, walk);
+}
+/**
+ * Keeps the `HEAD` the first part of a look in parts read of each checkout it read in part (`partOfLook`), which the
+ * later parts can use when the earlier snapshot is out of reach (`lastGitWrite`), and lets go of it once a walk of the other worktrees keeps the
+ * checkout's `HEAD` (`walkKeeps`), whether or not Git said what `HEAD` was then.
+ */
+function keepLookHeads(discovery: SourceDiscovery, walk: WalkStart): void {
+  for (const root of [...discovery.lookHeads.keys()]) if (endsLook(discovery, walk, root)) discovery.lookHeads.delete(root);
+  for (const [root, head] of walk.heads) if (partOfLook(discovery, walk, root)) discovery.lookHeads.set(root, discovery.lookHeads.get(root) ?? head);
+}
+/** Whether `walk` is one of the other worktrees that keeps what it read of the checkout at `root` (`walkKeeps`). */
+function endsLook(discovery: SourceDiscovery, walk: WalkStart, root: string): boolean {
+  return !walk.inSession && walkKeeps(discovery, walk, root);
 }
 /** Puts into `into` each entry of `from` whose root `keep` takes. */
 function keepEach<T>(into: Map<string, T>, from: ReadonlyMap<string, T>, keep: (root: string) => boolean): void {
@@ -2434,23 +2580,28 @@ async function recoverFromGit(
   uncaptured: ReadonlyMap<string, string>,
   recovered: Map<string, string>,
 ): Promise<void> {
-  const named = paths.map(path => ({ path, inCheckout: sessionPath(checkout, resolve(discovery.root, path)) }));
-  const revisions = named.flatMap(({ inCheckout }) => [`:./${inCheckout}`, `HEAD:./${inCheckout}`]);
-  const [blobs, crlf] = await Promise.all([
-    // A blob larger than a source could never match its digest: it is skipped, never read into memory.
-    discovery.git.run(signal => readGitBlobs(checkout, revisions, { maxBlobBytes: MAX_SOURCE_BYTES, signal })),
-    discovery.git.run(signal => readGitCrlfPaths(checkout, named.map(({ inCheckout }) => inCheckout), { signal })),
-  ]);
-  for (const { path, inCheckout } of named) {
-    const digest = uncaptured.get(path);
-    for (const blob of [blobs.get(`:./${inCheckout}`), blobs.get(`HEAD:./${inCheckout}`)]) {
-      const form = heldAs(blob, digest, crlf.get(inCheckout));
-      if (blob === undefined || form === undefined) continue;
-      // In the line breaks the file held it in, so the diff against the working tree lines up line by line.
-      recovered.set(path, textAs(blob, form));
-      break;
+  const named = paths.map(path => {
+    const inCheckout = sessionPath(checkout, resolve(discovery.root, path));
+    return { path, inCheckout, revisions: [`:./${inCheckout}`, `HEAD:./${inCheckout}`] };
+  });
+  const crlf = await discovery.git.run(signal => readGitCrlfPaths(checkout, named.map(({ inCheckout }) => inCheckout), { signal }));
+  let from = 0;
+  const take = (blobs: ReadonlyMap<string, Buffer>, answered: number): void => {
+    for (const { path, inCheckout, revisions } of named.slice(from, answered)) {
+      const digest = uncaptured.get(path);
+      for (const revision of revisions) {
+        const blob = blobs.get(revision);
+        const form = heldAs(blob, digest, crlf.get(inCheckout));
+        if (blob === undefined || form === undefined) continue;
+        // Keep only the matching text, with the line breaks the file had before the edit.
+        recovered.set(path, textAs(blob, form));
+        break;
+      }
     }
-  }
+    from = answered;
+  };
+  const revisions = named.map(file => file.revisions);
+  await discovery.git.run(signal => readGitBlobGroups(checkout, revisions, take, { ...GIT_BLOB_LIMITS, signal }));
 }
 
 /**
@@ -2714,6 +2865,8 @@ export class CodeRuleBridge {
   #claimant: string | undefined;
   #revision = 0;
   #queue: Promise<void> = Promise.resolve();
+  /** Calls on this session's lane, including the one running. */
+  #queued = 0;
   #discovery: SourceDiscovery | undefined;
   /** The reader state a `close` is leaving, so a second `close` meanwhile does nothing. */
   #closing: SourceDiscovery | undefined;
@@ -3017,7 +3170,7 @@ export class CodeRuleBridge {
       startedAt: from.since, walkedFrom: from.since, root, commonGit: from.commonGit, cancelled: false, idle: undefined, baselineComplete: false, requested: undefined,
       wholeAsked: false, wholePreparing: false, observed: this.#resumedObservations(root, from.commonGit), view: this.#detached.view,
       versions: new Map(), rewinding: new Map(), baselineRoots: new Set(), withdrawn: new Set(), worktrees: worktreeDiscovery(), gaps: [], unread: new Map(), reported: new Map(), pendingReported: false,
-      heads: new Map(from.gitSeen.heads), git: new GitReads(), unmerged: new Map(from.gitSeen.unmerged), passedCheckouts: new Set(from.gitSeen.passedCheckouts),
+      heads: new Map(from.gitSeen.heads), lookHeads: new Map(), git: new GitReads(), unmerged: new Map(from.gitSeen.unmerged), passedCheckouts: new Set(from.gitSeen.passedCheckouts),
       readUnmerged: gitUnmergedReader(), toolCalls: this.#unwatched,
       late: new Set(), askingAgain: new Map(), listingsAgain: new Set(), listingSlots: { free: LISTINGS_AGAIN_AT_ONCE, waiting: [] },
       // A write no notice tells of is found by a whole walk at the first command result ten minutes after the last
@@ -4977,6 +5130,7 @@ export class CodeRuleBridge {
       held: request.held,
       withdrawn: request.withdrawn,
       firstListing: request.firstListing,
+      textRoom: request.textRoom,
     });
     // The lookup identifies string peers. #checkoutStands checks .git after Git answers so the files of a removed
     // worktree don't count as edits.
@@ -5107,6 +5261,7 @@ export class CodeRuleBridge {
     const walk: WalkStart = {
       inSession: false, baseline: false, checkpoint: "edit", worktrees: new Set(snapshots.keys()), previous, versions: start.versions,
       heads, unmerged, callsEnded: start.callsEnded, commandSince, observedAt, listed: start.listed, listedAtFirstSight,
+      partial: partialWorktrees(discovery.root, found),
     };
     const views = await this.#readTakenTexts(discovery, walk, scan, found);
     // Not this take's: the reader keeps what it saw of them (`#takeSnapshots`).
@@ -5500,7 +5655,8 @@ export class CodeRuleBridge {
     let failure: unknown;
     const run = async (target: CodeRuleBridge, handed: readonly CodeRuleEdit[], work: () => Promise<void>): Promise<void> => {
       try {
-        await target.#enqueue(work);
+        // The target owns the lane, but it is the reader's take that waits for it.
+        await target.#enqueue(work, walk.inSession ? undefined : discovery.worktrees.watch);
       } catch (error) {
         failure ??= error;
         // A rejected evaluator submission is not an observation we have enforced: the next walk finds these again.
@@ -5770,7 +5926,7 @@ export class CodeRuleBridge {
     worktrees.walkedFrom = walk.observedAt;
     // A worktree the session walks again at its path since the walk began is new to it: its first walk is to come.
     const gone = new Set([...walk.worktrees].filter(worktree => !walkHeld(discovery, walk, worktree)));
-    for (const worktree of walk.worktrees) if (!gone.has(worktree)) worktrees.fresh.delete(worktree);
+    for (const worktree of firstSightsEnded(walk, gone)) worktrees.fresh.delete(worktree);
     // A part of a take (`#applyTake`) replaces the unread subtrees of its own worktree, a worktree nested in it aside;
     // the others' wait for their parts.
     const others = [...worktrees.baselineRoots].filter(root => !walk.worktrees.has(heldBy(worktrees.roots, root) ?? ""));
@@ -6121,22 +6277,18 @@ export class CodeRuleBridge {
 
   /** One reading of `#gitVerdicts`, from Git as it is now; undefined where Git cannot say. */
   async #readGitVerdicts(discovery: SourceDiscovery, checkout: string, named: readonly CheckoutEdit[]): Promise<VerdictReading | undefined> {
-    const view = await readGitView(discovery, checkout, named);
-    if (view === undefined) return undefined;
-    const verdicts = new Map<string, GitVerdict>();
-    for (const { edit, path, prior } of named) {
-      const verdict = edit.readError === undefined ? this.#gitVerdict(view, edit, path, prior) : undefined;
-      if (verdict !== undefined) verdicts.set(edit.path, verdict);
-    }
-    await this.#addRestoredVerdicts(discovery.git, checkout, view, named, verdicts);
-    return { verdicts, view };
+    const reading = await readGitView(discovery, checkout, named, (view, { edit, path, prior }) =>
+      edit.readError === undefined ? this.#gitVerdict(view, edit, path, prior) : undefined);
+    if (reading === undefined) return undefined;
+    await this.#addRestoredVerdicts(discovery.git, checkout, reading.view, named, reading.verdicts);
+    return reading;
   }
 
   /** Of the changes Git has not explained, those restored from a branch are Git's, their text kept for the next edit. */
   async #addRestoredVerdicts(
     git: GitReads,
     checkout: string,
-    view: GitBlobs,
+    view: GitReadingView,
     named: ReadonlyArray<{ edit: CodeRuleEdit; path: string }>,
     verdicts: Map<string, GitVerdict>,
   ): Promise<void> {
@@ -6173,7 +6325,7 @@ export class CodeRuleBridge {
   async #restoredFromBranches(
     git: GitReads,
     checkout: string,
-    view: GitBlobs,
+    view: GitReadingView,
     named: ReadonlyArray<{ edit: CodeRuleEdit; path: string }>,
   ): Promise<string[]> {
     // Git names a blob by the SHA-1, or in a SHA-256 repository the SHA-256, of its header and bytes; `HEAD`'s id says which.
@@ -6436,9 +6588,9 @@ export class CodeRuleBridge {
     await listedBeforeRead(walk, modifiedAt);
     const unread = await unreadFile(location, info);
     if (unread !== undefined) return { ...stamped, modifiedAt, ...unread };
-    return await walk.buffers.lend(
+    return await lendInRoom(walk, { stamped: { ...stamped, modifiedAt }, previous, size: info.size }, async () => await walk.buffers.lend(
       location.absolute, info.size, async read => await this.#readObservedFile(walk, location, { ...stamped, modifiedAt }, previous, read),
-    );
+    ));
   }
 
   async #readObservedFile(
@@ -6836,9 +6988,13 @@ export class CodeRuleBridge {
     if (this.#sessionId === undefined) throw new Error("Policy workspace is not open");
     return this.#sessionId;
   }
-  async #enqueue<T>(operation: () => Promise<T>): Promise<T> {
+
+  async #enqueue<T>(operation: () => Promise<T>, take?: WorktreeWatch): Promise<T> {
+    if (this.#queued > 0) take?.queuedBehind(this.#queue);
+    this.#queued++;
     const pending = this.#queue.then(operation, operation);
-    this.#queue = pending.then(() => undefined, () => undefined);
+    const done = (): void => { this.#queued--; };
+    this.#queue = pending.then(done, done);
     return await pending;
   }
 }

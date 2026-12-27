@@ -1,0 +1,1 @@
+After a commit in a new worktree or a branch switch in another worktree, the daemon reads changed text in parts of up to 64 MiB. It waits for each session to check a part unless it spends a second queued behind other calls, then keeps that session's parts for later.
