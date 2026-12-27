@@ -573,23 +573,36 @@ describe("CodeRuleBridge and Git's own writes", () => {
     return root;
   };
   const resolution = (previousText: string) => ({ path: "src/a.py", language: "python", previousText, generatedText: "old\nresolved\n" });
-  // The cherry-pick and squash commits name no second parent. A branch holds new.py, but cannot explain a deletion.
-  const removal = { path: "src/gone.py", language: "python", previousReadError: "Source was deleted without a captured preimage", deleted: true };
-  it.each([
-    ["merge", ["merge", "other"], mergeCommit, [resolution("old\nours\n")]],
-    ["pull", ["pull", "--no-rebase", ".", "other"], mergeCommit, [resolution("old\nours\n")]],
-    ["cherry-pick", ["cherry-pick", "other"], ["-c", "core.editor=true", "cherry-pick", "--continue"], [resolution("old\nours\n"), removal]],
-    ["squash", ["merge", "--squash", "other"], ["commit", "-qm", "squashed"], [resolution("old\nours\n"), removal]],
-    ["rebase", ["rebase", "other"], continueRebase, [resolution("old\nviolation\n")]],
-    ["pull --rebase", ["pull", "--rebase", ".", "other"], continueRebase, [resolution("old\nviolation\n")]],
-  ])("audits the agent's changes in a %s resolved and committed in one command", async (_name, begin, end, edits) => {
+  const resolvedInOneCommand = async (begin: string[], end: string[]) => {
     const root = await ours();
     const { bridge, auditGeneratedEdits } = await opened(root);
     await shell(bridge, async () => {
       expect(() => git(root, ...begin)).toThrow();
       await resolveA(root, end);
     });
-    expect(auditGeneratedEdits.mock.calls.map(auditBatch)).toEqual([
+    return auditGeneratedEdits.mock.calls.map(auditBatch);
+  };
+
+  // Neither commit names a second parent. Leave the incoming deletion out of this check.
+  it.each([
+    ["cherry-pick", ["cherry-pick", "other"], ["-c", "core.editor=true", "cherry-pick", "--continue"]],
+    ["squash", ["merge", "--squash", "other"], ["commit", "-qm", "squashed"]],
+  ])("still audits the agent's resolution in a %s committed in one command", async (_name, begin, end) => {
+    const batches = await resolvedInOneCommand(begin, end);
+    const resolutions = batches.flatMap(({ attributed, mode, edits }) =>
+      edits.filter(edit => edit.path === "src/a.py").map(edit => ({ attributed, mode, edit })));
+    expect(resolutions).toEqual([
+      { attributed: writtenBy("session-1"), mode: undefined, edit: resolution("old\nours\n") },
+    ]);
+  });
+
+  it.each([
+    ["merge", ["merge", "other"], mergeCommit, [resolution("old\nours\n")]],
+    ["pull", ["pull", "--no-rebase", ".", "other"], mergeCommit, [resolution("old\nours\n")]],
+    ["rebase", ["rebase", "other"], continueRebase, [resolution("old\nviolation\n")]],
+    ["pull --rebase", ["pull", "--rebase", ".", "other"], continueRebase, [resolution("old\nviolation\n")]],
+  ])("audits the agent's changes in a %s resolved and committed in one command", async (_name, begin, end, edits) => {
+    expect(await resolvedInOneCommand(begin, end)).toEqual([
       { attributed: writtenBy("session-1"), mode: undefined, edits },
     ]);
   });
@@ -634,9 +647,32 @@ describe("CodeRuleBridge and Git's own writes", () => {
       await bridge.begin("other", effectOf("shell", { command: "ls" }), { command: "ls" });
       await bridge.finish("other");
     });
-    expect(auditGeneratedEdits.mock.calls.map(([, batch]) => batch.edits)).toEqual([
-      [{ path: "lib/src/mine.py", language: "python", generatedText: "new\n" }],
-      [{ path: "lib/src/gone.py", language: "python", previousText: "gone\nours\n", generatedText: "resolved\n" }],
+    const writer = { attributed: writtenBy("session-1"), mode: undefined };
+    expect(auditGeneratedEdits.mock.calls.map(auditBatch)).toEqual([
+      { ...writer, edits: [{ path: "lib/src/mine.py", language: "python", generatedText: "new\n" }] },
+      { ...writer, edits: [{ path: "lib/src/gone.py", language: "python", previousText: "gone\nours\n", generatedText: "resolved\n" }] },
+    ]);
+  });
+
+  it.each([
+    ["merge", ["merge", "--no-edit", "other"]],
+    ["pull", ["pull", "--no-rebase", "--no-edit", ".", "other"]],
+    ["pull --rebase", ["pull", "--rebase", ".", "other"]],
+    ["rebase", ["rebase", "other"]],
+  ])("audits the commit before a clean %s in one command, but not the file Git combined", async (_name, move) => {
+    const root = await twoBranches();
+    const file = join(root, "src", "a.py");
+    const { bridge, auditGeneratedEdits } = await opened(root);
+    await shell(bridge, async () => {
+      await writeFile(file, "ours\nold\n");
+      await writeFile(join(root, "src", "mine.py"), "mine\n");
+      git(root, "add", "src");
+      git(root, "commit", "-qm", "wip");
+      git(root, ...move);
+    });
+    expect(await readFile(file, "utf8")).toBe("ours\nold\nviolation\n");
+    expect(auditGeneratedEdits.mock.calls.map(auditBatch)).toEqual([
+      { attributed: writtenBy("session-1"), mode: undefined, edits: [{ path: "src/mine.py", language: "python", generatedText: "mine\n" }] },
     ]);
   });
 

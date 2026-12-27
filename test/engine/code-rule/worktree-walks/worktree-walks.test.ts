@@ -9,7 +9,7 @@ import { sameObservation, TextRoom, WorktreeWalks, type ReadTurn, type WatcherWa
 import { StampTreeWatch } from "./support/stamp-tree-watch.js";
 import { counted } from "./support/worktree-walks-mocks.js";
 import { effectOf } from "../../../support/engine/tool-effects.js";
-import { attributed, audited, audits, awaitClockAfter, daemonOf, daemons, declaring, edits, git, holdListing, holdOpening, listings, opened, reads, registerWorktreeWalksCleanup, releases, repository, session, shell, texts, turn, within, type Rules, type Session } from "./support/worktree-walks-harness.js";
+import { attributed, audited, audits, awaitClockAfter, commanded, daemonOf, daemons, declaring, edits, git, holdListing, holdOpening, listings, opened, reads, registerWorktreeWalksCleanup, releases, repository, session, shell, texts, turn, within, type Rules, type Session } from "./support/worktree-walks-harness.js";
 
 vi.mock("../../../../src/engine/code-rule/walk-read-buffers.js", async importOriginal => (await import("./support/worktree-walks-mocks.js")).mockWalkReadBuffers(await importOriginal()));
 vi.mock("node:fs/promises", async importOriginal => (await import("./support/worktree-walks-mocks.js")).mockFsPromises(await importOriginal()));
@@ -495,6 +495,42 @@ describe("WorktreeWalks", () => {
     const edits = change.judged(two.name);
     const total = TWO_BRANCH_FILES.length;
     expect({ all, two }).toStrictEqual({ all: { name: two.name, total, first: total, edits }, two: { name: two.name, total, first: 2, edits } });
+  });
+
+  it("judges both writers as a fresh full walk does when a part saw the switch and commit during the command", async () => {
+    const { main, checkouts } = await repository([]);
+    await twoBranches(main);
+    const root = join(dirname(main), "w");
+    git(main, "worktree", "add", "--quiet", "-b", "w", root);
+    checkouts.push(root);
+    const takes = heldTakes(new WorktreeWalks({ gapMs: 0, textBytes: 2 * TWO_BRANCH_FILE_BYTES, takeWaitMs: UNREACHED_WAIT_MS }));
+    const parts = await session(main, checkouts, takes.walks);
+    const full = await session(main, checkouts, new WorktreeWalks({ gapMs: 0 }));
+    takes.hold();
+    let fresh: ReturnType<typeof holdOpening>;
+    await commanded([parts, full], root, async () => {
+      git(root, "switch", "--quiet", "two");
+      await writeFile(join(root, "src", "f0.py"), twoBranchText("f0", 2));
+      git(root, "commit", "-qm", "mine", "--", "src/f0.py");
+      await shell(parts.bridge, "other", () => undefined);
+      await takes.entered;
+      fresh = holdOpening(join(root, ".git"));
+    });
+    // Only the partial walk has seen the commit. The second writer acts outside both command windows.
+    await fresh!.entered;
+    const tick = join(dirname(main), "tick");
+    await writeFile(tick, "");
+    await awaitClockAfter(tick);
+    await writeFile(join(root, "src", "f1.py"), twoBranchText("f1", 3));
+    fresh!.release();
+    takes.release();
+    await turn(full, parts);
+    const result = (seer: Session) => judgedEdits(seer).sort((a, b) => a.path.localeCompare(b.path));
+    expect(result(full)).toStrictEqual([
+      { path: "../w/src/f0.py", attribution: "writer", previousText: twoBranchText("f0", 1), generatedText: twoBranchText("f0", 2) },
+      { path: "../w/src/f1.py", attribution: "unattributed", previousText: twoBranchText("f1", 1), generatedText: twoBranchText("f1", 3) },
+    ]);
+    expect(result(parts)).toStrictEqual(result(full));
   });
 
   it.each(["before", "during"])("checks the first merge by a command begun %s the walk that read its commit, taken after the command", async when => {

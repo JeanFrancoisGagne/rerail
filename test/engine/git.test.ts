@@ -372,7 +372,9 @@ describe("gitHead and commitGitWroteSince", () => {
     const two = (await gitHead(root))!;
     git(root, "commit", "--quiet", "--allow-empty", "--amend", "-m", "two again");
     const committed = (await gitHead(root))!;
-    expect(await commitGitWroteSince(root, seed)).toEqual({ sources: [], commitsMade: [committed, two] });
+    const commits = await commitGitWroteSince(root, seed);
+    expect(commits.sources).toEqual([]);
+    expect(new Set(commits.commitsMade)).toEqual(new Set([committed, two]));
     git(root, "reset", "--quiet", "--soft", seed);
     expect(await commitGitWroteSince(root, committed)).toEqual({ sources: [seed], commitsMade: [] });
     // A commit after the move does not hide it, nor take its place.
@@ -383,13 +385,17 @@ describe("gitHead and commitGitWroteSince", () => {
     git(root, "reset", "--quiet", "--soft", two);
     git(root, "commit", "--quiet", "--allow-empty", "-m", "four");
     const four = (await gitHead(root))!;
-    expect(await commitGitWroteSince(root, committed)).toEqual({ sources: [two], commitsMade: [four, three] });
+    const reset = await commitGitWroteSince(root, committed);
+    expect(reset.sources).toEqual([two]);
+    expect(new Set(reset.commitsMade)).toEqual(new Set([four, three]));
     // Only the first part is still in reach. The next commit is the agent's, even as a merge's first parent.
     const lost = "0".repeat(40);
     expect(await commitGitWroteSince(root, lost, { firstPart: two })).toEqual({ sources: [two], commitsMade: [four] });
     git(root, "merge", "--no-ff", "--no-commit", committed);
     git(root, "commit", "--quiet", "--no-edit");
-    expect(await commitGitWroteSince(root, lost, { firstPart: two })).toEqual({ sources: [two, committed], commitsMade: [await gitHead(root), four] });
+    const merge = await commitGitWroteSince(root, lost, { firstPart: two });
+    expect(merge.sources).toEqual([two, committed]);
+    expect(new Set(merge.commitsMade)).toEqual(new Set([await gitHead(root), four]));
   });
 
   it("goes by HEAD's newest move for a checkout not seen before, and answers HEAD where the reflog cannot show the moves", async () => {

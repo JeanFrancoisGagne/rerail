@@ -424,17 +424,36 @@ async function groupVerdicts(discovery: SourceDiscovery, checkout: string, named
   };
   const { written, before, unmerged } = ask.view;
   const commits = new Set(written.sources);
+  if (written.carried) {
+    for (const source of written.sources) written.carried.get(source)?.forEach(id => commits.add(id));
+  }
   if (before !== undefined) commits.add(before);
   const blobAsk = { commits, sides: written.sources.length, unmerged, index: ask.index };
   const revisions = named.map(({ path }) => gitRevisions(path, blobAsk));
   await discovery.git.run(signal => readGitBlobGroups(checkout, revisions, take, { ...GIT_BLOB_LIMITS, signal }));
   return made;
 }
+/** A clean merge or replay can write bytes neither side had. Keep its result for those files, but look through
+ * it for a blob or deletion carried unchanged from a commit the command made. */
+function fileView(view: GitView, path: string): GitView {
+  const { written, blobs } = view;
+  if (!written.carried) return view;
+  const at = (id: string) => blobs.get(`${id}:./${path}`);
+  const sources = written.sources.filter(id => {
+    const result = at(id);
+    return !written.carried?.get(id)?.some(input => {
+      const original = at(input);
+      return original === result || (original !== undefined && result?.equals(original));
+    });
+  });
+  return { ...view, written: { ...written, sources } };
+}
+
 /** Puts `change`'s verdict from each of `views` in the set of the same stop, and notes whether a conflict wrote it. */
 function addVerdicts(made: GroupVerdicts, views: readonly GitView[], change: CheckoutEdit, verdictOf: VerdictOf): void {
   made.conflicted ||= conflictedByGit(views[0]!, change.path, change.prior);
   views.forEach((view, at) => {
-    const verdict = verdictOf(view, change);
+    const verdict = verdictOf(fileView(view, change.path), change);
     if (verdict !== undefined) made.verdicts[at]!.set(change.edit.path, verdict);
   });
 }

@@ -1616,6 +1616,8 @@ const COMMIT_SUBJECT = /^commit(?: \([^)]*\))?: /u;
 export interface GitLastWrite {
   /** The trees Git could have taken a file from, the side it started on first. A commit alone writes no files. */
   readonly sources: readonly string[];
+  /** A clean result proves a Git write only for files it did not carry unchanged from these interval commits. */
+  readonly carried?: ReadonlyMap<string, readonly string[]>;
   /** A branch pointing at one of these can hold the command's own work, not evidence of a restore. */
   readonly commitsMade: readonly string[];
 }
@@ -1669,31 +1671,59 @@ function inputsOf(log: readonly HeadMove[], at: number, resolving: boolean): rea
   return resolving ? [] : replayInputs(log, at);
 }
 
-/**
- * Follow the moves oldest first. For each commit made in this interval keep the trees its files came from. When a
- * later move names that commit, even as one side of a merge or replay, the commit itself cannot prove a Git write.
- */
-function lastWrite(log: readonly HeadMove[], since: number, fallback: readonly string[]): GitLastWrite {
+/** A merge starts on its first parent, whatever action Git recorded. For a run of clean picks compare the
+ * whole replay with the original tip and the tree Git started it on, not with a pick that already holds edits. */
+function cleanInputs(log: readonly HeadMove[], at: number): readonly string[] {
+  const move = log[at]!;
+  if (move.parents.length > 1 && move.parents[0] === log[at + 1]?.commit) return move.parents;
+  if (move.phase !== "pick") return [];
+  const start = replayStart(log, at);
+  if (start < 0 || log[start + 1] === undefined) return [];
+  return [log[start + 1]!.commit, log[start]!.commit];
+}
+
+/** Map each commit made in this interval back to the trees Git wrote before it. */
+function intervalCommits(log: readonly HeadMove[]) {
   const made = new Map<string, readonly string[]>();
+  const carried = new Map<string, readonly string[]>();
   const inputs = (ids: readonly string[]) => [...new Set(ids.flatMap(id => made.get(id) ?? [id]))];
+  const destination = (at: number): readonly string[] => {
+    const { commit } = log[at]!;
+    // A switch at the same tip leaves the command's files in place. A checkout back to a different tip writes it.
+    if (commit === log[at + 1]?.commit) return inputs([commit]);
+    const sides = cleanInputs(log, at);
+    const own = sides.filter(id => made.has(id));
+    if (own.length === 0) return [commit];
+    carried.set(commit, own);
+    const trees = [commit, ...inputs(sides)];
+    made.set(commit, trees);
+    return trees;
+  };
+  const written = (sources: readonly string[]): GitLastWrite => ({
+    sources, commitsMade: [...made.keys()], ...(carried.size > 0 ? { carried } : {}),
+  });
+  return { made, inputs, destination, written };
+}
+
+/** Follow the moves oldest first. A commit alone records the current sources without writing any files. */
+function lastWrite(log: readonly HeadMove[], since: number, fallback: readonly string[]): GitLastWrite {
+  const { made, inputs, destination, written } = intervalCommits(log);
   const before = log.slice(since, since + 1).map(move => move.commit);
-  let sources = before;
+  let sources: readonly string[] = before;
   let resolving = false;
   for (let at = since - 1; at >= 0; at -= 1) {
     const move = log[at]!;
     const sides = inputsOf(log, at, resolving);
     if (sides === undefined) {
       resolving = false;
-      // Changing branches at the same tip leaves the command's files in place. Going back to an earlier
-      // commit checks out its tree, even when the command made that commit too.
-      sources = move.commit === log[at + 1]?.commit ? inputs([move.commit]) : [move.commit];
+      sources = destination(at);
     } else {
       resolving = move.phase !== undefined && move.phase !== "finish";
       if (sides.length > 0) sources = inputs(sides);
       made.set(move.commit, sources);
     }
   }
-  return { sources: sources === before ? fallback : sources, commitsMade: [...made.keys()].reverse() };
+  return written(sources === before ? fallback : sources);
 }
 
 /**
