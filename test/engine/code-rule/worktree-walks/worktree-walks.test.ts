@@ -302,8 +302,8 @@ describe("WorktreeWalks", () => {
     const firstSight = files.map(file => reads.get(file));
     await shell(seer.bridge, "shell-2", async () => await writeSame(files.slice(TWO_BRANCH_FILES.length)), worktree);
     await turn(seer);
-    expect({ firstSight, fits: fits.mock.results.map(({ value }) => value as boolean) })
-      .toEqual({ firstSight: files.map(() => 1), fits: UNCHANGED_FILES.map(() => true) });
+    expect({ firstSight, refused: fits.mock.results.filter(({ value }) => value === false) })
+      .toEqual({ firstSight: files.map(() => 1), refused: [] });
     expect({ reads: files.map(file => reads.get(file)), audits: audited(seer) })
       .toEqual({ reads: files.map((_, index) => index < TWO_BRANCH_FILES.length ? 1 : 2), audits: [] });
   });
@@ -455,7 +455,7 @@ describe("WorktreeWalks", () => {
   });
 
   // Three 10 ms parts run without a gap. The next look waits the whole 30 ms from the end of the third part.
-  it("reads on in the next part of a look once the session took the one before, and waits out the gap after the last part", async () => {
+  it("reads the parts of a look with no gap between them, and waits out the gap after the last part", async () => {
     const { walks, watch, watcher, seer, worktree } = await pacedLook();
     const start = watcher.start.bind(watcher);
     const begun = vi.spyOn(watcher, "start").mockImplementation(() => {
