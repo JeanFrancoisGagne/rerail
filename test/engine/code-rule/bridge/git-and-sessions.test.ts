@@ -597,6 +597,21 @@ describe("CodeRuleBridge and Git's own writes", () => {
     ]);
   });
 
+  it("checks the resolution in a worktree it first sees after a rebase finishes", async () => {
+    const root = await ours();
+    const worktree = join(root, "wt");
+    const checkouts = workingIn();
+    const { bridge, auditGeneratedEdits } = await opened(root, checkoutsAt(root, [worktree]), { checkouts });
+    await shell(bridge, async () => {
+      git(root, "worktree", "add", "--quiet", "-b", "mine", "wt");
+      expect(() => git(worktree, "rebase", "other")).toThrow();
+      await resolveA(worktree, continueRebase);
+      checkouts.register(worktree);
+    });
+    await bridge.settleWorktreeWalk();
+    expect(auditGeneratedEdits.mock.calls.flatMap(([, batch]) => batch.edits.map(edit => edit.path))).toEqual(["wt/src/a.py"]);
+  });
+
   // Each replay stops on a different file. The second stop must not make the first resolution Git's index write.
   it.each([1, 2])("audits both resolutions of a rebase continued twice in %i shell calls", async count => {
     const root = await ours();
