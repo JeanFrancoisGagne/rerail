@@ -2419,9 +2419,9 @@ function walkLost(discovery: SourceDiscovery, walk: WalkStart): Set<string> {
 }
 /** Keeps the `HEAD` and unmerged entries a walk read, those it keeps (`walkKeeps`), as what the next walk is judged from. */
 function keepWalkedGit(discovery: SourceDiscovery, walk: WalkStart, scan: SourceScan): void {
-  // A command's commit can already be visible while its files still wait for its result. Keep the earlier HEAD and
-  // conflict entries together until then. A checkout with no earlier reading still needs its first snapshot.
-  const pending = commandSinceApplied(discovery, walk) !== undefined;
+  // A command running when we read HEAD may already have committed the files left to its result. Keep the earlier
+  // snapshot for them. A command that started later still needs this reading as its own starting point.
+  const pending = walk.commandSince !== undefined;
   const keeps = (root: string): boolean => walkKeeps(discovery, walk, root) && !(pending && discovery.heads.has(root));
   keepEach(discovery.unmerged, walk.unmerged, keeps);
   // Kept after the audit: a checkout this walk was the first to pass is judged as one no walk has read (`stoppedByEntries`).
