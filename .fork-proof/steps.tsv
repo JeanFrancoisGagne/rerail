@@ -1,0 +1,2 @@
+build	900	-	bash "$STEP_FILES/verify-source.sh" HEAD && npm run build:js
+person	1500	build	mkdir -p "$HOME/.cache" && bash "$STEP_FILES/probe-at.sh" 2 merge-probe.mjs --root . --out "$HOME/.cache/merge-probe"
