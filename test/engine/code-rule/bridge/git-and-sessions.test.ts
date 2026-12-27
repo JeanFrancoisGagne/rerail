@@ -594,6 +594,21 @@ describe("CodeRuleBridge and Git's own writes", () => {
     ]);
   });
 
+  // Another command's result can see the merge commit before the command that made it reports its writes.
+  it("keeps the merge inputs for files left to the command that made the commit", async () => {
+    const root = await ours();
+    const { bridge, auditGeneratedEdits } = await opened(root);
+    await shell(bridge, async () => {
+      expect(() => git(root, "merge", "other")).toThrow();
+      await resolveA(root, mergeCommit);
+      await bridge.begin("shell-2", effectOf("shell", { command: "ls" }), { command: "ls" });
+      await bridge.finish("shell-2");
+    });
+    expect(auditGeneratedEdits.mock.calls.map(auditBatch)).toEqual([
+      { attributed: writtenBy("session-1"), mode: undefined, edits: [resolution("old\nours\n")] },
+    ]);
+  });
+
   it.each([
     ["merge", mergeCommit, "old\nours\n"],
     ["rebase", continueRebase, "old\nviolation\n"],
