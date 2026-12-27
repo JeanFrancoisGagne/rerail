@@ -1652,6 +1652,7 @@ function replayStart(log: readonly HeadMove[], at: number): number {
 
 /** A later pick, continuation or finish can already hold the first resolution. Keep the first pair of inputs. */
 function replayInputs(log: readonly HeadMove[], at: number): readonly string[] | undefined {
+  if (log[at]!.phase !== "continue") return undefined;
   const start = replayStart(log, at);
   if (start < 0) return undefined;
   const original = log[start + 1];
@@ -1665,8 +1666,7 @@ function inputsOf(log: readonly HeadMove[], at: number, resolving: boolean): rea
   if (move.subject.startsWith("commit (merge):")) return move.parents;
   if (COMMIT_SUBJECT.test(move.subject)) return [];
   if (move.phase === undefined || move.phase === "start") return undefined;
-  if (resolving) return [];
-  return move.phase === "continue" ? replayInputs(log, at) : undefined;
+  return resolving ? [] : replayInputs(log, at);
 }
 
 /**
