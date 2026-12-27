@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1690,7 +1690,7 @@
+   const destination = (at: number): readonly string[] => {
+     const { commit } = log[at]!;
+     // A switch at the same tip leaves the command's files in place. A checkout back to a different tip writes it.
+-    if (commit === log[at + 1]?.commit) return inputs([commit]);
++    if (commit === log[at + 1]?.commit) return [commit];
+     const sides = cleanInputs(log, at);
+     const own = sides.filter(id => made.has(id));
+     if (own.length === 0) return [commit];

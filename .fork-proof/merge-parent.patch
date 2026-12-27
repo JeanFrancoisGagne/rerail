@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1675,7 +1675,7 @@
+  * whole replay with the original tip and the tree Git started it on, not with a pick that already holds edits. */
+ function cleanInputs(log: readonly HeadMove[], at: number): readonly string[] {
+   const move = log[at]!;
+-  if (move.parents.length > 1 && move.parents[0] === log[at + 1]?.commit) return move.parents;
++  if (move.parents.length > 1 && move.parents[0] === log[at + 1]?.commit) return [];
+   if (move.phase !== "pick") return [];
+   const start = replayStart(log, at);
+   if (start < 0 || log[start + 1] === undefined) return [];

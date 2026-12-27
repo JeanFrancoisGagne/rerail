@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/tool-call-windows.ts
++++ b/src/engine/code-rule/tool-call-windows.ts
+@@ -121,7 +121,7 @@
+ 
+   /** Whether a command was open at the HEAD read, even if it finished before the reader took the result. */
+   commandAt(position: number): boolean {
+-    for (const call of this.#running.values()) if (call.command && call.startPosition <= position) return true;
++    for (const call of this.#running.values()) if (call.command) return true;
+     if (position === ToolCallWindows.position) return false;
+     return this.#finished.some(call => call.command && call.startPosition <= position && position < call.endPosition);
+   }

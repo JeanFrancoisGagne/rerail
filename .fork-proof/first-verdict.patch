@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -6276,7 +6276,7 @@
+     const standing = await this.#settledReading(discovery, checkout, named, first) ?? first;
+     // A re-sync outside the queue (a session folder walk's, or the next walk's as it starts) can let go of the checkout's
+     // worktree while Git is read here: what Git said is then no snapshot the session keeps of it (`walkKeeps`).
+-    if (!standing.view.pending && keepsSnapshot(discovery, walk, checkout)) keepFirstSnapshot(discovery, checkout, standing.view);
++    if (walkKeeps(discovery, walk, checkout)) keepFirstSnapshot(discovery, checkout, standing.view);
+     return standing.verdicts;
+   }
+ 

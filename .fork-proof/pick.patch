@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1679,7 +1679,7 @@
+   if (move.phase !== "pick") return [];
+   const start = replayStart(log, at);
+   if (start < 0 || log[start + 1] === undefined) return [];
+-  return [log[start + 1]!.commit, log[start]!.commit];
++  return [log[start]!.commit];
+ }
+ 
+ /** Map each commit made in this interval back to the trees Git wrote before it. */

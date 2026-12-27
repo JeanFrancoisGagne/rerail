@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1668,7 +1668,7 @@
+   if (move.subject.startsWith("commit (merge):")) return move.parents;
+   if (COMMIT_SUBJECT.test(move.subject)) return [];
+   if (move.phase === undefined || move.phase === "start") return undefined;
+-  return resolving ? [] : replayInputs(log, at);
++  return undefined;
+ }
+ 
+ /** A merge starts on its first parent, whatever action Git recorded. For a run of clean picks compare the

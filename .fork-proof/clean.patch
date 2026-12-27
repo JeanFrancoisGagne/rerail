@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1716,7 +1716,7 @@
+     const sides = inputsOf(log, at, resolving);
+     if (sides === undefined) {
+       resolving = false;
+-      sources = destination(at);
++      sources = [];
+     } else {
+       resolving = move.phase !== undefined && move.phase !== "finish";
+       if (sides.length > 0) sources = inputs(sides);

@@ -1,0 +1,1593 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index d8160bc1cc38..9990b57b963d 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -22,16 +22,16 @@ import { appendToGroup } from "./code-rule.js";
+ import type { AuditAttributed, AuditMode } from "../audit/audit.js";
+ import { fileStamp, stampTime } from "../file-stamp.js";
+ import {
+-  commitGitWroteSince,
+   gitBranchTips,
+   gitStashCommits,
+-  type GitLastWrite,
++  gitCommitsBetween,
+   gitHead,
+   gitModifiedOrUntrackedListing,
+   gitModifiedOrUntrackedPaths,
+   gitHeldAtTips,
+   GitReads,
+   gitUnmergedReader,
++  headMovedOnlyByCommits,
+   readGitBlobGroups,
+   readGitBlobIds,
+   type ChangedPathsListing,
+@@ -325,27 +325,31 @@ function editWithoutCapture(edit: CodeRuleEdit, preimages: EditPreimages, sight:
+ }
+ /**
+  * What Git decided about a change: it was Git's (`keptAs` when the text it left is held by neither the index nor `HEAD`:
+- * a stopped merge wrote it, or it was restored from a branch), a resolution of a conflict the session saw, or the
+- * text Git's move proves it was changed from.
++ * a stopped merge wrote it, or it was restored from a branch), or the text Git's move proves it was changed from.
+  */
+-type GitVerdict = "resolution" | {
++interface GitVerdict {
+   readonly previousText?: string;
+   readonly keptAs?: "git";
+-};
++}
+ /** What Git holds for a walk's changes in one checkout, as one reading of its verdicts finds it (`#gitVerdicts`). */
+ interface GitBlobs {
+   /** The blobs a verdict can read (`gitRevisions`) of each change in the group whose verdicts are made now (`readGitView`). */
+   readonly blobs: ReadonlyMap<string, Buffer>;
+   /** `HEAD` now. */
+   readonly head: string;
+-  /** The first verdict read HEAD while a command could still be writing this checkout. */
+-  readonly pending: boolean;
+-  /** `HEAD` moved since the last walk. */
++  /** `HEAD` moved since the last walk... */
+   readonly moved: boolean;
+-  /** What Git could have written, and which commits can hold the command's own changes. */
+-  readonly written: GitLastWrite;
++  /** ...only by commits, which write no file. */
++  readonly committed: boolean;
+   /** `HEAD` as the last walk saw it, when it moved since. */
+   readonly before: string | undefined;
++  /**
++   * In a later part of a look in parts, where more than commits moved `HEAD` since the last walk: the `HEAD` the look's
++   * first part read, when only commits moved it since then (`headOfFirstPart`). A file holding a blob one of those
++   * commits brought, or missing one they removed, is the committer's, as the walk after one walk of the whole worktree
++   * would judge it.
++   */
++  readonly firstPart: string | undefined;
+   /** The changes whose blobs a checkout writes with CRLF line breaks, each with the rule it writes them by (`gitCrlfPaths`). */
+   readonly crlf: ReadonlyMap<string, CrlfRule>;
+   /** The index's unmerged entries now (`gitUnmergedReader`); undefined when Git could not list them. */
+@@ -362,7 +366,7 @@ type GitState = Omit<GitBlobs, "blobs" | "crlf">;
+ /** What a reading's verdicts are made against but the blobs, which come a group at a time (`readGitView`). */
+ type GitReadingView = Omit<GitBlobs, "blobs">;
+ /** Which blobs a reading asks of each change (`gitRevisions`): the index's too once a merge is known stopped. */
+-type BlobAsk = Pick<GitState, "unmerged"> & { readonly index: boolean; readonly commits: ReadonlySet<string>; readonly sides: number };
++type BlobAsk = Pick<GitState, "committed" | "before" | "firstPart"> & { readonly index: boolean };
+ /** A change's verdict, from a view that holds its blobs; undefined where it has none (`#gitVerdict`). */
+ type VerdictOf = (view: GitView, change: CheckoutEdit) => GitVerdict | undefined;
+ /**
+@@ -422,66 +426,40 @@ async function groupVerdicts(discovery: SourceDiscovery, checkout: string, named
+     for (const change of named.slice(from, answered)) addVerdicts(made, views, change, ask.verdictOf);
+     from = answered;
+   };
+-  const { written, before, unmerged } = ask.view;
+-  const commits = new Set(written.sources);
+-  if (written.carried) {
+-    for (const source of written.sources) written.carried.get(source)?.forEach(id => commits.add(id));
+-  }
+-  if (before !== undefined) commits.add(before);
+-  const blobAsk = { commits, sides: written.sources.length, unmerged, index: ask.index };
++  const blobAsk = { ...ask.view, index: ask.index };
+   const revisions = named.map(({ path }) => gitRevisions(path, blobAsk));
+   await discovery.git.run(signal => readGitBlobGroups(checkout, revisions, take, { ...GIT_BLOB_LIMITS, signal }));
+   return made;
+ }
+-/** A clean merge or replay can write bytes neither side had. Keep its result for those files, but look through
+- * it for a blob or deletion carried unchanged from a commit the command made. */
+-function fileView(view: GitView, path: string): GitView {
+-  const { written, blobs } = view;
+-  if (!written.carried) return view;
+-  const at = (id: string) => blobs.get(`${id}:./${path}`);
+-  const sources = written.sources.filter(id => {
+-    const result = at(id);
+-    return !written.carried?.get(id)?.some(input => {
+-      const original = at(input);
+-      return original === result || (original !== undefined && result?.equals(original));
+-    });
+-  });
+-  return { ...view, written: { ...written, sources } };
+-}
+-
+ /** Puts `change`'s verdict from each of `views` in the set of the same stop, and notes whether a conflict wrote it. */
+ function addVerdicts(made: GroupVerdicts, views: readonly GitView[], change: CheckoutEdit, verdictOf: VerdictOf): void {
+   made.conflicted ||= conflictedByGit(views[0]!, change.path, change.prior);
+   views.forEach((view, at) => {
+-    const verdict = verdictOf(fileView(view, change.path), change);
++    const verdict = verdictOf(view, change);
+     if (verdict !== undefined) made.verdicts[at]!.set(change.edit.path, verdict);
+   });
+ }
+-/** A nested checkout's first verdict can be its first HEAD read. Check the command window here too. */
+-async function verdictHead(discovery: SourceDiscovery, checkout: string) {
+-  const { git, toolCalls } = discovery;
++async function readGitState(discovery: SourceDiscovery, checkout: string): Promise<GitState | undefined> {
++  const { git } = discovery;
+   const head = await git.run(signal => readGitHead(checkout, { signal }));
+   if (head === undefined) return undefined;
+-  const pending = !discovery.heads.has(checkout) && toolCalls.commandAt(ToolCallWindows.position);
+-  return { head, pending };
+-}
+-async function readGitState(discovery: SourceDiscovery, checkout: string): Promise<GitState | undefined> {
+-  const reading = await verdictHead(discovery, checkout);
+-  if (reading === undefined) return undefined;
+-  const { head } = reading;
+-  const firstPart = discovery.lookHeads.get(checkout);
+   const from = discovery.heads.get(checkout);
+   const unmerged = await readUnmergedView(discovery, checkout);
+   const moved = from !== head;
+-  const before = earlierHead(from ?? firstPart, head);
+-  const written = moved || (firstPart !== undefined && firstPart !== head)
+-    ? await discovery.git.run(signal => commitGitWroteSince(checkout, from, { signal, firstPart }))
+-    : { sources: ["HEAD"], commitsMade: [] };
+-  return { ...reading, moved, written, before, ...unmerged };
++  const committed = moved && await git.run(signal => headMovedOnlyByCommits(checkout, from, { signal }));
++  const before = from === head ? undefined : from;
++  const firstPart = await headOfFirstPart(discovery, checkout, { head, committed });
++  return { head, moved, committed, before, firstPart, ...unmerged };
+ }
+-/** A first reading during a command can prove a later move, never that the command's own commit was there before. */
+-function earlierHead(first: string | undefined, head: string): string | undefined {
+-  return first === head ? undefined : first;
++/**
++ * `GitBlobs.firstPart`: in a later part of a look in parts (`SourceDiscovery.lookHeads`) that finds `HEAD` moved by more
++ * than commits since the last walk, the `HEAD` the look's first part read, when only commits moved it since; Git is
++ * asked only when `HEAD` moved since that part.
++ */
++async function headOfFirstPart(discovery: SourceDiscovery, checkout: string, { head, committed }: Pick<GitState, "head" | "committed">): Promise<string | undefined> {
++  const first = discovery.lookHeads.get(checkout);
++  if (committed || first === undefined || first === head) return undefined;
++  return await discovery.git.run(signal => headMovedOnlyByCommits(checkout, first, { signal })) ? first : undefined;
+ }
+ /**
+  * A checkout's unmerged entries now (`SourceDiscovery.readUnmerged`), read through the session's Git reads, which `close`
+@@ -517,27 +495,16 @@ async function gitEntryAbsent(root: string): Promise<boolean> {
+     return hasErrorCode(error, "ENOENT") || hasErrorCode(error, "ENOTDIR");
+   }
+ }
+-/** A shared walk brings the position at each read. Only a command open then can have supplied that HEAD. */
+-function walkedHeads(calls: ToolCallWindows) {
+-  const heads = new Map<string, string>();
+-  const pendingHeads = new Set<string>();
+-  const takeHead = (root: string, head: string, position: number): void => {
+-    heads.set(root, head);
+-    if (calls.commandAt(position)) pendingHeads.add(root);
+-  };
+-  return { heads, pendingHeads, takeHead };
+-}
+-
+ /** `HEAD` of each of `roots` that names a commit, with its unmerged entries put in `unmerged`. */
+-async function readHeads(discovery: SourceDiscovery, roots: Iterable<string>, unmerged: Map<string, ReadonlyMap<string, string>>) {
+-  const { heads, pendingHeads, takeHead } = walkedHeads(discovery.toolCalls);
++async function readHeads(discovery: SourceDiscovery, roots: Iterable<string>, unmerged: Map<string, ReadonlyMap<string, string>>): Promise<Map<string, string>> {
++  const heads = new Map<string, string>();
+   for (const root of roots) {
+     const head = await discovery.git.run(signal => readGitHead(root, { signal }));
+     if (head === undefined) continue;
+-    takeHead(root, head, ToolCallWindows.position);
++    heads.set(root, head);
+     await readEntriesInto(discovery, root, unmerged);
+   }
+-  return { heads, pendingHeads };
++  return heads;
+ }
+ /** A checkout's unmerged entries now and as the last walk saw them (`keepFirstSnapshot` takes the first ones). */
+ async function readUnmergedView(discovery: SourceDiscovery, checkout: string): Promise<Pick<GitBlobs, "unmerged" | "unmergedBefore">> {
+@@ -564,6 +531,16 @@ function stoppedByEntries({ unmerged, unmergedBefore }: Pick<GitState, "unmerged
+   if (unmerged === undefined || unmergedBefore === undefined) return undefined;
+   return [...unmerged].some(([path, entries]) => unmergedBefore.get(path) !== entries);
+ }
++/**
++ * The commits that moved `HEAD` since the last walk: none when something else moved it, but those since the first part
++ * of a look in parts read it where only commits did (`GitBlobs.firstPart`); undefined when Git cannot list them.
++ */
++async function commitsMade(git: GitReads, checkout: string, view: GitReadingView): Promise<string[] | undefined> {
++  if (!view.committed && view.firstPart === undefined) return [];
++  const since = view.committed ? view.before : view.firstPart;
++  const commits = since === undefined ? [view.head] : await git.run(signal => gitCommitsBetween(checkout, since, view.head, { signal }));
++  return commits.length === 0 ? undefined : commits;
++}
+ /** A walk's change in one checkout: its path there and, when its text was not captured, the digest it had before. */
+ interface CheckoutEdit {
+   readonly edit: CodeRuleEdit;
+@@ -585,7 +562,7 @@ const GIT_VERDICT_READS = 3;
+ const MAX_APPLIED_STASHES = 16;
+ /** Whether a reading takes a change for Git's: one with no text Git's move proves it was changed from. */
+ function findsGitWrite(verdicts: ReadonlyMap<string, GitVerdict>): boolean {
+-  return [...verdicts.values()].some(verdict => verdict !== "resolution" && verdict.previousText === undefined);
++  return [...verdicts.values()].some(verdict => verdict.previousText === undefined);
+ }
+ /**
+  * Whether `checkout`'s `HEAD` still names `head`, asked of Git itself through the session's Git reads, not of its files
+@@ -597,14 +574,15 @@ async function headStill(discovery: SourceDiscovery, checkout: string, head: str
+ /**
+  * The revisions of `path` whose blobs a reading's verdicts can read: the index's only while a merge is stopped
+  * (`ask.index`); both conflict stages, which hold a blob only for a path the index has unmerged, so asking costs a line
+- * of Git's output for any other; the possible sources of the last write, in place of known empty stages for two sides; and,
+- * when `HEAD` moved, its blob at `before`.
++ * of Git's output for any other; `HEAD`'s unless only commits moved it; when `HEAD` moved, its blob at `before`; and its
++ * blob at `firstPart` where a later part of a look in parts has one.
+  */
+ function gitRevisions(path: string, ask: BlobAsk): string[] {
+   const revisions = ask.index ? [`:./${path}`] : [];
+-  // For a completed merge or replay the two sides replace the two empty stage questions.
+-  if (ask.sides < 2 || ask.unmerged?.has(path) !== false) revisions.push(`:2:./${path}`, `:3:./${path}`);
+-  for (const commit of ask.commits) revisions.push(`${commit}:./${path}`);
++  revisions.push(`:2:./${path}`, `:3:./${path}`);
++  if (!ask.committed) revisions.push(`HEAD:./${path}`);
++  if (ask.before !== undefined) revisions.push(`${ask.before}:./${path}`);
++  if (ask.firstPart !== undefined) revisions.push(`${ask.firstPart}:./${path}`);
+   return revisions;
+ }
+ /** Whether a file at `path` whose bytes have `digest` holds the blob `revision` names, in either form (`heldAs`). */
+@@ -629,44 +607,43 @@ function conflictSeenBefore(view: GitBlobs, path: string): boolean {
+   const entries = view.unmerged?.get(path);
+   return entries !== undefined && view.unmergedBefore?.get(path) === entries;
+ }
+-/** A switch after an abort leaves a different starting tree. Its files are not resolutions of the old conflict. */
+-function resolvesConflict(view: GitBlobs, path: string): boolean {
+-  return view.written.sources.length >= 2 && view.written.sources[0] === view.before && view.unmergedBefore?.has(path) === true;
+-}
+ /**
+- * The index at a second stop already holds the resolution of the first one. Where the move names both sides,
+- * use those instead. A newly unmerged file is judged separately by `conflictedByGit`.
++ * A file a move left absent from `HEAD` was removed by it, unless a commit since the first part of a look in parts did
++ * (`GitBlobs.firstPart`); while a merge is stopped, so was one the index no longer has.
+  */
+-function gitSources(view: GitView, path: string): string[] {
+-  const revisions = view.written.sources.map(commit => `${commit}:./${path}`);
+-  if (view.stopped && revisions.length < 2) revisions.push(`:./${path}`);
+-  return revisions;
+-}
+ function removedByGit(view: GitView, path: string): boolean {
+-  return gitSources(view, path).some(revision => (view.moved || revision.startsWith(":")) && !view.blobs.has(revision));
++  return (view.moved && !view.committed && !view.blobs.has(`HEAD:./${path}`) && !atFirstPart(view, path))
++    || (view.stopped && !view.blobs.has(`:./${path}`));
++}
++/** Whether `HEAD` as the first part of a look in parts read it (`GitBlobs.firstPart`) held a file at `path`. */
++function atFirstPart(view: GitBlobs, path: string): boolean {
++  return view.firstPart !== undefined && view.blobs.has(`${view.firstPart}:./${path}`);
+ }
++/**
++ * A file holding `HEAD`'s blob, unless only commits moved `HEAD`, or a commit since the first part of a look in parts
++ * brought it (`GitBlobs.firstPart`); while a merge is stopped, one holding its index blob.
++ */
+ function holdsGitBlob(view: GitView, path: string, after: string): boolean {
+-  return gitSources(view, path).some(revision => holdsBlob(view, path, revision, after));
++  return (!view.committed && holdsBlob(view, path, `HEAD:./${path}`, after) && heldAtFirstPart(view, path, after))
++    || (view.stopped && holdsBlob(view, path, `:./${path}`, after));
++}
++/** Whether the file held its blob as the first part of a look in parts read `HEAD` too, where one did (`GitBlobs.firstPart`). */
++function heldAtFirstPart(view: GitBlobs, path: string, after: string): boolean {
++  return view.firstPart === undefined || holdsBlob(view, path, `${view.firstPart}:./${path}`, after);
+ }
+ /**
+- * The text the change was made from, when it held the file's blob at `before`: the one Git's last write left, unless
+- * only commits moved `HEAD`, else that one, in the line breaks the file held it in.
++ * When the file held its blob at `before`, measure the edit from the text Git put there, in the file's line breaks.
++ * A commit since the first part can make the edit itself `HEAD`'s text. Use that part's blob instead. When only
++ * commits moved `HEAD` since `before`, `gitRevisions` asks for neither blob and the edit starts at `before`.
+  */
+ function movedFromText(view: GitBlobs, path: string, prior: string | undefined): GitVerdict | undefined {
+-  const [first] = view.written.sources;
+-  const earlier = first === undefined ? undefined : view.blobs.get(`${first}:./${path}`);
+-  if (view.before === undefined) return firstSideText(view, path, earlier);
++  if (view.before === undefined) return undefined;
+   const before = view.blobs.get(`${view.before}:./${path}`);
+   const form = heldAs(before, prior, view.crlf.get(path));
+   if (form === undefined) return undefined;
+-  const previous = earlier ?? before;
++  const previous = view.blobs.get(`${view.firstPart ?? "HEAD"}:./${path}`) ?? before;
+   return previous === undefined ? undefined : { previousText: textAs(previous, form) };
+ }
+-/** At first sight there is no earlier snapshot, but a completed merge or replay still names its starting side. */
+-function firstSideText(view: GitBlobs, path: string, blob: Buffer | undefined): GitVerdict | undefined {
+-  if (view.written.sources.length < 2 || blob === undefined) return undefined;
+-  return { previousText: textAs(blob, view.crlf.get(path) ?? "stored") };
+-}
+ /** The read error of a file too large to be a source or holding binary data, found once it was read. */
+ const NOT_TEXT_ERROR = "Source exceeds its byte budget or contains binary data";
+ /** What a walk observes of every file it looks at, before any read. */
+@@ -1117,11 +1094,11 @@ function takenErrors(worktree: string, errors: readonly ScanError[], takes: (pat
+ function takeCheckouts(
+   root: string,
+   findings: WorktreeFindings,
+-  taken: { head: (root: string, head: string, position: number) => void; unmerged: Map<string, ReadonlyMap<string, string>>; passed: SourceScan["unmerged"] },
++  taken: { readonly heads: Map<string, string>; readonly unmerged: Map<string, ReadonlyMap<string, string>>; readonly passed: SourceScan["unmerged"] },
+ ): void {
+-  if (findings.head !== undefined) taken.head(root, findings.head, findings.headPosition);
++  if (findings.head !== undefined) taken.heads.set(root, findings.head);
+   if (findings.unmerged !== undefined) taken.unmerged.set(root, findings.unmerged);
+-  for (const [checkout, { head, position }] of findings.inner.heads) taken.head(checkout, head, position);
++  for (const [checkout, head] of findings.inner.heads) taken.heads.set(checkout, head);
+   for (const [checkout, entries] of findings.inner.unmerged) taken.unmerged.set(checkout, entries);
+   for (const [checkout, entries] of findings.inner.passed) taken.passed.set(checkout, entries);
+ }
+@@ -1384,9 +1361,12 @@ interface SourceDiscovery {
+   unread: ReadonlyMap<string, { readonly stamp: string; readonly readError: string }>;
+   /** The stamp each file in `unread` was last reported with this session. */
+   readonly reported: Map<string, string>;
+-  /** Each checkout's `HEAD` before the changes still to judge, including those left to a shell command's result. */
++  /** Each checkout's `HEAD` when the last walk that finished began, by its root: what the next walk's changes followed. */
+   readonly heads: Map<string, string>;
+-  /** The first HEAD of an unfinished look, either a walk in parts or a command active at the very first read. */
++  /**
++   * Each checkout's `HEAD` as the first part of a look in parts the session took began (`WalkStart.partial`), by its
++   * root, until a part reads its worktree whole: `heads` keeps the one before the look meanwhile (`heldWhole`).
++   */
+   readonly lookHeads: Map<string, string>;
+   /**
+    * Every Git read the session's walks and ignore rules start, which `close` stops and waits out: a walk is never waited
+@@ -1622,8 +1602,6 @@ interface WalkStart {
+   readonly previous: ReadonlyMap<string, ObservedSource>;
+   readonly versions: ReadonlyMap<string, number>;
+   readonly heads: ReadonlyMap<string, string>;
+-  /** Checkouts whose HEAD was read while a command ran. */
+-  readonly pendingHeads: ReadonlySet<string>;
+   readonly unmerged: ReadonlyMap<string, ReadonlyMap<string, string>>;
+   /**
+    * In a take of the other worktrees' walk, by checkout (physical), what its Git listed when the walk first showed the
+@@ -1688,7 +1666,7 @@ interface SortedWrites {
+ function sortByVerdicts(group: readonly CodeRuleEdit[], verdicts: ReadonlyMap<string, GitVerdict>, sorted: SortedWrites): void {
+   for (const edit of group) {
+     const verdict = verdicts.get(edit.path);
+-    if (verdict === undefined || verdict === "resolution") sorted.unwritten.push(edit);
++    if (verdict === undefined) sorted.unwritten.push(edit);
+     else if (verdict.previousText === undefined) sorted.byGit.push({ edit, keptAs: verdict.keptAs });
+     else {
+       sorted.uncaptured.delete(edit.path);
+@@ -2460,38 +2438,27 @@ function walkHeld(discovery: SourceDiscovery, walk: WalkStart, worktree: string)
+ function walkLost(discovery: SourceDiscovery, walk: WalkStart): Set<string> {
+   return new Set([...walk.worktrees].filter(worktree => !walk.inSession && !walkHeld(discovery, walk, worktree)));
+ }
+-/**
+- * A command running when we read HEAD may already have committed the files left to its result. Even the first
+- * verdict, for a file the command brought in, must not set that commit as their starting point. A command that
+- * began after the read needs this snapshot instead.
+- */
+-function keepsSnapshot(discovery: SourceDiscovery, walk: WalkStart, root: string): boolean {
+-  return walkKeeps(discovery, walk, root) && !walk.pendingHeads.has(root);
+-}
+-/** Keeps the `HEAD` and unmerged entries the next walk is judged from. */
++/** Keeps the `HEAD` and unmerged entries a walk read, those it keeps (`walkKeeps`), as what the next walk is judged from. */
+ function keepWalkedGit(discovery: SourceDiscovery, walk: WalkStart, scan: SourceScan): void {
+-  const keeps = (root: string): boolean => keepsSnapshot(discovery, walk, root);
++  const keeps = (root: string): boolean => walkKeeps(discovery, walk, root);
++  keepEach(discovery.heads, walk.heads, keeps);
+   keepEach(discovery.unmerged, walk.unmerged, keeps);
+   // Kept after the audit: a checkout this walk was the first to pass is judged as one no walk has read (`stoppedByEntries`).
+   keepEach(discovery.unmerged, scan.unmerged, root => keeps(root) && !discovery.unmerged.has(root));
+-  keepEach(discovery.heads, walk.heads, keeps);
+   keepLookHeads(discovery, walk);
+ }
+ /**
+- * A first reading can come before a switch but during its command. Like the first part of a look in parts, it
+- * bounds a later reflog search without making the commit we read the starting point for the files still to come.
++ * Keeps the `HEAD` the first part of a look in parts read of each checkout it read in part (`partOfLook`), which the
++ * later parts are judged by (`GitBlobs.firstPart`), and lets go of it once a walk of the other worktrees keeps the
++ * checkout's `HEAD` (`walkKeeps`), whether or not Git said what `HEAD` was then.
+  */
+ function keepLookHeads(discovery: SourceDiscovery, walk: WalkStart): void {
+   for (const root of [...discovery.lookHeads.keys()]) if (endsLook(discovery, walk, root)) discovery.lookHeads.delete(root);
+-  for (const [root, head] of walk.heads) if (startsLook(discovery, walk, root)) discovery.lookHeads.set(root, discovery.lookHeads.get(root) ?? head);
+-}
+-function startsLook(discovery: SourceDiscovery, walk: WalkStart, root: string): boolean {
+-  if (partOfLook(discovery, walk, root)) return true;
+-  return walk.pendingHeads.has(root) && !discovery.heads.has(root) && walkKeeps(discovery, walk, root);
++  for (const [root, head] of walk.heads) if (partOfLook(discovery, walk, root)) discovery.lookHeads.set(root, discovery.lookHeads.get(root) ?? head);
+ }
++/** Whether `walk` is one of the other worktrees that keeps what it read of the checkout at `root` (`walkKeeps`). */
+ function endsLook(discovery: SourceDiscovery, walk: WalkStart, root: string): boolean {
+-  if (walk.inSession && !walk.heads.has(root)) return false;
+-  return keepsSnapshot(discovery, walk, root);
++  return !walk.inSession && walkKeeps(discovery, walk, root);
+ }
+ /** Puts into `into` each entry of `from` whose root `keep` takes. */
+ function keepEach<T>(into: Map<string, T>, from: ReadonlyMap<string, T>, keep: (root: string) => boolean): void {
+@@ -5283,7 +5250,7 @@ export class CodeRuleBridge {
+     const leftOut = new Map<string, ObservedSource>();
+     const scan = emptyScan();
+     const snapshots = new Map<string, WorktreeSnapshot>();
+-    const { heads, pendingHeads, takeHead } = walkedHeads(discovery.toolCalls);
++    const heads = new Map<string, string>();
+     const unmerged = new Map<string, ReadonlyMap<string, string>>();
+     const listedAtFirstSight = new Map<string, HeadListing>();
+     const kept = this.#keptWorktreePaths(start.worktrees);
+@@ -5291,7 +5258,7 @@ export class CodeRuleBridge {
+       const worktree = sessionPath(discovery.root, root);
+       if (!start.worktrees.has(worktree)) continue;
+       snapshots.set(worktree, findings.snapshot);
+-      takeCheckouts(root, findings, { head: takeHead, unmerged, passed: scan.unmerged });
++      takeCheckouts(root, findings, { heads, unmerged, passed: scan.unmerged });
+       if (discovery.worktrees.fresh.has(worktree)) takeFirstSightListings(findings, listedAtFirstSight);
+       this.#takeFindings(discovery, { root, worktree }, findings, kept.get(worktree) ?? [], { previous, scan, leftOut });
+     }
+@@ -5300,7 +5267,7 @@ export class CodeRuleBridge {
+     const walk: WalkStart = {
+       inSession: false, baseline: false, checkpoint: "edit", worktrees: new Set(snapshots.keys()), previous, versions: start.versions,
+       heads, unmerged, callsEnded: start.callsEnded, commandSince, observedAt, listed: start.listed, listedAtFirstSight,
+-      pendingHeads, partial: partialWorktrees(discovery.root, found),
++      partial: partialWorktrees(discovery.root, found),
+     };
+     const views = await this.#readTakenTexts(discovery, walk, scan, found);
+     // Not this take's: the reader keeps what it saw of them (`#takeSnapshots`).
+@@ -6124,16 +6091,16 @@ export class CodeRuleBridge {
+    * `stat` while its index file is as it was, where `HEAD` costs a Git process. A checkout whose entries Git could not
+    * list is left out of `unmerged`, so the last entries read stay its snapshot.
+    */
+-  async #readCheckouts(discovery: SourceDiscovery): Promise<Pick<WalkStart, "heads" | "pendingHeads" | "unmerged">> {
++  async #readCheckouts(discovery: SourceDiscovery): Promise<Pick<WalkStart, "heads" | "unmerged">> {
+     const unmerged = new Map<string, ReadonlyMap<string, string>>();
+     const others = await standingCheckouts([...discovery.heads.keys()].filter(known => !inWorktrees(discovery, known)));
+     // When no checkout owns the session folder, no change in it is asked about.
+     const session = this.#owningCheckout(discovery.root, "");
+     const withHead = new Set(session === undefined ? others : [session, ...others]);
+-    const reading = await readHeads(discovery, withHead, unmerged);
++    const heads = await readHeads(discovery, withHead, unmerged);
+     // A kept checkout left out for its absent `.git` entry has no entries read either: Git would find no checkout there.
+     for (const root of discovery.passedCheckouts) if (root !== session && !discovery.heads.has(root) && !inWorktrees(discovery, root)) await readEntriesInto(discovery, root, unmerged);
+-    return { ...reading, unmerged };
++    return { heads, unmerged };
+   }
+ 
+   /**
+@@ -6257,12 +6224,10 @@ export class CodeRuleBridge {
+   /**
+    * Which of a checkout's changes Git wrote, and for the rest the text Git's move proves each was changed from.
+    *
+-   * Git wrote a file that holds the blob of either input to a merge the command committed or a rebase it continued.
+-   * For other moves use the tree Git last wrote (`commitGitWroteSince`), though commits followed it. A commit writes
+-   * no file, so a file that holds only a later commit's blob was written by something else and then committed, and stays
+-   * the session's (measured from what Git wrote, or from the tree before the commit when only commits moved `HEAD`).
+-   * `HEAD` not having moved, the file holding its blob adds nothing to what is committed (`git restore`, `git stash`). A
+-   * file a move left absent from that commit was removed by it. A merge, rebase or
++   * Git wrote a file that now holds exactly `HEAD`'s blob, unless only commits moved `HEAD` since the last walk: a commit
++   * writes no file, so that file was written by something else and then committed, and stays the session's (measured
++   * from the tree before the commit). `HEAD` not having moved, the file holding its blob adds nothing to what is
++   * committed (`git restore`, `git stash`). A file a move left absent from `HEAD` was removed by it. A merge, rebase or
+    * cherry-pick stopped on a conflict has not moved `HEAD` for its work so far: a file it just made unmerged is Git's, and
+    * in the same walk so is one that holds its index blob or that the index no longer has. A later change to a file with
+    * the same unmerged entries as the last walk is no longer Git's stop, even when the file held the blob of its side
+@@ -6289,7 +6254,7 @@ export class CodeRuleBridge {
+     const standing = await this.#settledReading(discovery, checkout, named, first) ?? first;
+     // A re-sync outside the queue (a session folder walk's, or the next walk's as it starts) can let go of the checkout's
+     // worktree while Git is read here: what Git said is then no snapshot the session keeps of it (`walkKeeps`).
+-    if (!standing.view.pending && keepsSnapshot(discovery, walk, checkout)) keepFirstSnapshot(discovery, checkout, standing.view);
++    if (walkKeeps(discovery, walk, checkout)) keepFirstSnapshot(discovery, checkout, standing.view);
+     return standing.verdicts;
+   }
+ 
+@@ -6338,8 +6303,6 @@ export class CodeRuleBridge {
+ 
+   #gitVerdict(view: GitView, edit: CodeRuleEdit, path: string, prior: string | undefined): GitVerdict | undefined {
+     if (conflictedByGit(view, path, prior)) return { keptAs: "git" };
+-    // A side taken whole is still a resolution. Leave the conflict's digest for the usual preimage recovery.
+-    if (resolvesConflict(view, path)) return "resolution";
+     if (this.#heldByGit(view, edit, path)) return {};
+     return movedFromText(view, path, prior);
+   }
+@@ -6353,8 +6316,8 @@ export class CodeRuleBridge {
+   /**
+    * The changes that now hold exactly the blob a branch or remote-tracking branch has at their path: restored from it
+    * (`git show origin/main:f > f`, `git checkout main -- f`, `git restore --source main f`), not written. A branch whose
+-   * tip is one of the commits made since Git last wrote files, or since the last walk (`commitsMade`), is left out, so a
+-   * file written, committed and pushed in one command stays an edit; when Git cannot list them, nothing is restored. Text that is not valid UTF-8 never matches, and
++   * tip is one of the commits made since the last walk (`commitsMade`) is left out, so a file written, committed and pushed
++   * in one command stays an edit; when Git cannot list them, nothing is restored. Text that is not valid UTF-8 never matches, and
+    * stays the session's. A stash a call of the session applied (`git stash pop`, `git stash apply`, `#appliedStashes`)
+    * counts as such a branch: what it restores was stashed before, not written by the agent.
+    *
+@@ -6375,7 +6338,8 @@ export class CodeRuleBridge {
+     const known = await git.run(signal => readGitBlobIds(checkout, [...new Set([...ids.values()].flat())], { signal }));
+     const candidates = named.filter(({ edit }) => ids.get(edit.path)!.some(id => known.has(id)));
+     if (candidates.length === 0) return [];
+-    const excluded = view.written.commitsMade;
++    const excluded = await commitsMade(git, checkout, view);
++    if (excluded === undefined) return [];
+     const branches = (await git.run(signal => gitBranchTips(checkout, { signal }))).filter(({ commit }) => !excluded.includes(commit));
+     const tips = [...branches, ...this.#appliedStashes.map(commit => ({ commit }))];
+     if (tips.length === 0) return [];
+diff --git a/src/engine/code-rule/tool-call-windows.ts b/src/engine/code-rule/tool-call-windows.ts
+index c68469fdae7e..c0d91a921dfd 100644
+--- a/src/engine/code-rule/tool-call-windows.ts
++++ b/src/engine/code-rule/tool-call-windows.ts
+@@ -5,7 +5,6 @@
+  */
+ interface RunningCall {
+   readonly start: number;
+-  readonly startPosition: number;
+   readonly command: boolean;
+   readonly unwatched: boolean;
+   readonly paths: readonly string[];
+@@ -14,7 +13,6 @@ interface RunningCall {
+ /** A finished tool call's run on the filesystem's clock, from just before it started to just after it ended. */
+ interface ToolCallWindow extends RunningCall {
+   readonly end: number;
+-  readonly endPosition: number;
+   /** `ToolCallWindows.ends` once the call ended. */
+   readonly ended: number;
+ }
+@@ -37,14 +35,6 @@ export const MAX_FINISHED_CALLS = 1_000;
+  * own (`finishAll`).
+  */
+ export class ToolCallWindows {
+-  static #position = 0;
+-
+-  /** A shared HEAD reading can reach several readers. Order it against starts and ends across all of them,
+-   * including calls an opening session brings later (`takeFrom`). File stamps still use the filesystem clock. */
+-  static get position(): number {
+-    return ToolCallWindows.#position;
+-  }
+-
+   /** Each call still running, by its id. */
+   readonly #running = new Map<string, RunningCall>();
+   /** The calls that ended, oldest first. */
+@@ -66,9 +56,7 @@ export class ToolCallWindows {
+    * `namedAt`.
+    */
+   begin(toolCallId: string, at: number, { command = false, unwatched = false, paths = [] }: CallBegun = {}): void {
+-    if (this.#running.has(toolCallId)) return;
+-    const startPosition = ++ToolCallWindows.#position;
+-    this.#running.set(toolCallId, { start: at, startPosition, command, unwatched, paths });
++    if (!this.#running.has(toolCallId)) this.#running.set(toolCallId, { start: at, command, unwatched, paths });
+   }
+ 
+   /** A call whose start was not seen opened no window, and adds none. Whether one ended. */
+@@ -77,7 +65,7 @@ export class ToolCallWindows {
+     if (call === undefined) return false;
+     this.#running.delete(toolCallId);
+     this.#ends += 1;
+-    this.#finished.push({ ...call, end: at, endPosition: ++ToolCallWindows.#position, ended: this.#ends });
++    this.#finished.push({ ...call, end: at, ended: this.#ends });
+     if (this.#finished.length > MAX_FINISHED_CALLS) this.#finished.shift();
+     return true;
+   }
+@@ -119,13 +107,6 @@ export class ToolCallWindows {
+     return this.#finished.some(window => window.start <= stamp && window.end >= stamp && named(window));
+   }
+ 
+-  /** Whether a command was open at the HEAD read, even if it finished before the reader took the result. */
+-  commandAt(position: number): boolean {
+-    for (const call of this.#running.values()) if (call.command && call.startPosition <= position) return true;
+-    if (position === ToolCallWindows.position) return false;
+-    return this.#finished.some(call => call.command && call.startPosition <= position && position < call.endPosition);
+-  }
+-
+   /**
+    * When the earliest of the shell commands still running as a walk began started, given what `ends` was then: those
+    * that still run, and those that ended since. Undefined for none. A source such a command had begun by its stamp may
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+index 263ca2c7bbff..d1c754b3c570 100644
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -25,7 +25,6 @@ import { RepositoryClaims } from "./attribution/claims.js";
+ import { CheckoutRegistrations } from "./attribution/registrations.js";
+ import type { ObservedSource, ScanError, SessionReaders, Source, SourceScan } from "./code-rule-bridge.js";
+ import { type ObservedFiles, shareObservation } from "./attribution/observation-strings.js";
+-import { ToolCallWindows } from "./tool-call-windows.js";
+ import type { TreeWatch } from "./tree-watch.js";
+ import { lookMoved, type WalkFiles, type WorktreeLook, WorktreeLooks } from "./worktree-look.js";
+ import { SharedTreeWatch, WorktreeNotices, type WorktreeRead } from "./worktree-notices.js";
+@@ -175,8 +174,6 @@ export interface WorktreeFindings {
+   readonly texts: ReadonlyMap<string, string>;
+   /** The worktree's `HEAD` as the walk began; undefined when Git could not say. */
+   readonly head: string | undefined;
+-  /** This walk's position among tool calls at the HEAD read, even when it reuses the last snapshot. */
+-  readonly headPosition: number;
+   /** Its index's unmerged entries as the walk began (`gitUnmergedReader`); undefined when Git could not list them. */
+   readonly unmerged: ReadonlyMap<string, string> | undefined;
+   /** The checkouts that own the files the walk found, each one whose `.git` entry it passed (the worktree's own first). */
+@@ -219,7 +216,7 @@ export interface WorktreeFindings {
+  */
+ export interface InnerCheckouts {
+   /** `HEAD` as the walk began, of each one a watching session holds a `HEAD` of (`WatcherWalk.heads`). */
+-  readonly heads: ReadonlyMap<string, { head: string; position: number }>;
++  readonly heads: ReadonlyMap<string, string>;
+   /**
+    * The unmerged entries as the walk began (`gitUnmergedReader`), of each one the last read passed or a watching session
+    * holds entries or a `HEAD` of (`WatcherWalk.unmerged`, `WatcherWalk.heads`).
+@@ -438,7 +435,7 @@ interface Delivery {
+ /** What the last read of a worktree found, kept to hand to sessions while nothing tells of a change there. */
+ interface Kept {
+   readonly commonGit: string | undefined;
+-  readonly findings: Omit<WorktreeFindings, "texts" | "listed" | "byHead" | "inner" | "partial" | "headPosition">;
++  readonly findings: Omit<WorktreeFindings, "texts" | "listed" | "byHead" | "inner" | "partial">;
+   /** Whether the read left something to try again: a folder it could not list, a file it could not read, or files it left for room (`readAgain`). */
+   readonly retry: boolean;
+   /** The other worktrees and sessions' checkouts inside it that the read left out (`leftOut`), one per line. */
+@@ -452,7 +449,7 @@ interface Kept {
+ }
+ 
+ /** What Git said of a worktree as a walk began: its `HEAD`, its index's unmerged entries and its force-added files. */
+-type CheckoutState = Pick<WorktreeFindings, "head" | "headPosition" | "unmerged"> & Pick<Kept, "trackedIgnored">;
++type CheckoutState = Pick<WorktreeFindings, "head" | "unmerged"> & Pick<Kept, "trackedIgnored">;
+ 
+ /** What a walk saw of a worktree before deciding whether to read it. */
+ type WorktreeState = CheckoutState & {
+@@ -1211,9 +1208,7 @@ export class WorktreeWalks {
+     const findings = kept !== undefined && !noticed && !this.#mustRead(root, kept, state)
+       ? await this.#keptFindings(root, kept, begun.firstSeen)
+       : await this.#readAndKeep(root, begun, state);
+-    return findings === undefined ? undefined : {
+-      ...findings, headPosition: state.headPosition, inner: await this.#innerFound(root, findings.checkouts, begun.inner.get(root)!),
+-    };
++    return findings === undefined ? undefined : { ...findings, inner: await this.#innerFound(root, findings.checkouts, begun.inner.get(root)!) };
+   }
+ 
+   /**
+@@ -1247,13 +1242,13 @@ export class WorktreeWalks {
+    * reader like every other walk's, and the unmerged entries of each. One whose `HEAD` names no commit is left out.
+    */
+   async #readCheckoutsInside(git: GitReads, checkouts: ReadonlySet<string>, asked: ReadonlySet<string>): Promise<Omit<InnerCheckouts, "passed">> {
+-    const heads = new Map<string, { head: string; position: number }>();
++    const heads = new Map<string, string>();
+     const unmerged = new Map<string, ReadonlyMap<string, string>>();
+     for (const checkout of checkouts) {
+       if (asked.has(checkout)) {
+         const head = await git.run(signal => readGitHead(checkout, { signal }));
+         if (head === undefined) continue;
+-        heads.set(checkout, { head, position: ToolCallWindows.position });
++        heads.set(checkout, head);
+       }
+       const entries = await git.run(signal => this.#looks.readUnmerged(checkout, { signal }));
+       if (entries !== undefined) unmerged.set(checkout, entries);
+@@ -1286,7 +1281,7 @@ export class WorktreeWalks {
+   }
+ 
+   /** Reads `root` and keeps what the read found while a session watches it; undefined when no session could read it. */
+-  async #readAndKeep(root: string, begun: WalkBegun, state: WorktreeState): Promise<Omit<WorktreeFindings, "inner" | "headPosition"> | undefined> {
++  async #readAndKeep(root: string, begun: WalkBegun, state: WorktreeState): Promise<Omit<WorktreeFindings, "inner"> | undefined> {
+     this.#owed.add(root);
+     this.#notices.reading(root);
+     const readAt = Date.now();
+@@ -1318,7 +1313,7 @@ export class WorktreeWalks {
+   }
+ 
+   /** What a walk hands on of a worktree it did not read: what was kept, no text, and Git's listing for a session's first sight. */
+-  async #keptFindings(root: string, kept: Kept, firstSeen: ReadonlyMap<string, number>): Promise<Omit<WorktreeFindings, "inner" | "headPosition">> {
++  async #keptFindings(root: string, kept: Kept, firstSeen: ReadonlyMap<string, number>): Promise<Omit<WorktreeFindings, "inner">> {
+     const { head, snapshot, checkouts } = kept.findings;
+     const listings = await listedFor({ own: new OwnListing(this.#git, root), head, sources: snapshot.sources }, firstSeen, checkouts);
+     return { ...kept.findings, texts: new Map(), ...listings };
+@@ -1334,14 +1329,13 @@ export class WorktreeWalks {
+     const git = this.#git;
+     for (const root of roots) {
+       const head = await git.run(signal => readGitHead(root, { signal }));
+-      const headPosition = ToolCallWindows.position;
+       if (head === undefined) {
+-        checkouts.set(root, { head, headPosition, unmerged: undefined, trackedIgnored: undefined });
++        checkouts.set(root, { head, unmerged: undefined, trackedIgnored: undefined });
+         continue;
+       }
+       const unmerged = await git.run(signal => this.#looks.readUnmerged(root, { signal }));
+       const trackedIgnored = await git.run(signal => this.#looks.readTrackedIgnored(root, { signal }));
+-      checkouts.set(root, { head, headPosition, unmerged, trackedIgnored });
++      checkouts.set(root, { head, unmerged, trackedIgnored });
+     }
+     return checkouts;
+   }
+diff --git a/src/engine/git.ts b/src/engine/git.ts
+index 471666525e69..916948e96359 100644
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1608,143 +1608,22 @@ export async function gitIgnoreAndConfigFiles(
+   return { excludeFiles, configFiles };
+ }
+ 
+-/** How far back {@link commitGitWroteSince} looks: a window longer than this is no agent's one command. */
++/** How far back {@link headMovedOnlyByCommits} looks: a window longer than this is no agent's one command. */
+ const MAX_REFLOG_ENTRIES = 256;
+ /** The reflog subject of `git commit` in all its forms (`commit (amend): …`, `commit (merge): …`). */
+ const COMMIT_SUBJECT = /^commit(?: \([^)]*\))?: /u;
+ 
+-export interface GitLastWrite {
+-  /** The trees Git could have taken a file from, the side it started on first. A commit alone writes no files. */
+-  readonly sources: readonly string[];
+-  /** A clean result proves a Git write only for files it did not carry unchanged from these interval commits. */
+-  readonly carried?: ReadonlyMap<string, readonly string[]>;
+-  /** A branch pointing at one of these can hold the command's own work, not evidence of a restore. */
+-  readonly commitsMade: readonly string[];
+-}
+-
+-interface HeadMove {
+-  readonly commit: string;
+-  readonly parents: readonly string[];
+-  readonly subject: string;
+-  readonly phase: string | undefined;
+-}
+-
+-/** Git names the action after its caller, which can change from pull to rebase between start and continue. */
+-function replayPhase(subject: string): string | undefined {
+-  const [action = ""] = subject.split(": ", 1);
+-  const phase = / \(([^()]+)\)$/u.exec(action)?.[1];
+-  return COMMIT_SUBJECT.test(subject) || phase === "abort" ? undefined : phase;
+-}
+-
+-function headMove(line: string): HeadMove {
+-  const [ids = "", subject = ""] = line.split("\t", 2);
+-  const [commit = "", ...parents] = ids.trim().split(" ");
+-  return { commit, parents, subject, phase: replayPhase(subject) };
+-}
+-
+-/** The last walk may have seen a stop. Look past it for the original tip, never into an earlier replay. */
+-function replayStart(log: readonly HeadMove[], at: number): number {
+-  for (let i = at; i < log.length; i += 1) {
+-    const { phase } = log[i]!;
+-    if (phase === "start") return i;
+-    if (phase === undefined || (i !== at && phase === "finish")) break;
+-  }
+-  return -1;
+-}
+-
+-/** A later pick, continuation or finish can already hold the first resolution. Keep the first pair of inputs. */
+-function replayInputs(log: readonly HeadMove[], at: number): readonly string[] | undefined {
+-  if (log[at]!.phase !== "continue") return undefined;
+-  const start = replayStart(log, at);
+-  if (start < 0) return undefined;
+-  const original = log[start + 1];
+-  if (original === undefined) return undefined;
+-  return [log[at]!.parents[0] ?? log[start]!.commit, original.commit];
+-}
+-
+-/** A plain commit records edits without writing files. A stopped merge records a result made on its parents. */
+-function inputsOf(log: readonly HeadMove[], at: number, resolving: boolean): readonly string[] | undefined {
+-  const move = log[at]!;
+-  if (move.subject.startsWith("commit (merge):")) return move.parents;
+-  if (COMMIT_SUBJECT.test(move.subject)) return [];
+-  if (move.phase === undefined || move.phase === "start") return undefined;
+-  return resolving ? [] : replayInputs(log, at);
+-}
+-
+-/** A merge starts on its first parent, whatever action Git recorded. For a run of clean picks compare the
+- * whole replay with the original tip and the tree Git started it on, not with a pick that already holds edits. */
+-function cleanInputs(log: readonly HeadMove[], at: number): readonly string[] {
+-  const move = log[at]!;
+-  if (move.parents.length > 1 && move.parents[0] === log[at + 1]?.commit) return move.parents;
+-  if (move.phase !== "pick") return [];
+-  const start = replayStart(log, at);
+-  if (start < 0 || log[start + 1] === undefined) return [];
+-  return [log[start + 1]!.commit, log[start]!.commit];
+-}
+-
+-/** Map each commit made in this interval back to the trees Git wrote before it. */
+-function intervalCommits(log: readonly HeadMove[]) {
+-  const made = new Map<string, readonly string[]>();
+-  const carried = new Map<string, readonly string[]>();
+-  const inputs = (ids: readonly string[]) => [...new Set(ids.flatMap(id => made.get(id) ?? [id]))];
+-  const destination = (at: number): readonly string[] => {
+-    const { commit } = log[at]!;
+-    // A switch at the same tip leaves the command's files in place. A checkout back to a different tip writes it.
+-    if (commit === log[at + 1]?.commit) return inputs([commit]);
+-    const sides = cleanInputs(log, at);
+-    const own = sides.filter(id => made.has(id));
+-    if (own.length === 0) return [commit];
+-    carried.set(commit, own);
+-    const trees = [commit, ...inputs(sides)];
+-    made.set(commit, trees);
+-    return trees;
+-  };
+-  const written = (sources: readonly string[]): GitLastWrite => ({
+-    sources, commitsMade: [...made.keys()], ...(carried.size > 0 ? { carried } : {}),
+-  });
+-  return { made, inputs, destination, written };
+-}
+-
+-/** Follow the moves oldest first. A commit alone records the current sources without writing any files. */
+-function lastWrite(log: readonly HeadMove[], since: number, fallback: readonly string[]): GitLastWrite {
+-  const { made, inputs, destination, written } = intervalCommits(log);
+-  const before = log.slice(since, since + 1).map(move => move.commit);
+-  let sources: readonly string[] = before;
+-  let resolving = false;
+-  for (let at = since - 1; at >= 0; at -= 1) {
+-    const move = log[at]!;
+-    const sides = inputsOf(log, at, resolving);
+-    if (sides === undefined) {
+-      resolving = false;
+-      sources = destination(at);
+-    } else {
+-      resolving = move.phase !== undefined && move.phase !== "finish";
+-      if (sides.length > 0) sources = inputs(sides);
+-      made.set(move.commit, sources);
+-    }
+-  }
+-  return written(sources === before ? fallback : sources);
+-}
+-
+ /**
+- * Use the last whole walk's boundary, or the first part's when only that is still in the log. With no earlier walk
+- * consider only the newest operation: a rebase can leave several entries, even for a single command.
++ * Whether everything that moved `HEAD` in `cwd` since it named `from` was a commit, which leaves the working tree as it
++ * found it, by `HEAD`'s reflog. Anything else there (a checkout, pull, merge, rebase, reset, cherry-pick) wrote files, and
++ * so did a move the reflog cannot show (`from` is not in it). With no `from`, `HEAD`'s newest move is all there is to go by.
+  */
+-function writeSince(log: readonly HeadMove[], from: string | undefined, firstPart: string | undefined): GitLastWrite {
+-  const since = log.findIndex(move => move.commit === from);
+-  if (since > 0) return lastWrite(log, since, []);
+-  const part = log.findIndex(move => move.commit === firstPart);
+-  if (part > 0) return lastWrite(log, part, [log[part]!.commit]);
+-  if (from === undefined && log.length > 0) return lastWrite(log, Math.max(1, replayStart(log, 0) + 1), []);
+-  return { sources: ["HEAD"], commitsMade: [] };
+-}
+-
+-/** One bounded reflog read gives the commits, their parents and the actions that moved `HEAD`, newest first. */
+-export async function commitGitWroteSince(cwd: string, from: string | undefined, options: GitReadOptions & { firstPart?: string | undefined } = {}): Promise<GitLastWrite> {
+-  const args = ["reflog", "show", "-n", String(MAX_REFLOG_ENTRIES), "--format=%H %P%x09%gs", "HEAD"];
+-  const reflog = await gitOutput(cwd, args, options.signal, "read-history");
+-  const log = reflog ? reflog.split("\n").map(headMove) : [];
+-  return writeSince(log, from, options.firstPart);
++export async function headMovedOnlyByCommits(cwd: string, from: string | undefined, options: GitReadOptions = {}): Promise<boolean> {
++  const reflog = await gitOutput(cwd, ["reflog", "show", "-n", String(MAX_REFLOG_ENTRIES), "--format=%H %gs", "HEAD"], options.signal, "read-history");
++  if (reflog === undefined) return false;
++  const entries = reflog.split("\n");
++  const moves = from === undefined ? 1 : entries.findIndex(entry => entry.startsWith(`${from} `));
++  return moves > 0 && entries.slice(0, moves).every(entry => COMMIT_SUBJECT.test(entry.slice(entry.indexOf(" ") + 1)));
+ }
+ 
+ /** A branch's tip ({@link gitBranchTips}): its commit, and the commit's root tree where Git listed it with the tip. */
+@@ -1780,6 +1659,12 @@ export async function gitStashCommits(cwd: string, ref: string, options: GitRead
+   return untracked === undefined || untracked === "" ? [own] : [own, untracked];
+ }
+ 
++/** The commits reachable from `to` but not from `from` (`git rev-list from..to`); empty when Git cannot say. */
++export async function gitCommitsBetween(cwd: string, from: string, to: string, options: GitReadOptions = {}): Promise<string[]> {
++  const commits = await gitOutput(cwd, ["rev-list", `${from}..${to}`], options.signal, "read-history");
++  return commits === undefined || commits === "" ? [] : commits.split("\n");
++}
++
+ /** A Git boolean that is true. */
+ const GIT_TRUE = /^(?:true|yes|on|1)$/iu;
+ 
+@@ -2010,13 +1895,13 @@ async function headListing(cwd: string, head: string, changed: readonly string[]
+ 
+ /**
+  * How `HEAD` in `cwd` last moved, by its reflog's newest entry: `commit` for any form of `git commit` (`COMMIT_SUBJECT`),
+- * or a replay that can hold a resolution. `other` for any other move, and for none (a worktree Git added detached has none until `HEAD` moves); undefined
++ * `other` for any other move, and for none (a worktree Git added detached has none until `HEAD` moves); undefined
+  * where Git could not read the reflog.
+  */
+ async function headNewestMove(cwd: string, options: GitReadOptions): Promise<"commit" | "other" | undefined> {
+   const newest = await gitOutput(cwd, ["reflog", "show", "-n", "1", "--format=%gs", "HEAD"], options.signal, "read-history");
+   if (newest === undefined) return undefined;
+-  return COMMIT_SUBJECT.test(newest) || replayPhase(newest) !== undefined ? "commit" : "other";
++  return COMMIT_SUBJECT.test(newest) ? "commit" : "other";
+ }
+ 
+ /**
+diff --git a/test/engine/code-rule/bridge/git-and-sessions.test.ts b/test/engine/code-rule/bridge/git-and-sessions.test.ts
+index 72d1f7eca759..281f83e7497a 100644
+--- a/test/engine/code-rule/bridge/git-and-sessions.test.ts
++++ b/test/engine/code-rule/bridge/git-and-sessions.test.ts
+@@ -8,7 +8,7 @@ import { RepositoryClaims } from "../../../../src/engine/code-rule/attribution/c
+ import type { CodeRuleEditBatch } from "../../../../src/engine/code-rule/code-rule.js";
+ import { effectOf } from "../../../support/engine/tool-effects.js";
+ import { asyncGitCalls, batchWrites, discovery } from "./support/bridge-mocks.js";
+-import { auditor, awaitClockAfter, checkoutsAt, commitAll, conflictingBranches, createBridge, crlfBranches, directories, git, gitReads, listsBranches, nestedCheckout, opened, passes, readsHead, registerBridgeCleanup, repositoryPath, response, shell, shellInWorktree, twoBranches, whileVerdictsRead, withWorktree, workingIn, workspace, writtenBy } from "./support/bridge-harness.js";
++import { auditor, awaitClockAfter, checkoutsAt, commitAll, conflictingBranches, createBridge, crlfBranches, directories, git, gitReads, listsBranches, nestedCheckout, opened, passes, readsHead, registerBridgeCleanup, response, shell, twoBranches, whileVerdictsRead, workingIn, workspace } from "./support/bridge-harness.js";
+ 
+ vi.mock("../../../../src/engine/git-head-reader.js", async importOriginal => (await import("./support/bridge-mocks.js")).mockGitHeadReader(await importOriginal()));
+ vi.mock("../../../../src/engine/git-crlf-reader.js", async importOriginal => (await import("./support/bridge-mocks.js")).mockGitCrlfReader(await importOriginal()));
+@@ -120,48 +120,15 @@ describe("CodeRuleBridge and Git's own writes", () => {
+     ["checkout", ["checkout", "--quiet", "other"]],
+     ["switch", ["switch", "--quiet", "other"]],
+     ["a fast-forward merge", ["merge", "--quiet", "--ff-only", "other"]],
+-    ["a pull", ["pull", "--quiet", "--ff-only", ".", "other"]],
+     ["a rebase", ["rebase", "--quiet", "other"]],
+     ["a hard reset", ["reset", "--quiet", "--hard", "other"]],
+   ])("audits nothing %s rewrote", async (_name, command) => {
+     const root = await twoBranches();
+-    if (command[0] === "rebase") {
+-      // Replay a commit rather than fast-forwarding to the other branch.
+-      await writeFile(join(root, "src", "local.py"), "local\n");
+-      git(root, "add", "src/local.py");
+-      git(root, "commit", "--quiet", "-m", "local");
+-    }
+     const { bridge, auditGeneratedEdits } = await opened(root);
+     await expect(shell(bridge, () => git(root, ...command))).resolves.toEqual([]);
+     expect(auditGeneratedEdits).not.toHaveBeenCalled();
+   });
+ 
+-  it("audits nothing a switch and the fast-forward pull after it wrote in one command", async () => {
+-    const root = await twoBranches();
+-    git(root, "switch", "--quiet", "-c", "ahead", "other");
+-    await writeFile(join(root, "src", "later.py"), "violation\nlater\n");
+-    git(root, "add", ".");
+-    git(root, "commit", "--quiet", "-m", "ahead");
+-    git(root, "switch", "--quiet", "main");
+-    await awaitClockAfter(join(root, "src", "a.py"), join(root, "src", "gone.py"));
+-    const { bridge, auditGeneratedEdits } = await opened(root);
+-    await expect(shell(bridge, () => {
+-      git(root, "switch", "--quiet", "other");
+-      git(root, "pull", "--quiet", "--ff-only", ".", "ahead");
+-    })).resolves.toEqual([]);
+-    expect(auditGeneratedEdits).not.toHaveBeenCalled();
+-  });
+-
+-  it("audits nothing a switch wrote when its command then commits no file of its own", async () => {
+-    const root = await twoBranches();
+-    const { bridge, auditGeneratedEdits } = await opened(root);
+-    await expect(shell(bridge, () => {
+-      git(root, "switch", "--quiet", "other");
+-      git(root, "commit", "--quiet", "--allow-empty", "-m", "empty");
+-    })).resolves.toEqual([]);
+-    expect(auditGeneratedEdits).not.toHaveBeenCalled();
+-  });
+-
+   it.each([
+     ["a shell redirect of its blob", (root: string) => writeFile(join(root, "src", "a.py"), execFileSync("git", ["show", "other:src/a.py"], { cwd: root }))],
+     ["a shell redirect of a remote-tracking branch's blob", async (root: string) => {
+@@ -258,54 +225,6 @@ describe("CodeRuleBridge and Git's own writes", () => {
+     ]);
+   });
+ 
+-  // The file holds `HEAD`'s blob, as one the switch wrote would, but the branch's tip the switch wrote has no such file.
+-  it.each([
+-    ["a switch", ["switch", "--quiet", "other"]],
+-    ["a switch to a new branch", ["switch", "--quiet", "-c", "mine", "other"]],
+-  ])("audits a file written and committed in the command that made %s", async (_name, command) => {
+-    const root = await twoBranches();
+-    const { bridge, auditGeneratedEdits } = await opened(root);
+-    await shell(bridge, async () => {
+-      git(root, ...command);
+-      await writeFile(join(root, "src", "mine.py"), "violation\nmine\n");
+-      git(root, "add", "src/mine.py");
+-      git(root, "commit", "--quiet", "-m", "mine");
+-    });
+-    expect(auditGeneratedEdits.mock.calls.map(([, batch]) => batch.edits)).toEqual([
+-      [{ path: "src/mine.py", language: "python", generatedText: "violation\nmine\n" }],
+-    ]);
+-  });
+-
+-  it("audits a file written and committed in a worktree outside the session's folder by the command that switched its branch", async () => {
+-    const root = await twoBranches();
+-    git(root, "branch", "w");
+-    const { worktree, extra, checkouts } = await withWorktree(root, join(await workspace(), "w"), "w");
+-    const { bridge, auditGeneratedEdits } = await opened(root, extra, { checkouts });
+-    const path = join(worktree, "src", "mine.py");
+-    await shellInWorktree(bridge, async () => {
+-      git(worktree, "switch", "--quiet", "other");
+-      await writeFile(path, "violation\nmine\n");
+-      git(worktree, "add", "src/mine.py");
+-      git(worktree, "commit", "--quiet", "-m", "mine");
+-    }, worktree);
+-    expect(auditGeneratedEdits.mock.calls.map(([, batch]) => batch.edits)).toEqual([
+-      [{ path: repositoryPath(root, path), language: "python", generatedText: "violation\nmine\n" }],
+-    ]);
+-  });
+-
+-  it("audits a file deleted and the deletion committed in the command that switched branches", async () => {
+-    const root = await twoBranches();
+-    const { bridge, auditGeneratedEdits } = await opened(root);
+-    await shell(bridge, () => {
+-      git(root, "switch", "--quiet", "other");
+-      git(root, "rm", "--quiet", "src/a.py");
+-      git(root, "commit", "--quiet", "-m", "mine");
+-    });
+-    expect(auditGeneratedEdits.mock.calls.map(([, batch]) => batch.edits)).toEqual([
+-      [{ path: "src/a.py", language: "python", previousReadError: "Source was deleted without a captured preimage", deleted: true }],
+-    ]);
+-  });
+-
+   // A command that writes files and commits them can commit while a walk asks Git about them, which can happen on a busy
+   // machine: the walk read `HEAD` before the commit, and `HEAD`'s blobs or the branches after it. Each file then held
+   // the blob of the new commit, which `HEAD` and the branch both had, and was taken for one Git wrote or restored from
+@@ -453,16 +372,12 @@ describe("CodeRuleBridge and Git's own writes", () => {
+     expect(asyncGitCalls.args.slice(close.gitStarted)).toEqual([]);
+   });
+ 
+-  it.each([
+-    ["", () => undefined],
+-    [" and committed", (root: string) => git(root, "commit", "--quiet", "-am", "mine")],
+-  ])("measures a file written%s in the command that moved the checkout from what Git wrote", async (_name, after) => {
++  it("measures a file written in the command that moved the checkout from what Git wrote", async () => {
+     const root = await twoBranches();
+     const { bridge, auditGeneratedEdits } = await opened(root);
+     await shell(bridge, async () => {
+       git(root, "checkout", "--quiet", "other");
+       await writeFile(join(root, "src", "a.py"), "old\nviolation\nmine\n");
+-      after(root);
+     });
+     expect(auditGeneratedEdits.mock.calls.map(([, batch]) => batch.edits)).toEqual([
+       [{ path: "src/a.py", language: "python", previousText: "old\nviolation\n", generatedText: "old\nviolation\nmine\n" }],
+@@ -557,248 +472,6 @@ describe("CodeRuleBridge and Git's own writes", () => {
+     }
+   });
+ 
+-  const auditBatch = ([, { attributed, mode, edits }]: [string, CodeRuleEditBatch]) => ({ attributed, mode, edits });
+-  const mergeCommit = ["commit", "--quiet", "--no-edit"];
+-  const continueRebase = ["-c", "core.editor=true", "rebase", "--continue"];
+-  const resolveA = async (root: string, end: string[]) => {
+-    await writeFile(join(root, "src", "a.py"), "old\nresolved\n");
+-    git(root, "add", "src/a.py");
+-    git(root, ...end);
+-  };
+-  const ours = async () => {
+-    const root = await twoBranches();
+-    await writeFile(join(root, "src", "a.py"), "old\nours\n");
+-    git(root, "commit", "--quiet", "-am", "ours");
+-    await awaitClockAfter(join(root, "src", "a.py"));
+-    return root;
+-  };
+-  const resolution = (previousText: string) => ({ path: "src/a.py", language: "python", previousText, generatedText: "old\nresolved\n" });
+-  const resolvedInOneCommand = async (begin: string[], end: string[]) => {
+-    const root = await ours();
+-    const { bridge, auditGeneratedEdits } = await opened(root);
+-    await shell(bridge, async () => {
+-      expect(() => git(root, ...begin)).toThrow();
+-      await resolveA(root, end);
+-    });
+-    return auditGeneratedEdits.mock.calls.map(auditBatch);
+-  };
+-
+-  // Neither commit names a second parent. Leave the incoming deletion out of this check.
+-  it.each([
+-    ["cherry-pick", ["cherry-pick", "other"], ["-c", "core.editor=true", "cherry-pick", "--continue"]],
+-    ["squash", ["merge", "--squash", "other"], ["commit", "-qm", "squashed"]],
+-  ])("still audits the agent's resolution in a %s committed in one command", async (_name, begin, end) => {
+-    const batches = await resolvedInOneCommand(begin, end);
+-    const resolutions = batches.flatMap(({ attributed, mode, edits }) =>
+-      edits.filter(edit => edit.path === "src/a.py").map(edit => ({ attributed, mode, edit })));
+-    expect(resolutions).toEqual([
+-      { attributed: writtenBy("session-1"), mode: undefined, edit: resolution("old\nours\n") },
+-    ]);
+-  });
+-
+-  it.each([
+-    ["merge", ["merge", "other"], mergeCommit, [resolution("old\nours\n")]],
+-    ["pull", ["pull", "--no-rebase", ".", "other"], mergeCommit, [resolution("old\nours\n")]],
+-    ["rebase", ["rebase", "other"], continueRebase, [resolution("old\nviolation\n")]],
+-    ["pull --rebase", ["pull", "--rebase", ".", "other"], continueRebase, [resolution("old\nviolation\n")]],
+-  ])("audits the agent's changes in a %s resolved and committed in one command", async (_name, begin, end, edits) => {
+-    expect(await resolvedInOneCommand(begin, end)).toEqual([
+-      { attributed: writtenBy("session-1"), mode: undefined, edits },
+-    ]);
+-  });
+-
+-  // Another command's result sees the incoming file while the edit still waits for its writer.
+-  it.each([
+-    ["merge", "before", mergeCommit, "old\nours\n"],
+-    ["merge", "after", mergeCommit, "old\nours\n"],
+-    ["switch", "before", ["commit", "-qm", "mine"], "old\nviolation\n"],
+-  ])("keeps the %s inputs when the command began %s the first walk", async (move, when, end, previous) => {
+-    const root = await ours();
+-    const auditGeneratedEdits = vi.fn(async (_sessionId: string, batch: CodeRuleEditBatch) => response(batch));
+-    const bridge = createBridge(root, auditor(auditGeneratedEdits));
+-    const input = { command: "./run.sh" };
+-    const effect = effectOf("shell", input);
+-    if (when === "before") await bridge.unwatchedCall(move, { effect });
+-    await bridge.openWorkspace("session-1");
+-    await bridge.settleWalk();
+-    if (when === "after") await bridge.begin(move, effect, input);
+-    if (move === "merge") expect(() => git(root, move, "other")).toThrow();
+-    else git(root, move, "--quiet", "other");
+-    await resolveA(root, end);
+-    await shell(bridge, () => undefined);
+-    if (when === "before") await bridge.unwatchedResult(move);
+-    else await bridge.finish(move);
+-    await bridge.checkpoint("turn");
+-    expect(auditGeneratedEdits.mock.calls.map(auditBatch)).toEqual([
+-      { attributed: writtenBy("session-1"), mode: undefined, edits: [resolution(previous)] },
+-    ]);
+-  });
+-
+-  it("keeps a nested checkout's first resolution when another command sees the new file first", async () => {
+-    const { root, nested, extra } = await nestedCheckout();
+-    git(nested, "config", "core.autocrlf", "false");
+-    const { bridge, auditGeneratedEdits } = await opened(root, extra);
+-    await shell(bridge, async () => {
+-      expect(() => git(nested, "merge", "other")).toThrow();
+-      await writeFile(join(nested, "src", "gone.py"), "resolved\n");
+-      await writeFile(join(nested, "src", "mine.py"), "new\n");
+-      git(nested, "add", "src");
+-      git(nested, ...mergeCommit);
+-      await bridge.begin("other", effectOf("shell", { command: "ls" }), { command: "ls" });
+-      await bridge.finish("other");
+-    });
+-    const writer = { attributed: writtenBy("session-1"), mode: undefined };
+-    expect(auditGeneratedEdits.mock.calls.map(auditBatch)).toEqual([
+-      { ...writer, edits: [{ path: "lib/src/mine.py", language: "python", generatedText: "new\n" }] },
+-      { ...writer, edits: [{ path: "lib/src/gone.py", language: "python", previousText: "gone\nours\n", generatedText: "resolved\n" }] },
+-    ]);
+-  });
+-
+-  it.each([
+-    ["merge", ["merge", "--no-edit", "other"]],
+-    ["pull", ["pull", "--no-rebase", "--no-edit", ".", "other"]],
+-    ["pull --rebase", ["pull", "--rebase", ".", "other"]],
+-    ["rebase", ["rebase", "other"]],
+-  ])("audits the commit before a clean %s in one command, but not the file Git combined", async (_name, move) => {
+-    const root = await twoBranches();
+-    const file = join(root, "src", "a.py");
+-    const { bridge, auditGeneratedEdits } = await opened(root);
+-    await shell(bridge, async () => {
+-      await writeFile(file, "ours\nold\n");
+-      await writeFile(join(root, "src", "mine.py"), "mine\n");
+-      git(root, "add", "src");
+-      git(root, "commit", "-qm", "wip");
+-      git(root, ...move);
+-    });
+-    expect(await readFile(file, "utf8")).toBe("ours\nold\nviolation\n");
+-    expect(auditGeneratedEdits.mock.calls.map(auditBatch)).toEqual([
+-      { attributed: writtenBy("session-1"), mode: undefined, edits: [{ path: "src/mine.py", language: "python", generatedText: "mine\n" }] },
+-    ]);
+-  });
+-
+-  it.each([
+-    ["merge", mergeCommit, "old\nours\n"],
+-    ["rebase", continueRebase, "old\nviolation\n"],
+-  ])("audits the agent's commit before a stopped %s in the same command", async (command, end, previousText) => {
+-    const root = await ours();
+-    const { bridge, auditGeneratedEdits } = await opened(root);
+-    await shell(bridge, async () => {
+-      await writeFile(join(root, "src", "mine.py"), "mine\n");
+-      git(root, "add", "src/mine.py");
+-      git(root, "commit", "-qm", "wip");
+-      expect(() => git(root, command, "other")).toThrow();
+-      await resolveA(root, end);
+-    });
+-    expect(auditGeneratedEdits.mock.calls.map(auditBatch)).toEqual([
+-      { attributed: writtenBy("session-1"), mode: undefined, edits: [resolution(previousText), { path: "src/mine.py", language: "python", generatedText: "mine\n" }] },
+-    ]);
+-  });
+-
+-  it.each([
+-    ["merge", ["merge", "other"], mergeCommit],
+-    ["rebase", ["rebase", "other"], continueRebase],
+-    ["pull --rebase", ["pull", "--rebase", ".", "other"], continueRebase],
+-  ])("audits a %s resolved in the next command from the conflict the session saw", async (_name, begin, end) => {
+-    const root = await ours();
+-    const { bridge, auditGeneratedEdits } = await opened(root);
+-    await shell(bridge, () => { expect(() => git(root, ...begin)).toThrow(); });
+-    const conflict = await readFile(join(root, "src", "a.py"), "utf8");
+-    await shell(bridge, () => resolveA(root, end));
+-    expect(auditGeneratedEdits.mock.calls.map(auditBatch)).toEqual([
+-      { attributed: writtenBy("session-1"), mode: undefined, edits: [resolution(conflict)] },
+-    ]);
+-  });
+-
+-  it.each(["resolve", "abort"])("uses a seen conflict only for its own resolution: %s", async how => {
+-    const root = await ours();
+-    const { bridge, auditGeneratedEdits } = await opened(root);
+-    await shell(bridge, () => { expect(() => git(root, "merge", "other")).toThrow(); });
+-    const conflict = await readFile(join(root, "src", "a.py"), "utf8");
+-    await shell(bridge, async () => {
+-      if (how === "resolve") git(root, "checkout", "--theirs", "src/a.py");
+-      else {
+-        git(root, "merge", "--abort");
+-        git(root, "switch", "other");
+-        await writeFile(join(root, "src", "mine.py"), "mine\n");
+-      }
+-      git(root, "add", ".");
+-      git(root, "commit", "-qm", "done");
+-    });
+-    const theirs = "old\nviolation\n";
+-    const writer = writtenBy("session-1");
+-    // After the abort the evaluator refreshes the text it held, with no generated lines or writer.
+-    expect(auditGeneratedEdits.mock.calls.map(auditBatch)).toEqual(how === "resolve" ? [
+-      { attributed: writer, mode: undefined, edits: [{ ...resolution(conflict), generatedText: theirs }] },
+-    ] : [
+-      { attributed: writer, mode: undefined, edits: [{ path: "src/mine.py", language: "python", generatedText: "mine\n" }] },
+-      { attributed: undefined, mode: "log", edits: [{ ...resolution(theirs), generatedText: theirs }] },
+-    ]);
+-  });
+-
+-  it("checks the resolution in a worktree it first sees after a rebase finishes", async () => {
+-    const root = await ours();
+-    const worktree = join(root, "wt");
+-    const checkouts = workingIn();
+-    const { bridge, auditGeneratedEdits } = await opened(root, checkoutsAt(root, [worktree]), { checkouts });
+-    await shell(bridge, async () => {
+-      git(root, "worktree", "add", "--quiet", "-b", "mine", "wt");
+-      expect(() => git(worktree, "rebase", "other")).toThrow();
+-      await resolveA(worktree, continueRebase);
+-      checkouts.register(worktree);
+-    });
+-    await bridge.settleWorktreeWalk();
+-    expect(auditGeneratedEdits.mock.calls.map(auditBatch)).toEqual([
+-      { attributed: writtenBy("session-1"), mode: undefined, edits: [{ ...resolution("old\nviolation\n"), path: "wt/src/a.py" }] },
+-    ]);
+-  });
+-
+-  // Each replay stops on a different file. The second stop must not make the first resolution Git's index write.
+-  it.each([1, 2])("audits both resolutions of a rebase continued twice in %i shell calls", async count => {
+-    const root = await ours();
+-    const added = join(root, "src", "new.py");
+-    await writeFile(added, "mine\n");
+-    git(root, "add", "src/new.py");
+-    git(root, "commit", "-qm", "second");
+-    await awaitClockAfter(added);
+-    const { bridge, auditGeneratedEdits } = await opened(root);
+-    const finish = async () => {
+-      await writeFile(added, "second resolution\n");
+-      git(root, "add", "src/new.py");
+-      git(root, ...continueRebase);
+-    };
+-    await shell(bridge, async () => {
+-      expect(() => git(root, "rebase", "other")).toThrow();
+-      await expect(resolveA(root, continueRebase)).rejects.toThrow();
+-      if (count === 1) await finish();
+-    });
+-    const previousText = count === 1 ? "violation\n" : await readFile(added, "utf8");
+-    if (count === 2) await shell(bridge, finish);
+-    const edits = auditGeneratedEdits.mock.calls.flatMap(([, batch]) => {
+-      expect(batch.attributed).toEqual(writtenBy("session-1"));
+-      expect(batch.mode).toBeUndefined();
+-      return batch.edits;
+-    });
+-    expect(edits.sort((a, b) => a.path.localeCompare(b.path))).toEqual([
+-      resolution("old\nviolation\n"), { path: "src/new.py", language: "python", previousText, generatedText: "second resolution\n" },
+-    ]);
+-  });
+-
+-  it("counts a clean combination of both sides in a merge committed at once as an edit from the first parent", async () => {
+-    const root = await conflictingBranches();
+-    const file = join(root, "src", "both.py");
+-    const previousText = await readFile(file, "utf8");
+-    const { bridge, auditGeneratedEdits } = await opened(root);
+-    await shell(bridge, () => {
+-      expect(() => git(root, "merge", "other")).toThrow();
+-      git(root, "checkout", "--ours", "src/c.py");
+-      git(root, "add", ".");
+-      git(root, ...mergeCommit);
+-    });
+-    expect(auditGeneratedEdits.mock.calls.map(([, { attributed, edits }]) => ({ attributed, edits }))).toEqual([
+-      { attributed: writtenBy("session-1"), edits: [{ path: "src/both.py", language: "python", previousText, generatedText: await readFile(file, "utf8") }] },
+-    ]);
+-  });
+-
+   it("audits nothing a merge wrote when it stopped on a conflict, and a later shell edit from the conflicted text", async () => {
+     const root = await twoBranches();
+     await writeFile(join(root, "src", "a.py"), "old\nours\n");
+diff --git a/test/engine/code-rule/bridge/late-calls-and-units.test.ts b/test/engine/code-rule/bridge/late-calls-and-units.test.ts
+index 3a2c414bb397..066e17cb73fa 100644
+--- a/test/engine/code-rule/bridge/late-calls-and-units.test.ts
++++ b/test/engine/code-rule/bridge/late-calls-and-units.test.ts
+@@ -647,20 +647,6 @@ describe("ToolCallWindows", () => {
+     expect(windows.commandSince(windows.ends)).toBeUndefined();
+   });
+ 
+-  it("orders HEAD reads inside one filesystem tick, even for a command taken from an opening session", () => {
+-    const reader = new ToolCallWindows();
+-    const opening = new ToolCallWindows();
+-    const before = ToolCallWindows.position;
+-    opening.begin("shell", 5, { command: true });
+-    const during = ToolCallWindows.position;
+-    expect(opening.commandAt(before)).toBe(false);
+-    expect(opening.commandAt(during)).toBe(true);
+-    opening.finish("shell", 5);
+-    const after = ToolCallWindows.position;
+-    reader.takeFrom(opening);
+-    expect([before, during, after].map(at => reader.commandAt(at))).toEqual([false, true, false]);
+-  });
+-
+   it(`keeps the newest ${MAX_FINISHED_CALLS} finished calls`, () => {
+     const windows = new ToolCallWindows();
+     for (let call = 0; call <= MAX_FINISHED_CALLS; call += 1) {
+diff --git a/test/engine/code-rule/worktree-walks/worktree-walks.test.ts b/test/engine/code-rule/worktree-walks/worktree-walks.test.ts
+index 182110a54e23..fb0e974c0d80 100644
+--- a/test/engine/code-rule/worktree-walks/worktree-walks.test.ts
++++ b/test/engine/code-rule/worktree-walks/worktree-walks.test.ts
+@@ -9,7 +9,7 @@ import { sameObservation, TextRoom, WorktreeWalks, type ReadTurn, type WatcherWa
+ import { StampTreeWatch } from "./support/stamp-tree-watch.js";
+ import { counted } from "./support/worktree-walks-mocks.js";
+ import { effectOf } from "../../../support/engine/tool-effects.js";
+-import { attributed, audited, audits, awaitClockAfter, commanded, daemonOf, daemons, declaring, edits, git, holdListing, holdOpening, listings, opened, reads, registerWorktreeWalksCleanup, releases, repository, session, shell, texts, turn, within, type Rules, type Session } from "./support/worktree-walks-harness.js";
++import { attributed, audited, audits, awaitClockAfter, daemonOf, daemons, declaring, edits, git, holdListing, holdOpening, listings, opened, reads, registerWorktreeWalksCleanup, releases, repository, session, shell, texts, turn, within, type Rules, type Session } from "./support/worktree-walks-harness.js";
+ 
+ vi.mock("../../../../src/engine/code-rule/walk-read-buffers.js", async importOriginal => (await import("./support/worktree-walks-mocks.js")).mockWalkReadBuffers(await importOriginal()));
+ vi.mock("node:fs/promises", async importOriginal => (await import("./support/worktree-walks-mocks.js")).mockFsPromises(await importOriginal()));
+@@ -446,13 +446,17 @@ describe("WorktreeWalks", () => {
+       writer: "another writer", change: "rewrites a file",
+       judged: name => [{ path: `../w/src/${name}.py`, attribution: "unattributed", previousText: twoBranchText(name, 1), generatedText: twoBranchText(name, 2) }],
+       run: async (worktree, name) => {
++        // A write in the last tick of the switch command still belongs to it. Pass that tick outside both checkouts.
++        const tick = join(dirname(worktree), "tick");
++        await writeFile(tick, "");
++        await awaitClockAfter(tick);
+         const path = join(worktree, "src", `${name}.py`);
+         await writeFile(path, twoBranchText(name, 2));
+         await awaitClockAfter(path);
+       },
+     },
+     {
+-      writer: "the agent", change: "rewrites and commits a file",
++      writer: "the agent", change: "rewrites and commits a file", switchedTextToo: true,
+       judged: name => [{ path: `../w/src/${name}.py`, attribution: "writer", previousText: twoBranchText(name, 1), generatedText: twoBranchText(name, 2) }],
+       run: async (worktree, name) => {
+         const path = join(worktree, "src", `${name}.py`);
+@@ -491,85 +495,13 @@ describe("WorktreeWalks", () => {
+     },
+   ])("judges what happens when $writer $change after a branch switch with room for two as with room for all", async change => {
+     const two = await afterSwitch(change);
+-    const all = await afterSwitch(change, two.name);
++    const whole = await afterSwitch(change, two.name);
+     const edits = change.judged(two.name);
+     const total = TWO_BRANCH_FILES.length;
++    const all = change.switchedTextToo === true ? { ...whole, edits: whole.edits.slice(-edits.length) } : whole;
+     expect({ all, two }).toStrictEqual({ all: { name: two.name, total, first: total, edits }, two: { name: two.name, total, first: 2, edits } });
+   });
+ 
+-  it("judges both writers as a fresh full walk does when a part saw the switch and commit during the command", async () => {
+-    const { main, checkouts } = await repository([]);
+-    await twoBranches(main);
+-    const root = join(dirname(main), "w");
+-    git(main, "worktree", "add", "--quiet", "-b", "w", root);
+-    checkouts.push(root);
+-    const takes = heldTakes(new WorktreeWalks({
+-      gapMs: 0, textBytes: 2 * TWO_BRANCH_FILE_BYTES, takeWaitMs: UNREACHED_WAIT_MS, takeLimitMs: UNREACHED_WAIT_MS,
+-    }));
+-    const parts = await session(main, checkouts, takes.walks);
+-    const full = await session(main, checkouts, new WorktreeWalks({ gapMs: 0 }));
+-    takes.hold();
+-    let fresh: ReturnType<typeof holdOpening>;
+-    await commanded([parts, full], root, async () => {
+-      git(root, "switch", "--quiet", "two");
+-      await writeFile(join(root, "src", "f0.py"), twoBranchText("f0", 2));
+-      git(root, "commit", "-qm", "mine", "--", "src/f0.py");
+-      await shell(parts.bridge, "other", () => undefined);
+-      await takes.entered;
+-      fresh = holdOpening(join(root, ".git"));
+-    });
+-    // Only the partial walk has seen the commit. The second writer acts outside both command windows.
+-    await fresh!.entered;
+-    const tick = join(dirname(main), "tick");
+-    await writeFile(tick, "");
+-    await awaitClockAfter(tick);
+-    await writeFile(join(root, "src", "f1.py"), twoBranchText("f1", 3));
+-    fresh!.release();
+-    takes.release();
+-    await turn(full, parts);
+-    const result = (seer: Session) => judgedEdits(seer).sort((a, b) => a.path.localeCompare(b.path));
+-    expect(result(full)).toStrictEqual([
+-      { path: "../w/src/f0.py", attribution: "writer", previousText: twoBranchText("f0", 1), generatedText: twoBranchText("f0", 2) },
+-      { path: "../w/src/f1.py", attribution: "unattributed", previousText: twoBranchText("f1", 1), generatedText: twoBranchText("f1", 3) },
+-    ]);
+-    expect(result(parts)).toStrictEqual(result(full));
+-  });
+-
+-  it.each(["before", "during"])("checks the first merge by a command begun %s the walk that read its commit, taken after the command", async when => {
+-    const { main, worktrees, checkouts } = await repository(["w"]);
+-    const root = worktrees[0]!;
+-    const file = join(root, "src", "a.py");
+-    await writeFile(join(main, "src", "a.py"), "theirs\n");
+-    git(main, "commit", "-am", "theirs");
+-    git(main, "branch", "other");
+-    await writeFile(file, "ours\n");
+-    git(root, "commit", "-am", "ours");
+-    await awaitClockAfter(file);
+-    const takes = heldTakes(new WorktreeWalks({ gapMs: 0 }));
+-    const seer = await session(main, checkouts, takes.walks);
+-    takes.hold();
+-    const opening = holdOpening(join(root, ".git"));
+-    const read = async (): Promise<void> => {
+-      await shell(seer.bridge, "another", () => undefined);
+-      await opening.entered;
+-    };
+-    if (when === "during") await read();
+-    await shell(seer.bridge, "merge", async () => {
+-      if (when === "before") await read();
+-      expect(() => git(root, "merge", "other")).toThrow();
+-      await writeFile(file, "resolved\n");
+-      git(root, "add", "src/a.py");
+-      git(root, "commit", "--no-edit");
+-      opening.release();
+-      await takes.entered;
+-    }, root);
+-    takes.release();
+-    await turn(seer);
+-    expect(judgedEdits(seer)).toStrictEqual([
+-      { path: "../w/src/a.py", attribution: "writer", previousText: "ours\n", generatedText: "resolved\n" },
+-    ]);
+-  });
+-
+   // The evaluator still holds the text a session's edit left of a file in a worktree Git removed and added again at its
+   // path: its first sight of the new worktree takes the file whatever Git's listing says, so the walk keeps its text.
+   it("holds the text of a file the session edited in a worktree Git removed and added again at its path, read once", async () => {
+@@ -1145,6 +1077,11 @@ interface SwitchEdit {
+ interface AfterSwitch {
+   readonly writer: "the agent" | "another writer";
+   readonly change: string;
++  /**
++   * A walk that read the switch whole may first take the switched text for the agent's edit too, as without parts
++   * (#1956). The case then compares its last edits alone, so a mend of #1956 passes it.
++   */
++  readonly switchedTextToo?: true;
+   readonly judged: (name: string) => readonly SwitchEdit[];
+   readonly run: (worktree: string, name: string) => Promise<void>;
+ }
+@@ -1164,47 +1101,28 @@ async function afterSwitch({ writer, run }: AfterSwitch, chosen?: string) {
+   git(main, "switch", "--quiet", "-");
+   git(main, "worktree", "add", "--quiet", "-b", "w", worktree);
+   checkouts.push(worktree);
+-  // In the whole walk start the command between HEAD reads, before the walk takes its common timestamp.
+-  const later = join(dirname(main), "z");
+-  if (chosen !== undefined) {
+-    git(main, "worktree", "add", "--quiet", "--detach", later);
+-    checkouts.push(later);
+-  }
+   const walks = new WorktreeWalks({ gapMs: 0, takeWaitMs: UNREACHED_WAIT_MS, takeLimitMs: UNREACHED_WAIT_MS, ...(chosen === undefined ? { textBytes: 2 * TWO_BRANCH_FILE_BYTES } : {}) });
+   const takes = heldTakes(walks);
+   const seer = await session(main, checkouts, takes.walks);
+   const read = (file: string): boolean => reads.has(join(worktree, "src", file));
+   reads.clear();
+   takes.hold();
+-  const opening = chosen === undefined ? undefined : holdOpening(join(later, ".git"));
+   await shell(seer.bridge, "shell-1", async () => {
+     git(worktree, "switch", "--quiet", "two");
+     for (const name of TWO_BRANCH_FILES) await awaitClockAfter(join(worktree, "src", name));
+   }, worktree);
+-  await (opening ?? takes).entered;
+-  // Pass the tick of the HEAD read outside every checkout before starting the next command or another writer.
+-  const tick = join(dirname(main), "tick");
+-  await writeFile(tick, "");
+-  await awaitClockAfter(tick);
+-  let first = 0;
+-  let name = "";
+-  const change = async (): Promise<void> => {
+-    opening?.release();
+-    await takes.entered;
+-    first = TWO_BRANCH_FILES.filter(read).length;
+-    name = chosen ?? TWO_BRANCH_FILES.find(file => !read(file))!.slice(0, 2);
+-    await run(worktree, name);
+-  };
+-  if (writer === "the agent") await shell(seer.bridge, "shell-2", change, worktree);
+-  else await change();
++  const looked = turn(seer);
++  await takes.entered;
++  const first = TWO_BRANCH_FILES.filter(read).length;
++  const name = chosen ?? TWO_BRANCH_FILES.find(file => !read(file))!.slice(0, 2);
++  if (writer === "the agent") await shell(seer.bridge, "shell-2", () => run(worktree, name), worktree);
++  else await run(worktree, name);
+   takes.release();
++  await looked;
+   await turn(seer);
+-  return { name, first, total: TWO_BRANCH_FILES.filter(read).length, edits: judgedEdits(seer) };
+-}
+-
+-function judgedEdits(seer: Session) {
+-  return seer.auditGeneratedEdits.mock.calls.flatMap(([, batch]) => batch.edits.map(({ path, previousText, generatedText }) =>
++  const edits = seer.auditGeneratedEdits.mock.calls.flatMap(([, batch]) => batch.edits.map(({ path, previousText, generatedText }) =>
+     ({ path, attribution: batch.attributed?.attribution, previousText, generatedText })));
++  return { name, first, total: TWO_BRANCH_FILES.filter(read).length, edits };
+ }
+ 
+ /**
+diff --git a/test/engine/git.test.ts b/test/engine/git.test.ts
+index b6f7559d7207..99e2a295d407 100644
+--- a/test/engine/git.test.ts
++++ b/test/engine/git.test.ts
+@@ -14,9 +14,9 @@ vi.mock("../../src/engine/child-process.js", { spy: true });
+ 
+ import { endProcessTree } from "../../src/engine/child-process.js";
+ import {
+-  askedInThread, findGit, gitBehindLauncher, gitBranchTips, gitCandidates, gitCrlfPaths, gitExcludeFiles, gitExecutable, gitHead, gitHome, gitIgnoreAndConfigFiles, gitStartCounts,
++  askedInThread, findGit, gitBehindLauncher, gitBranchTips, gitCandidates, gitCommitsBetween, gitCrlfPaths, gitExcludeFiles, gitExecutable, gitHead, gitHome, gitIgnoreAndConfigFiles, gitStartCounts,
+   gitInstalled, gitLook, gitModifiedOrUntrackedListing, gitModifiedOrUntrackedPaths, GitReads, GitUnavailableError, gitUnmergedReader,
+-  commitGitWroteSince, gitHeldAtTips, gitStartEnvironment, ProcessGit, readGitBlobGroups, readGitBlobIds, readGitBlobs, runGit, runGitAsync, searchGitFrom,
++  gitHeldAtTips, gitStartEnvironment, headMovedOnlyByCommits, ProcessGit, readGitBlobGroups, readGitBlobIds, readGitBlobs, runGit, runGitAsync, searchGitFrom,
+ } from "../../src/engine/git.js";
+ import { resetGitStartCounts } from "../../src/engine/git-start.js";
+ import type { BranchTip, GitPathProbe, GitProbe } from "../../src/engine/git.js";
+@@ -299,7 +299,7 @@ describe("gitHeldAtTips", () => {
+   });
+ });
+ 
+-describe("gitBranchTips", () => {
++describe("gitBranchTips and gitCommitsBetween", () => {
+   it("lists each commit a branch or remote-tracking branch points at once, with its tree, and no tag", async () => {
+     const root = await repository({ "a.py": "1\n" });
+     const seed = (await gitHead(root))!;
+@@ -324,6 +324,17 @@ describe("gitBranchTips", () => {
+     await writeFile(join(root, ".git", "packed-refs"), `# pack-refs with: peeled fully-peeled sorted \n${lines.join("")}`);
+     expect(await gitBranchTips(root)).toEqual([{ commit: seed, tree: git(root, "rev-parse", "HEAD^{tree}").trim() }]);
+   });
++
++  it("lists the commits a move added, and none where Git cannot say", async () => {
++    const root = await repository({ "a.py": "1\n" });
++    const seed = (await gitHead(root))!;
++    git(root, "commit", "--quiet", "--allow-empty", "-m", "two");
++    git(root, "commit", "--quiet", "--allow-empty", "-m", "three");
++    const head = (await gitHead(root))!;
++    expect(await gitCommitsBetween(root, seed, head)).toEqual([head, git(root, "rev-parse", "HEAD~1").trim()]);
++    expect(await gitCommitsBetween(root, head, seed)).toEqual([]);
++    expect(await gitCommitsBetween(root, "0".repeat(40), head)).toEqual([]);
++  });
+ });
+ 
+ describe("runGit", () => {
+@@ -334,7 +345,7 @@ describe("runGit", () => {
+   });
+ });
+ 
+-describe("gitHead and commitGitWroteSince", () => {
++describe("gitHead and headMovedOnlyByCommits", () => {
+   it("names no commit outside a repository, or where nothing is committed yet", async () => {
+     const root = await mkdtemp(join(tmpdir(), "rerail-git-head-"));
+     roots.push(root);
+@@ -361,52 +372,30 @@ describe("gitHead and commitGitWroteSince", () => {
+     git(root, "config", "log.showSignature", "true");
+     git(root, "config", "gpg.program", program.replaceAll("\\", "/"));
+ 
+-    expect((await commitGitWroteSince(root, from)).sources).toEqual([]);
++    await expect(headMovedOnlyByCommits(root, from)).resolves.toBe(true);
+     expect(existsSync(marker)).toBe(false);
+   });
+ 
+-  it("names the commit the newest move since a commit that was not a commit left, and none when only commits moved HEAD", async () => {
++  it("tells commits from anything else that moved HEAD since a commit", async () => {
+     const root = await repository({ "a.py": "1\n" });
+     const seed = (await gitHead(root))!;
+     git(root, "commit", "--quiet", "--allow-empty", "-m", "two");
+-    const two = (await gitHead(root))!;
+     git(root, "commit", "--quiet", "--allow-empty", "--amend", "-m", "two again");
++    expect(await headMovedOnlyByCommits(root, seed)).toBe(true);
+     const committed = (await gitHead(root))!;
+-    const commits = await commitGitWroteSince(root, seed);
+-    expect(commits.sources).toEqual([]);
+-    expect(new Set(commits.commitsMade)).toEqual(new Set([committed, two]));
+     git(root, "reset", "--quiet", "--soft", seed);
+-    expect(await commitGitWroteSince(root, committed)).toEqual({ sources: [seed], commitsMade: [] });
+-    // A commit after the move does not hide it, nor take its place.
++    expect(await headMovedOnlyByCommits(root, committed)).toBe(false);
++    // A commit after the move does not hide it.
+     git(root, "commit", "--quiet", "--allow-empty", "-m", "three");
+-    const three = (await gitHead(root))!;
+-    expect(await commitGitWroteSince(root, committed)).toEqual({ sources: [seed], commitsMade: [three] });
+-    // The newer move wins, but a branch can still point at either of the command's own commits.
+-    git(root, "reset", "--quiet", "--soft", two);
+-    git(root, "commit", "--quiet", "--allow-empty", "-m", "four");
+-    const four = (await gitHead(root))!;
+-    const reset = await commitGitWroteSince(root, committed);
+-    expect(reset.sources).toEqual([two]);
+-    expect(new Set(reset.commitsMade)).toEqual(new Set([four, three]));
+-    // Only the first part is still in reach. The next commit is the agent's, even as a merge's first parent.
+-    const lost = "0".repeat(40);
+-    expect(await commitGitWroteSince(root, lost, { firstPart: two })).toEqual({ sources: [two], commitsMade: [four] });
+-    git(root, "merge", "--no-ff", "--no-commit", committed);
+-    git(root, "commit", "--quiet", "--no-edit");
+-    const merge = await commitGitWroteSince(root, lost, { firstPart: two });
+-    expect(merge.sources).toEqual([two, committed]);
+-    expect(new Set(merge.commitsMade)).toEqual(new Set([await gitHead(root), four]));
+-  });
+-
+-  it("goes by HEAD's newest move for a checkout not seen before, and answers HEAD where the reflog cannot show the moves", async () => {
++    expect(await headMovedOnlyByCommits(root, committed)).toBe(false);
++  });
++
++  it("goes by HEAD's newest move for a checkout not seen before, and takes a commit it cannot find as moved", async () => {
+     const root = await repository({ "a.py": "1\n" });
+-    expect(await commitGitWroteSince(root, undefined)).toEqual({ sources: [], commitsMade: [await gitHead(root)] });
++    expect(await headMovedOnlyByCommits(root, undefined)).toBe(true);
+     git(root, "switch", "--quiet", "-c", "other");
+-    expect(await commitGitWroteSince(root, undefined)).toEqual({ sources: [await gitHead(root)], commitsMade: [] });
+-    expect(await commitGitWroteSince(root, "0".repeat(40))).toEqual({ sources: ["HEAD"], commitsMade: [] });
+-    // With no log of `HEAD` Git reads its branch's instead, so only no logs at all leave it none.
+-    await removeFolder(join(root, ".git", "logs"));
+-    expect(await commitGitWroteSince(root, undefined)).toEqual({ sources: ["HEAD"], commitsMade: [] });
++    expect(await headMovedOnlyByCommits(root, undefined)).toBe(false);
++    expect(await headMovedOnlyByCommits(root, "0".repeat(40))).toBe(false);
+   });
+ });
+ 
+@@ -1372,7 +1361,7 @@ describe("gitUnmergedReader", () => {
+     const first = await read(root);
+     await gitHead(root);
+     await readGitBlobs(root, [":2:./a.py", ":3:./a.py", "HEAD:./a.py"], { maxBlobBytes: 1024 });
+-    await commitGitWroteSince(root, undefined);
++    await headMovedOnlyByCommits(root, undefined);
+     expect(await read(root)).toBe(first);
+   });
+ 

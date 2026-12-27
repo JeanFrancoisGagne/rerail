@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -640,7 +640,7 @@
+ function movedFromText(view: GitBlobs, path: string, prior: string | undefined): GitVerdict | undefined {
+   const [first] = view.written.sources;
+   const earlier = first === undefined ? undefined : view.blobs.get(`${first}:./${path}`);
+-  if (view.before === undefined) return firstSideText(view, path, earlier);
++  if (view.before === undefined) return undefined;
+   const before = view.blobs.get(`${view.before}:./${path}`);
+   const form = heldAs(before, prior, view.crlf.get(path));
+   if (form === undefined) return undefined;

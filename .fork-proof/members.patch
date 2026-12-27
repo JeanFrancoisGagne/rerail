@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1700,7 +1700,7 @@
+     return trees;
+   };
+   const written = (sources: readonly string[]): GitLastWrite => ({
+-    sources, commitsMade: [...made.keys()], ...(carried.size > 0 ? { carried } : {}),
++    sources, commitsMade: [...made.keys()].slice(-1), ...(carried.size > 0 ? { carried } : {}),
+   });
+   return { made, inputs, destination, written };
+ }

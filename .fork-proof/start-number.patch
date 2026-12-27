@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/tool-call-windows.ts
++++ b/src/engine/code-rule/tool-call-windows.ts
+@@ -67,7 +67,7 @@
+    */
+   begin(toolCallId: string, at: number, { command = false, unwatched = false, paths = [] }: CallBegun = {}): void {
+     if (this.#running.has(toolCallId)) return;
+-    const startPosition = ++ToolCallWindows.#position;
++    const startPosition = ToolCallWindows.#position;
+     this.#running.set(toolCallId, { start: at, startPosition, command, unwatched, paths });
+   }
+ 

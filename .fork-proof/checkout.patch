@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1693,7 +1693,7 @@
+     if (commit === log[at + 1]?.commit) return inputs([commit]);
+     const sides = cleanInputs(log, at);
+     const own = sides.filter(id => made.has(id));
+-    if (own.length === 0) return [commit];
++    if (own.length === 0) return inputs([commit]);
+     carried.set(commit, own);
+     const trees = [commit, ...inputs(sides)];
+     made.set(commit, trees);

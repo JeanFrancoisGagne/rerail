@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1663,7 +1663,7 @@
+ /** A plain commit records edits without writing files. A stopped merge records a result made on its parents. */
+ function inputsOf(log: readonly HeadMove[], at: number, resolving: boolean): readonly string[] | undefined {
+   const move = log[at]!;
+-  if (move.subject.startsWith("commit (merge):")) return move.parents;
++  if (move.subject.startsWith("commit (merge):")) return [move.commit];
+   if (COMMIT_SUBJECT.test(move.subject)) return [];
+   if (move.phase === undefined || move.phase === "start") return undefined;
+   return resolving ? [] : replayInputs(log, at);

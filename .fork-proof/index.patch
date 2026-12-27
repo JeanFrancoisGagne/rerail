@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -624,7 +624,7 @@
+  */
+ function gitSources(view: GitView, path: string): string[] {
+   const revisions = view.written.sources.map(commit => `${commit}:./${path}`);
+-  if (view.stopped && revisions.length < 2) revisions.push(`:./${path}`);
++  if (view.stopped) revisions.push(`:./${path}`);
+   return revisions;
+ }
+ function removedByGit(view: GitView, path: string): boolean {

@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1686,7 +1686,7 @@
+ function intervalCommits(log: readonly HeadMove[]) {
+   const made = new Map<string, readonly string[]>();
+   const carried = new Map<string, readonly string[]>();
+-  const inputs = (ids: readonly string[]) => [...new Set(ids.flatMap(id => made.get(id) ?? [id]))];
++  const inputs = (ids: readonly string[]) => [...new Set(ids.flatMap(id => [id]))];
+   const destination = (at: number): readonly string[] => {
+     const { commit } = log[at]!;
+     // A switch at the same tip leaves the command's files in place. A checkout back to a different tip writes it.

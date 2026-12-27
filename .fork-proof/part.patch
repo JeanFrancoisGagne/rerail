@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1702,7 +1702,7 @@
+   const since = log.findIndex(move => move.commit === from);
+   if (since > 0) return lastWrite(log, since, []);
+   const part = log.findIndex(move => move.commit === firstPart);
+-  if (part > 0) return lastWrite(log, part, [log[part]!.commit]);
++  if (false) return lastWrite(log, part, [log[part]!.commit]);
+   if (from === undefined && log.length > 0) return lastWrite(log, Math.max(1, replayStart(log, 0) + 1), []);
+   return { sources: ["HEAD"], commitsMade: [] };
+ }
