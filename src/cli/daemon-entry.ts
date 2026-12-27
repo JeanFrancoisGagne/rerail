@@ -3,8 +3,8 @@
  * layers above it provide, such as set-up's coding agent check and presentation's status lines, which the daemon layer
  * may not import.
  */
+import { subscribe } from "node:diagnostics_channel";
 import { join } from "node:path";
-import * as v8 from "node:v8";
 import Database from "better-sqlite3";
 import { PACKAGE_ROOT } from "../engine/package-root.js";
 import { defaultRerailHome, STATUS_LINES_FOLDER } from "../engine/storage/rerail-home.js";
@@ -13,6 +13,7 @@ import { startGitInThread } from "../engine/git-starter/git-thread.js";
 import { loadNativeBinding } from "../engine/native/native.js";
 import { scrubWrites } from "../engine/secret-scrub.js";
 import { runHomeDaemon } from "../daemon/daemon.js";
+import { idleMemory } from "../daemon/idle-memory.js";
 import { startDaemonTray } from "../daemon/tray.js";
 import type { RerailApiStores } from "../api/operation.js";
 import { keepClaudeStatusFiles } from "../presentation/claude-status-files.js";
@@ -25,16 +26,7 @@ import { checkNodeVersion } from "../setup/node-version.js";
 import { recordLateCheck } from "../engine/storage/hook-records/hook-failures.js";
 import { stampLines } from "./daemon-log.js";
 
-// Ask V8 to return unused memory after bursts of work. Set it here so workers share it but child processes do not.
-// Node refuses an unknown flag on the command line before the daemon can start. Leave explicit V8 choices alone.
-const nodeOptions = [...process.execArgv, process.env.NODE_OPTIONS ?? ""].join(" ").replaceAll("_", "-");
-if (!nodeOptions.includes("memory-saver-mode") && !nodeOptions.includes("freeze-flags-after-init")) {
-  try {
-    v8.setFlagsFromString("--memory-saver-mode");
-  } catch {
-    // A Node version that rejects the request can still run the daemon with its defaults.
-  }
-}
+subscribe("http.server.request.start", idleMemory());
 
 // The daemon's stdout and stderr are `daemon.log`: what Rerail logs there is scrubbed of secrets, then each line starts
 // with the time it was written. The wrapper set last runs first, so the time is added to text already scrubbed. The two

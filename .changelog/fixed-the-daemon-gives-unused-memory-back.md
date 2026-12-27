@@ -1,1 +1,1 @@
-The daemon gives back more memory after a large branch switch on Node versions that support V8's memory saver. It can spend more processor time collecting garbage.
+After a large branch switch, the daemon asks Node to give back unused memory between requests. It turns off memory saving before handling the next request and respects your own V8 memory saver setting.
