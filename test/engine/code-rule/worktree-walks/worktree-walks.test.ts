@@ -456,7 +456,7 @@ describe("WorktreeWalks", () => {
       },
     },
     {
-      writer: "the agent", change: "rewrites and commits a file", switchedTextToo: true,
+      writer: "the agent", change: "rewrites and commits a file",
       judged: name => [{ path: `../w/src/${name}.py`, attribution: "writer", previousText: twoBranchText(name, 1), generatedText: twoBranchText(name, 2) }],
       run: async (worktree, name) => {
         const path = join(worktree, "src", `${name}.py`);
@@ -495,11 +495,45 @@ describe("WorktreeWalks", () => {
     },
   ])("judges what happens when $writer $change after a branch switch with room for two as with room for all", async change => {
     const two = await afterSwitch(change);
-    const whole = await afterSwitch(change, two.name);
+    const all = await afterSwitch(change, two.name);
     const edits = change.judged(two.name);
     const total = TWO_BRANCH_FILES.length;
-    const all = change.switchedTextToo === true ? { ...whole, edits: whole.edits.slice(-edits.length) } : whole;
     expect({ all, two }).toStrictEqual({ all: { name: two.name, total, first: total, edits }, two: { name: two.name, total, first: 2, edits } });
+  });
+
+  it.each(["before", "during"])("checks the first merge by a command begun %s the walk that read its commit, taken after the command", async when => {
+    const { main, worktrees, checkouts } = await repository(["w"]);
+    const root = worktrees[0]!;
+    const file = join(root, "src", "a.py");
+    await writeFile(join(main, "src", "a.py"), "theirs\n");
+    git(main, "commit", "-am", "theirs");
+    git(main, "branch", "other");
+    await writeFile(file, "ours\n");
+    git(root, "commit", "-am", "ours");
+    await awaitClockAfter(file);
+    const takes = heldTakes(new WorktreeWalks({ gapMs: 0 }));
+    const seer = await session(main, checkouts, takes.walks);
+    takes.hold();
+    const opening = holdOpening(join(root, ".git"));
+    const read = async (): Promise<void> => {
+      await shell(seer.bridge, "another", () => undefined);
+      await opening.entered;
+    };
+    if (when === "during") await read();
+    await shell(seer.bridge, "merge", async () => {
+      if (when === "before") await read();
+      expect(() => git(root, "merge", "other")).toThrow();
+      await writeFile(file, "resolved\n");
+      git(root, "add", "src/a.py");
+      git(root, "commit", "--no-edit");
+      opening.release();
+      await takes.entered;
+    }, root);
+    takes.release();
+    await turn(seer);
+    expect(judgedEdits(seer)).toStrictEqual([
+      { path: "../w/src/a.py", attribution: "writer", previousText: "ours\n", generatedText: "resolved\n" },
+    ]);
   });
 
   // The evaluator still holds the text a session's edit left of a file in a worktree Git removed and added again at its
@@ -1077,11 +1111,6 @@ interface SwitchEdit {
 interface AfterSwitch {
   readonly writer: "the agent" | "another writer";
   readonly change: string;
-  /**
-   * A walk that read the switch whole may first take the switched text for the agent's edit too, as without parts
-   * (#1956). The case then compares its last edits alone, so a mend of #1956 passes it.
-   */
-  readonly switchedTextToo?: true;
   readonly judged: (name: string) => readonly SwitchEdit[];
   readonly run: (worktree: string, name: string) => Promise<void>;
 }
@@ -1120,9 +1149,12 @@ async function afterSwitch({ writer, run }: AfterSwitch, chosen?: string) {
   takes.release();
   await looked;
   await turn(seer);
-  const edits = seer.auditGeneratedEdits.mock.calls.flatMap(([, batch]) => batch.edits.map(({ path, previousText, generatedText }) =>
+  return { name, first, total: TWO_BRANCH_FILES.filter(read).length, edits: judgedEdits(seer) };
+}
+
+function judgedEdits(seer: Session) {
+  return seer.auditGeneratedEdits.mock.calls.flatMap(([, batch]) => batch.edits.map(({ path, previousText, generatedText }) =>
     ({ path, attribution: batch.attributed?.attribution, previousText, generatedText })));
-  return { name, first, total: TWO_BRANCH_FILES.filter(read).length, edits };
 }
 
 /**
