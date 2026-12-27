@@ -250,6 +250,8 @@ export type WorktreeWalk =
 export interface WorktreeScan {
   /** The worktree, physical. */
   readonly root: string;
+  /** The shared folder if this walk already looked it up to find the linked checkout's HEAD log. */
+  readonly commonGit?: string | undefined;
   /** The last snapshot's sources: one whose stamp holds is not read again. */
   readonly previous: ReadonlyMap<string, ObservedSource>;
   /** Keep the text of every source whose digest changed; without it, only of those stamped at or after `startedAt`. */
@@ -1364,6 +1366,7 @@ export class WorktreeWalks {
     const own = new OwnListing(this.#git, root);
     const request: WorktreeScan = {
       root,
+      commonGit: begun.checkouts.get(root)?.headPosition.log?.commonGit,
       ...this.#lastRead(root),
       held: path => watchers.every(walk => walk.holdsRefusal(root, path)),
       withdrawn: this.#withdrawnIn(root),

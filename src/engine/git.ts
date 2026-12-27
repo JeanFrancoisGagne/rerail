@@ -1735,20 +1735,20 @@ function lastWrite(log: readonly HeadMove[], since: number, fallback: readonly s
   return written(sources === before ? fallback : sources);
 }
 
-export type ReflogPosition = { readonly path: string; readonly size: number; readonly file: string };
+export type ReflogPosition = { readonly path: string; readonly size: number; readonly file: string; readonly commonGit?: string | undefined };
 
 /** A checkout may visit one commit several times. Keep the end of its own HEAD log, also in a linked worktree. */
 export async function reflogPosition(root: string): Promise<ReflogPosition | undefined> {
-  const at = async (dir: string) => {
+  const at = async (dir: string, commonGit?: string) => {
     const path = join(dir, "logs", "HEAD");
-    const { size, ino, dev } = await stat(path);
-    return { path, size, file: `${dev}:${ino}` };
+    const info = await stat(path, { bigint: true });
+    return info.isFile() ? { path, size: Number(info.size), file: `${info.dev}:${info.ino}`, commonGit } : undefined;
   };
   try {
     return await at(join(root, ".git"));
   } catch {
     const folders = await checkoutGitFolders(root);
-    return typeof folders === "object" ? await at(folders.own).catch(() => undefined) : undefined;
+    return typeof folders === "object" ? await at(folders.own, folders.common).catch(() => undefined) : undefined;
   }
 }
 
@@ -1756,8 +1756,8 @@ export async function reflogPosition(root: string): Promise<ReflogPosition | und
 async function appended(mark: ReflogPosition): Promise<number | undefined> {
   const file = await openNoFollow(mark.path, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
-    const now = await file.stat();
-    const length = now.size - mark.size;
+    const now = await file.stat({ bigint: true });
+    const length = Number(now.size) - mark.size;
     if (!now.isFile() || `${now.dev}:${now.ino}` !== mark.file || length <= 0 || length > GIT_OUTPUT_MAX_BYTES) return undefined;
     const bytes = Buffer.alloc(length);
     await file.read(bytes, 0, length, mark.size);

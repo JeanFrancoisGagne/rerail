@@ -5162,7 +5162,7 @@ export class CodeRuleBridge {
     const scope: WalkScope = { root: request.root, startedAt: request.startedAt, get cancelled() { return abandoned(); } };
     const seen = { folders: new Set<string>(), leftOut: new Set<string>() };
     let gitEntry: Dirent | undefined;
-    const gitCommon = once(() => gitCommonFolder(request.root, gitEntry));
+    const gitCommon = once(async () => request.commonGit ?? await gitCommonFolder(request.root, gitEntry));
     const scan = await this.#observeSources({
       discovery: scope, checkoutOf: path => this.#owningCheckout(discovery.root, named(path)), view,
       observedAt: request.observedAt, previousSources: request.previous, captureChanges: request.captureChanges,
