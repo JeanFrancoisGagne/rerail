@@ -1,0 +1,5 @@
+source	180	-	bash "$STEP_FILES/verify-source.sh" HEAD
+fixture	120	source	cp "$STEP_FILES/git-cost.test.ts" test/engine/code-rule/git-cost.test.ts
+head	800	fixture	bash "$STEP_FILES/count.sh" head
+base	800	fixture	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" red.patch bash "$STEP_FILES/count.sh" base
+restored	180	fixture	bash "$STEP_FILES/verify-source.sh" HEAD

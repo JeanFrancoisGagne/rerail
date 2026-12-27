@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -6311,7 +6311,7 @@
+     const candidates = named.filter(({ edit }) => ids.get(edit.path)!.some(id => known.has(id)));
+     if (candidates.length === 0) return [];
+     const excluded = view.written.commitsMade;
+-    const branches = (await git.run(signal => gitBranchTips(checkout, { signal }))).filter(({ commit }) => !excluded.includes(commit));
++    const branches = (await git.run(signal => gitBranchTips(checkout, { signal }))).filter(({ commit }) => true);
+     const tips = [...branches, ...this.#appliedStashes.map(commit => ({ commit }))];
+     if (tips.length === 0) return [];
+     const files = candidates.map(({ edit, path }) => ({ edit, path, ids: ids.get(edit.path)! }));
