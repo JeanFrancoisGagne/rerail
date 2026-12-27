@@ -383,12 +383,12 @@ describe("gitHead and commitGitWroteSince", () => {
     git(root, "commit", "--quiet", "--allow-empty", "-m", "four");
     const four = (await gitHead(root))!;
     expect(await commitGitWroteSince(root, committed)).toEqual({ sources: [two], commitsMade: [four] });
-    // Only the first part is still in reach. A commit preserves its tree as the starting point, a merge replaces it.
+    // Only the first part is still in reach. The next commit is the agent's, even as a merge's first parent.
     const lost = "0".repeat(40);
     expect(await commitGitWroteSince(root, lost, { firstPart: two })).toEqual({ sources: [two], commitsMade: [four] });
     git(root, "merge", "--no-ff", "--no-commit", committed);
     git(root, "commit", "--quiet", "--no-edit");
-    expect(await commitGitWroteSince(root, lost, { firstPart: two })).toEqual({ sources: [four, committed], commitsMade: [await gitHead(root)] });
+    expect(await commitGitWroteSince(root, lost, { firstPart: two })).toEqual({ sources: [two, committed], commitsMade: [await gitHead(root), four] });
   });
 
   it("goes by HEAD's newest move for a checkout not seen before, and answers HEAD where the reflog cannot show the moves", async () => {

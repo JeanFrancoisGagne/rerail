@@ -557,6 +557,7 @@ describe("CodeRuleBridge and Git's own writes", () => {
     }
   });
 
+  const auditBatch = ([, { attributed, mode, edits }]: [string, CodeRuleEditBatch]) => ({ attributed, mode, edits });
   const mergeCommit = ["commit", "--quiet", "--no-edit"];
   const continueRebase = ["-c", "core.editor=true", "rebase", "--continue"];
   const resolveA = async (root: string, end: string[]) => {
@@ -580,6 +581,7 @@ describe("CodeRuleBridge and Git's own writes", () => {
     ["cherry-pick", ["cherry-pick", "other"], ["-c", "core.editor=true", "cherry-pick", "--continue"], [resolution("old\nours\n"), removal]],
     ["squash", ["merge", "--squash", "other"], ["commit", "-qm", "squashed"], [resolution("old\nours\n"), removal]],
     ["rebase", ["rebase", "other"], continueRebase, [resolution("old\nviolation\n")]],
+    ["pull --rebase", ["pull", "--rebase", ".", "other"], continueRebase, [resolution("old\nviolation\n")]],
   ])("audits the agent's changes in a %s resolved and committed in one command", async (_name, begin, end, edits) => {
     const root = await ours();
     const { bridge, auditGeneratedEdits } = await opened(root);
@@ -587,19 +589,62 @@ describe("CodeRuleBridge and Git's own writes", () => {
       expect(() => git(root, ...begin)).toThrow();
       await resolveA(root, end);
     });
-    expect(auditGeneratedEdits.mock.calls.map(([, { attributed, mode, edits }]) => ({ attributed, mode, edits }))).toEqual([
+    expect(auditGeneratedEdits.mock.calls.map(auditBatch)).toEqual([
       { attributed: writtenBy("session-1"), mode: undefined, edits },
     ]);
   });
 
-  it.each([["merge", mergeCommit], ["rebase", continueRebase]])("audits a %s resolved in the next command from the conflict the session saw", async (command, end) => {
+  it.each([
+    ["merge", mergeCommit, "old\nours\n"],
+    ["rebase", continueRebase, "old\nviolation\n"],
+  ])("audits the agent's commit before a stopped %s in the same command", async (command, end, previousText) => {
     const root = await ours();
     const { bridge, auditGeneratedEdits } = await opened(root);
-    await shell(bridge, () => { expect(() => git(root, command, "other")).toThrow(); });
+    await shell(bridge, async () => {
+      await writeFile(join(root, "src", "mine.py"), "mine\n");
+      git(root, "add", "src/mine.py");
+      git(root, "commit", "-qm", "wip");
+      expect(() => git(root, command, "other")).toThrow();
+      await resolveA(root, end);
+    });
+    expect(auditGeneratedEdits.mock.calls.map(auditBatch)).toEqual([
+      { attributed: writtenBy("session-1"), mode: undefined, edits: [resolution(previousText), { path: "src/mine.py", language: "python", generatedText: "mine\n" }] },
+    ]);
+  });
+
+  it.each([
+    ["merge", ["merge", "other"], mergeCommit],
+    ["rebase", ["rebase", "other"], continueRebase],
+    ["pull --rebase", ["pull", "--rebase", ".", "other"], continueRebase],
+  ])("audits a %s resolved in the next command from the conflict the session saw", async (_name, begin, end) => {
+    const root = await ours();
+    const { bridge, auditGeneratedEdits } = await opened(root);
+    await shell(bridge, () => { expect(() => git(root, ...begin)).toThrow(); });
     const conflict = await readFile(join(root, "src", "a.py"), "utf8");
     await shell(bridge, () => resolveA(root, end));
-    expect(auditGeneratedEdits.mock.calls.map(([, { attributed, mode, edits }]) => ({ attributed, mode, edits }))).toEqual([
+    expect(auditGeneratedEdits.mock.calls.map(auditBatch)).toEqual([
       { attributed: writtenBy("session-1"), mode: undefined, edits: [resolution(conflict)] },
+    ]);
+  });
+
+  it.each(["resolve", "abort"])("uses a seen conflict only for its own resolution: %s", async how => {
+    const root = await ours();
+    const { bridge, auditGeneratedEdits } = await opened(root);
+    await shell(bridge, () => { expect(() => git(root, "merge", "other")).toThrow(); });
+    const conflict = await readFile(join(root, "src", "a.py"), "utf8");
+    await shell(bridge, async () => {
+      if (how === "resolve") git(root, "checkout", "--theirs", "src/a.py");
+      else {
+        git(root, "merge", "--abort");
+        git(root, "switch", "other");
+        await writeFile(join(root, "src", "mine.py"), "mine\n");
+      }
+      git(root, "add", ".");
+      git(root, "commit", "-qm", "done");
+    });
+    const edit = how === "resolve" ? { ...resolution(conflict), generatedText: "old\nviolation\n" } : { path: "src/mine.py", language: "python", generatedText: "mine\n" };
+    expect(auditGeneratedEdits.mock.calls.map(auditBatch)).toEqual([
+      { attributed: writtenBy("session-1"), mode: undefined, edits: [edit] },
     ]);
   });
 
@@ -615,7 +660,9 @@ describe("CodeRuleBridge and Git's own writes", () => {
       checkouts.register(worktree);
     });
     await bridge.settleWorktreeWalk();
-    expect(auditGeneratedEdits.mock.calls.flatMap(([, batch]) => batch.edits.map(edit => edit.path))).toEqual(["wt/src/a.py"]);
+    expect(auditGeneratedEdits.mock.calls.map(auditBatch)).toEqual([
+      { attributed: writtenBy("session-1"), mode: undefined, edits: [{ ...resolution("old\nviolation\n"), path: "wt/src/a.py" }] },
+    ]);
   });
 
   // Each replay stops on a different file. The second stop must not make the first resolution Git's index write.
