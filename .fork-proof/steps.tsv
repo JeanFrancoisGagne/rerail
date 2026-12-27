@@ -1,0 +1,3 @@
+setup	120	-	bash "$STEP_FILES/verify-source.sh" HEAD && cp "$STEP_FILES/cold.test.ts" test/engine/code-rule/
+cold-main	360	setup	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" main.patch bash "$STEP_FILES/timing.sh" cold-main && bash "$STEP_FILES/verify-source.sh" HEAD
+cold-head	360	cold-main	bash "$STEP_FILES/verify-source.sh" HEAD && bash "$STEP_FILES/timing.sh" cold-head
