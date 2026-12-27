@@ -27,8 +27,10 @@ const TWO_BRANCH_FILE_BYTES = 23;
 const COMMAND_FILES = ["h0.py", "h1.py", "h2.py", "h3.py", "h4.py", "h5.py"];
 /** Files of the same size another writer leaves in the worktree's `src/` before the command (`CommandLook.others`). */
 const OTHER_FILES = ["g0.py", "g1.py", "g2.py", "g3.py", "g4.py", "g5.py"];
-/** Files under `src/` a walk reads one after another: each in a folder of its own, below the one before. */
-const CHAIN_FILES = ["c0/f6.py", "c0/c1/f7.py", "c0/c1/c2/f8.py"];
+/** Files under `src/` a command rewrites with the text they had: more than `UNCHANGED_ROOM` holds. */
+const UNCHANGED_FILES = Array.from({ length: 40 }, (_, index) => `u${index}.py`);
+/** Room for twice the sixteen files a walk reads at one time, in whatever order, and for fewer than it reads in all. */
+const UNCHANGED_ROOM = 32 * TWO_BRANCH_FILE_BYTES;
 
 describe("WorktreeWalks", () => {
   it("holds one observation of each file of the worktrees its sessions watch, however many sessions watch them", async () => {
@@ -263,7 +265,7 @@ describe("WorktreeWalks", () => {
       command: "writes and switches the branch of a worktree the session knows", known: true, others: [], read: [...TWO_BRANCH_FILES, ...COMMAND_FILES],
       run: worktree => git(worktree, "switch", "--quiet", "two"),
     },
-  ])("stays within two files' worth of text after a command $command, and judges each file as one walk would", async command => {
+  ])("reads no more than two files' worth of text the session has yet to take after a command $command, and judges each file as one walk would", async command => {
     const whole = await commandLook(command);
     const { held, reads, edits } = await commandLook(command, 2 * TWO_BRANCH_FILE_BYTES);
     expect(held).toBeGreaterThan(TWO_BRANCH_FILE_BYTES);
@@ -271,16 +273,15 @@ describe("WorktreeWalks", () => {
     expect({ reads, edits }).toEqual({ reads: whole.reads, edits: whole.edits });
   });
 
-  // Room is taken only for a text a walk may keep, and given back once a read kept none, so a walk that keeps no text
-  // reads a worktree whole however small its room. The second session's takes are held and the walks wait for every
-  // take, so a walk that left a file to the next would not end, and the next part would not read that file: the first
-  // walk of a worktree the sessions' commands make them watch reads files older than both at once, and a later one reads
-  // files a command rewrote with the text they had, one after another.
-  it("reads a worktree whole in each walk that keeps no text, with room for two files' text", async () => {
+  // A read gives its room back when it kept no text, so a walk that keeps none reads a worktree whole though its room is
+  // too small for all the files it reads. The second session's takes are held and the walks wait for every take, so a
+  // walk that left a file to the next would not end, and the next part would not read that file. The first walk reads
+  // files older than both sessions; a later one reads the files a command rewrote with the text they had.
+  it("reads a worktree whole in each walk that keeps no text, with room for fewer files than it reads", async () => {
     const { main, checkouts, worktrees: [worktree, other] } = await repository(["w", "v"]);
-    const files = [...TWO_BRANCH_FILES, ...CHAIN_FILES].map(name => join(worktree!, "src", name));
+    const files = [...TWO_BRANCH_FILES, ...UNCHANGED_FILES].map(name => join(worktree!, "src", name));
     await writeSame(files);
-    const walks = new WorktreeWalks({ gapMs: 0, textBytes: 2 * TWO_BRANCH_FILE_BYTES });
+    const walks = new WorktreeWalks({ gapMs: 0, textBytes: UNCHANGED_ROOM });
     const takes = heldTakes(walks);
     const first = await session(main, checkouts, walks, { works: [main] });
     const second = await session(other!, checkouts, takes.walks, { works: [other!] });
@@ -304,6 +305,36 @@ describe("WorktreeWalks", () => {
     room.give(TWO_BRANCH_FILE_BYTES);
     fits.push(room.take(TWO_BRANCH_FILE_BYTES), new TextRoom(TWO_BRANCH_FILE_BYTES).take(2 * TWO_BRANCH_FILE_BYTES));
     expect(fits).toEqual([true, true, false, true, true]);
+  });
+
+  // The Write result occupies the second session's lane. Its take can read, but its audits queue behind that result.
+  // The first session finishes both looks before the Write returns.
+  it("reads on past a hook holding another session's audits and keeps the text of each part for that session", async () => {
+    const { main, checkouts, worktrees: [w1, w2, w3] } = await repository();
+    const walks = new WorktreeWalks({ gapMs: 0, textBytes: 2 * TWO_BRANCH_FILE_BYTES });
+    // Both watch `w2`, so each walk is for both; only the held one watches `w3`, so its reader alone hands what changes there.
+    const first = await session(w1!, checkouts, walks, { works: [w1!, w2!] });
+    const second = await session(main, checkouts, walks, { works: [main, w2!, w3!] });
+    const finishWrite = await heldWrite(second, main);
+    const theirs = await commandWrites(second, w3!, ["b0", "b1", "b2"]);
+    await commandWrites(first, w2!, ["a0", "a1", "a2"]);
+    // Each look of the first session ends once every walk it led to has read and been handed out.
+    const look = async (): Promise<void> => {
+      await turn(first);
+      await walks.idle();
+    };
+    // The hook stays held until both looks have finished: a look that waits for it runs into the case's time-out.
+    await look();
+    for (const [index, path] of theirs.entries()) await writeFile(path, twoBranchText(`b${index}`, 1));
+    await awaitClockAfter(theirs.at(-1)!);
+    await look();
+    const beforeRelease = judged(first);
+    await finishWrite();
+    await turn(second);
+    expect({ first: beforeRelease, second: judged(second) }).toEqual({
+      first: ["a0", "a1", "a2"].map(name => `../w2/src/${name}.py writer ${twoBranchText(name, 0)}`),
+      second: ["b0", "b1", "b2"].flatMap(name => [1, 0].map(value => `../w3/src/${name}.py ${value === 0 ? "writer" : "unattributed"} ${twoBranchText(name, value)}`)),
+    });
   });
 
   // Hold a Write until the first two changes have owners. Even a long wait behind it leaves no room for a third text.
@@ -406,9 +437,10 @@ describe("WorktreeWalks", () => {
   it.each(changes)("judges what happens when $writer $change after a branch switch with room for two as with room for all", async change => {
     const two = await afterSwitch(change);
     const whole = await afterSwitch(change, two.name);
-    const all = change.switchedTextToo === true ? { ...whole, edits: whole.edits.slice(-1) } : whole;
-    const expected = { name: two.name, total: TWO_BRANCH_FILES.length, edits: change.judged(two.name) };
-    expect({ all, two }).toStrictEqual({ all: { ...expected, first: TWO_BRANCH_FILES.length }, two: { ...expected, first: 2 } });
+    const edits = change.judged(two.name);
+    const total = TWO_BRANCH_FILES.length;
+    const all = change.switchedTextToo === true ? { ...whole, edits: whole.edits.slice(-edits.length) } : whole;
+    expect({ all, two }).toStrictEqual({ all: { name: two.name, total, first: total, edits }, two: { name: two.name, total, first: 2, edits } });
   });
 
   it.each(changes)("judges a session switch when $writer $change with room for two as with room for all", async change => {
@@ -1010,13 +1042,23 @@ async function twoBranches(main: string): Promise<void> {
   git(main, "switch", "--quiet", "-");
 }
 
+interface SwitchEdit {
+  readonly path: string;
+  readonly attribution: string;
+  readonly previousText: string | undefined;
+  readonly generatedText: string | undefined;
+}
+
 /** A change while the first take after a switch waits, and what the session audits. */
 interface AfterSwitch {
   readonly writer: "the agent" | "another writer";
   readonly change: string;
-  /** One walk that read the switch whole first takes the switched text for the agent's edit too, as without parts (#1956). */
+  /**
+   * A walk that read the switch whole may first take the switched text for the agent's edit too, as without parts
+   * (#1956). The case then compares its last edits alone, so a mend of #1956 passes it.
+   */
   readonly switchedTextToo?: true;
-  readonly judged: (name: string) => readonly { path: string; attribution: string; previousText: string | undefined; generatedText: string | undefined }[];
+  readonly judged: (name: string) => readonly SwitchEdit[];
   readonly run: (worktree: string, name: string) => Promise<void>;
 }
 
@@ -1155,10 +1197,10 @@ async function commandLook({ known, others, read, run }: CommandLook, textBytes?
 }
 
 /**
- * `walks` as a session sees them, measuring, once `count` names a folder, the most text of its files the walks held at
- * once: what the reads kept (`texts`) and no take has let go of. A take lets go of what was read before it began once it
- * ends, its audits done, so a part read while the part before is still being taken counts beside it. Read as each take
- * begins and ends.
+ * `walks` as a session sees them, measuring, once `count` names a folder, the most text of its files read and not yet
+ * taken at one time: what the reads kept (`texts`), less what was read before a take began once that take has ended, its
+ * audits done. So a part read while the part before is still being taken counts beside it. Read as each take begins and
+ * ends. It sees no text that something still refers to after its take: only a daemon's memory shows that.
  */
 function heldTexts(walks: WorktreeWalks): { walks: WorktreeWalks; count: (folder: string) => void; most: () => number } {
   const state = { folder: "", taken: 0, most: 0 };
