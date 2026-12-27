@@ -1,0 +1,242 @@
+diff --git a/src/engine/catalog/repository-identity.ts b/src/engine/catalog/repository-identity.ts
+index 26cad27c3e30..3a5411a6e29b 100644
+--- a/src/engine/catalog/repository-identity.ts
++++ b/src/engine/catalog/repository-identity.ts
+@@ -44,7 +44,7 @@ import {
+ } from "./checkouts/kept-remote.js";
+ import { type GitCouldNotAnswerError, LEGACY_ID_ARGS, LOCATE_ARGS, legacyIdAnswer, locateAnswer } from "./checkouts/git-locate.js";
+ import { openNoFollowSync } from "../no-follow.js";
+-import { GIT_MARKERS, gitMarkerPaths, GitUnavailableError, gitText, runGit, runGitAsync, runGitBytes, sharedRead, type GitReadOptions, type GitReads, type GitResult, type SharedRead } from "../git.js";
++import { GitUnavailableError, gitText, runGit, runGitAsync, runGitBytes, sharedRead, type GitReadOptions, type GitReads, type GitResult, type SharedRead } from "../git.js";
+ import type { RepositoryKey } from "./repository-model.js";
+ 
+ /** Where a checkout keeps its clone id, and which checkout it is. */
+@@ -463,6 +463,12 @@ function gitFindsNone(requested: string, gitFolderThere = false): "outside" | "g
+   return worktreeGitFolderGone(requested) ? "gone" : undefined;
+ }
+ 
++/**
++ * What Git's search for a repository finds in a folder: a `.git` folder, file or link, or the `HEAD` every Git folder
++ * holds (a bare repository, a folder inside a `.git`, a Git folder kept apart from its work tree).
++ */
++const GIT_MARKERS = [".git", "HEAD"];
++
+ /**
+  * Whether Git, asked about `folder`, finds no repository, read from the disk without starting Git: no folder from
+  * `folder` up to its root holds one of {@link GIT_MARKERS} (Rerail's Git never gets this process's `GIT_DIR`, which
+@@ -475,14 +481,21 @@ function gitFindsNone(requested: string, gitFolderThere = false): "outside" | "g
+  */
+ export function outsideGit(folder: string): boolean {
+   const written = resolve(folder);
++  let real: string;
+   try {
+-    for (const path of gitMarkerPaths(written, checkoutRealpath(written))) {
+-      if (entryMayBeThere(path)) return false;
+-    }
+-    return true;
++    real = checkoutRealpath(written);
+   } catch {
+     return false;
+   }
++  return noMarkerUpFrom(written) && (real === written || noMarkerUpFrom(real));
++}
++
++/** Whether no folder from `start` up to its root holds one of {@link GIT_MARKERS}, or an entry that cannot be read. */
++function noMarkerUpFrom(start: string): boolean {
++  for (let current = start; ; current = dirname(current)) {
++    if (!holdsNoMarker(current)) return false;
++    if (dirname(current) === current) return true;
++  }
+ }
+ 
+ /** Whether `folder` holds none of {@link GIT_MARKERS}; false where an entry cannot be read. */
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index 79b86a62fbb2..9990b57b963d 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -31,7 +31,6 @@ import {
+   gitHeldAtTips,
+   GitReads,
+   gitUnmergedReader,
+-  withGitSearch,
+   headMovedOnlyByCommits,
+   readGitBlobGroups,
+   readGitBlobIds,
+@@ -3838,7 +3837,7 @@ export class CodeRuleBridge {
+       await this.#noteIgnoreRules([]);
+       return responses;
+     }
+-    return await this.#enqueue(() => withGitSearch(() => this.#finishEdit(discovery, toolCallId, failed, options)));
++    return await this.#enqueue(async () => await this.#finishEdit(discovery, toolCallId, failed, options));
+   }
+ 
+   /** The queued part of `finish` for a call that edits files: its edits read against their preimages and audited. */
+@@ -4937,7 +4936,7 @@ export class CodeRuleBridge {
+     discovery.requested = undefined;
+     discovery.wholeAsked = false;
+     try {
+-      await withGitSearch(() => this.#walkSources(discovery, checkpoint, wholeAsked));
++      await this.#walkSources(discovery, checkpoint, wholeAsked);
+     } finally {
+       discovery.wholePreparing = false;
+     }
+@@ -5221,7 +5220,7 @@ export class CodeRuleBridge {
+     if (this.#abandoned(discovery)) return;
+     tellTakeTurn(part.snapshots.size);
+     if (begins !== undefined) this.#beginTake(discovery, begins);
+-    await withGitSearch(() => this.#applyWalk(discovery, this.#takeSnapshots(discovery, part), part.scan));
++    await this.#applyWalk(discovery, this.#takeSnapshots(discovery, part), part.scan);
+     if (last) this.#observations?.set(discovery.root, new Map(this.#observed));
+   }
+ 
+diff --git a/src/engine/git-crlf-reader.ts b/src/engine/git-crlf-reader.ts
+index fc2c3e1995a7..e5daf0d6fbfc 100644
+--- a/src/engine/git-crlf-reader.ts
++++ b/src/engine/git-crlf-reader.ts
+@@ -30,7 +30,6 @@ import {
+   type GitResult,
+   type LineEndingAttributes,
+   lineEndingAttributes,
+-  outsideGitAsync,
+   runGitAsync,
+ } from "./git.js";
+ import {
+@@ -294,9 +293,8 @@ export function gitCrlfReader(): GitCrlfReader {
+   return async (cwd, paths, options = {}) => {
+     const { platform = process.platform, signal } = options;
+     const asked = paths.filter(path => !path.includes("\0"));
+-    if (asked.length === 0) return new Map();
+-    const read = await sourcesFor(cwd, signal);
+-    if (read === undefined) return await outsideGitAsync(cwd) ? new Map() : await gitCrlfPaths(cwd, asked, { platform, signal });
++    const read = asked.length === 0 ? undefined : await sourcesFor(cwd, signal);
++    if (read === undefined) return await gitCrlfPaths(cwd, asked, { platform, signal });
+     const attributes = await attributesFor(cwd, read.sources, asked, signal);
+     const rules = new Map<string, CrlfRule>();
+     for (const [path, held] of attributes) {
+diff --git a/src/engine/git-head-reader.ts b/src/engine/git-head-reader.ts
+index bfa4d3a0deb8..9b5af9cb8ff8 100644
+--- a/src/engine/git-head-reader.ts
++++ b/src/engine/git-head-reader.ts
+@@ -24,7 +24,7 @@ import { constants } from "node:fs";
+ import { type FileHandle, lstat, open, stat } from "node:fs/promises";
+ import { dirname, isAbsolute, join, resolve } from "node:path";
+ import { fileStamp } from "./file-stamp.js";
+-import { foundGitLayout, gitHead, gitHome, type GitQuestion, type GitReadOptions, type GitResult, outsideGitAsync, runGitAsync } from "./git.js";
++import { gitHead, gitHome, type GitQuestion, type GitReadOptions, type GitResult, runGitAsync } from "./git.js";
+ import { openNoFollow } from "./no-follow.js";
+ import { checkoutLayout } from "./git-guard/git-folder.js";
+ 
+@@ -145,12 +145,10 @@ async function folderAt(path: string): Promise<string | undefined> {
+ 
+ /** Keep the bounded, no-follow reads here. Git answers where they cannot describe the layout. */
+ async function layoutOf(cwd: string): Promise<Layout | undefined> {
+-  const layout = await checkoutLayout(cwd, async path => {
++  return await checkoutLayout(cwd, async path => {
+     const text = await fileText(path);
+     return text === "absent" ? null : text;
+   });
+-  if (layout !== undefined) foundGitLayout(cwd);
+-  return layout;
+ }
+ 
+ /** The branch `HEAD` names (`refs/heads/...`), the commit it holds detached, or undefined where only Git can say. */
+@@ -409,7 +407,6 @@ export function gitHeadReader(options: GitHeadReaderOptions = {}): GitHeadReader
+     const kept = keptAnswer(held.get(cwd), read);
+     if (kept !== undefined) return kept.head;
+     held.delete(cwd);
+-    if (read === undefined && await outsideGitAsync(cwd)) return undefined;
+     const asked = await askHead(cwd, readOptions.signal);
+     const vouched = vouchedBy(read, asked);
+     if (vouched !== undefined) held.set(cwd, vouched);
+diff --git a/src/engine/git.ts b/src/engine/git.ts
+index 1ed48c762760..916948e96359 100644
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1,6 +1,5 @@
+-import { AsyncLocalStorage } from "node:async_hooks";
+ import { constants, existsSync, statSync } from "node:fs";
+-import { access, lstat, realpath, stat } from "node:fs/promises";
++import { access, realpath, stat } from "node:fs/promises";
+ import { availableParallelism, homedir } from "node:os";
+ import { dirname, join, posix, resolve, win32 } from "node:path";
+ import { getSystemErrorMap, promisify } from "node:util";
+@@ -1208,60 +1207,6 @@ export function gitText(cwd: string, args: readonly string[], options?: Pick<Run
+   return result.status === 0 ? result.stdout.trim() : undefined;
+ }
+ 
+-/** A checkout's file, folder or link, or the HEAD of a bare or separate Git folder. */
+-export const GIT_MARKERS = [".git", "HEAD"] as const;
+-
+-/** Git can search up from either spelling of a linked folder. Stop as soon as one entry may be there. */
+-export function* gitMarkerPaths(written: string, real: string): Generator<string> {
+-  for (const start of new Set([written, real])) {
+-    for (let folder = start; ; folder = dirname(folder)) {
+-      for (const name of GIT_MARKERS) yield join(folder, name);
+-      if (dirname(folder) === folder) break;
+-    }
+-  }
+-}
+-
+-async function noGitMarkers(written: string): Promise<boolean> {
+-  try {
+-    for (const path of gitMarkerPaths(written, await realpath(written))) {
+-      const missing = await lstat(path).then(() => false, (error: unknown) =>
+-        error instanceof Error && "code" in error && error.code === "ENOENT");
+-      if (!missing) return false;
+-    }
+-    return true;
+-  } catch {
+-    return false;
+-  }
+-}
+-
+-interface GitSearchScope {
+-  answers?: Map<string, Promise<boolean>>;
+-}
+-const gitSearch = new AsyncLocalStorage<GitSearchScope>();
+-
+-/** Share even an unfinished search within one walk or result. A watch it starts can outlive it. */
+-export async function withGitSearch<T>(work: () => Promise<T>): Promise<T> {
+-  const search: GitSearchScope = { answers: new Map() };
+-  try {
+-    return await gitSearch.run(search, work);
+-  } finally {
+-    delete search.answers;
+-  }
+-}
+-
+-/** A layout just read already found the checkout's .git. */
+-export function foundGitLayout(folder: string): void {
+-  gitSearch.getStore()?.answers?.set(resolve(folder), Promise.resolve(false));
+-}
+-
+-export function outsideGitAsync(folder: string): Promise<boolean> {
+-  const written = resolve(folder);
+-  const answers = gitSearch.getStore()?.answers;
+-  const answer = answers?.get(written) ?? noGitMarkers(written);
+-  answers?.set(written, answer);
+-  return answer;
+-}
+-
+ /**
+  * How a Git read that does not block can be stopped. Every such read settles only once the Git it started has exited:
+  * on Windows a running process holds the folder it runs in, so a read that answered before its Git exited would leave
+@@ -1653,8 +1598,7 @@ export async function gitIgnoreAndConfigFiles(
+   options: GitReadOptions & { env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform } = {},
+ ): Promise<{ readonly excludeFiles: string[] | undefined; readonly configFiles: string[] } | undefined> {
+   const { env = process.env, platform = process.platform } = options;
+-  const local = await outsideGitAsync(cwd).then(outside => outside ? undefined :
+-    gitOutput(cwd, ["rev-parse", "--git-path", "info/exclude", "--git-path", "config", "--git-path", "config.worktree"], options.signal, "read-ignore-files"));
++  const local = await gitOutput(cwd, ["rev-parse", "--git-path", "info/exclude", "--git-path", "config", "--git-path", "config.worktree"], options.signal, "read-ignore-files");
+   if (local === undefined) return undefined;
+   if (local === "") return { excludeFiles: [], configFiles: [] };
+   const [exclude, config, worktreeConfig] = local.split("\n");
+@@ -2616,7 +2560,7 @@ export async function readGitBlobGroups(
+   const asked = changes.map(revisions => revisions.filter(revision => !/[\r\n]/u.test(revision)));
+   const groups = blobGroups(asked, options.groupBytes, take);
+   const revisions = asked.flat();
+-  if (revisions.length > 0 && !await outsideGitAsync(cwd)) {
++  if (revisions.length > 0) {
+     await streamGit(cwd, ["cat-file", "--batch"], {
+       input: revisions.map(revision => `${revision}\n`).join(""),
+       onData: batchReader(revisions, options.maxBlobBytes, groups),

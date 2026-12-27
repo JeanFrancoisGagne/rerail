@@ -1,0 +1,33 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1237,26 +1237,21 @@
+ interface GitSearchScope {
+   answers?: Map<string, Promise<boolean>>;
+ }
+-const gitSearch = new AsyncLocalStorage<GitSearchScope>();
++const stale: GitSearchScope = { answers: new Map() };
+ 
+ /** Share even an unfinished search within one walk or result. A watch it starts can outlive it. */
+ export async function withGitSearch<T>(work: () => Promise<T>): Promise<T> {
+-  const search: GitSearchScope = { answers: new Map() };
+-  try {
+-    return await gitSearch.run(search, work);
+-  } finally {
+-    delete search.answers;
+-  }
++  return await work();
+ }
+ 
+ /** A layout just read already found the checkout's .git. */
+ export function foundGitLayout(folder: string): void {
+-  gitSearch.getStore()?.answers?.set(resolve(folder), Promise.resolve(false));
++  stale.answers?.set(resolve(folder), Promise.resolve(false));
+ }
+ 
+ export function outsideGitAsync(folder: string): Promise<boolean> {
+   const written = resolve(folder);
+-  const answers = gitSearch.getStore()?.answers;
++  const answers = stale.answers;
+   const answer = answers?.get(written) ?? noGitMarkers(written);
+   answers?.set(written, answer);
+   return answer;

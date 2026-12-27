@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -2616,7 +2616,7 @@
+   const asked = changes.map(revisions => revisions.filter(revision => !/[\r\n]/u.test(revision)));
+   const groups = blobGroups(asked, options.groupBytes, take);
+   const revisions = asked.flat();
+-  if (revisions.length > 0 && !await outsideGitAsync(cwd)) {
++  if (revisions.length > 0 && await gitHead(cwd, options)) {
+     await streamGit(cwd, ["cat-file", "--batch"], {
+       input: revisions.map(revision => `${revision}\n`).join(""),
+       onData: batchReader(revisions, options.maxBlobBytes, groups),

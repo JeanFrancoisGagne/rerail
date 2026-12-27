@@ -1,0 +1,5 @@
+#!/bin/bash
+if [[ -n ${GIT_CALLS_FILE:-} ]]; then
+  printf '%s\n' "$*" >> "$GIT_CALLS_FILE"
+fi
+exec "${REAL_GIT:?}" "$@"

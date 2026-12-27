@@ -1,0 +1,30 @@
+source	120	-	bash "$STEP_FILES/verify-source.sh" HEAD
+green	600	source	node node_modules/vitest/vitest.mjs run --maxWorkers=1 test/engine/code-rule/bridge/git-blob-groups.test.ts
+shared	480	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" shared.patch node node_modules/vitest/vitest.mjs run --maxWorkers=1 test/engine/code-rule/bridge/git-blob-groups.test.ts -t 'starts no Git for a shell edit' && bash "$STEP_FILES/verify-source.sh" HEAD
+red	480	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" red.patch bash "$STEP_FILES/judge-mutant.sh" 'starts no Git for a shell edit' 61 && bash "$STEP_FILES/verify-source.sh" HEAD
+head	480	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" head.patch bash "$STEP_FILES/judge-mutant.sh" 'starts no Git for a shell edit' 61 && bash "$STEP_FILES/verify-source.sh" HEAD
+crlf	480	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" crlf.patch bash "$STEP_FILES/judge-mutant.sh" 'starts no Git for a shell edit' 61 && bash "$STEP_FILES/verify-source.sh" HEAD
+ignore	480	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" ignore.patch bash "$STEP_FILES/judge-mutant.sh" 'starts no Git for a shell edit' 61 && bash "$STEP_FILES/verify-source.sh" HEAD
+blobs	480	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" blobs.patch bash "$STEP_FILES/judge-mutant.sh" 'starts no Git for a shell edit' 61 && bash "$STEP_FILES/verify-source.sh" HEAD
+parent	480	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" parent.patch bash "$STEP_FILES/judge-mutant.sh" 'recovers staged text below' 74 && bash "$STEP_FILES/verify-source.sh" HEAD
+staged	480	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" staged.patch bash "$STEP_FILES/judge-mutant.sh" 'recovers staged text below' 74 && bash "$STEP_FILES/verify-source.sh" HEAD
+stale	480	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" stale.patch bash "$STEP_FILES/judge-mutant.sh" 'recovers staged text below' 74 && bash "$STEP_FILES/verify-source.sh" HEAD
+serial	480	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" serial.patch bash "$STEP_FILES/judge-mutant.sh" 'reads HEAD and line endings together' 101 && bash "$STEP_FILES/verify-source.sh" HEAD
+reverse	480	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" reverse.patch node node_modules/vitest/vitest.mjs run --maxWorkers=1 test/engine/code-rule/bridge/git-blob-groups.test.ts -t 'reads HEAD and line endings together' && bash "$STEP_FILES/verify-source.sh" HEAD
+parity	600	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" parity.patch node node_modules/vitest/vitest.mjs run --maxWorkers=1 test/engine/catalog/outside-git.test.ts && bash "$STEP_FILES/verify-source.sh" HEAD
+count-setup	120	green	test ! -e test/engine/code-rule/count-git.test.ts && bash "$STEP_FILES/verify-source.sh" HEAD && cp "$STEP_FILES/count-git.test.ts" test/engine/code-rule/
+count-head	300	count-setup	bash "$STEP_FILES/case.sh" head
+count-main	300	count-head	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" red.patch bash "$STEP_FILES/case.sh" main && bash "$STEP_FILES/verify-source.sh" HEAD
+count-before	300	count-head	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" old.patch bash "$STEP_FILES/case.sh" before && bash "$STEP_FILES/verify-source.sh" HEAD
+remove-counter	120	count-setup	cmp "$STEP_FILES/count-git.test.ts" test/engine/code-rule/count-git.test.ts && rm test/engine/code-rule/count-git.test.ts && bash "$STEP_FILES/verify-source.sh" HEAD
+owner-main	480	source	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" main.patch node node_modules/vitest/vitest.mjs run --maxWorkers=1 test/engine/catalog/checkouts/checkout-owner.test.ts && bash "$STEP_FILES/verify-source.sh" HEAD
+tied-main	360	source	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" tied-base.patch bash "$STEP_FILES/judge-mutant.sh" 'though a walk could not read it first' 788 test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts && bash "$STEP_FILES/verify-source.sh" HEAD
+tied-head	360	source	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" tied.patch bash "$STEP_FILES/judge-mutant.sh" 'though a walk could not read it first' 788 test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts && bash "$STEP_FILES/verify-source.sh" HEAD
+separate-head	360	source	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" separate.patch node node_modules/vitest/vitest.mjs run --maxWorkers=1 test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts -t 'though a walk could not read it first' && bash "$STEP_FILES/verify-source.sh" HEAD
+separate-main	360	source	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" separate-base.patch node node_modules/vitest/vitest.mjs run --maxWorkers=1 test/engine/code-rule/bridge/concurrent-and-checkpoints.test.ts -t 'though a walk could not read it first' && bash "$STEP_FILES/verify-source.sh" HEAD
+green-neighbours	480	source	bash "$STEP_FILES/verify-source.sh" HEAD && node node_modules/vitest/vitest.mjs run --maxWorkers=1 test/engine/git-head-reader.test.ts test/engine/code-rule/worktree-walks/session-notices.test.ts
+red-reader	360	green-neighbours	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" red.patch bash "$STEP_FILES/judge-mutant.sh" 'starts no Git process in a folder' 273 test/engine/git-head-reader.test.ts && bash "$STEP_FILES/verify-source.sh" HEAD
+red-linked	360	green-neighbours	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" red.patch bash "$STEP_FILES/judge-mutant.sh" 'reads a linked file no notice' 488 test/engine/code-rule/worktree-walks/session-notices.test.ts && bash "$STEP_FILES/verify-source.sh" HEAD
+build	900	source	bash "$STEP_FILES/verify-source.sh" HEAD && npm run build:js
+hotspots	240	build	bash "$STEP_FILES/verify-source.sh" HEAD && npm run report:hotspots -- --branch --ref 996a55fa5fb380c649cbc1d02a7289a9a48fb145
+folders	2100	build	bash "$STEP_FILES/verify-source.sh" HEAD && node node_modules/vitest/vitest.mjs run --maxWorkers=3 $(cat "$STEP_FILES/folders.txt")

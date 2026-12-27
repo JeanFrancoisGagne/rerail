@@ -1,0 +1,15 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -389,10 +389,8 @@
+   verdictOf: VerdictOf,
+ ): Promise<VerdictReading | undefined> {
+   // Each group's verdicts read the line endings, so they are known before the first blob.
+-  const [state, crlf] = await Promise.all([
+-    readGitState(discovery, checkout),
+-    discovery.git.run(signal => readGitCrlfPaths(checkout, named.map(({ path }) => path), { signal })),
+-  ]);
++  const state = await readGitState(discovery, checkout);
++  const crlf = await discovery.git.run(signal => readGitCrlfPaths(checkout, named.map(({ path }) => path), { signal }));
+   if (state === undefined) return undefined;
+   const view = { ...state, crlf };
+   const known = stoppedByEntries(state);

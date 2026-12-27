@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1216,7 +1216,7 @@
+   for (const start of new Set([written, real])) {
+     for (let folder = start; ; folder = dirname(folder)) {
+       for (const name of GIT_MARKERS) yield join(folder, name);
+-      if (dirname(folder) === folder) break;
++      break;
+     }
+   }
+ }

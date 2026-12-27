@@ -1,0 +1,20 @@
+--- a/test/engine/catalog/outside-git.test.ts
++++ b/test/engine/catalog/outside-git.test.ts
+@@ -7,7 +7,8 @@
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import { repositoryIdentityLocation, repositoryIdentityLocationAsync } from "../../../src/engine/catalog/repository-identity.js";
+ import { createCheckoutResolver, recordCheckout } from "../../../src/engine/catalog/repository-registry.js";
+-import { isRepositoryVariable } from "../../../src/engine/git.js";
++import { outsideGit } from "../../../src/engine/catalog/repository-identity.js";
++import { outsideGitAsync, isRepositoryVariable } from "../../../src/engine/git.js";
+ import { runGitSync, runGitSyncBytes, startGit } from "../../../src/engine/git-start.js";
+ import { openRerailDatabase, type RerailDatabase } from "../../../src/engine/storage/database.js";
+ import { startStateReader } from "../../../src/runtime/index.js";
+@@ -466,6 +467,7 @@
+     if (skip !== undefined) context.skip(skip);
+     for (const [name, value] of Object.entries(env)) vi.stubEnv(name, value);
+ 
++    expect(await outsideGitAsync(folder)).toBe(outsideGit(folder));
+     expect(askedWhileAnswering(folder), "Rerail asked Git").toBe(shape.asks);
+   });
+ 

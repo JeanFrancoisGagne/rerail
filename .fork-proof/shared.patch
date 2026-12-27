@@ -1,0 +1,27 @@
+--- a/test/engine/code-rule/bridge/git-blob-groups.test.ts
++++ b/test/engine/code-rule/bridge/git-blob-groups.test.ts
+@@ -3,7 +3,7 @@
+ import { describe, expect, it, vi } from "vitest";
+ import * as lineEndings from "../../../../src/engine/git-crlf-reader.js";
+ import * as heads from "../../../../src/engine/git-head-reader.js";
+-import { asyncGitCalls, blobGroups } from "./support/bridge-mocks.js";
++import { asyncGitCalls, blobGroups, discovery } from "./support/bridge-mocks.js";
+ import { awaitClockAfter, conflictingBranches, crlfBranches, git, opened, registerBridgeCleanup, shell, shellInWorktree, twoBranches, workspace } from "./support/bridge-harness.js";
+ 
+ vi.mock("../../../../src/engine/git-head-reader.js", async importOriginal => (await import("./support/bridge-mocks.js")).mockGitHeadReader(await importOriginal()));
+@@ -56,7 +56,14 @@
+     await awaitClockAfter(file);
+     const { bridge, auditGeneratedEdits } = await opened(root);
+     asyncGitCalls.args.length = 0;
+-    await shellInWorktree(bridge, () => writeFile(file, "old\nmine\n"));
++    const probe = vi.fn(async () => {});
++    discovery.lstats.set(join(root, "HEAD"), [probe, probe, probe]);
++    await shell(bridge, () => writeFile(file, "old\nmine\n"));
++    await bridge.settleWorktreeWalk();
++    expect(probe).toHaveBeenCalledTimes(1);
++    await bridge.checkpoint("turn");
++    await bridge.settleWorktreeWalk();
++    expect(probe).toHaveBeenCalledTimes(2);
+     expect(auditGeneratedEdits).toHaveBeenCalledOnce();
+     expect(asyncGitCalls.args).toEqual([]);
+   });

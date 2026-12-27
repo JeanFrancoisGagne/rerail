@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1653,7 +1653,7 @@
+   options: GitReadOptions & { env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform } = {},
+ ): Promise<{ readonly excludeFiles: string[] | undefined; readonly configFiles: string[] } | undefined> {
+   const { env = process.env, platform = process.platform } = options;
+-  const local = await outsideGitAsync(cwd).then(outside => outside ? undefined :
++  const local = await Promise.resolve(false).then(outside => outside ? undefined :
+     gitOutput(cwd, ["rev-parse", "--git-path", "info/exclude", "--git-path", "config", "--git-path", "config.worktree"], options.signal, "read-ignore-files"));
+   if (local === undefined) return undefined;
+   if (local === "") return { excludeFiles: [], configFiles: [] };

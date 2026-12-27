@@ -1,0 +1,10 @@
+--- a/src/engine/git-head-reader.ts
++++ b/src/engine/git-head-reader.ts
+@@ -409,7 +409,6 @@
+     const kept = keptAnswer(held.get(cwd), read);
+     if (kept !== undefined) return kept.head;
+     held.delete(cwd);
+-    if (read === undefined && await outsideGitAsync(cwd)) return undefined;
+     const asked = await askHead(cwd, readOptions.signal);
+     const vouched = vouchedBy(read, asked);
+     if (vouched !== undefined) held.set(cwd, vouched);

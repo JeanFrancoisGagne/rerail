@@ -1,0 +1,11 @@
+--- a/src/engine/git-crlf-reader.ts
++++ b/src/engine/git-crlf-reader.ts
+@@ -296,7 +296,7 @@
+     const asked = paths.filter(path => !path.includes("\0"));
+     if (asked.length === 0) return new Map();
+     const read = await sourcesFor(cwd, signal);
+-    if (read === undefined) return await outsideGitAsync(cwd) ? new Map() : await gitCrlfPaths(cwd, asked, { platform, signal });
++    if (read === undefined) return await gitCrlfPaths(cwd, asked, { platform, signal });
+     const attributes = await attributesFor(cwd, read.sources, asked, signal);
+     const rules = new Map<string, CrlfRule>();
+     for (const [path, held] of attributes) {
