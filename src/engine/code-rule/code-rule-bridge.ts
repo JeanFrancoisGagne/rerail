@@ -325,12 +325,13 @@ function editWithoutCapture(edit: CodeRuleEdit, preimages: EditPreimages, sight:
 }
 /**
  * What Git decided about a change: it was Git's (`keptAs` when the text it left is held by neither the index nor `HEAD`:
- * a stopped merge wrote it, or it was restored from a branch), or the text Git's move proves it was changed from.
+ * a stopped merge wrote it, or it was restored from a branch), a resolution of a conflict the session saw, or the
+ * text Git's move proves it was changed from.
  */
-interface GitVerdict {
+type GitVerdict = "resolution" | {
   readonly previousText?: string;
   readonly keptAs?: "git";
-}
+};
 /** What Git holds for a walk's changes in one checkout, as one reading of its verdicts finds it (`#gitVerdicts`). */
 interface GitBlobs {
   /** The blobs a verdict can read (`gitRevisions`) of each change in the group whose verdicts are made now (`readGitView`). */
@@ -540,7 +541,7 @@ const GIT_VERDICT_READS = 3;
 const MAX_APPLIED_STASHES = 16;
 /** Whether a reading takes a change for Git's: one with no text Git's move proves it was changed from. */
 function findsGitWrite(verdicts: ReadonlyMap<string, GitVerdict>): boolean {
-  return [...verdicts.values()].some(verdict => verdict.previousText === undefined);
+  return [...verdicts.values()].some(verdict => verdict !== "resolution" && verdict.previousText === undefined);
 }
 /**
  * Whether `checkout`'s `HEAD` still names `head`, asked of Git itself through the session's Git reads, not of its files
@@ -584,6 +585,10 @@ function conflictSeenBefore(view: GitBlobs, path: string): boolean {
   const entries = view.unmerged?.get(path);
   return entries !== undefined && view.unmergedBefore?.get(path) === entries;
 }
+/** A switch after an abort leaves a different starting tree. Its files are not resolutions of the old conflict. */
+function resolvesConflict(view: GitBlobs, path: string): boolean {
+  return view.written.sources.length >= 2 && view.written.sources[0] === view.before && view.unmergedBefore?.has(path) === true;
+}
 /**
  * The index at a second stop already holds the resolution of the first one. Where the move names both sides,
  * use those instead. A newly unmerged file is judged separately by `conflictedByGit`.
@@ -604,14 +609,19 @@ function holdsGitBlob(view: GitView, path: string, after: string): boolean {
  * only commits moved `HEAD`, else that one, in the line breaks the file held it in.
  */
 function movedFromText(view: GitBlobs, path: string, prior: string | undefined): GitVerdict | undefined {
-  if (view.before === undefined) return undefined;
+  const [first] = view.written.sources;
+  const earlier = first === undefined ? undefined : view.blobs.get(`${first}:./${path}`);
+  if (view.before === undefined) return firstSideText(view, path, earlier);
   const before = view.blobs.get(`${view.before}:./${path}`);
   const form = heldAs(before, prior, view.crlf.get(path));
   if (form === undefined) return undefined;
-  const [first] = view.written.sources;
-  const earlier = first === undefined ? undefined : view.blobs.get(`${first}:./${path}`);
   const previous = earlier ?? before;
   return previous === undefined ? undefined : { previousText: textAs(previous, form) };
+}
+/** At first sight there is no earlier snapshot, but a completed merge or replay still names its starting side. */
+function firstSideText(view: GitBlobs, path: string, blob: Buffer | undefined): GitVerdict | undefined {
+  if (view.written.sources.length < 2 || blob === undefined) return undefined;
+  return { previousText: textAs(blob, view.crlf.get(path) ?? "stored") };
 }
 /** The read error of a file too large to be a source or holding binary data, found once it was read. */
 const NOT_TEXT_ERROR = "Source exceeds its byte budget or contains binary data";
@@ -1635,7 +1645,7 @@ interface SortedWrites {
 function sortByVerdicts(group: readonly CodeRuleEdit[], verdicts: ReadonlyMap<string, GitVerdict>, sorted: SortedWrites): void {
   for (const edit of group) {
     const verdict = verdicts.get(edit.path);
-    if (verdict === undefined) sorted.unwritten.push(edit);
+    if (verdict === undefined || verdict === "resolution") sorted.unwritten.push(edit);
     else if (verdict.previousText === undefined) sorted.byGit.push({ edit, keptAs: verdict.keptAs });
     else {
       sorted.uncaptured.delete(edit.path);
@@ -6274,7 +6284,8 @@ export class CodeRuleBridge {
 
   #gitVerdict(view: GitView, edit: CodeRuleEdit, path: string, prior: string | undefined): GitVerdict | undefined {
     if (conflictedByGit(view, path, prior)) return { keptAs: "git" };
-    if (edit.previousText !== undefined && view.unmergedBefore?.has(path) && view.written.commitsMade.length > 0) return { previousText: edit.previousText };
+    // A side taken whole is still a resolution. Leave the conflict's digest for the usual preimage recovery.
+    if (resolvesConflict(view, path)) return "resolution";
     if (this.#heldByGit(view, edit, path)) return {};
     return movedFromText(view, path, prior);
   }

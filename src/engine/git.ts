@@ -1624,42 +1624,74 @@ interface HeadMove {
   readonly commit: string;
   readonly parents: readonly string[];
   readonly subject: string;
+  readonly phase: string | undefined;
+}
+
+/** Git names the action after its caller, which can change from pull to rebase between start and continue. */
+function replayPhase(subject: string): string | undefined {
+  const [action = ""] = subject.split(": ", 1);
+  const phase = / \(([^()]+)\)$/u.exec(action)?.[1];
+  return COMMIT_SUBJECT.test(subject) || phase === "abort" ? undefined : phase;
 }
 
 function headMove(line: string): HeadMove {
   const [ids = "", subject = ""] = line.split("\t", 2);
   const [commit = "", ...parents] = ids.trim().split(" ");
-  return { commit, parents, subject };
+  return { commit, parents, subject, phase: replayPhase(subject) };
+}
+
+/** The last walk may have seen a stop. Look past it for the original tip, never into an earlier replay. */
+function replayStart(log: readonly HeadMove[], at: number): number {
+  for (let i = at; i < log.length; i += 1) {
+    const { phase } = log[i]!;
+    if (phase === "start") return i;
+    if (phase === undefined || (i !== at && phase === "finish")) break;
+  }
+  return -1;
+}
+
+/** A later pick, continuation or finish can already hold the first resolution. Keep the first pair of inputs. */
+function replayInputs(log: readonly HeadMove[], at: number): readonly string[] | undefined {
+  const start = replayStart(log, at);
+  if (start < 0) return undefined;
+  const original = log[start + 1];
+  if (original === undefined) return undefined;
+  return [log[at]!.parents[0] ?? log[start]!.commit, original.commit];
+}
+
+/** A plain commit records edits without writing files. A stopped merge records a result made on its parents. */
+function inputsOf(log: readonly HeadMove[], at: number, resolving: boolean): readonly string[] | undefined {
+  const move = log[at]!;
+  if (move.subject.startsWith("commit (merge):")) return move.parents;
+  if (COMMIT_SUBJECT.test(move.subject)) return [];
+  if (move.phase === undefined || move.phase === "start") return undefined;
+  if (resolving) return [];
+  return move.phase === "continue" ? replayInputs(log, at) : undefined;
 }
 
 /**
- * The last walk can be a stop in the middle of this rebase. Look past it for the old branch tip, but count only
- * continuations since that walk. A later continuation's parent can already hold an earlier resolution.
+ * Follow the moves oldest first. For each commit made in this interval keep the trees its files came from. When a
+ * later move names that commit, even as one side of a merge or replay, the commit itself cannot prove a Git write.
  */
-function replayWrite(log: readonly HeadMove[], since: number): GitLastWrite | undefined {
-  const start = log.findIndex(move => move.subject.startsWith("rebase (start)"));
-  if (start < 0) return undefined;
-  const replay = log.slice(0, Math.min(since, start));
-  const first = replay.findLast(move => move.subject.startsWith("rebase (continue)"));
-  const original = log[start + 1];
-  if (first === undefined || original === undefined) return undefined;
-  const sources = [first.parents[0] ?? log[start]!.commit, original.commit];
-  return { sources, commitsMade: replay.map(move => move.commit) };
-}
-
-/** A commit of a stopped merge records both inputs. An automatic merge instead names the tree Git wrote. */
 function lastWrite(log: readonly HeadMove[], since: number, fallback: readonly string[]): GitLastWrite {
-  const moves = log.slice(0, since);
-  const at = moves.findIndex(({ subject }) => !COMMIT_SUBJECT.test(subject) || subject.startsWith("commit (merge):"));
-  const move = moves[at];
-  if (move === undefined) return { sources: fallback, commitsMade: moves.map(entry => entry.commit) };
-  const commitsMade = moves.slice(0, at).map(entry => entry.commit);
-  if (move.subject.startsWith("commit (merge):")) return { sources: move.parents, commitsMade: [...commitsMade, move.commit] };
-  if (move.subject.startsWith("rebase (")) {
-    const replay = replayWrite(log.slice(at), since - at);
-    if (replay !== undefined) return { sources: replay.sources, commitsMade: [...commitsMade, ...replay.commitsMade] };
+  const made = new Map<string, readonly string[]>();
+  const inputs = (ids: readonly string[]) => [...new Set(ids.flatMap(id => made.get(id) ?? [id]))];
+  const before = log.slice(since, since + 1).map(move => move.commit);
+  let sources = before;
+  let resolving = false;
+  for (let at = since - 1; at >= 0; at -= 1) {
+    const move = log[at]!;
+    const sides = inputsOf(log, at, resolving);
+    if (sides === undefined) {
+      resolving = false;
+      sources = inputs([move.commit]);
+    } else {
+      resolving = move.phase !== undefined && move.phase !== "finish";
+      if (sides.length > 0) sources = inputs(sides);
+      made.set(move.commit, sources);
+    }
   }
-  return { sources: [move.commit], commitsMade };
+  return { sources: sources === before ? fallback : sources, commitsMade: [...made.keys()].reverse() };
 }
 
 /**
@@ -1671,7 +1703,7 @@ function writeSince(log: readonly HeadMove[], from: string | undefined, firstPar
   if (since > 0) return lastWrite(log, since, []);
   const part = log.findIndex(move => move.commit === firstPart);
   if (part > 0) return lastWrite(log, part, [log[part]!.commit]);
-  if (from === undefined && log.length > 0) return lastWrite(log, log[0]!.subject.startsWith("rebase (") ? log.length : 1, []);
+  if (from === undefined && log.length > 0) return lastWrite(log, Math.max(1, replayStart(log, 0) + 1), []);
   return { sources: ["HEAD"], commitsMade: [] };
 }
 
@@ -1952,7 +1984,7 @@ async function headListing(cwd: string, head: string, changed: readonly string[]
 async function headNewestMove(cwd: string, options: GitReadOptions): Promise<"commit" | "other" | undefined> {
   const newest = await gitOutput(cwd, ["reflog", "show", "-n", "1", "--format=%gs", "HEAD"], options.signal, "read-history");
   if (newest === undefined) return undefined;
-  return COMMIT_SUBJECT.test(newest) || newest.startsWith("rebase (") ? "commit" : "other";
+  return COMMIT_SUBJECT.test(newest) || replayPhase(newest) !== undefined ? "commit" : "other";
 }
 
 /**
