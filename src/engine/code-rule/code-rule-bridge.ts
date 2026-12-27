@@ -26,6 +26,7 @@ import {
   gitBranchTips,
   gitStashCommits,
   type GitLastWrite,
+  type ReflogPosition,
   gitHead,
   gitModifiedOrUntrackedListing,
   gitModifiedOrUntrackedPaths,
@@ -39,7 +40,6 @@ import {
   type HeadListing,
 } from "../git.js";
 import { readGitCrlfPaths } from "../git-crlf-reader.js";
-import { readGitHead } from "../git-head-reader.js";
 import { checkoutGitFolders, linkedWorktreeCommon, listedKind } from "../git-guard/git-folder.js";
 import type { RewoundPaths } from "./rerail-steer.js";
 import { compareDeterministicStrings } from "../stable-json.js";
@@ -69,7 +69,7 @@ import { capturedOtherThanMade, placesBeforeWrite, type ReportedPreimage, report
 import { type LentBytes, WalkReadBuffers } from "./walk-read-buffers.js";
 import {
   type FirstListing, type ReadTurn, stampedSince, tellTakeTurn, type TextRoom, unwrittenSinceWalk, type WatcherWalk, WORKTREE_FULL_WALK_MS, type WorktreeFindings,
-  type WorktreeScan,
+  type HeadPosition, readWalkHead, type WorktreeScan,
   type WorktreeScanned, type WorktreeSnapshot, WorktreeView, type WorktreeWalk, WorktreeWalks, type WorktreeWatch,
 } from "./worktree-walks.js";
 
@@ -156,14 +156,16 @@ export interface SessionWalkResume {
    */
   readonly gitSeen: WalkedGit;
 }
+type WalkHead = { readonly head: string; readonly log: ReflogPosition | undefined };
 /** A walk's snapshot of Git, by checkout root (`SessionWalkResume.gitSeen`). */
 export interface WalkedGit {
   readonly heads: ReadonlyMap<string, string>;
+  readonly logs: ReadonlyMap<string, ReflogPosition | undefined>;
   readonly unmerged: ReadonlyMap<string, ReadonlyMap<string, string>>;
   readonly passedCheckouts: ReadonlySet<string>;
 }
 /** What a session opened fresh has seen of Git: nothing yet. */
-const NO_GIT_SEEN: WalkedGit = { heads: new Map(), unmerged: new Map(), passedCheckouts: new Set() };
+const NO_GIT_SEEN: WalkedGit = { heads: new Map(), logs: new Map(), unmerged: new Map(), passedCheckouts: new Set() };
 /**
  * A file the auditor may read: `unlisted` when no language lists it, so it is read as `UNLISTED_TEXT_LANGUAGE` and,
  * being binary (a NUL byte in its first bytes, `binaryPrefix`, tested before it is read whole) or no regular file, is
@@ -338,6 +340,7 @@ interface GitBlobs {
   readonly blobs: ReadonlyMap<string, Buffer>;
   /** `HEAD` now. */
   readonly head: string;
+  readonly log: ReflogPosition | undefined;
   /** The first verdict read HEAD while a command could still be writing this checkout. */
   readonly pending: boolean;
   /** `HEAD` moved since the last walk. */
@@ -460,22 +463,22 @@ function addVerdicts(made: GroupVerdicts, views: readonly GitView[], change: Che
 /** A nested checkout's first verdict can be its first HEAD read. Check the command window here too. */
 async function verdictHead(discovery: SourceDiscovery, checkout: string) {
   const { git, toolCalls } = discovery;
-  const head = await git.run(signal => readGitHead(checkout, { signal }));
+  const { head, position } = await readWalkHead(git, checkout);
   if (head === undefined) return undefined;
-  const pending = !discovery.heads.has(checkout) && toolCalls.commandAt(ToolCallWindows.position);
-  return { head, pending };
+  const pending = !discovery.heads.has(checkout) && toolCalls.commandAt(position.start, position.end);
+  return { head, pending, log: position.log };
 }
 async function readGitState(discovery: SourceDiscovery, checkout: string): Promise<GitState | undefined> {
   const reading = await verdictHead(discovery, checkout);
   if (reading === undefined) return undefined;
   const { head } = reading;
-  const firstPart = discovery.lookHeads.get(checkout);
+  const part = discovery.lookHeads.get(checkout);
   const from = discovery.heads.get(checkout);
   const unmerged = await readUnmergedView(discovery, checkout);
-  const moved = from !== head;
-  const before = earlierHead(from ?? firstPart, head);
-  const written = moved || (firstPart !== undefined && firstPart !== head)
-    ? await discovery.git.run(signal => commitGitWroteSince(checkout, from, { signal, firstPart }))
+  const moved = from?.head !== head;
+  const before = earlierHead((from ?? part)?.head, head);
+  const written = moved || earlierHead(part?.head, head) !== undefined
+    ? await discovery.git.run(signal => commitGitWroteSince(checkout, from?.head, { signal, firstPart: part?.head, fromLog: from?.log, partLog: part?.log }))
     : { sources: ["HEAD"], commitsMade: [] };
   return { ...reading, moved, written, before, ...unmerged };
 }
@@ -519,11 +522,11 @@ async function gitEntryAbsent(root: string): Promise<boolean> {
 }
 /** A shared walk brings the position at each read. Only a command open then can have supplied that HEAD. */
 function walkedHeads(calls: ToolCallWindows) {
-  const heads = new Map<string, string>();
+  const heads = new Map<string, WalkHead>();
   const pendingHeads = new Set<string>();
-  const takeHead = (root: string, head: string, position: number): void => {
-    heads.set(root, head);
-    if (calls.commandAt(position)) pendingHeads.add(root);
+  const takeHead = (root: string, head: string, position: HeadPosition): void => {
+    heads.set(root, { head, log: position.log });
+    if (calls.commandAt(position.start, position.end)) pendingHeads.add(root);
   };
   return { heads, pendingHeads, takeHead };
 }
@@ -532,9 +535,9 @@ function walkedHeads(calls: ToolCallWindows) {
 async function readHeads(discovery: SourceDiscovery, roots: Iterable<string>, unmerged: Map<string, ReadonlyMap<string, string>>) {
   const { heads, pendingHeads, takeHead } = walkedHeads(discovery.toolCalls);
   for (const root of roots) {
-    const head = await discovery.git.run(signal => readGitHead(root, { signal }));
+    const { head, position } = await readWalkHead(discovery.git, root);
     if (head === undefined) continue;
-    takeHead(root, head, ToolCallWindows.position);
+    takeHead(root, head, position);
     await readEntriesInto(discovery, root, unmerged);
   }
   return { heads, pendingHeads };
@@ -550,7 +553,7 @@ async function readUnmergedView(discovery: SourceDiscovery, checkout: string): P
  * never from an earlier reading's.
  */
 function keepFirstSnapshot(discovery: SourceDiscovery, checkout: string, view: GitReadingView): void {
-  if (!discovery.heads.has(checkout)) discovery.heads.set(checkout, view.head);
+  if (!discovery.heads.has(checkout)) discovery.heads.set(checkout, { head: view.head, log: view.log });
   if (!discovery.unmerged.has(checkout) && view.unmerged !== undefined) discovery.unmerged.set(checkout, view.unmerged);
 }
 /**
@@ -1117,7 +1120,7 @@ function takenErrors(worktree: string, errors: readonly ScanError[], takes: (pat
 function takeCheckouts(
   root: string,
   findings: WorktreeFindings,
-  taken: { head: (root: string, head: string, position: number) => void; unmerged: Map<string, ReadonlyMap<string, string>>; passed: SourceScan["unmerged"] },
+  taken: { head: (root: string, head: string, position: HeadPosition) => void; unmerged: Map<string, ReadonlyMap<string, string>>; passed: SourceScan["unmerged"] },
 ): void {
   if (findings.head !== undefined) taken.head(root, findings.head, findings.headPosition);
   if (findings.unmerged !== undefined) taken.unmerged.set(root, findings.unmerged);
@@ -1385,9 +1388,9 @@ interface SourceDiscovery {
   /** The stamp each file in `unread` was last reported with this session. */
   readonly reported: Map<string, string>;
   /** Each checkout's `HEAD` before the changes still to judge, including those left to a shell command's result. */
-  readonly heads: Map<string, string>;
+  readonly heads: Map<string, WalkHead>;
   /** The first HEAD of an unfinished look, either a walk in parts or a command active at the very first read. */
-  readonly lookHeads: Map<string, string>;
+  readonly lookHeads: Map<string, WalkHead>;
   /**
    * Every Git read the session's walks and ignore rules start, which `close` stops and waits out: a walk is never waited
    * for, and on Windows a Git it left running would hold the checkout after the session ended.
@@ -1621,7 +1624,7 @@ interface WalkStart {
   readonly listed?: ReadonlyMap<string, symbol>;
   readonly previous: ReadonlyMap<string, ObservedSource>;
   readonly versions: ReadonlyMap<string, number>;
-  readonly heads: ReadonlyMap<string, string>;
+  readonly heads: ReadonlyMap<string, WalkHead>;
   /** Checkouts whose HEAD was read while a command ran. */
   readonly pendingHeads: ReadonlySet<string>;
   readonly unmerged: ReadonlyMap<string, ReadonlyMap<string, string>>;
@@ -3209,7 +3212,8 @@ export class CodeRuleBridge {
       startedAt: from.since, walkedFrom: from.since, root, commonGit: from.commonGit, cancelled: false, idle: undefined, baselineComplete: false, requested: undefined,
       wholeAsked: false, wholePreparing: false, observed: this.#resumedObservations(root, from.commonGit), view: this.#detached.view,
       versions: new Map(), rewinding: new Map(), baselineRoots: new Set(), withdrawn: new Set(), worktrees: worktreeDiscovery(), gaps: [], unread: new Map(), reported: new Map(), pendingReported: false,
-      heads: new Map(from.gitSeen.heads), lookHeads: new Map(), git: new GitReads(), unmerged: new Map(from.gitSeen.unmerged), passedCheckouts: new Set(from.gitSeen.passedCheckouts),
+      heads: new Map([...from.gitSeen.heads].map(([path, head]) => [path, { head, log: from.gitSeen.logs.get(path) }])),
+      lookHeads: new Map(), git: new GitReads(), unmerged: new Map(from.gitSeen.unmerged), passedCheckouts: new Set(from.gitSeen.passedCheckouts),
       readUnmerged: gitUnmergedReader(), toolCalls: this.#unwatched,
       late: new Set(), askingAgain: new Map(), listingsAgain: new Set(), listingSlots: { free: LISTINGS_AGAIN_AT_ONCE, waiting: [] },
       // A write no notice tells of is found by a whole walk at the first command result ten minutes after the last
@@ -3434,7 +3438,10 @@ export class CodeRuleBridge {
     return {
       since: Math.min(discovery.walkedFrom, discovery.worktrees.walkedFrom ?? discovery.walkedFrom),
       held,
-      gitSeen: { heads: new Map(heads), unmerged: new Map(unmerged), passedCheckouts: new Set(passedCheckouts) },
+      gitSeen: {
+        heads: new Map([...heads].map(([path, value]) => [path, value.head])), logs: new Map([...heads].map(([path, value]) => [path, value.log])),
+        unmerged: new Map(unmerged), passedCheckouts: new Set(passedCheckouts),
+      },
     };
   }
 

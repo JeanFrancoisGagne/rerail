@@ -18,7 +18,7 @@ import { join, sep } from "node:path";
 import { FolderPlaces } from "../catalog/checkouts/folder-places.js";
 import { watchRuleFiles } from "../catalog/watch/rule-file-reads.js";
 import { fileStamp } from "../file-stamp.js";
-import { gitFirstSightListing, GitReads, type FirstSightListing, type HeadListing } from "../git.js";
+import { gitFirstSightListing, GitReads, reflogPosition, type ReflogPosition, type FirstSightListing, type HeadListing } from "../git.js";
 import { readGitHead } from "../git-head-reader.js";
 import { CheckoutReaders } from "./attribution/checkout-reader.js";
 import { RepositoryClaims } from "./attribution/claims.js";
@@ -168,6 +168,15 @@ export interface WorktreeSnapshot {
   readonly sources: ReadonlyMap<string, ObservedSource>;
 }
 
+export type HeadPosition = { start: number; end: number; log: ReflogPosition | undefined };
+
+/** Keep the command interval with the reading, not the later time each session receives it. */
+export async function readWalkHead(git: GitReads, root: string) {
+  const start = ToolCallWindows.position;
+  const [log, head] = await git.run(signal => Promise.all([reflogPosition(root), readGitHead(root, { signal })]));
+  return { head, position: { start, end: ToolCallWindows.position, log } };
+}
+
 /** What one walk found in one worktree; paths are relative to the worktree, `""` for the worktree itself. */
 export interface WorktreeFindings {
   readonly snapshot: WorktreeSnapshot;
@@ -176,7 +185,7 @@ export interface WorktreeFindings {
   /** The worktree's `HEAD` as the walk began; undefined when Git could not say. */
   readonly head: string | undefined;
   /** This walk's position among tool calls at the HEAD read, even when it reuses the last snapshot. */
-  readonly headPosition: number;
+  readonly headPosition: HeadPosition;
   /** Its index's unmerged entries as the walk began (`gitUnmergedReader`); undefined when Git could not list them. */
   readonly unmerged: ReadonlyMap<string, string> | undefined;
   /** The checkouts that own the files the walk found, each one whose `.git` entry it passed (the worktree's own first). */
@@ -219,7 +228,7 @@ export interface WorktreeFindings {
  */
 export interface InnerCheckouts {
   /** `HEAD` as the walk began, of each one a watching session holds a `HEAD` of (`WatcherWalk.heads`). */
-  readonly heads: ReadonlyMap<string, { head: string; position: number }>;
+  readonly heads: ReadonlyMap<string, { head: string; position: HeadPosition }>;
   /**
    * The unmerged entries as the walk began (`gitUnmergedReader`), of each one the last read passed or a watching session
    * holds entries or a `HEAD` of (`WatcherWalk.unmerged`, `WatcherWalk.heads`).
@@ -1247,13 +1256,13 @@ export class WorktreeWalks {
    * reader like every other walk's, and the unmerged entries of each. One whose `HEAD` names no commit is left out.
    */
   async #readCheckoutsInside(git: GitReads, checkouts: ReadonlySet<string>, asked: ReadonlySet<string>): Promise<Omit<InnerCheckouts, "passed">> {
-    const heads = new Map<string, { head: string; position: number }>();
+    const heads = new Map<string, { head: string; position: HeadPosition }>();
     const unmerged = new Map<string, ReadonlyMap<string, string>>();
     for (const checkout of checkouts) {
       if (asked.has(checkout)) {
-        const head = await git.run(signal => readGitHead(checkout, { signal }));
+        const { head, position } = await readWalkHead(git, checkout);
         if (head === undefined) continue;
-        heads.set(checkout, { head, position: ToolCallWindows.position });
+        heads.set(checkout, { head, position });
       }
       const entries = await git.run(signal => this.#looks.readUnmerged(checkout, { signal }));
       if (entries !== undefined) unmerged.set(checkout, entries);
@@ -1333,8 +1342,7 @@ export class WorktreeWalks {
     const checkouts = new Map<string, CheckoutState>();
     const git = this.#git;
     for (const root of roots) {
-      const head = await git.run(signal => readGitHead(root, { signal }));
-      const headPosition = ToolCallWindows.position;
+      const { head, position: headPosition } = await readWalkHead(git, root);
       if (head === undefined) {
         checkouts.set(root, { head, headPosition, unmerged: undefined, trackedIgnored: undefined });
         continue;

@@ -18,6 +18,8 @@ import {
 } from "./git-start.js";
 export { gitStartCounts, type GitQuestion, type GitQuestionCount, type GitStartCounts };
 import { fileStamp } from "./file-stamp.js";
+import { checkoutGitFolders } from "./git-guard/git-folder.js";
+import { openNoFollow } from "./no-follow.js";
 import { withinCheckout } from "./catalog/checkout-control.js";
 import { CallGuard, OLDER_GIT, READS_NO_WORKTREE, stdoutOrFailure, unanswered, type AskLater, type GitVariables } from "./git-guard/call-guard.js";
 import { guardedCall, inTurn, type StartLater } from "./git-guard/guarded-diff.js";
@@ -1671,15 +1673,23 @@ function inputsOf(log: readonly HeadMove[], at: number, resolving: boolean): rea
   return resolving ? [] : replayInputs(log, at);
 }
 
-/** A merge starts on its first parent, whatever action Git recorded. For a run of clean picks compare the
- * whole replay with the original tip and the tree Git started it on, not with a pick that already holds edits. */
-function cleanInputs(log: readonly HeadMove[], at: number): readonly string[] {
-  const move = log[at]!;
-  if (move.parents.length > 1 && move.parents[0] === log[at + 1]?.commit) return move.parents;
-  if (move.phase !== "pick") return [];
+/** A replay replaces its old ancestry. Its inputs are the original tip and the tree it started on. */
+function moveInputs(log: readonly HeadMove[], at: number): readonly string[] {
   const start = replayStart(log, at);
-  if (start < 0 || log[start + 1] === undefined) return [];
+  if (start <= at || log[start + 1] === undefined) return log[at]!.parents;
   return [log[start + 1]!.commit, log[start]!.commit];
+}
+
+/** An advance to a commit we made keeps its inputs. Going back to an ancestor checks its files out again. */
+function advances(log: readonly HeadMove[], at: number): boolean {
+  const previous = log[at + 1]?.commit;
+  const parents = new Map(log.map(move => [move.commit, move.parents]));
+  const ancestors = new Set([log[at]!.commit]);
+  for (const id of ancestors) {
+    if (id === previous) return true;
+    for (const parent of parents.get(id) ?? []) ancestors.add(parent);
+  }
+  return false;
 }
 
 /** Map each commit made in this interval back to the trees Git wrote before it. */
@@ -1689,9 +1699,8 @@ function intervalCommits(log: readonly HeadMove[]) {
   const inputs = (ids: readonly string[]) => [...new Set(ids.flatMap(id => made.get(id) ?? [id]))];
   const destination = (at: number): readonly string[] => {
     const { commit } = log[at]!;
-    // A switch at the same tip leaves the command's files in place. A checkout back to a different tip writes it.
-    if (commit === log[at + 1]?.commit) return inputs([commit]);
-    const sides = cleanInputs(log, at);
+    if (made.has(commit)) return advances(log, at) ? inputs([commit]) : [commit];
+    const sides = moveInputs(log, at);
     const own = sides.filter(id => made.has(id));
     if (own.length === 0) return [commit];
     carried.set(commit, own);
@@ -1726,25 +1735,64 @@ function lastWrite(log: readonly HeadMove[], since: number, fallback: readonly s
   return written(sources === before ? fallback : sources);
 }
 
-/**
- * Use the last whole walk's boundary, or the first part's when only that is still in the log. With no earlier walk
- * consider only the newest operation: a rebase can leave several entries, even for a single command.
- */
-function writeSince(log: readonly HeadMove[], from: string | undefined, firstPart: string | undefined): GitLastWrite {
-  const since = log.findIndex(move => move.commit === from);
+export type ReflogPosition = { readonly path: string; readonly size: number; readonly file: string };
+
+/** A checkout may visit one commit several times. Keep the end of its own HEAD log, also in a linked worktree. */
+export async function reflogPosition(root: string): Promise<ReflogPosition | undefined> {
+  const at = async (dir: string) => {
+    const path = join(dir, "logs", "HEAD");
+    const { size, ino, dev } = await stat(path);
+    return { path, size, file: `${dev}:${ino}` };
+  };
+  try {
+    return await at(join(root, ".git"));
+  } catch {
+    const folders = await checkoutGitFolders(root);
+    return typeof folders === "object" ? await at(folders.own).catch(() => undefined) : undefined;
+  }
+}
+
+/** Count only appended records. Git still supplies the commits and parents, never the file we count. */
+async function appended(mark: ReflogPosition): Promise<number | undefined> {
+  const file = await openNoFollow(mark.path, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    const now = await file.stat();
+    const length = now.size - mark.size;
+    if (!now.isFile() || `${now.dev}:${now.ino}` !== mark.file || length <= 0 || length > GIT_OUTPUT_MAX_BYTES) return undefined;
+    const bytes = Buffer.alloc(length);
+    await file.read(bytes, 0, length, mark.size);
+    return bytes.at(-1) === 10 ? bytes.toString("latin1").split("\n").length - 1 : undefined;
+  } finally {
+    await file.close();
+  }
+}
+
+/** Where no file position is available, Git's own list is all the reader has. */
+async function boundary(log: readonly HeadMove[], id: string | undefined, mark: ReflogPosition | undefined): Promise<number> {
+  if (id === undefined) return -1;
+  if (mark === undefined) return log.findIndex(move => move.commit === id);
+  const count = await appended(mark).catch(() => undefined);
+  return count !== undefined && log[count]?.commit === id ? count : -1;
+}
+
+type HistoryRead = GitReadOptions & { firstPart?: string | undefined; fromLog?: ReflogPosition | undefined; partLog?: ReflogPosition | undefined };
+
+/** Use the last whole walk, then the first part. With neither, consider only the newest operation. */
+async function writeSince(log: readonly HeadMove[], from: string | undefined, options: HistoryRead): Promise<GitLastWrite> {
+  const since = await boundary(log, from, options.fromLog);
   if (since > 0) return lastWrite(log, since, []);
-  const part = log.findIndex(move => move.commit === firstPart);
+  const part = await boundary(log, options.firstPart, options.partLog);
   if (part > 0) return lastWrite(log, part, [log[part]!.commit]);
   if (from === undefined && log.length > 0) return lastWrite(log, Math.max(1, replayStart(log, 0) + 1), []);
   return { sources: ["HEAD"], commitsMade: [] };
 }
 
 /** One bounded reflog read gives the commits, their parents and the actions that moved `HEAD`, newest first. */
-export async function commitGitWroteSince(cwd: string, from: string | undefined, options: GitReadOptions & { firstPart?: string | undefined } = {}): Promise<GitLastWrite> {
+export async function commitGitWroteSince(cwd: string, from: string | undefined, options: HistoryRead = {}): Promise<GitLastWrite> {
   const args = ["reflog", "show", "-n", String(MAX_REFLOG_ENTRIES), "--format=%H %P%x09%gs", "HEAD"];
   const reflog = await gitOutput(cwd, args, options.signal, "read-history");
   const log = reflog ? reflog.split("\n").map(headMove) : [];
-  return writeSince(log, from, options.firstPart);
+  return await writeSince(log, from, options);
 }
 
 /** A branch's tip ({@link gitBranchTips}): its commit, and the commit's root tree where Git listed it with the tip. */

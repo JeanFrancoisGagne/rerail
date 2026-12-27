@@ -119,11 +119,11 @@ export class ToolCallWindows {
     return this.#finished.some(window => window.start <= stamp && window.end >= stamp && named(window));
   }
 
-  /** Whether a command was open at the HEAD read, even if it finished before the reader took the result. */
-  commandAt(position: number): boolean {
-    for (const call of this.#running.values()) if (call.command && call.startPosition <= position) return true;
+  /** A command can start or finish while Git answers. Count either overlap, but not a start after the read. */
+  commandAt(position: number, through = position): boolean {
+    for (const call of this.#running.values()) if (call.command && call.startPosition <= through) return true;
     if (position === ToolCallWindows.position) return false;
-    return this.#finished.some(call => call.command && call.startPosition <= position && position < call.endPosition);
+    return this.#finished.some(call => call.command && call.startPosition <= through && position < call.endPosition);
   }
 
   /**
