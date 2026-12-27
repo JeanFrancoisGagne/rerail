@@ -1,0 +1,18 @@
+build	900	-	nice -n 19 npm run build:js
+source	120	build	bash "$STEP_FILES/verify-source.sh" HEAD
+memory-4000-1-base	2100	source	nice -n 19 bash "$STEP_FILES/probe-patch.sh" red.patch bash "$STEP_FILES/measure.sh" base memory 4000
+check-memory-4000-1-base	120	memory-4000-1-base	bash "$STEP_FILES/verify-source.sh" HEAD
+memory-4000-1-head	2100	check-memory-4000-1-base	nice -n 19 bash "$STEP_FILES/measure.sh" head memory 4000
+check-memory-4000-1-head	120	memory-4000-1-head	bash "$STEP_FILES/verify-source.sh" HEAD
+memory-4000-2-base	2100	check-memory-4000-1-head	nice -n 19 bash "$STEP_FILES/probe-patch.sh" red.patch bash "$STEP_FILES/measure.sh" base memory 4000
+check-memory-4000-2-base	120	memory-4000-2-base	bash "$STEP_FILES/verify-source.sh" HEAD
+memory-4000-2-head	2100	check-memory-4000-2-base	nice -n 19 bash "$STEP_FILES/measure.sh" head memory 4000
+check-memory-4000-2-head	120	memory-4000-2-head	bash "$STEP_FILES/verify-source.sh" HEAD
+memory-11000-1-base	2100	check-memory-4000-2-head	nice -n 19 bash "$STEP_FILES/probe-patch.sh" red.patch bash "$STEP_FILES/measure.sh" base memory 11000
+check-memory-11000-1-base	120	memory-11000-1-base	bash "$STEP_FILES/verify-source.sh" HEAD
+memory-11000-1-head	2100	check-memory-11000-1-base	nice -n 19 bash "$STEP_FILES/measure.sh" head memory 11000
+check-memory-11000-1-head	120	memory-11000-1-head	bash "$STEP_FILES/verify-source.sh" HEAD
+memory-11000-2-base	2100	check-memory-11000-1-head	nice -n 19 bash "$STEP_FILES/probe-patch.sh" red.patch bash "$STEP_FILES/measure.sh" base memory 11000
+check-memory-11000-2-base	120	memory-11000-2-base	bash "$STEP_FILES/verify-source.sh" HEAD
+memory-11000-2-head	2100	check-memory-11000-2-base	nice -n 19 bash "$STEP_FILES/measure.sh" head memory 11000
+check-memory-11000-2-head	120	memory-11000-2-head	bash "$STEP_FILES/verify-source.sh" HEAD
