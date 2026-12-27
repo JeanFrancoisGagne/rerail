@@ -1,0 +1,22 @@
+build	900	-	nice -n 19 npm run build:js
+source	120	build	bash "$STEP_FILES/verify-source.sh" HEAD
+cost-1-base	2100	source	nice -n 19 bash "$STEP_FILES/probe-patch.sh" red.patch bash "$STEP_FILES/cost.sh" base
+check-cost-1-base	120	cost-1-base	bash "$STEP_FILES/verify-source.sh" HEAD
+cost-1-head	2100	check-cost-1-base	nice -n 19 bash "$STEP_FILES/cost.sh" head
+check-cost-1-head	120	cost-1-head	bash "$STEP_FILES/verify-source.sh" HEAD
+cost-2-base	2100	check-cost-1-head	nice -n 19 bash "$STEP_FILES/probe-patch.sh" red.patch bash "$STEP_FILES/cost.sh" base
+check-cost-2-base	120	cost-2-base	bash "$STEP_FILES/verify-source.sh" HEAD
+cost-2-head	2100	check-cost-2-base	nice -n 19 bash "$STEP_FILES/cost.sh" head
+check-cost-2-head	120	cost-2-head	bash "$STEP_FILES/verify-source.sh" HEAD
+cost-3-base	2100	check-cost-2-head	nice -n 19 bash "$STEP_FILES/probe-patch.sh" red.patch bash "$STEP_FILES/cost.sh" base
+check-cost-3-base	120	cost-3-base	bash "$STEP_FILES/verify-source.sh" HEAD
+cost-3-head	2100	check-cost-3-base	nice -n 19 bash "$STEP_FILES/cost.sh" head
+check-cost-3-head	120	cost-3-head	bash "$STEP_FILES/verify-source.sh" HEAD
+cost-4-base	2100	check-cost-3-head	nice -n 19 bash "$STEP_FILES/probe-patch.sh" red.patch bash "$STEP_FILES/cost.sh" base
+check-cost-4-base	120	cost-4-base	bash "$STEP_FILES/verify-source.sh" HEAD
+cost-4-head	2100	check-cost-4-base	nice -n 19 bash "$STEP_FILES/cost.sh" head
+check-cost-4-head	120	cost-4-head	bash "$STEP_FILES/verify-source.sh" HEAD
+cost-5-base	2100	check-cost-4-head	nice -n 19 bash "$STEP_FILES/probe-patch.sh" red.patch bash "$STEP_FILES/cost.sh" base
+check-cost-5-base	120	cost-5-base	bash "$STEP_FILES/verify-source.sh" HEAD
+cost-5-head	2100	check-cost-5-base	nice -n 19 bash "$STEP_FILES/cost.sh" head
+check-cost-5-head	120	cost-5-head	bash "$STEP_FILES/verify-source.sh" HEAD
