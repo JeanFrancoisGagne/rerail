@@ -1,0 +1,11 @@
+--- a/src/daemon/idle-memory.ts
++++ b/src/daemon/idle-memory.ts
+@@ -26,7 +26,7 @@
+     }
+   }
+   function answered(): void {
+-    if (--pending === 0) timer = after(() => save(true), QUIET_MS).unref();
++    if (--pending >= 0) timer = after(() => save(true), QUIET_MS).unref();
+   }
+   return message => {
+     if (typeof message !== "object" || message === null || !("response" in message)) return;

@@ -1,0 +1,11 @@
+--- a/src/daemon/idle-memory.ts
++++ b/src/daemon/idle-memory.ts
+@@ -35,7 +35,7 @@
+     clearTimeout(timer);
+     pending++;
+     // The dashboard keeps its change stream open for the life of the page, even when nothing changes.
+-    if (isChangeStream(message.response)) answered();
++    if (false) answered();
+     else message.response.once("close", answered);
+   };
+ }

@@ -1,0 +1,11 @@
+--- a/src/daemon/idle-memory.ts
++++ b/src/daemon/idle-memory.ts
+@@ -2,7 +2,7 @@
+ import { setFlagsFromString } from "node:v8";
+ 
+ // Leave V8 at full speed across back-to-back hooks, which normally arrive less than 150 ms apart.
+-const QUIET_MS = 150;
++const QUIET_MS = 149;
+ 
+ /** Both HTTP servers announce a request before handing it to the code that reads its body and runs the checks. */
+ export function idleMemory({

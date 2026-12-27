@@ -1,0 +1,11 @@
+--- a/src/daemon/idle-memory.ts
++++ b/src/daemon/idle-memory.ts
+@@ -21,7 +21,7 @@
+     try {
+       setFlags(next ? "--memory-saver-mode" : "--no-memory-saver-mode");
+       saving = next;
+-    } catch {
++    } catch (error) { throw error;
+       // A Node version that refuses the option can still serve requests.
+     }
+   }

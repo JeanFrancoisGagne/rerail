@@ -1,0 +1,32 @@
+build	900	-	nice -n 19 npm run build:js
+source	120	build	bash "$STEP_FILES/verify-source.sh" HEAD
+green	600	source	nice -n 19 npx --no-install vitest run --maxWorkers=1 test/daemon/idle-memory.test.ts --reporter=json --outputFile="$STEP_OUT.json"
+entry	1000	green	nice -n 19 bash "$STEP_FILES/probe-patch.sh" entry.patch bash "$STEP_FILES/case.sh" 'saves memory only' passed head
+check-entry	120	build	bash "$STEP_FILES/verify-source.sh" HEAD
+red	1000	entry	nice -n 19 bash "$STEP_FILES/probe-patch.sh" entry-base.patch bash "$STEP_FILES/case.sh" 'saves memory only' failed base
+check-red	120	build	bash "$STEP_FILES/verify-source.sh" HEAD
+busy	1000	green	nice -n 19 bash "$STEP_FILES/probe-patch.sh" busy.patch bash "$STEP_FILES/case.sh" 'saves memory only' failed
+check-busy	120	build	bash "$STEP_FILES/verify-source.sh" HEAD
+caller	1000	green	nice -n 19 bash "$STEP_FILES/probe-patch.sh" caller.patch bash "$STEP_FILES/case.sh" 'explicit opt-out' failed
+check-caller	120	build	bash "$STEP_FILES/verify-source.sh" HEAD
+frozen	1000	green	nice -n 19 bash "$STEP_FILES/probe-patch.sh" frozen.patch bash "$STEP_FILES/case.sh" 'frozen flags' failed
+check-frozen	120	build	bash "$STEP_FILES/verify-source.sh" HEAD
+refusal	1000	green	nice -n 19 bash "$STEP_FILES/probe-patch.sh" refusal.patch bash "$STEP_FILES/case.sh" 'tolerates a refusal' failed
+check-refusal	120	build	bash "$STEP_FILES/verify-source.sh" HEAD
+early	1000	green	nice -n 19 bash "$STEP_FILES/probe-patch.sh" early.patch bash "$STEP_FILES/case.sh" 'saves memory only' failed
+check-early	120	build	bash "$STEP_FILES/verify-source.sh" HEAD
+overlap	1000	green	nice -n 19 bash "$STEP_FILES/probe-patch.sh" overlap.patch bash "$STEP_FILES/case.sh" 'saves memory only' failed
+check-overlap	120	build	bash "$STEP_FILES/verify-source.sh" HEAD
+cancel	1000	green	nice -n 19 bash "$STEP_FILES/probe-patch.sh" cancel.patch bash "$STEP_FILES/case.sh" 'saves memory only' failed
+check-cancel	120	build	bash "$STEP_FILES/verify-source.sh" HEAD
+stream	1000	green	nice -n 19 bash "$STEP_FILES/probe-patch.sh" stream.patch bash "$STEP_FILES/case.sh" 'saves memory only' failed
+check-stream	120	build	bash "$STEP_FILES/verify-source.sh" HEAD
+daemon	2700	source	nice -n 19 npx --no-install vitest run --maxWorkers=1 test/daemon/ --reporter=json --outputFile="$STEP_OUT.json"
+cli	3800	source	nice -n 19 npx --no-install vitest run --maxWorkers=1 test/cli/ test/engine/git-start.test.ts --reporter=json --outputFile="$STEP_OUT.json"
+final	120	build	bash "$STEP_FILES/verify-source.sh" HEAD
+imp-head	4200	source	nice -n 19 bash "$STEP_FILES/files.sh" head
+imp-base	4200	source	nice -n 19 bash "$STEP_FILES/probe-patch.sh" red.patch bash "$STEP_FILES/files.sh" base
+imp-restored	120	build	bash "$STEP_FILES/verify-source.sh" HEAD
+integ-head	2400	imp-restored	nice -n 19 bash "$STEP_FILES/integ.sh" head
+integ-base	2400	imp-restored	nice -n 19 bash "$STEP_FILES/probe-patch.sh" red.patch bash "$STEP_FILES/integ.sh" base
+imports-final	120	build	bash "$STEP_FILES/verify-source.sh" HEAD

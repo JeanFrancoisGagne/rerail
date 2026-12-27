@@ -1,0 +1,11 @@
+--- a/src/daemon/idle-memory.ts
++++ b/src/daemon/idle-memory.ts
+@@ -31,7 +31,7 @@
+   return message => {
+     if (typeof message !== "object" || message === null || !("response" in message)) return;
+     if (!(message.response instanceof ServerResponse)) return;
+-    save(false);
++
+     clearTimeout(timer);
+     pending++;
+     // The dashboard keeps its change stream open for the life of the page, even when nothing changes.

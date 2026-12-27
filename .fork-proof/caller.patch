@@ -1,0 +1,11 @@
+--- a/src/daemon/idle-memory.ts
++++ b/src/daemon/idle-memory.ts
+@@ -11,7 +11,7 @@
+   setFlags = setFlagsFromString,
+ } = {}): (message: unknown) => void {
+   const flags = options.replaceAll("_", "-");
+-  if (flags.includes("memory-saver-mode") || flags.includes("freeze-flags-after-init")) return () => {};
++  if (flags.includes("freeze-flags-after-init")) return () => {};
+ 
+   let saving = false;
+   let pending = 0;
