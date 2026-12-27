@@ -594,25 +594,49 @@ describe("CodeRuleBridge and Git's own writes", () => {
     ]);
   });
 
-  // Another command's result sees the incoming file while the resolution still waits for its writer.
-  it.each(["before", "after"])("keeps the merge inputs when the command began %s the first walk", async when => {
+  // Another command's result sees the incoming file while the edit still waits for its writer.
+  it.each([
+    ["merge", "before", mergeCommit, "old\nours\n"],
+    ["merge", "after", mergeCommit, "old\nours\n"],
+    ["switch", "before", ["commit", "-qm", "mine"], "old\nviolation\n"],
+  ])("keeps the %s inputs when the command began %s the first walk", async (move, when, end, previous) => {
     const root = await ours();
     const auditGeneratedEdits = vi.fn(async (_sessionId: string, batch: CodeRuleEditBatch) => response(batch));
     const bridge = createBridge(root, auditor(auditGeneratedEdits));
     const input = { command: "./run.sh" };
     const effect = effectOf("shell", input);
-    if (when === "before") await bridge.unwatchedCall("merge", { effect });
+    if (when === "before") await bridge.unwatchedCall(move, { effect });
     await bridge.openWorkspace("session-1");
     await bridge.settleWalk();
-    if (when === "after") await bridge.begin("merge", effect, input);
-    expect(() => git(root, "merge", "other")).toThrow();
-    await resolveA(root, mergeCommit);
+    if (when === "after") await bridge.begin(move, effect, input);
+    if (move === "merge") expect(() => git(root, move, "other")).toThrow();
+    else git(root, move, "--quiet", "other");
+    await resolveA(root, end);
     await shell(bridge, () => undefined);
-    if (when === "before") await bridge.unwatchedResult("merge");
-    else await bridge.finish("merge");
+    if (when === "before") await bridge.unwatchedResult(move);
+    else await bridge.finish(move);
     await bridge.checkpoint("turn");
     expect(auditGeneratedEdits.mock.calls.map(auditBatch)).toEqual([
-      { attributed: writtenBy("session-1"), mode: undefined, edits: [resolution("old\nours\n")] },
+      { attributed: writtenBy("session-1"), mode: undefined, edits: [resolution(previous)] },
+    ]);
+  });
+
+  it("keeps a nested checkout's first resolution when another command sees the new file first", async () => {
+    const { root, nested, extra } = await nestedCheckout();
+    git(nested, "config", "core.autocrlf", "false");
+    const { bridge, auditGeneratedEdits } = await opened(root, extra);
+    await shell(bridge, async () => {
+      expect(() => git(nested, "merge", "other")).toThrow();
+      await writeFile(join(nested, "src", "gone.py"), "resolved\n");
+      await writeFile(join(nested, "src", "mine.py"), "new\n");
+      git(nested, "add", "src");
+      git(nested, ...mergeCommit);
+      await bridge.begin("other", effectOf("shell", { command: "ls" }), { command: "ls" });
+      await bridge.finish("other");
+    });
+    expect(auditGeneratedEdits.mock.calls.map(([, batch]) => batch.edits)).toEqual([
+      [{ path: "lib/src/mine.py", language: "python", generatedText: "new\n" }],
+      [{ path: "lib/src/gone.py", language: "python", previousText: "gone\nours\n", generatedText: "resolved\n" }],
     ]);
   });
 
