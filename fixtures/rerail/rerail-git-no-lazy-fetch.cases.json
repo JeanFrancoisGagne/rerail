@@ -2,7 +2,7 @@
   "caught": [
     {
       "path": "src/engine/git.ts",
-      "content": "import { spawn } from \"node:child_process\";\n\nexport async function readGitBlobGroups(cwd: string, revisions: readonly string[], options: { maxBytes: number; timeout?: number }): Promise<Map<string, Buffer>> {\n  const blobs = new Map<string, Buffer>();\n  let executable: string;\n  try {\n    executable = gitExecutable();\n  } catch {\n    return blobs;\n  }\n  const child = spawn(executable, [...SAFE_CONFIG, \"-C\", cwd, \"cat-file\", \"--batch\"], {\n    env: { ...process.env, GIT_OPTIONAL_LOCKS: \"0\" },\n    stdio: [\"pipe\", \"pipe\", \"ignore\"],\n    timeout: options.timeout ?? DEFAULT_TIMEOUT_MS,\n  });\n  return blobs;\n}\n"
+      "content": "import { spawn } from \"node:child_process\";\n\nexport async function readGitBlobs(cwd: string, revisions: readonly string[], options: { maxBytes: number; timeout?: number }): Promise<Map<string, Buffer>> {\n  const blobs = new Map<string, Buffer>();\n  let executable: string;\n  try {\n    executable = gitExecutable();\n  } catch {\n    return blobs;\n  }\n  const child = spawn(executable, [...SAFE_CONFIG, \"-C\", cwd, \"cat-file\", \"--batch\"], {\n    env: { ...process.env, GIT_OPTIONAL_LOCKS: \"0\" },\n    stdio: [\"pipe\", \"pipe\", \"ignore\"],\n    timeout: options.timeout ?? DEFAULT_TIMEOUT_MS,\n  });\n  return blobs;\n}\n"
     },
     {
       "path": "src/engine/git.ts",
@@ -84,7 +84,7 @@
   "passed": [
     {
       "path": "src/engine/git.ts",
-      "content": "import { spawn } from \"node:child_process\";\n\nexport async function readGitBlobGroups(cwd: string, revisions: readonly string[], options: { maxBlobBytes: number; timeout?: number }): Promise<Map<string, Buffer>> {\n  const blobs = new Map<string, Buffer>();\n  let executable: string;\n  try {\n    executable = gitExecutable();\n  } catch {\n    return blobs;\n  }\n  const child = spawn(executable, [...SAFE_CONFIG, \"-C\", cwd, \"cat-file\", \"--batch\"], {\n    env: { ...process.env, GIT_OPTIONAL_LOCKS: \"0\", GIT_NO_LAZY_FETCH: \"1\", GIT_TERMINAL_PROMPT: \"0\" },\n    stdio: [\"pipe\", \"pipe\", \"ignore\"],\n    timeout: options.timeout ?? DEFAULT_TIMEOUT_MS,\n  });\n  return blobs;\n}\n"
+      "content": "import { spawn } from \"node:child_process\";\n\nexport async function readGitBlobs(cwd: string, revisions: readonly string[], options: { maxBlobBytes: number; timeout?: number }): Promise<Map<string, Buffer>> {\n  const blobs = new Map<string, Buffer>();\n  let executable: string;\n  try {\n    executable = gitExecutable();\n  } catch {\n    return blobs;\n  }\n  const child = spawn(executable, [...SAFE_CONFIG, \"-C\", cwd, \"cat-file\", \"--batch\"], {\n    env: { ...process.env, GIT_OPTIONAL_LOCKS: \"0\", GIT_NO_LAZY_FETCH: \"1\", GIT_TERMINAL_PROMPT: \"0\" },\n    stdio: [\"pipe\", \"pipe\", \"ignore\"],\n    timeout: options.timeout ?? DEFAULT_TIMEOUT_MS,\n  });\n  return blobs;\n}\n"
     },
     {
       "path": "src/engine/git.ts",

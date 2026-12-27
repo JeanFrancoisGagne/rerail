@@ -1917,7 +1917,7 @@ export async function gitFirstSightListing(cwd: string, head: string | undefined
 }
 
 /**
- * The object id of each of `revisions` (as for {@link readGitBlobGroups}) that names a blob, by one `git cat-file
+ * The object id of each of `revisions` (as for {@link readGitBlobs}) that names a blob, by one `git cat-file
  * --batch-check`: no blob is read. A revision Git does not resolve to a blob is absent, and so is every revision
  * without Git, outside a repository, or past the timeout; one containing a newline cannot be asked for and is skipped.
  */
@@ -2515,15 +2515,36 @@ interface BatchBody {
 }
 
 /**
- * `answered` counts the changes covered so far, starting at the first. The last call covers every remaining change,
- * even those Git never answered because the read timed out, stopped or found no Git.
+ * The contents of `revisions` (revision expressions such as `:./src/a.ts` or `HEAD:./src/a.ts`, relative to `cwd`),
+ * read by one `git cat-file --batch` under `runGit`'s safe configuration, parsed as the output streams. A revision Git
+ * does not resolve to a blob, or whose blob is larger than `maxBlobBytes`, is absent; so is every revision without Git,
+ * outside a repository, or past the timeout (blobs read before it are kept). A revision containing a newline cannot be
+ * asked for and is skipped. Git never fetches a partial clone's missing blob or prompts for credentials here: a blob
+ * the clone does not hold is absent.
  */
+export async function readGitBlobs(
+  cwd: string,
+  revisions: readonly string[],
+  options: GitReadOptions & { maxBlobBytes: number; timeout?: number },
+): Promise<Map<string, Buffer>> {
+  const asked = revisions.filter(revision => !/[\r\n]/u.test(revision));
+  const blobs = new Map<string, Buffer>();
+  if (asked.length === 0) return blobs;
+  await streamGit(cwd, ["cat-file", "--batch"], {
+    input: asked.map(revision => `${revision}\n`).join(""),
+    onData: batchReader(asked, options.maxBlobBytes, blobs),
+    ...(options.timeout === undefined ? {} : { timeout: options.timeout }),
+    signal: options.signal,
+    question: "read-objects",
+  });
+  return blobs;
+}
+
+/** Takes a group of blobs ({@link readGitBlobGroups}), told how many of the changes, from the first, Git has answered whole. */
 export type BlobGroupTaker = (blobs: ReadonlyMap<string, Buffer>, answered: number) => void;
 
 /**
- * A change names revisions such as `:./src/a.ts` and `HEAD:./src/a.ts`, relative to `cwd`. Revisions with a newline,
- * missing blobs and blobs larger than `maxBlobBytes` are absent. Git never fetches a partial clone's missing blob.
- * The blobs of each change's revisions in `changes`, read by one `git cat-file --batch` and handed
+ * The blobs of each change's revisions in `changes` (as for {@link readGitBlobs}), by one `git cat-file --batch`, handed
  * to `take` a group at a time as the output streams: the blobs of whole changes, in their order, once they reach
  * `groupBytes` and a later change's blob comes, and the rest once Git is done, past its timeout or without Git too. A
  * group's blobs go once `take` returns, so the read holds at most `groupBytes` and one change's blobs at once. The time
@@ -2534,7 +2555,7 @@ export async function readGitBlobGroups(
   cwd: string,
   changes: ReadonlyArray<readonly string[]>,
   take: BlobGroupTaker,
-  options: GitReadOptions & { maxBlobBytes: number; groupBytes: number; timeout?: number },
+  options: GitReadOptions & { maxBlobBytes: number; groupBytes: number },
 ): Promise<void> {
   const asked = changes.map(revisions => revisions.filter(revision => !/[\r\n]/u.test(revision)));
   const groups = blobGroups(asked, options.groupBytes, take);
@@ -2543,7 +2564,6 @@ export async function readGitBlobGroups(
     await streamGit(cwd, ["cat-file", "--batch"], {
       input: revisions.map(revision => `${revision}\n`).join(""),
       onData: batchReader(revisions, options.maxBlobBytes, groups),
-      ...(options.timeout === undefined ? {} : { timeout: options.timeout }),
       signal: options.signal,
       question: "read-objects",
     });

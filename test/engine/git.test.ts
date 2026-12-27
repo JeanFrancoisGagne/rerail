@@ -16,7 +16,7 @@ import { endProcessTree } from "../../src/engine/child-process.js";
 import {
   askedInThread, findGit, gitBehindLauncher, gitBranchTips, gitCandidates, gitCommitsBetween, gitCrlfPaths, gitExcludeFiles, gitExecutable, gitHead, gitHome, gitIgnoreAndConfigFiles, gitStartCounts,
   gitInstalled, gitLook, gitModifiedOrUntrackedListing, gitModifiedOrUntrackedPaths, GitReads, GitUnavailableError, gitUnmergedReader,
-  gitHeldAtTips, gitStartEnvironment, headMovedOnlyByCommits, ProcessGit, readGitBlobGroups, readGitBlobIds, runGit, runGitAsync, searchGitFrom,
+  gitHeldAtTips, gitStartEnvironment, headMovedOnlyByCommits, ProcessGit, readGitBlobGroups, readGitBlobIds, readGitBlobs, runGit, runGitAsync, searchGitFrom,
 } from "../../src/engine/git.js";
 import { resetGitStartCounts } from "../../src/engine/git-start.js";
 import type { BranchTip, GitPathProbe, GitProbe } from "../../src/engine/git.js";
@@ -59,7 +59,7 @@ async function partialClone(): Promise<{ clone: string; oid: string }> {
   return { clone, oid: git(clone, "rev-parse", "HEAD:a.py").trim() };
 }
 
-describe("readGitBlobGroups", () => {
+describe("readGitBlobs", () => {
   it("reads HEAD and index blobs from the requested checkout when a caller supplies another Git directory and index", async () => {
     const root = await repository({ "a.py": "selected" });
     const other = await repository({ "a.py": "other" });
@@ -72,9 +72,7 @@ describe("readGitBlobGroups", () => {
     try {
       expect(await gitHead(root)).toBe(head);
       expect((await readGitBlobIds(root, [":a.py"])).get(":a.py")).toBe(blob);
-      const take = vi.fn();
-      await readGitBlobGroups(root, [[":a.py"]], take, { maxBlobBytes: 20, groupBytes: 20 });
-      expect(take).toHaveBeenCalledExactlyOnceWith(new Map([[":a.py", Buffer.from("selected")]]), 1);
+      expect((await readGitBlobs(root, [":a.py"], { maxBlobBytes: 20 })).get(":a.py")?.toString()).toBe("selected");
       expect(process.env.GIT_DIR).toBe(join(other, ".git"));
     } finally { vi.unstubAllEnvs(); }
   });
@@ -83,21 +81,19 @@ describe("readGitBlobGroups", () => {
     const root = await repository({ "big.py": "x".repeat(5_000), "small.py": "print(1)\n" });
     await writeFile(join(root, "small.py"), "print(2)\n");
     git(root, "add", "small.py");
-    const take = vi.fn();
-    await readGitBlobGroups(root, [[":./big.py"], [":./small.py", "HEAD:./small.py"], [":./missing.py"]], take, { maxBlobBytes: 1_000, groupBytes: 20 });
-    expect(take).toHaveBeenCalledExactlyOnceWith(new Map([
-      [":./small.py", Buffer.from("print(2)\n")], ["HEAD:./small.py", Buffer.from("print(1)\n")],
-    ]), 3);
+    const blobs = await readGitBlobs(root, [":./big.py", ":./small.py", "HEAD:./small.py", ":./missing.py"], { maxBlobBytes: 1_000 });
+    expect(Object.fromEntries([...blobs].map(([revision, blob]) => [revision, blob.toString("utf8")])))
+      .toEqual({ ":./small.py": "print(2)\n", "HEAD:./small.py": "print(1)\n" });
   });
 
   it.skipIf(!honoursNoLazyFetch())("never fetches a blob a partial clone does not hold", async () => {
     const { clone, oid } = await partialClone();
-    const take = vi.fn();
-    await readGitBlobGroups(clone, [["HEAD:./a.py"]], take, { maxBlobBytes: 1_000, groupBytes: 20 });
-    expect(take).toHaveBeenCalledExactlyOnceWith(new Map(), 1);
+    expect(await readGitBlobs(clone, ["HEAD:./a.py"], { maxBlobBytes: 1_000 })).toEqual(new Map());
     expect(partialCloneLacks(clone, oid)).toBe(true);
   });
+});
 
+describe("readGitBlobGroups", () => {
   it("answers the same revision for two changes, skipping an oversize blob and a question with a newline", async () => {
     const root = await repository({ "a.py": "a", "big.py": "ab" });
     const changes = [["HEAD:a.py", "HEAD:big.py"], ["HEAD:a.py\nHEAD:big.py", "HEAD:a.py"]];
@@ -449,9 +445,7 @@ describe("GitReads", () => {
 
     await expect(running).resolves.toBeUndefined();
     await expect(reads.run(signal => gitHead(root, { signal }))).resolves.toBeUndefined();
-    const take = vi.fn();
-    await reads.run(signal => readGitBlobGroups(root, [["HEAD:./a.py"]], take, { maxBlobBytes: 1_000, groupBytes: 20, signal }));
-    expect(take).toHaveBeenCalledExactlyOnceWith(new Map(), 1);
+    await expect(reads.run(signal => readGitBlobs(root, ["HEAD:./a.py"], { maxBlobBytes: 1_000, signal }))).resolves.toEqual(new Map());
     await expect(new GitReads().run(signal => gitHead(root, { signal }))).resolves.toMatch(/^[0-9a-f]{40}/u);
     await writeFile(join(root, "b.py"), "untracked\n");
     // A stopped listing names no file changed, and answers that it cannot tell rather than none.
@@ -464,14 +458,12 @@ describe("GitReads", () => {
     const printed = streamingGitThatStays(`${"a".repeat(40)} blob 2\n1\n\n`);
     const reads = new GitReads();
     // A timeout this long never ends the read here: only the stop does.
-    const take = vi.fn();
-    const read = reads.run(signal => readGitBlobGroups(root, [["HEAD:./a.py"], ["HEAD:./b.py"]], take, { maxBlobBytes: 1_000, groupBytes: 20, timeout: 60_000, signal }));
+    const read = reads.run(signal => readGitBlobs(root, ["HEAD:./a.py", "HEAD:./b.py"], { maxBlobBytes: 1_000, timeout: 60_000, signal }));
     await printed;
 
     const stopped = reads.stop().then(() => "stopped");
     await expect(Promise.race([stopped, delay(3_000, "still running", { ref: false })])).resolves.toBe("stopped");
-    await read;
-    expect(take).toHaveBeenCalledExactlyOnceWith(new Map([["HEAD:./a.py", Buffer.from("1\n")]]), 2);
+    await expect(read).resolves.toEqual(new Map([["HEAD:./a.py", Buffer.from("1\n")]]));
   });
 
   it.runIf(process.platform === "win32")("ends the Git behind a launcher with the launcher, and answers once both have exited", async () => {
@@ -485,10 +477,9 @@ describe("GitReads", () => {
     vi.mocked(spawn).mockImplementationOnce((_git, args, options) =>
       actualChildProcess.spawn(process.execPath, ["-e", LAUNCHER, "--", blobsPid, ...args], options));
     const reads = new GitReads();
-    const take = vi.fn();
     const answers = Promise.all([
       reads.run(signal => gitHead(root, { signal })),
-      reads.run(signal => readGitBlobGroups(root, [["HEAD:./a.py"]], take, { maxBlobBytes: 1_000, groupBytes: 20, timeout: 60_000, signal })),
+      reads.run(signal => readGitBlobs(root, ["HEAD:./a.py"], { maxBlobBytes: 1_000, timeout: 60_000, signal })),
     ]);
     const gits = await Promise.all([launchedGit(headPid), launchedGit(blobsPid)]);
     await reads.stop();
@@ -497,8 +488,7 @@ describe("GitReads", () => {
     const running = gits.filter(pid => processState(pid) !== "gone");
     for (const pid of running) process.kill(pid);
     expect(running).toEqual([]);
-    await expect(answers).resolves.toEqual([undefined, undefined]);
-    expect(take).toHaveBeenCalledExactlyOnceWith(new Map(), 1);
+    await expect(answers).resolves.toEqual([undefined, new Map()]);
   });
 });
 
@@ -767,16 +757,11 @@ describe("Git reads and their time limit", () => {
     const groups: Array<[number, Map<string, Buffer>]> = [];
     const read = readGitBlobGroups(root, [[":a.py"], [":b.py"]], (blobs, answered) => {
       groups.push([answered, new Map(blobs)]);
-    }, { maxBlobBytes: 2, groupBytes: 8, timeout: 20_000 });
+    }, { maxBlobBytes: 2, groupBytes: 8 });
     await printed;
     clockAhead(10_000);
     vi.advanceTimersByTime(1_000);
-    await afterLook();
-    const stoppedAtDefault = vi.mocked(endProcessTree).mock.calls.length;
-    clockAhead(10_000);
-    vi.advanceTimersByTime(1_000);
     await read;
-    expect(stoppedAtDefault).toBe(0);
     expect(endProcessTree).toHaveBeenCalledTimes(1);
     expect(groups).toEqual([[2, new Map([[":a.py", Buffer.from("a")]])]]);
   });
@@ -1375,7 +1360,7 @@ describe("gitUnmergedReader", () => {
     const read = reader();
     const first = await read(root);
     await gitHead(root);
-    await readGitBlobGroups(root, [[":2:./a.py", ":3:./a.py", "HEAD:./a.py"]], () => {}, { maxBlobBytes: 1024, groupBytes: 1024 });
+    await readGitBlobs(root, [":2:./a.py", ":3:./a.py", "HEAD:./a.py"], { maxBlobBytes: 1024 });
     await headMovedOnlyByCommits(root, undefined);
     expect(await read(root)).toBe(first);
   });

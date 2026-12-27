@@ -10,7 +10,7 @@ import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 vi.mock("../../src/engine/child-process.js", { spy: true });
 
 import { spawn, spawnSync } from "../../src/engine/child-process.js";
-import { findGit, gitCrlfPaths, gitHead, gitModifiedOrUntrackedPaths, readGitBlobIds, readGitBlobGroups, runGit, runGitAsync, type RunGitOptions } from "../../src/engine/git.js";
+import { findGit, gitCrlfPaths, gitHead, gitModifiedOrUntrackedPaths, readGitBlobIds, readGitBlobs, runGit, runGitAsync, type RunGitOptions } from "../../src/engine/git.js";
 import {
   gitStartCounts,
   resetGitStartCounts,
@@ -74,14 +74,9 @@ async function repository(): Promise<string> {
 /** Every answer a walk and a boundary ask of Git, read once. */
 async function answers(root: string): Promise<unknown> {
   const revisions = ["HEAD:a.py", "HEAD:blob.bin", ":run.bat", "HEAD:missing.py"];
-  const head = await gitHead(root);
-  const blobs: Record<string, string> = {};
-  await readGitBlobGroups(root, revisions.map(at => [at]), group => {
-    for (const [at, blob] of group) blobs[at] = blob.toString("hex");
-  }, { maxBlobBytes: 1 << 20, groupBytes: 1 });
   return {
-    head,
-    blobs,
+    head: await gitHead(root),
+    blobs: Object.fromEntries([...(await readGitBlobs(root, revisions, { maxBlobBytes: 1 << 20 }))].map(([at, blob]) => [at, blob.toString("hex")])),
     ids: Object.fromEntries(await readGitBlobIds(root, revisions)),
     crlf: await gitCrlfPaths(root, ["run.bat", "a.py"]),
     changed: await gitModifiedOrUntrackedPaths(root),
@@ -168,7 +163,7 @@ describe.runIf(LINUX)("Git started through the engine, on Linux", () => {
     expect(startGitWithoutCopying(loadNativeBinding)).toBe(true);
     await gitHead(root);
     const open = readdirSync("/proc/self/fd").length;
-    for (let read = 0; read < 20; read += 1) await Promise.all([gitHead(root), readGitBlobGroups(root, [["HEAD:a.py"]], () => {}, { maxBlobBytes: 1 << 20, groupBytes: 1 })]);
+    for (let read = 0; read < 20; read += 1) await Promise.all([gitHead(root), readGitBlobs(root, ["HEAD:a.py"], { maxBlobBytes: 1 << 20 })]);
     expect([zombies(), readdirSync("/proc/self/fd").length]).toEqual([0, open]);
   }, 30_000);
 
