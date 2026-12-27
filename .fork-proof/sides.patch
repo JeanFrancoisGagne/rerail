@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1654,7 +1654,7 @@
+   const move = moves[at];
+   if (move === undefined) return { sources: fallback, commitsMade: moves.map(entry => entry.commit) };
+   const commitsMade = moves.slice(0, at).map(entry => entry.commit);
+-  if (move.subject.startsWith("commit (merge):")) return { sources: move.parents, commitsMade: [...commitsMade, move.commit] };
++  if (move.subject.startsWith("commit (merge):")) return { sources: [move.commit], commitsMade: [...commitsMade, move.commit] };
+   if (move.subject.startsWith("rebase (")) {
+     const replay = replayWrite(log.slice(at), since - at);
+     if (replay !== undefined) return { sources: replay.sources, commitsMade: [...commitsMade, ...replay.commitsMade] };

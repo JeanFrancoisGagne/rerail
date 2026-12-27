@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1640,7 +1640,7 @@
+   const start = log.findIndex(move => move.subject.startsWith("rebase (start)"));
+   if (start < 0) return undefined;
+   const replay = log.slice(0, Math.min(since, start));
+-  const first = replay.findLast(move => move.subject.startsWith("rebase (continue)"));
++  const first = replay.find(move => move.subject.startsWith("rebase (continue)"));
+   const original = log[start + 1];
+   if (first === undefined || original === undefined) return undefined;
+   const sources = [first.parents[0] ?? log[start]!.commit, original.commit];

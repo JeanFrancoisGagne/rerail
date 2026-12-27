@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1650,7 +1650,7 @@
+ /** A commit of a stopped merge records both inputs. An automatic merge instead names the tree Git wrote. */
+ function lastWrite(log: readonly HeadMove[], since: number, fallback: readonly string[]): GitLastWrite {
+   const moves = log.slice(0, since);
+-  const at = moves.findIndex(({ subject }) => !COMMIT_SUBJECT.test(subject) || subject.startsWith("commit (merge):"));
++  const at = moves.findLastIndex(({ subject }) => !COMMIT_SUBJECT.test(subject) || subject.startsWith("commit (merge):"));
+   const move = moves[at];
+   if (move === undefined) return { sources: fallback, commitsMade: moves.map(entry => entry.commit) };
+   const commitsMade = moves.slice(0, at).map(entry => entry.commit);

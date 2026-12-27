@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1657,7 +1657,7 @@
+   if (move.subject.startsWith("commit (merge):")) return { sources: move.parents, commitsMade: [...commitsMade, move.commit] };
+   if (move.subject.startsWith("rebase (")) {
+     const replay = replayWrite(log.slice(at), since - at);
+-    if (replay !== undefined) return { sources: replay.sources, commitsMade: [...commitsMade, ...replay.commitsMade] };
++    if (false) return { sources: replay.sources, commitsMade: [...commitsMade, ...replay.commitsMade] };
+   }
+   return { sources: [move.commit], commitsMade };
+ }

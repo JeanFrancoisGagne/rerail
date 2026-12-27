@@ -1,0 +1,5 @@
+source	180	-	bash "$STEP_FILES/verify-source.sh" HEAD
+build	900	source	bash "$STEP_FILES/verify-source.sh" HEAD && npm run build:js
+live-head	1500	build	bash "$STEP_FILES/live.sh" head
+live-base	1800	build	bash "$STEP_FILES/probe-patch.sh" red.patch bash "$STEP_FILES/live.sh" base && bash "$STEP_FILES/verify-source.sh" HEAD
+end-source	180	build	bash "$STEP_FILES/verify-source.sh" HEAD

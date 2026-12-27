@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1952,7 +1952,7 @@
+ async function headNewestMove(cwd: string, options: GitReadOptions): Promise<"commit" | "other" | undefined> {
+   const newest = await gitOutput(cwd, ["reflog", "show", "-n", "1", "--format=%gs", "HEAD"], options.signal, "read-history");
+   if (newest === undefined) return undefined;
+-  return COMMIT_SUBJECT.test(newest) || newest.startsWith("rebase (") ? "commit" : "other";
++  return COMMIT_SUBJECT.test(newest) ? "commit" : "other";
+ }
+ 
+ /**

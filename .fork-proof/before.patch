@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -610,7 +610,7 @@
+   if (form === undefined) return undefined;
+   const [first] = view.written.sources;
+   const earlier = first === undefined ? undefined : view.blobs.get(`${first}:./${path}`);
+-  const previous = earlier ?? before;
++  const previous = before;
+   return previous === undefined ? undefined : { previousText: textAs(previous, form) };
+ }
+ /** The read error of a file too large to be a source or holding binary data, found once it was read. */

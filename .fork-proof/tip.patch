@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1659,7 +1659,7 @@
+     const replay = replayWrite(log.slice(at), since - at);
+     if (replay !== undefined) return { sources: replay.sources, commitsMade: [...commitsMade, ...replay.commitsMade] };
+   }
+-  return { sources: [move.commit], commitsMade };
++  return { sources: ["HEAD"], commitsMade };
+ }
+ 
+ /**
