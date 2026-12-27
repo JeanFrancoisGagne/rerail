@@ -198,7 +198,7 @@ Slower checks steer at the next hook, reply or poll, led as a late steer, but in
 
 When the coding agent tells Rerail a session has ended, Rerail stops the session's checks still running at once and drops the steers the session still owes the agent; a resume under the same id gets none of them. A finding already recorded stays on the dashboard's session timeline, though the session's Steered count leaves it out. A stopped check records no finding: neither Log nor the session timeline shows what it would have found, also when it had run past the 15-second wait at the end of the agent's run. Claude Code gives a session's end hook 1.5 seconds when the hook's entry in its settings sets no timeout, and Rerail's sets none. Rerail's end hook does not wait for checks to finish, so it usually answers in under half a second, well inside that.
 
-One rare case misses the one-second wait: an agent writes a file into a worktree just after many of its files changed at once, such as a nested checkout moved inside it or the worktree deleted and added again, while another session is open in the repository. The walk of the other worktrees then checks every file that changed, and the steer for the new file can come one or two tool calls later. Its finding is in Log as soon as its check ends.
+One rare case misses the one-second wait: an agent writes a file into a worktree just after many of its files changed at once, such as a nested checkout moved inside it or the worktree deleted and added again, while another session is open in the repository. The walk of the other worktrees then checks every file that changed, and the steer for the new file can come some tool calls later. Its finding is in Log as soon as its check ends.
 
 </details>
 

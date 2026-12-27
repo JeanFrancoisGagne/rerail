@@ -2571,9 +2571,46 @@ function gitIndexReader<T>(
   });
 }
 
+/** The first unmerged read of each checkout in one group of Git reads. A cached answer can span many groups. */
+interface IndexReadTimes {
+  readonly clock: () => Promise<number>;
+  readonly times: Map<string, Promise<number>>;
+}
+
+let starting: IndexReadTimes | undefined;
+
+/**
+ * WorktreeWalks starts its watchers and retains their roots on its index reader without yielding. Give them one
+ * set of times for that walk. A session taking it late still has its own set when the next walk starts.
+ */
+export function startingIndexReads(clock: () => Promise<number>): ReadonlyMap<string, Promise<number>> {
+  if (starting !== undefined) return starting.times;
+  const group: IndexReadTimes = { clock, times: new Map() };
+  starting = group;
+  queueMicrotask(() => { if (starting === group) starting = undefined; });
+  return group.times;
+}
+
 /** The index's unmerged entries under a folder ({@link unmergedEntries}), read as {@link gitIndexReader} reads. */
 export function gitUnmergedReader(): GitIndexReader<ReadonlyMap<string, string>> {
-  return gitIndexReader(unmergedEntries, (held, now) => held.size === now.size && [...now].every(([path, entry]) => held.get(path) === entry));
+  const read = gitIndexReader(unmergedEntries, (held, now) => held.size === now.size && [...now].every(([path, entry]) => held.get(path) === entry));
+  let walk: IndexReadTimes | undefined;
+  const answer = (cwd: string, options?: GitReadOptions) => {
+    // The walk asks here immediately after HEAD, even when both reads can use cached answers.
+    if (walk !== undefined && !walk.times.has(cwd)) walk.times.set(cwd, walk.clock());
+    return read(cwd, options);
+  };
+  return Object.assign(answer, {
+    forget: read.forget,
+    retain(roots: ReadonlySet<string>): void {
+      // A watcher leaving also calls retain, without starting another walk.
+      if (starting !== undefined) {
+        walk = starting;
+        starting = undefined;
+      }
+      read.retain(roots);
+    },
+  });
 }
 
 /**

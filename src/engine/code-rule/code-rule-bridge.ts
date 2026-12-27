@@ -32,6 +32,7 @@ import {
   gitHeldAtTips,
   GitReads,
   gitUnmergedReader,
+  startingIndexReads,
   readGitBlobGroups,
   readGitBlobIds,
   type ChangedPathsListing,
@@ -485,15 +486,28 @@ async function gitEntryAbsent(root: string): Promise<boolean> {
   }
 }
 /** `HEAD` of each of `roots` that names a commit, with its unmerged entries put in `unmerged`. */
-async function readHeads(discovery: SourceDiscovery, roots: Iterable<string>, unmerged: Map<string, ReadonlyMap<string, string>>): Promise<Map<string, string>> {
+async function readHeads(discovery: SourceDiscovery, roots: Iterable<string>, unmerged: Map<string, ReadonlyMap<string, string>>) {
   const heads = new Map<string, string>();
+  const headTimes = new Map<string, Promise<number>>();
+  const ends = discovery.toolCalls.ends;
   for (const root of roots) {
     const head = await discovery.git.run(signal => readGitHead(root, { signal }));
     if (head === undefined) continue;
     heads.set(root, head);
+    headTimes.set(root, filesystemClock());
     await readEntriesInto(discovery, root, unmerged);
   }
-  return heads;
+  return { heads, pendingHeads: await pendingHeads(discovery.toolCalls, heads, { headTimes, callsEnded: ends }) };
+}
+
+/** Only the command window at each HEAD read matters here. Files also wait for commands begun before the take. */
+async function pendingHeads(calls: ToolCallWindows, heads: ReadonlyMap<string, string>, { headTimes, callsEnded }: Pick<WorktreeStart, "headTimes" | "callsEnded">): Promise<Set<string>> {
+  const pending = new Set<string>();
+  for (const root of heads.keys()) {
+    const at = await headTimes.get(root);
+    if (at !== undefined && calls.commandAt(callsEnded, at)) pending.add(root);
+  }
+  return pending;
 }
 /** A checkout's unmerged entries now and as the last walk saw them (`keepFirstSnapshot` takes the first ones). */
 async function readUnmergedView(discovery: SourceDiscovery, checkout: string): Promise<Pick<GitBlobs, "unmerged" | "unmergedBefore">> {
@@ -1011,6 +1025,8 @@ interface WorktreeStart {
   /** `WorktreeDiscovery.listed` as the walk began. */
   readonly listed: ReadonlyMap<string, symbol>;
   readonly versions: ReadonlyMap<string, number>;
+  /** The shared walk reads each checkout's unmerged entries as soon as it has its HEAD. */
+  readonly headTimes: ReadonlyMap<string, Promise<number>>;
   /** `ToolCallWindows.ends` as the walk began. */
   readonly callsEnded: number;
 }
@@ -1581,6 +1597,8 @@ interface WalkStart {
   readonly previous: ReadonlyMap<string, ObservedSource>;
   readonly versions: ReadonlyMap<string, number>;
   readonly heads: ReadonlyMap<string, string>;
+  /** Checkouts whose HEAD was read while a command ran. */
+  readonly pendingHeads: ReadonlySet<string>;
   readonly unmerged: ReadonlyMap<string, ReadonlyMap<string, string>>;
   /**
    * In a take of the other worktrees' walk, by checkout (physical), what its Git listed when the walk first showed the
@@ -2421,8 +2439,7 @@ function walkLost(discovery: SourceDiscovery, walk: WalkStart): Set<string> {
 function keepWalkedGit(discovery: SourceDiscovery, walk: WalkStart, scan: SourceScan): void {
   // A command running when we read HEAD may already have committed the files left to its result. Keep the earlier
   // snapshot for them. A command that started later still needs this reading as its own starting point.
-  const pending = walk.commandSince !== undefined;
-  const keeps = (root: string): boolean => walkKeeps(discovery, walk, root) && !(pending && discovery.heads.has(root));
+  const keeps = (root: string): boolean => walkKeeps(discovery, walk, root) && !walk.pendingHeads.has(root);
   keepEach(discovery.unmerged, walk.unmerged, keeps);
   // Kept after the audit: a checkout this walk was the first to pass is judged as one no walk has read (`stoppedByEntries`).
   keepEach(discovery.unmerged, scan.unmerged, root => keeps(root) && !discovery.unmerged.has(root));
@@ -4879,7 +4896,7 @@ export class CodeRuleBridge {
     }
     const start: WorktreeStart = {
       worktrees: new Set(discovery.worktrees.roots), listed: new Map(discovery.worktrees.listed), versions: new Map(discovery.versions),
-      callsEnded: discovery.toolCalls.ends,
+      callsEnded: discovery.toolCalls.ends, headTimes: startingIndexReads(filesystemClock),
     };
     const rules = { current: false };
     return {
@@ -5249,7 +5266,7 @@ export class CodeRuleBridge {
     const walk: WalkStart = {
       inSession: false, baseline: false, checkpoint: "edit", worktrees: new Set(snapshots.keys()), previous, versions: start.versions,
       heads, unmerged, callsEnded: start.callsEnded, commandSince, observedAt, listed: start.listed, listedAtFirstSight,
-      partial: partialWorktrees(discovery.root, found),
+      pendingHeads: await pendingHeads(discovery.toolCalls, heads, start), partial: partialWorktrees(discovery.root, found),
     };
     const views = await this.#readTakenTexts(discovery, walk, scan, found);
     // Not this take's: the reader keeps what it saw of them (`#takeSnapshots`).
@@ -6073,16 +6090,16 @@ export class CodeRuleBridge {
    * `stat` while its index file is as it was, where `HEAD` costs a Git process. A checkout whose entries Git could not
    * list is left out of `unmerged`, so the last entries read stay its snapshot.
    */
-  async #readCheckouts(discovery: SourceDiscovery): Promise<Pick<WalkStart, "heads" | "unmerged">> {
+  async #readCheckouts(discovery: SourceDiscovery): Promise<Pick<WalkStart, "heads" | "pendingHeads" | "unmerged">> {
     const unmerged = new Map<string, ReadonlyMap<string, string>>();
     const others = await standingCheckouts([...discovery.heads.keys()].filter(known => !inWorktrees(discovery, known)));
     // When no checkout owns the session folder, no change in it is asked about.
     const session = this.#owningCheckout(discovery.root, "");
     const withHead = new Set(session === undefined ? others : [session, ...others]);
-    const heads = await readHeads(discovery, withHead, unmerged);
+    const reading = await readHeads(discovery, withHead, unmerged);
     // A kept checkout left out for its absent `.git` entry has no entries read either: Git would find no checkout there.
     for (const root of discovery.passedCheckouts) if (root !== session && !discovery.heads.has(root) && !inWorktrees(discovery, root)) await readEntriesInto(discovery, root, unmerged);
-    return { heads, unmerged };
+    return { ...reading, unmerged };
   }
 
   /**

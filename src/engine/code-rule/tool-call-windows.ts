@@ -107,6 +107,12 @@ export class ToolCallWindows {
     return this.#finished.some(window => window.start <= stamp && window.end >= stamp && named(window));
   }
 
+  /** A command open at `stamp`, excluding those already finished before the walk even within the same clock tick. */
+  commandAt(ends: number, stamp: number): boolean {
+    for (const call of this.#running.values()) if (call.command && call.start <= stamp) return true;
+    return this.#finished.some(call => call.command && call.ended > ends && call.start <= stamp && call.end >= stamp);
+  }
+
   /**
    * When the earliest of the shell commands still running as a walk began started, given what `ends` was then: those
    * that still run, and those that ended since. Undefined for none. A source such a command had begun by its stamp may

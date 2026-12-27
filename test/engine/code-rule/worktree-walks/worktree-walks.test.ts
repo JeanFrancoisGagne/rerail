@@ -446,10 +446,6 @@ describe("WorktreeWalks", () => {
       writer: "another writer", change: "rewrites a file",
       judged: name => [{ path: `../w/src/${name}.py`, attribution: "unattributed", previousText: twoBranchText(name, 1), generatedText: twoBranchText(name, 2) }],
       run: async (worktree, name) => {
-        // A write in the last tick of the switch command still belongs to it. Pass that tick outside both checkouts.
-        const tick = join(dirname(worktree), "tick");
-        await writeFile(tick, "");
-        await awaitClockAfter(tick);
         const path = join(worktree, "src", `${name}.py`);
         await writeFile(path, twoBranchText(name, 2));
         await awaitClockAfter(path);
@@ -1130,24 +1126,40 @@ async function afterSwitch({ writer, run }: AfterSwitch, chosen?: string) {
   git(main, "switch", "--quiet", "-");
   git(main, "worktree", "add", "--quiet", "-b", "w", worktree);
   checkouts.push(worktree);
+  // In the whole walk start the command between HEAD reads, before the walk takes its common timestamp.
+  const later = join(dirname(main), "z");
+  if (chosen !== undefined) {
+    git(main, "worktree", "add", "--quiet", "--detach", later);
+    checkouts.push(later);
+  }
   const walks = new WorktreeWalks({ gapMs: 0, takeWaitMs: UNREACHED_WAIT_MS, takeLimitMs: UNREACHED_WAIT_MS, ...(chosen === undefined ? { textBytes: 2 * TWO_BRANCH_FILE_BYTES } : {}) });
   const takes = heldTakes(walks);
   const seer = await session(main, checkouts, takes.walks);
   const read = (file: string): boolean => reads.has(join(worktree, "src", file));
   reads.clear();
   takes.hold();
+  const opening = chosen === undefined ? undefined : holdOpening(join(later, ".git"));
   await shell(seer.bridge, "shell-1", async () => {
     git(worktree, "switch", "--quiet", "two");
     for (const name of TWO_BRANCH_FILES) await awaitClockAfter(join(worktree, "src", name));
   }, worktree);
-  const looked = turn(seer);
-  await takes.entered;
-  const first = TWO_BRANCH_FILES.filter(read).length;
-  const name = chosen ?? TWO_BRANCH_FILES.find(file => !read(file))!.slice(0, 2);
-  if (writer === "the agent") await shell(seer.bridge, "shell-2", () => run(worktree, name), worktree);
-  else await run(worktree, name);
+  await (opening ?? takes).entered;
+  // Pass the tick of the HEAD read outside every checkout before starting the next command or another writer.
+  const tick = join(dirname(main), "tick");
+  await writeFile(tick, "");
+  await awaitClockAfter(tick);
+  let first = 0;
+  let name = "";
+  const change = async (): Promise<void> => {
+    opening?.release();
+    await takes.entered;
+    first = TWO_BRANCH_FILES.filter(read).length;
+    name = chosen ?? TWO_BRANCH_FILES.find(file => !read(file))!.slice(0, 2);
+    await run(worktree, name);
+  };
+  if (writer === "the agent") await shell(seer.bridge, "shell-2", change, worktree);
+  else await change();
   takes.release();
-  await looked;
   await turn(seer);
   return { name, first, total: TWO_BRANCH_FILES.filter(read).length, edits: judgedEdits(seer) };
 }
