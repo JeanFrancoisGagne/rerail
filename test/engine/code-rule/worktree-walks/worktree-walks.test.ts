@@ -509,6 +509,7 @@ describe("WorktreeWalks", () => {
     const parts = await session(main, checkouts, takes.walks);
     const full = await session(main, checkouts, new WorktreeWalks({ gapMs: 0 }));
     takes.hold();
+    texts.clear();
     let fresh: ReturnType<typeof holdOpening>;
     await commanded([parts, full], root, async () => {
       git(root, "switch", "--quiet", "two");
@@ -518,19 +519,21 @@ describe("WorktreeWalks", () => {
       await takes.entered;
       fresh = holdOpening(join(root, ".git"));
     });
-    // Only the partial walk has seen the commit. The second writer acts outside both command windows.
+    // Only the partial walk has seen the commit. The second writer acts outside both command windows, on a file the
+    // switch wrote that the part left to the next for room, whichever two it read first.
+    const name = TWO_BRANCH_FILES.slice(1).find(file => !texts.has(join(root, "src", file)))!.slice(0, 2);
     await fresh!.entered;
     const tick = join(dirname(main), "tick");
     await writeFile(tick, "");
     await awaitClockAfter(tick);
-    await writeFile(join(root, "src", "f1.py"), twoBranchText("f1", 3));
+    await writeFile(join(root, "src", `${name}.py`), twoBranchText(name, 3));
     fresh!.release();
     takes.release();
     await turn(full, parts);
     const result = (seer: Session) => judgedEdits(seer).sort((a, b) => a.path.localeCompare(b.path));
     expect(result(full)).toStrictEqual([
       { path: "../w/src/f0.py", attribution: "writer", previousText: twoBranchText("f0", 1), generatedText: twoBranchText("f0", 2) },
-      { path: "../w/src/f1.py", attribution: "unattributed", previousText: twoBranchText("f1", 1), generatedText: twoBranchText("f1", 3) },
+      { path: `../w/src/${name}.py`, attribution: "unattributed", previousText: twoBranchText(name, 1), generatedText: twoBranchText(name, 3) },
     ]);
     expect(result(parts)).toStrictEqual(result(full));
   });
