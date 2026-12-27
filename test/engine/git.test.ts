@@ -377,12 +377,13 @@ describe("gitHead and commitGitWroteSince", () => {
     expect(await commitGitWroteSince(root, committed)).toEqual({ sources: [seed], commitsMade: [] });
     // A commit after the move does not hide it, nor take its place.
     git(root, "commit", "--quiet", "--allow-empty", "-m", "three");
-    expect(await commitGitWroteSince(root, committed)).toEqual({ sources: [seed], commitsMade: [await gitHead(root)] });
-    // Of two such moves, the later one's commit is the one Git last wrote.
+    const three = (await gitHead(root))!;
+    expect(await commitGitWroteSince(root, committed)).toEqual({ sources: [seed], commitsMade: [three] });
+    // The newer move wins, but a branch can still point at either of the command's own commits.
     git(root, "reset", "--quiet", "--soft", two);
     git(root, "commit", "--quiet", "--allow-empty", "-m", "four");
     const four = (await gitHead(root))!;
-    expect(await commitGitWroteSince(root, committed)).toEqual({ sources: [two], commitsMade: [four] });
+    expect(await commitGitWroteSince(root, committed)).toEqual({ sources: [two], commitsMade: [four, three] });
     // Only the first part is still in reach. The next commit is the agent's, even as a merge's first parent.
     const lost = "0".repeat(40);
     expect(await commitGitWroteSince(root, lost, { firstPart: two })).toEqual({ sources: [two], commitsMade: [four] });

@@ -642,9 +642,14 @@ describe("CodeRuleBridge and Git's own writes", () => {
       git(root, "add", ".");
       git(root, "commit", "-qm", "done");
     });
-    const edit = how === "resolve" ? { ...resolution(conflict), generatedText: "old\nviolation\n" } : { path: "src/mine.py", language: "python", generatedText: "mine\n" };
-    expect(auditGeneratedEdits.mock.calls.map(auditBatch)).toEqual([
-      { attributed: writtenBy("session-1"), mode: undefined, edits: [edit] },
+    const theirs = "old\nviolation\n";
+    const writer = writtenBy("session-1");
+    // After the abort the evaluator refreshes the text it held, with no generated lines or writer.
+    expect(auditGeneratedEdits.mock.calls.map(auditBatch)).toEqual(how === "resolve" ? [
+      { attributed: writer, mode: undefined, edits: [{ ...resolution(conflict), generatedText: theirs }] },
+    ] : [
+      { attributed: writer, mode: undefined, edits: [{ path: "src/mine.py", language: "python", generatedText: "mine\n" }] },
+      { attributed: undefined, mode: "log", edits: [{ ...resolution(theirs), generatedText: theirs }] },
     ]);
   });
 
