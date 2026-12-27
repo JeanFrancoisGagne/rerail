@@ -125,6 +125,12 @@ describe("CodeRuleBridge and Git's own writes", () => {
     ["a hard reset", ["reset", "--quiet", "--hard", "other"]],
   ])("audits nothing %s rewrote", async (_name, command) => {
     const root = await twoBranches();
+    if (command[0] === "rebase") {
+      // Replay a commit rather than fast-forwarding to the other branch.
+      await writeFile(join(root, "src", "local.py"), "local\n");
+      git(root, "add", "src/local.py");
+      git(root, "commit", "--quiet", "-m", "local");
+    }
     const { bridge, auditGeneratedEdits } = await opened(root);
     await expect(shell(bridge, () => git(root, ...command))).resolves.toEqual([]);
     expect(auditGeneratedEdits).not.toHaveBeenCalled();

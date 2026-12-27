@@ -381,7 +381,14 @@ describe("gitHead and commitGitWroteSince", () => {
     // Of two such moves, the later one's commit is the one Git last wrote.
     git(root, "reset", "--quiet", "--soft", two);
     git(root, "commit", "--quiet", "--allow-empty", "-m", "four");
-    expect(await commitGitWroteSince(root, committed)).toEqual({ sources: [two], commitsMade: [await gitHead(root)] });
+    const four = (await gitHead(root))!;
+    expect(await commitGitWroteSince(root, committed)).toEqual({ sources: [two], commitsMade: [four] });
+    // Only the first part is still in reach. A commit preserves its tree as the starting point, a merge replaces it.
+    const lost = "0".repeat(40);
+    expect(await commitGitWroteSince(root, lost, { firstPart: two })).toEqual({ sources: [two], commitsMade: [four] });
+    git(root, "merge", "--no-ff", "--no-commit", committed);
+    git(root, "commit", "--quiet", "--no-edit");
+    expect(await commitGitWroteSince(root, lost, { firstPart: two })).toEqual({ sources: [four, committed], commitsMade: [await gitHead(root)] });
   });
 
   it("goes by HEAD's newest move for a checkout not seen before, and answers HEAD where the reflog cannot show the moves", async () => {

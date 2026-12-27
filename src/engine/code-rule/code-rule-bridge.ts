@@ -359,7 +359,7 @@ type GitState = Omit<GitBlobs, "blobs" | "crlf">;
 /** What a reading's verdicts are made against but the blobs, which come a group at a time (`readGitView`). */
 type GitReadingView = Omit<GitBlobs, "blobs">;
 /** Which blobs a reading asks of each change (`gitRevisions`): the index's too once a merge is known stopped. */
-type BlobAsk = Pick<GitState, "written" | "before" | "unmerged"> & { readonly index: boolean };
+type BlobAsk = Pick<GitState, "unmerged"> & { readonly index: boolean; readonly commits: ReadonlySet<string>; readonly sides: number };
 /** A change's verdict, from a view that holds its blobs; undefined where it has none (`#gitVerdict`). */
 type VerdictOf = (view: GitView, change: CheckoutEdit) => GitVerdict | undefined;
 /**
@@ -419,7 +419,10 @@ async function groupVerdicts(discovery: SourceDiscovery, checkout: string, named
     for (const change of named.slice(from, answered)) addVerdicts(made, views, change, ask.verdictOf);
     from = answered;
   };
-  const blobAsk = { ...ask.view, index: ask.index };
+  const { written, before, unmerged } = ask.view;
+  const commits = new Set(written.sources);
+  if (before !== undefined) commits.add(before);
+  const blobAsk = { commits, sides: written.sources.length, unmerged, index: ask.index };
   const revisions = named.map(({ path }) => gitRevisions(path, blobAsk));
   await discovery.git.run(signal => readGitBlobGroups(checkout, revisions, take, { ...GIT_BLOB_LIMITS, signal }));
   return made;
@@ -555,9 +558,8 @@ async function headStill(discovery: SourceDiscovery, checkout: string, head: str
 function gitRevisions(path: string, ask: BlobAsk): string[] {
   const revisions = ask.index ? [`:./${path}`] : [];
   // For a completed merge or replay the two sides replace the two empty stage questions.
-  if (ask.written.sources.length < 2 || ask.unmerged?.has(path) !== false) revisions.push(`:2:./${path}`, `:3:./${path}`);
-  for (const commit of ask.written.sources) revisions.push(`${commit}:./${path}`);
-  if (ask.before !== undefined && !ask.written.sources.includes(ask.before)) revisions.push(`${ask.before}:./${path}`);
+  if (ask.sides < 2 || ask.unmerged?.has(path) !== false) revisions.push(`:2:./${path}`, `:3:./${path}`);
+  for (const commit of ask.commits) revisions.push(`${commit}:./${path}`);
   return revisions;
 }
 /** Whether a file at `path` whose bytes have `digest` holds the blob `revision` names, in either form (`heldAs`). */
