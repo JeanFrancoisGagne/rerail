@@ -14,7 +14,7 @@ vi.mock("../../src/engine/child-process.js", { spy: true });
 
 import { endProcessTree } from "../../src/engine/child-process.js";
 import {
-  askedInThread, findGit, gitBehindLauncher, gitBranchTips, gitCandidates, gitCommitsBetween, gitCrlfPaths, gitExcludeFiles, gitExecutable, gitHead, gitHome, gitIgnoreAndConfigFiles, gitStartCounts,
+  askedInThread, findGit, gitBehindLauncher, gitBranchTips, gitCandidates, gitCrlfPaths, gitExcludeFiles, gitExecutable, gitHead, gitHome, gitIgnoreAndConfigFiles, gitStartCounts,
   gitInstalled, gitLook, gitModifiedOrUntrackedListing, gitModifiedOrUntrackedPaths, GitReads, GitUnavailableError, gitUnmergedReader,
   commitGitWroteSince, gitHeldAtTips, gitStartEnvironment, ProcessGit, readGitBlobGroups, readGitBlobIds, readGitBlobs, runGit, runGitAsync, searchGitFrom,
 } from "../../src/engine/git.js";
@@ -299,7 +299,7 @@ describe("gitHeldAtTips", () => {
   });
 });
 
-describe("gitBranchTips and gitCommitsBetween", () => {
+describe("gitBranchTips", () => {
   it("lists each commit a branch or remote-tracking branch points at once, with its tree, and no tag", async () => {
     const root = await repository({ "a.py": "1\n" });
     const seed = (await gitHead(root))!;
@@ -323,17 +323,6 @@ describe("gitBranchTips and gitCommitsBetween", () => {
     const lines = Array.from({ length: 13_000 }, (_, index) => `${seed} refs/remotes/origin/b${String(index).padStart(5, "0")}\n`);
     await writeFile(join(root, ".git", "packed-refs"), `# pack-refs with: peeled fully-peeled sorted \n${lines.join("")}`);
     expect(await gitBranchTips(root)).toEqual([{ commit: seed, tree: git(root, "rev-parse", "HEAD^{tree}").trim() }]);
-  });
-
-  it("lists the commits a move added, and none where Git cannot say", async () => {
-    const root = await repository({ "a.py": "1\n" });
-    const seed = (await gitHead(root))!;
-    git(root, "commit", "--quiet", "--allow-empty", "-m", "two");
-    git(root, "commit", "--quiet", "--allow-empty", "-m", "three");
-    const head = (await gitHead(root))!;
-    expect(await gitCommitsBetween(root, seed, head)).toEqual([head, git(root, "rev-parse", "HEAD~1").trim()]);
-    expect(await gitCommitsBetween(root, head, seed)).toEqual([]);
-    expect(await gitCommitsBetween(root, "0".repeat(40), head)).toEqual([]);
   });
 });
 
@@ -372,7 +361,7 @@ describe("gitHead and commitGitWroteSince", () => {
     git(root, "config", "log.showSignature", "true");
     git(root, "config", "gpg.program", program.replaceAll("\\", "/"));
 
-    await expect(commitGitWroteSince(root, from)).resolves.toBeUndefined();
+    expect((await commitGitWroteSince(root, from)).sources).toEqual([]);
     expect(existsSync(marker)).toBe(false);
   });
 
@@ -382,28 +371,28 @@ describe("gitHead and commitGitWroteSince", () => {
     git(root, "commit", "--quiet", "--allow-empty", "-m", "two");
     const two = (await gitHead(root))!;
     git(root, "commit", "--quiet", "--allow-empty", "--amend", "-m", "two again");
-    expect(await commitGitWroteSince(root, seed)).toBeUndefined();
     const committed = (await gitHead(root))!;
+    expect(await commitGitWroteSince(root, seed)).toEqual({ sources: [], commitsMade: [committed, two] });
     git(root, "reset", "--quiet", "--soft", seed);
-    expect(await commitGitWroteSince(root, committed)).toBe(seed);
+    expect(await commitGitWroteSince(root, committed)).toEqual({ sources: [seed], commitsMade: [] });
     // A commit after the move does not hide it, nor take its place.
     git(root, "commit", "--quiet", "--allow-empty", "-m", "three");
-    expect(await commitGitWroteSince(root, committed)).toBe(seed);
+    expect(await commitGitWroteSince(root, committed)).toEqual({ sources: [seed], commitsMade: [await gitHead(root)] });
     // Of two such moves, the later one's commit is the one Git last wrote.
     git(root, "reset", "--quiet", "--soft", two);
     git(root, "commit", "--quiet", "--allow-empty", "-m", "four");
-    expect(await commitGitWroteSince(root, committed)).toBe(two);
+    expect(await commitGitWroteSince(root, committed)).toEqual({ sources: [two], commitsMade: [await gitHead(root)] });
   });
 
   it("goes by HEAD's newest move for a checkout not seen before, and answers HEAD where the reflog cannot show the moves", async () => {
     const root = await repository({ "a.py": "1\n" });
-    expect(await commitGitWroteSince(root, undefined)).toBeUndefined();
+    expect(await commitGitWroteSince(root, undefined)).toEqual({ sources: [], commitsMade: [await gitHead(root)] });
     git(root, "switch", "--quiet", "-c", "other");
-    expect(await commitGitWroteSince(root, undefined)).toBe(await gitHead(root));
-    expect(await commitGitWroteSince(root, "0".repeat(40))).toBe("HEAD");
+    expect(await commitGitWroteSince(root, undefined)).toEqual({ sources: [await gitHead(root)], commitsMade: [] });
+    expect(await commitGitWroteSince(root, "0".repeat(40))).toEqual({ sources: ["HEAD"], commitsMade: [] });
     // With no log of `HEAD` Git reads its branch's instead, so only no logs at all leave it none.
     await removeFolder(join(root, ".git", "logs"));
-    expect(await commitGitWroteSince(root, undefined)).toBe("HEAD");
+    expect(await commitGitWroteSince(root, undefined)).toEqual({ sources: ["HEAD"], commitsMade: [] });
   });
 });
 

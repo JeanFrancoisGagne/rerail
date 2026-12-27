@@ -1613,20 +1613,74 @@ const MAX_REFLOG_ENTRIES = 256;
 /** The reflog subject of `git commit` in all its forms (`commit (amend): …`, `commit (merge): …`). */
 const COMMIT_SUBJECT = /^commit(?: \([^)]*\))?: /u;
 
+export interface GitLastWrite {
+  /** The trees Git could have taken a file from, the side it started on first. A commit alone writes no files. */
+  readonly sources: readonly string[];
+  /** A branch pointing at one of these can hold the command's own work, not evidence of a restore. */
+  readonly commitsMade: readonly string[];
+}
+
+interface HeadMove {
+  readonly commit: string;
+  readonly parents: readonly string[];
+  readonly subject: string;
+}
+
+function headMove(line: string): HeadMove {
+  const [ids = "", subject = ""] = line.split("\t", 2);
+  const [commit = "", ...parents] = ids.trim().split(" ");
+  return { commit, parents, subject };
+}
+
 /**
- * The commit whose files Git last wrote into `cwd` since `HEAD` named `from`, by `HEAD`'s reflog: the one its newest
- * move there that was not a commit left (`checkout: moving from main to two` names `two`'s tip; a pull, merge, rebase,
- * reset, cherry-pick or revert names the commit it ended on), though commits followed it. A commit leaves the working
- * tree as it found it, so with only commits since there is none. A move the reflog cannot show (`from` is not in it, or
- * there is no reflog) answers `HEAD`. With no `from`, `HEAD`'s newest move is all there is to go by.
+ * The last walk can be a stop in the middle of this rebase. Look past it for the old branch tip, but count only
+ * continuations since that walk. A later continuation's parent can already hold an earlier resolution.
  */
-export async function commitGitWroteSince(cwd: string, from: string | undefined, options: GitReadOptions = {}): Promise<string | undefined> {
-  const reflog = await gitOutput(cwd, ["reflog", "show", "-n", String(MAX_REFLOG_ENTRIES), "--format=%H %gs", "HEAD"], options.signal, "read-history");
-  const entries = reflog === undefined || reflog === "" ? [] : reflog.split("\n");
-  const moves = from === undefined ? Math.min(entries.length, 1) : entries.findIndex(entry => entry.startsWith(`${from} `));
-  if (moves <= 0) return "HEAD";
-  const written = entries.slice(0, moves).find(entry => !COMMIT_SUBJECT.test(entry.slice(entry.indexOf(" ") + 1)));
-  return written?.slice(0, written.indexOf(" "));
+function replayWrite(log: readonly HeadMove[], since: number): GitLastWrite | undefined {
+  const start = log.findIndex(move => move.subject.startsWith("rebase (start)"));
+  if (start < 0) return undefined;
+  const replay = log.slice(0, Math.min(since, start));
+  const first = replay.findLast(move => move.subject.startsWith("rebase (continue)"));
+  const original = log[start + 1];
+  if (first === undefined || original === undefined) return undefined;
+  const sources = [first.parents[0] ?? log[start]!.commit, original.commit];
+  return { sources, commitsMade: replay.map(move => move.commit) };
+}
+
+/** A commit of a stopped merge records both inputs. An automatic merge instead names the tree Git wrote. */
+function lastWrite(log: readonly HeadMove[], since: number, fallback: readonly string[]): GitLastWrite {
+  const moves = log.slice(0, since);
+  const at = moves.findIndex(({ subject }) => !COMMIT_SUBJECT.test(subject) || subject.startsWith("commit (merge):"));
+  const move = moves[at];
+  if (move === undefined) return { sources: fallback, commitsMade: moves.map(entry => entry.commit) };
+  const commitsMade = moves.slice(0, at).map(entry => entry.commit);
+  if (move.subject.startsWith("commit (merge):")) return { sources: move.parents, commitsMade: [...commitsMade, move.commit] };
+  if (move.subject.startsWith("rebase (")) {
+    const replay = replayWrite(log.slice(at), since - at);
+    if (replay !== undefined) return { sources: replay.sources, commitsMade: [...commitsMade, ...replay.commitsMade] };
+  }
+  return { sources: [move.commit], commitsMade };
+}
+
+/**
+ * Use the last whole walk's boundary, or the first part's when only that is still in the log. With no earlier walk
+ * consider only the newest operation: a rebase can leave several entries, even for a single command.
+ */
+function writeSince(log: readonly HeadMove[], from: string | undefined, firstPart: string | undefined): GitLastWrite {
+  const since = log.findIndex(move => move.commit === from);
+  if (since > 0) return lastWrite(log, since, []);
+  const part = log.findIndex(move => move.commit === firstPart);
+  if (part > 0) return lastWrite(log, part, [log[part]!.commit]);
+  if (from === undefined && log.length > 0) return lastWrite(log, log[0]!.subject.startsWith("rebase (") ? log.length : 1, []);
+  return { sources: ["HEAD"], commitsMade: [] };
+}
+
+/** One bounded reflog read gives the commits, their parents and the actions that moved `HEAD`, newest first. */
+export async function commitGitWroteSince(cwd: string, from: string | undefined, options: GitReadOptions & { firstPart?: string | undefined } = {}): Promise<GitLastWrite> {
+  const args = ["reflog", "show", "-n", String(MAX_REFLOG_ENTRIES), "--format=%H %P%x09%gs", "HEAD"];
+  const reflog = await gitOutput(cwd, args, options.signal, "read-history");
+  const log = reflog ? reflog.split("\n").map(headMove) : [];
+  return writeSince(log, from, options.firstPart);
 }
 
 /** A branch's tip ({@link gitBranchTips}): its commit, and the commit's root tree where Git listed it with the tip. */
@@ -1660,12 +1714,6 @@ export async function gitStashCommits(cwd: string, ref: string, options: GitRead
   if (own === undefined || own === "") return [];
   const untracked = await gitOutput(cwd, ["rev-parse", "--verify", "--quiet", `${own}^3`], options.signal, "read-history");
   return untracked === undefined || untracked === "" ? [own] : [own, untracked];
-}
-
-/** The commits reachable from `to` but not from `from` (`git rev-list from..to`); empty when Git cannot say. */
-export async function gitCommitsBetween(cwd: string, from: string, to: string, options: GitReadOptions = {}): Promise<string[]> {
-  const commits = await gitOutput(cwd, ["rev-list", `${from}..${to}`], options.signal, "read-history");
-  return commits === undefined || commits === "" ? [] : commits.split("\n");
 }
 
 /** A Git boolean that is true. */
@@ -1898,13 +1946,13 @@ async function headListing(cwd: string, head: string, changed: readonly string[]
 
 /**
  * How `HEAD` in `cwd` last moved, by its reflog's newest entry: `commit` for any form of `git commit` (`COMMIT_SUBJECT`),
- * `other` for any other move, and for none (a worktree Git added detached has none until `HEAD` moves); undefined
+ * or a replay that can hold a resolution. `other` for any other move, and for none (a worktree Git added detached has none until `HEAD` moves); undefined
  * where Git could not read the reflog.
  */
 async function headNewestMove(cwd: string, options: GitReadOptions): Promise<"commit" | "other" | undefined> {
   const newest = await gitOutput(cwd, ["reflog", "show", "-n", "1", "--format=%gs", "HEAD"], options.signal, "read-history");
   if (newest === undefined) return undefined;
-  return COMMIT_SUBJECT.test(newest) ? "commit" : "other";
+  return COMMIT_SUBJECT.test(newest) || newest.startsWith("rebase (") ? "commit" : "other";
 }
 
 /**

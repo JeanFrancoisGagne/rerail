@@ -25,7 +25,7 @@ import {
   commitGitWroteSince,
   gitBranchTips,
   gitStashCommits,
-  gitCommitsBetween,
+  type GitLastWrite,
   gitHead,
   gitModifiedOrUntrackedListing,
   gitModifiedOrUntrackedPaths,
@@ -339,11 +339,8 @@ interface GitBlobs {
   readonly head: string;
   /** `HEAD` moved since the last walk. */
   readonly moved: boolean;
-  /**
-   * The commit whose blobs Git's last write left in the files it wrote (`commitGitWroteSince`): `HEAD` while it has not
-   * moved; undefined when only commits moved it, which write no file.
-   */
-  readonly written: string | undefined;
+  /** What Git could have written, and which commits can hold the command's own changes. */
+  readonly written: GitLastWrite;
   /** `HEAD` as the last walk saw it, when it moved since. */
   readonly before: string | undefined;
   /** The changes whose blobs a checkout writes with CRLF line breaks, each with the rule it writes them by (`gitCrlfPaths`). */
@@ -362,7 +359,7 @@ type GitState = Omit<GitBlobs, "blobs" | "crlf">;
 /** What a reading's verdicts are made against but the blobs, which come a group at a time (`readGitView`). */
 type GitReadingView = Omit<GitBlobs, "blobs">;
 /** Which blobs a reading asks of each change (`gitRevisions`): the index's too once a merge is known stopped. */
-type BlobAsk = Pick<GitState, "written" | "before"> & { readonly index: boolean };
+type BlobAsk = Pick<GitState, "written" | "before" | "unmerged"> & { readonly index: boolean };
 /** A change's verdict, from a view that holds its blobs; undefined where it has none (`#gitVerdict`). */
 type VerdictOf = (view: GitView, change: CheckoutEdit) => GitVerdict | undefined;
 /**
@@ -443,19 +440,11 @@ async function readGitState(discovery: SourceDiscovery, checkout: string): Promi
   const unmerged = await readUnmergedView(discovery, checkout);
   const moved = from !== head;
   const before = from === head ? undefined : from;
-  const written = await lastGitWrite(discovery, checkout, head, from);
-  return { head, moved, written, before, ...unmerged };
-}
-/**
- * The last move that wrote files takes in a commit between parts of a look too: that commit did not write the files.
- * Where the reflog no longer reaches the last walk, it may still reach the first part. If only commits followed that
- * part, use the text it saw rather than the text those commits hold.
- */
-async function lastGitWrite(discovery: SourceDiscovery, checkout: string, head: string, from: string | undefined): Promise<string | undefined> {
-  const written = from === head ? "HEAD" : await discovery.git.run(signal => commitGitWroteSince(checkout, from, { signal }));
   const firstPart = discovery.lookHeads.get(checkout);
-  if (written !== "HEAD" || firstPart === undefined || firstPart === head) return written;
-  return await discovery.git.run(signal => commitGitWroteSince(checkout, firstPart, { signal })) ?? firstPart;
+  const written = moved || (firstPart !== undefined && firstPart !== head)
+    ? await git.run(signal => commitGitWroteSince(checkout, from, { signal, firstPart }))
+    : { sources: ["HEAD"], commitsMade: [] };
+  return { head, moved, written, before, ...unmerged };
 }
 /**
  * A checkout's unmerged entries now (`SourceDiscovery.readUnmerged`), read through the session's Git reads, which `close`
@@ -527,17 +516,6 @@ function stoppedByEntries({ unmerged, unmergedBefore }: Pick<GitState, "unmerged
   if (unmerged === undefined || unmergedBefore === undefined) return undefined;
   return [...unmerged].some(([path, entries]) => unmergedBefore.get(path) !== entries);
 }
-/**
- * The commits that moved `HEAD` since Git's last write (`GitBlobs.written`), or since the last walk when only commits
- * moved it: none when Git's last write left `HEAD`, undefined when Git cannot list them.
- */
-async function commitsMade(git: GitReads, checkout: string, view: GitReadingView): Promise<string[] | undefined> {
-  const { written, before, head } = view;
-  const since = written ?? before;
-  if (since === "HEAD" || since === head) return [];
-  const commits = since === undefined ? [head] : await git.run(signal => gitCommitsBetween(checkout, since, head, { signal }));
-  return commits.length === 0 ? undefined : commits;
-}
 /** A walk's change in one checkout: its path there and, when its text was not captured, the digest it had before. */
 interface CheckoutEdit {
   readonly edit: CodeRuleEdit;
@@ -571,20 +549,16 @@ async function headStill(discovery: SourceDiscovery, checkout: string, head: str
 /**
  * The revisions of `path` whose blobs a reading's verdicts can read: the index's only while a merge is stopped
  * (`ask.index`); both conflict stages, which hold a blob only for a path the index has unmerged, so asking costs a line
- * of Git's output for any other; its blob at the commit Git's last write left, unless only commits moved `HEAD`; and,
+ * of Git's output for any other; the possible sources of the last write, in place of known empty stages for two sides; and,
  * when `HEAD` moved, its blob at `before`.
  */
 function gitRevisions(path: string, ask: BlobAsk): string[] {
   const revisions = ask.index ? [`:./${path}`] : [];
-  revisions.push(`:2:./${path}`, `:3:./${path}`);
-  const written = writtenRevision(ask, path);
-  if (written !== undefined) revisions.push(written);
-  if (ask.before !== undefined) revisions.push(`${ask.before}:./${path}`);
+  // For a completed merge or replay the two sides replace the two empty stage questions.
+  if (ask.written.sources.length < 2 || ask.unmerged?.has(path) !== false) revisions.push(`:2:./${path}`, `:3:./${path}`);
+  for (const commit of ask.written.sources) revisions.push(`${commit}:./${path}`);
+  if (ask.before !== undefined && !ask.written.sources.includes(ask.before)) revisions.push(`${ask.before}:./${path}`);
   return revisions;
-}
-/** `path` at the commit Git's last write left (`GitBlobs.written`); undefined when only commits moved `HEAD`. */
-function writtenRevision({ written }: Pick<GitState, "written">, path: string): string | undefined {
-  return written === undefined ? undefined : `${written}:./${path}`;
 }
 /** Whether a file at `path` whose bytes have `digest` holds the blob `revision` names, in either form (`heldAs`). */
 function holdsBlob(view: GitBlobs, path: string, revision: string, digest: string): boolean {
@@ -609,20 +583,19 @@ function conflictSeenBefore(view: GitBlobs, path: string): boolean {
   return entries !== undefined && view.unmergedBefore?.get(path) === entries;
 }
 /**
- * A file a move left absent from the commit Git's last write left was removed by it; while a merge is stopped, so was
- * one the index no longer has.
+ * The index at a second stop already holds the resolution of the first one. Where the move names both sides,
+ * use those instead. A newly unmerged file is judged separately by `conflictedByGit`.
  */
-function removedByGit(view: GitView, path: string): boolean {
-  const written = writtenRevision(view, path);
-  return (view.moved && written !== undefined && !view.blobs.has(written)) || (view.stopped && !view.blobs.has(`:./${path}`));
+function gitSources(view: GitView, path: string): string[] {
+  const revisions = view.written.sources.map(commit => `${commit}:./${path}`);
+  if (view.stopped && revisions.length < 2) revisions.push(`:./${path}`);
+  return revisions;
 }
-/**
- * A file holding the blob Git's last write left, unless only commits moved `HEAD`; while a merge is stopped, one holding
- * its index blob.
- */
+function removedByGit(view: GitView, path: string): boolean {
+  return gitSources(view, path).some(revision => (view.moved || revision.startsWith(":")) && !view.blobs.has(revision));
+}
 function holdsGitBlob(view: GitView, path: string, after: string): boolean {
-  const written = writtenRevision(view, path);
-  return (written !== undefined && holdsBlob(view, path, written, after)) || (view.stopped && holdsBlob(view, path, `:./${path}`, after));
+  return gitSources(view, path).some(revision => holdsBlob(view, path, revision, after));
 }
 /**
  * The text the change was made from, when it held the file's blob at `before`: the one Git's last write left, unless
@@ -633,8 +606,8 @@ function movedFromText(view: GitBlobs, path: string, prior: string | undefined):
   const before = view.blobs.get(`${view.before}:./${path}`);
   const form = heldAs(before, prior, view.crlf.get(path));
   if (form === undefined) return undefined;
-  const written = writtenRevision(view, path);
-  const earlier = written === undefined ? undefined : view.blobs.get(written);
+  const [first] = view.written.sources;
+  const earlier = first === undefined ? undefined : view.blobs.get(`${first}:./${path}`);
   const previous = earlier ?? before;
   return previous === undefined ? undefined : { previousText: textAs(previous, form) };
 }
@@ -2443,7 +2416,7 @@ function keepWalkedGit(discovery: SourceDiscovery, walk: WalkStart, scan: Source
 }
 /**
  * Keeps the `HEAD` the first part of a look in parts read of each checkout it read in part (`partOfLook`), which the
- * later parts can use when the earlier snapshot is out of reach (`lastGitWrite`), and lets go of it once a walk of the other worktrees keeps the
+ * later parts can use when the earlier snapshot is out of reach (`commitGitWroteSince`), and lets go of it once a walk of the other worktrees keeps the
  * checkout's `HEAD` (`walkKeeps`), whether or not Git said what `HEAD` was then.
  */
 function keepLookHeads(discovery: SourceDiscovery, walk: WalkStart): void {
@@ -6218,8 +6191,8 @@ export class CodeRuleBridge {
   /**
    * Which of a checkout's changes Git wrote, and for the rest the text Git's move proves each was changed from.
    *
-   * Git wrote a file that now holds exactly the blob of the commit its last write left: the one the newest move of `HEAD`
-   * since the last walk that was not a commit left (`commitGitWroteSince`), though commits followed it. A commit writes
+   * Git wrote a file that holds the blob of either input to a merge the command committed or a rebase it continued.
+   * For other moves use the tree Git last wrote (`commitGitWroteSince`), though commits followed it. A commit writes
    * no file, so a file that holds only a later commit's blob was written by something else and then committed, and stays
    * the session's (measured from what Git wrote, or from the tree before the commit when only commits moved `HEAD`).
    * `HEAD` not having moved, the file holding its blob adds nothing to what is committed (`git restore`, `git stash`). A
@@ -6299,6 +6272,7 @@ export class CodeRuleBridge {
 
   #gitVerdict(view: GitView, edit: CodeRuleEdit, path: string, prior: string | undefined): GitVerdict | undefined {
     if (conflictedByGit(view, path, prior)) return { keptAs: "git" };
+    if (edit.previousText !== undefined && view.unmergedBefore?.has(path) && view.written.commitsMade.length > 0) return { previousText: edit.previousText };
     if (this.#heldByGit(view, edit, path)) return {};
     return movedFromText(view, path, prior);
   }
@@ -6334,8 +6308,7 @@ export class CodeRuleBridge {
     const known = await git.run(signal => readGitBlobIds(checkout, [...new Set([...ids.values()].flat())], { signal }));
     const candidates = named.filter(({ edit }) => ids.get(edit.path)!.some(id => known.has(id)));
     if (candidates.length === 0) return [];
-    const excluded = await commitsMade(git, checkout, view);
-    if (excluded === undefined) return [];
+    const excluded = view.written.commitsMade;
     const branches = (await git.run(signal => gitBranchTips(checkout, { signal }))).filter(({ commit }) => !excluded.includes(commit));
     const tips = [...branches, ...this.#appliedStashes.map(commit => ({ commit }))];
     if (tips.length === 0) return [];
