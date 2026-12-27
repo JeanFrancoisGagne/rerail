@@ -1340,7 +1340,7 @@ interface SourceDiscovery {
   unread: ReadonlyMap<string, { readonly stamp: string; readonly readError: string }>;
   /** The stamp each file in `unread` was last reported with this session. */
   readonly reported: Map<string, string>;
-  /** Each checkout's `HEAD` when the last walk that finished began, by its root: what the next walk's changes followed. */
+  /** Each checkout's `HEAD` before the changes still to judge, including those left to a shell command's result. */
   readonly heads: Map<string, string>;
   /**
    * Each checkout's `HEAD` as the first part of a look in parts the session took began (`WalkStart.partial`), by its
@@ -2419,11 +2419,14 @@ function walkLost(discovery: SourceDiscovery, walk: WalkStart): Set<string> {
 }
 /** Keeps the `HEAD` and unmerged entries a walk read, those it keeps (`walkKeeps`), as what the next walk is judged from. */
 function keepWalkedGit(discovery: SourceDiscovery, walk: WalkStart, scan: SourceScan): void {
-  const keeps = (root: string): boolean => walkKeeps(discovery, walk, root);
-  keepEach(discovery.heads, walk.heads, keeps);
+  // A command's commit can already be visible while its files still wait for its result. Keep the earlier HEAD and
+  // conflict entries together until then. A checkout with no earlier reading still needs its first snapshot.
+  const pending = commandSinceApplied(discovery, walk) !== undefined;
+  const keeps = (root: string): boolean => walkKeeps(discovery, walk, root) && !(pending && discovery.heads.has(root));
   keepEach(discovery.unmerged, walk.unmerged, keeps);
   // Kept after the audit: a checkout this walk was the first to pass is judged as one no walk has read (`stoppedByEntries`).
   keepEach(discovery.unmerged, scan.unmerged, root => keeps(root) && !discovery.unmerged.has(root));
+  keepEach(discovery.heads, walk.heads, keeps);
   keepLookHeads(discovery, walk);
 }
 /**
