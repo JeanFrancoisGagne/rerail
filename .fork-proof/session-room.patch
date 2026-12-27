@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -5139,7 +5139,7 @@
+     return {
+       discovery, checkoutOf: path => this.#owningCheckout(discovery.root, path), observedAt: walk.observedAt,
+       previousSources: walk.previous,
+-      captureChanges: !walk.baseline, textRoom: this.#textRoom(),
++      captureChanges: !walk.baseline, textRoom: new TextRoom(Number.MAX_SAFE_INTEGER),
+       commandRuns: () => discovery.toolCalls.commandSince(walk.callsEnded) !== undefined,
+       leftToCommand: leftToCommand(walk.commandSince),
+       baselineRoots: discovery.baselineRoots,

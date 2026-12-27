@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -5578,7 +5578,7 @@
+         room.take(MAX_SOURCE_BYTES);
+       }
+       const read = await this.#reread(discovery, after);
+-      takeReread(after.path, read, walk, scan, kept);
++      takeReread(after.path, after, walk, scan, kept);
+       room.give(MAX_SOURCE_BYTES - keptReread(sources, read));
+     }
+   }

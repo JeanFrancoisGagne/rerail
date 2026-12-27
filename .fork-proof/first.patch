@@ -1,0 +1,11 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -5058,7 +5058,6 @@
+     const edits = this.#discoverEdits(discovery, { ...walk, judging }, sources, uncaptured);
+     for (const edit of edits) discovery.quiet.delete(edit.path);
+     await this.#handWalkEdits(discovery, walk, edits, uncaptured);
+-    for (const path of judging) sources.set(path, observation(sources.get(path)!));
+   }
+ 
+   /**

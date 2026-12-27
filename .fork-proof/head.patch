@@ -1,0 +1,11 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -5039,7 +5039,6 @@
+     let part = scan;
+     while (left.length > 0 && !this.#abandoned(discovery)) {
+       await this.#handTextPart(discovery, walk, part.sources, handed);
+-      for (const [root, head] of walk.heads) discovery.lookHeads.set(root, head);
+       part = await this.#nextSessionPart(discovery, walk, scan, left);
+       for (const [path, source] of part.sources) scan.sources.set(path, left.length === 0 ? source : observation(source));
+     }

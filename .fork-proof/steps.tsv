@@ -1,0 +1,15 @@
+build	900	-	nice -n 19 npm run build:js
+source	120	build	bash "$STEP_FILES/verify-source.sh" HEAD
+green-1	900	source	bash "$STEP_FILES/judge.sh" changed
+defer	1200	green-1	bash "$STEP_FILES/checked-patch.sh" defer.patch bash "$STEP_FILES/judge.sh" defer
+hand	1200	green-1	bash "$STEP_FILES/checked-patch.sh" hand.patch bash "$STEP_FILES/judge.sh" parity
+reread-room	1200	green-1	bash "$STEP_FILES/checked-patch.sh" reread-room.patch bash "$STEP_FILES/judge.sh" order
+reread-last	1200	green-1	bash "$STEP_FILES/checked-patch.sh" reread-last.patch bash "$STEP_FILES/judge.sh" final
+fresh	1200	green-1	bash "$STEP_FILES/checked-patch.sh" fresh.patch bash "$STEP_FILES/judge.sh" fresh
+busy	1200	green-1	bash "$STEP_FILES/checked-patch.sh" busy.patch bash "$STEP_FILES/judge.sh" busy
+queue	1200	green-1	bash "$STEP_FILES/checked-patch.sh" queue.patch bash "$STEP_FILES/judge.sh" queue
+progress-base	1200	green-1	bash "$STEP_FILES/checked-patch.sh" progress-base.patch bash "$STEP_FILES/judge.sh" progress
+progress-head	1200	green-1	bash "$STEP_FILES/checked-patch.sh" progress-head.patch bash "$STEP_FILES/judge.sh" progress
+imp-head	5400	green-1	bash "$STEP_FILES/verify-source.sh" HEAD && bash "$STEP_FILES/judge.sh" importers
+imp-base	6000	imp-head	bash "$STEP_FILES/checked-patch.sh" red.patch bash "$STEP_FILES/judge.sh" importers-base
+restored	120	build	bash "$STEP_FILES/verify-source.sh" HEAD && git diff --exit-code HEAD -- test

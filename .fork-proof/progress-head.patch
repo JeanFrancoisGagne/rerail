@@ -1,0 +1,40 @@
+diff --git a/test/engine/code-rule/worktree-walks/worktree-walks.test.ts b/test/engine/code-rule/worktree-walks/worktree-walks.test.ts
+--- a/test/engine/code-rule/worktree-walks/worktree-walks.test.ts
++++ b/test/engine/code-rule/worktree-walks/worktree-walks.test.ts
+@@ -308,6 +308,36 @@
+     fits.push(room.take(TWO_BRANCH_FILE_BYTES), new TextRoom(TWO_BRANCH_FILE_BYTES).take(2 * TWO_BRANCH_FILE_BYTES));
+     expect(fits).toEqual([true, true, false, true, true]);
+   });
++
++  it("finishes its own folder and both shared looks before another session releases its Write", async () => {
++    const { main, checkouts, worktrees: [w1, w2, w3] } = await repository();
++    const walks = new WorktreeWalks({ gapMs: 0, textBytes: 2 * TWO_BRANCH_FILE_BYTES });
++    const first = await session(w1!, checkouts, walks, { works: [w1!, w2!] });
++    const second = await session(main, checkouts, walks, { works: [main, w2!, w3!] });
++    const look = async (): Promise<void> => {
++      await turn(first);
++      await walks.idle();
++    };
++    const finishWrite = await heldWrite(second, main);
++    try {
++      const theirs = await commandWrites(second, w3!, ["b0", "b1", "b2"]);
++      await commandWrites(first, w2!, ["a0", "a1", "a2"]);
++      await commandWrites(first, w1!, ["c0", "c1", "c2"]);
++      expect(await within(look(), 20_000)).toBe(true);
++      for (const [index, path] of theirs.entries()) await writeFile(path, twoBranchText(`b${index}`, 1));
++      await awaitClockAfter(theirs.at(-1)!);
++      expect(await within(look(), 20_000)).toBe(true);
++      expect(judged(first)).toEqual([
++        ...["a0", "a1", "a2"].map(name => `../w2/src/${name}.py writer ${twoBranchText(name, 0)}`),
++        ...["c0", "c1", "c2"].map(name => `src/${name}.py writer ${twoBranchText(name, 0)}`),
++      ]);
++    } finally {
++      await finishWrite();
++    }
++    await turn(second);
++    expect(judged(second)).toEqual(["b0", "b1", "b2"].flatMap(name =>
++      [1, 0].map(value => `../w3/src/${name}.py ${value === 0 ? "writer" : "unattributed"} ${twoBranchText(name, value)}`)));
++  }, 60_000);
+ 
+   // The Write result occupies the second session's lane. Its take can read, but its audits queue behind that result.
+   // With no time to wait in the queue, the first session finishes both looks before the Write returns.

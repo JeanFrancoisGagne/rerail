@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -1171,7 +1171,7 @@
+ function takeReread(path: string, read: Source | "gone" | "unread", walk: WalkStart, scan: SourceScan, kept: Map<string, ObservedSource | undefined>): void {
+   if (typeof read !== "string") scan.sources.set(path, read);
+   else scan.sources.delete(path);
+-  if (read === "unread") kept.set(path, walk.previous.get(path));
++  if (read === "unread") kept.set(path, undefined);
+   else if (read === "gone" && !walk.previous.has(path)) kept.set(path, undefined);
+ }
+ 

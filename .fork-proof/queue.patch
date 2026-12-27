@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -1127,7 +1127,7 @@
+       });
+     };
+     if (ahead !== undefined) watching.countWait(ahead);
+-    await Promise.race([taking, expired.promise]);
++    await taking;
+     clearTimeout(limit);
+     watching.countWait = undefined;
+   }

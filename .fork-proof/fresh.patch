@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -5597,7 +5597,7 @@
+     if (read.deleted === true) return "gone";
+     if (read.readError !== undefined) return "unread";
+     if (read.digest === after.digest) return read.text === undefined ? after : { ...after, text: read.text };
+-    return stampedAsFound(read, after);
++    return after;
+   }
+ 
+   /** Whether the walk found `after` changed, or first saw it changed since the session opened, and kept no text of it. */

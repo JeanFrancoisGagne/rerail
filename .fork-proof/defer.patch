@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -758,7 +758,7 @@
+ /** What a walk keeps of a file it leaves to the next walk for room (`lendInRoom`): what it saw before, none for a new file. */
+ function leftForRoom(walk: SourceWalk, previous: ObservedSource | undefined, path: string): ObservedSource | undefined {
+   if (walk.scan.deferred !== undefined) {
+-    walk.scan.deferred.push(path);
++    void path;
+     return undefined;
+   }
+   walk.scan.partial = true;

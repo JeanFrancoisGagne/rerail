@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -5569,7 +5569,7 @@
+     const sources = new Map<string, Source>();
+     for (const after of this.#missingTexts(discovery, walk, scan, kept)) {
+       if (this.#abandoned(discovery)) return;
+-      if (!room.take(MAX_SOURCE_BYTES)) {
++      if (!room.take(0)) {
+         // Drop the second reference before handing the texts over. The next read turn can be far off.
+         for (const [path, source] of sources) scan.sources.set(path, observation(source));
+         yield { walk, sources };
