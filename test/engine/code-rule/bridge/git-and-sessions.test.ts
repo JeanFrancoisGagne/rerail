@@ -8,7 +8,7 @@ import { RepositoryClaims } from "../../../../src/engine/code-rule/attribution/c
 import type { CodeRuleEditBatch } from "../../../../src/engine/code-rule/code-rule.js";
 import { effectOf } from "../../../support/engine/tool-effects.js";
 import { asyncGitCalls, batchWrites, discovery } from "./support/bridge-mocks.js";
-import { auditor, awaitClockAfter, checkoutsAt, commitAll, conflictingBranches, createBridge, crlfBranches, directories, git, gitReads, listsBranches, nestedCheckout, opened, passes, readsHead, registerBridgeCleanup, repositoryPath, response, shell, shellInWorktree, twoBranches, whileVerdictsRead, withWorktree, workingIn, workspace } from "./support/bridge-harness.js";
+import { auditor, awaitClockAfter, checkoutsAt, commitAll, conflictingBranches, createBridge, crlfBranches, directories, git, gitReads, listsBranches, nestedCheckout, opened, passes, readsHead, registerBridgeCleanup, repositoryPath, response, shell, shellInWorktree, twoBranches, whileVerdictsRead, withWorktree, workingIn, workspace, writtenBy } from "./support/bridge-harness.js";
 
 vi.mock("../../../../src/engine/git-head-reader.js", async importOriginal => (await import("./support/bridge-mocks.js")).mockGitHeadReader(await importOriginal()));
 vi.mock("../../../../src/engine/git-crlf-reader.js", async importOriginal => (await import("./support/bridge-mocks.js")).mockGitCrlfReader(await importOriginal()));
@@ -549,6 +549,99 @@ describe("CodeRuleBridge and Git's own writes", () => {
     } finally {
       asyncGitCalls.failing = undefined;
     }
+  });
+
+  const mergeCommit = ["commit", "--quiet", "--no-edit"];
+  const continueRebase = ["-c", "core.editor=true", "rebase", "--continue"];
+  const resolveA = async (root: string, end: string[]) => {
+    await writeFile(join(root, "src", "a.py"), "old\nresolved\n");
+    git(root, "add", "src/a.py");
+    git(root, ...end);
+  };
+  const ours = async () => {
+    const root = await twoBranches();
+    await writeFile(join(root, "src", "a.py"), "old\nours\n");
+    git(root, "commit", "--quiet", "-am", "ours");
+    await awaitClockAfter(join(root, "src", "a.py"));
+    return root;
+  };
+  const resolution = (previousText: string) => ({ path: "src/a.py", language: "python", previousText, generatedText: "old\nresolved\n" });
+  // The cherry-pick and squash commits name no second parent. A branch holds new.py, but cannot explain a deletion.
+  const removal = { path: "src/gone.py", language: "python", previousReadError: "Source was deleted without a captured preimage", deleted: true };
+  it.each([
+    ["merge", ["merge", "other"], mergeCommit, [resolution("old\nours\n")]],
+    ["pull", ["pull", "--no-rebase", ".", "other"], mergeCommit, [resolution("old\nours\n")]],
+    ["cherry-pick", ["cherry-pick", "other"], ["-c", "core.editor=true", "cherry-pick", "--continue"], [resolution("old\nours\n"), removal]],
+    ["squash", ["merge", "--squash", "other"], ["commit", "-qm", "squashed"], [resolution("old\nours\n"), removal]],
+    ["rebase", ["rebase", "other"], continueRebase, [resolution("old\nviolation\n")]],
+  ])("audits the agent's changes in a %s resolved and committed in one command", async (_name, begin, end, edits) => {
+    const root = await ours();
+    const { bridge, auditGeneratedEdits } = await opened(root);
+    await shell(bridge, async () => {
+      expect(() => git(root, ...begin)).toThrow();
+      await resolveA(root, end);
+    });
+    expect(auditGeneratedEdits.mock.calls.map(([, { attributed, mode, edits }]) => ({ attributed, mode, edits }))).toEqual([
+      { attributed: writtenBy("session-1"), mode: undefined, edits },
+    ]);
+  });
+
+  it.each([["merge", mergeCommit], ["rebase", continueRebase]])("audits a %s resolved in the next command from the conflict the session saw", async (command, end) => {
+    const root = await ours();
+    const { bridge, auditGeneratedEdits } = await opened(root);
+    await shell(bridge, () => { expect(() => git(root, command, "other")).toThrow(); });
+    const conflict = await readFile(join(root, "src", "a.py"), "utf8");
+    await shell(bridge, () => resolveA(root, end));
+    expect(auditGeneratedEdits.mock.calls.map(([, { attributed, mode, edits }]) => ({ attributed, mode, edits }))).toEqual([
+      { attributed: writtenBy("session-1"), mode: undefined, edits: [resolution(conflict)] },
+    ]);
+  });
+
+  // Each replay stops on a different file. The second stop must not make the first resolution Git's index write.
+  it.each([1, 2])("audits both resolutions of a rebase continued twice in %i shell calls", async count => {
+    const root = await ours();
+    const added = join(root, "src", "new.py");
+    await writeFile(added, "mine\n");
+    git(root, "add", "src/new.py");
+    git(root, "commit", "-qm", "second");
+    await awaitClockAfter(added);
+    const { bridge, auditGeneratedEdits } = await opened(root);
+    const finish = async () => {
+      await writeFile(added, "second resolution\n");
+      git(root, "add", "src/new.py");
+      git(root, ...continueRebase);
+    };
+    await shell(bridge, async () => {
+      expect(() => git(root, "rebase", "other")).toThrow();
+      await expect(resolveA(root, continueRebase)).rejects.toThrow();
+      if (count === 1) await finish();
+    });
+    const previousText = count === 1 ? "violation\n" : await readFile(added, "utf8");
+    if (count === 2) await shell(bridge, finish);
+    const edits = auditGeneratedEdits.mock.calls.flatMap(([, batch]) => {
+      expect(batch.attributed).toEqual(writtenBy("session-1"));
+      expect(batch.mode).toBeUndefined();
+      return batch.edits;
+    });
+    expect(edits.sort((a, b) => a.path.localeCompare(b.path))).toEqual([
+      resolution("old\nviolation\n"), { path: "src/new.py", language: "python", previousText, generatedText: "second resolution\n" },
+    ]);
+  });
+
+  it("counts a clean combination of both sides in a merge committed at once as an edit from the first parent", async () => {
+    const root = await conflictingBranches();
+    const file = join(root, "src", "both.py");
+    const previousText = await readFile(file, "utf8");
+    const { bridge, auditGeneratedEdits } = await opened(root);
+    await shell(bridge, () => {
+      expect(() => git(root, "merge", "other")).toThrow();
+      git(root, "checkout", "--ours", "src/c.py");
+      git(root, "add", ".");
+      git(root, ...mergeCommit);
+    });
+    expect(auditGeneratedEdits.mock.calls.map(([, { attributed, edits }]) => ({ attributed, edits }))).toEqual([
+      { attributed: writtenBy("session-1"), edits: [{ path: "src/both.py", language: "python", previousText, generatedText: await readFile(file, "utf8") }] },
+    ]);
   });
 
   it("audits nothing a merge wrote when it stopped on a conflict, and a later shell edit from the conflicted text", async () => {
