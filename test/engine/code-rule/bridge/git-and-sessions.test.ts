@@ -659,18 +659,24 @@ describe("CodeRuleBridge and Git's own writes", () => {
     ["pull", ["pull", "--no-rebase", "--no-edit", ".", "other"]],
     ["pull --rebase", ["pull", "--rebase", ".", "other"]],
     ["rebase", ["rebase", "other"]],
-  ])("audits the commit before a clean %s in one command, but not the file Git combined", async (_name, move) => {
+    ["cherry-pick", ["cherry-pick", "other"]],
+    ["revert", ["revert", "--no-edit", "HEAD^"]],
+    ["fast-forward", ["merge", "--ff-only", "b"]],
+  ])("audits the commit before a clean %s in one command, but not Git's changes", async (name, move) => {
     const root = await twoBranches();
     const file = join(root, "src", "a.py");
+    const combines = move.includes("other");
     const { bridge, auditGeneratedEdits } = await opened(root);
     await shell(bridge, async () => {
-      await writeFile(file, "ours\nold\n");
+      if (name === "fast-forward") git(root, "switch", "-qc", "b");
+      if (combines) await writeFile(file, "ours\nold\n");
       await writeFile(join(root, "src", "mine.py"), "mine\n");
       git(root, "add", "src");
       git(root, "commit", "-qm", "wip");
+      if (name === "fast-forward") git(root, "switch", "-q", "main");
       git(root, ...move);
     });
-    expect(await readFile(file, "utf8")).toBe("ours\nold\nviolation\n");
+    if (combines) expect(await readFile(file, "utf8")).toBe("ours\nold\nviolation\n");
     expect(auditGeneratedEdits.mock.calls.map(auditBatch)).toEqual([
       { attributed: writtenBy("session-1"), mode: undefined, edits: [{ path: "src/mine.py", language: "python", generatedText: "mine\n" }] },
     ]);
