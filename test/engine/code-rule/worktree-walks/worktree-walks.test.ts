@@ -27,6 +27,8 @@ const TWO_BRANCH_FILE_BYTES = 23;
 const COMMAND_FILES = ["h0.py", "h1.py", "h2.py", "h3.py", "h4.py", "h5.py"];
 /** Files of the same size another writer leaves in the worktree's `src/` before the command (`CommandLook.others`). */
 const OTHER_FILES = ["g0.py", "g1.py", "g2.py", "g3.py", "g4.py", "g5.py"];
+/** A queue wait past the file's `testTimeout`, so the next part has to wait for every take. */
+const UNREACHED_WAIT_MS = 600_000;
 /** Files under `src/` a command rewrites with the text they had: more than `UNCHANGED_ROOM` holds. */
 const UNCHANGED_FILES = Array.from({ length: 40 }, (_, index) => `u${index}.py`);
 /** Room for twice the sixteen files a walk reads at one time, in whatever order, and for fewer than it reads in all. */
@@ -281,7 +283,7 @@ describe("WorktreeWalks", () => {
     const { main, checkouts, worktrees: [worktree, other] } = await repository(["w", "v"]);
     const files = [...TWO_BRANCH_FILES, ...UNCHANGED_FILES].map(name => join(worktree!, "src", name));
     await writeSame(files);
-    const walks = new WorktreeWalks({ gapMs: 0, textBytes: UNCHANGED_ROOM });
+    const walks = new WorktreeWalks({ gapMs: 0, textBytes: UNCHANGED_ROOM, takeWaitMs: UNREACHED_WAIT_MS });
     const takes = heldTakes(walks);
     const first = await session(main, checkouts, walks, { works: [main] });
     const second = await session(other!, checkouts, takes.walks, { works: [other!] });
@@ -308,10 +310,10 @@ describe("WorktreeWalks", () => {
   });
 
   // The Write result occupies the second session's lane. Its take can read, but its audits queue behind that result.
-  // The first session finishes both looks before the Write returns.
+  // With no time to wait in the queue, the first session finishes both looks before the Write returns.
   it("reads on past a hook holding another session's audits and keeps the text of each part for that session", async () => {
     const { main, checkouts, worktrees: [w1, w2, w3] } = await repository();
-    const walks = new WorktreeWalks({ gapMs: 0, textBytes: 2 * TWO_BRANCH_FILE_BYTES });
+    const walks = new WorktreeWalks({ gapMs: 0, textBytes: 2 * TWO_BRANCH_FILE_BYTES, takeWaitMs: 0 });
     // Both watch `w2`, so each walk is for both; only the held one watches `w3`, so its reader alone hands what changes there.
     const first = await session(w1!, checkouts, walks, { works: [w1!, w2!] });
     const second = await session(main, checkouts, walks, { works: [main, w2!, w3!] });
@@ -337,26 +339,41 @@ describe("WorktreeWalks", () => {
     });
   });
 
-  // Hold a Write until the first two changes have owners. Even a long wait behind it leaves no room for a third text.
-  it("keeps one part while a Write holds the session's audits, then reads on without losing a change", async () => {
+  // The bridge reports a 6 ms wait behind a Write result. Even 12 ms into the take's audit, 4 ms of its 10 ms remain.
+  // Report another wait then and the next part reads on after 4 ms, while the first take still holds two texts.
+  it.each([
+    { queue: "one short wait", again: false, parts: 1, files: 2 },
+    { queue: "two short waits", again: true, parts: 2, files: 3 },
+  ])("counts only queue time with $queue in one take", async ({ again, parts, files }) => {
     const { walks, watch, watcher, seer, main, worktree, takes, held } = await pacedLook();
     const begun = vi.spyOn(watcher, "start");
     takes.hold();
-    const names = ["a0", "a1", "a2"];
-    const paths = await commandWrites(seer, worktree, names);
+    const paths = await commandWrites(seer, worktree, ["a0", "a1", "a2"]);
     await takes.entered;
     const finishWrite = await heldWrite(seer, main);
-    const claimed = vi.spyOn(daemonOf(walks).readers, "attributed");
+    const audit = heldFirstAudit(seer, []);
+    const queued = vi.spyOn(watch, "queuedBehind");
     takes.release();
-    await vi.waitUntil(() => claimed.mock.calls.length >= 2, { interval: 0, timeout: 10_000 });
-    await vi.advanceTimersByTimeAsync(1_001);
-    const parts = begun.mock.calls.length;
+    // Wait for the take's reads to reach the queue without advancing the fake clock.
+    await vi.waitUntil(() => queued.mock.calls[0], { interval: 0, timeout: 10_000 });
+    vi.advanceTimersByTime(6);
     await finishWrite();
+    await audit.entered;
+    await vi.advanceTimersByTimeAsync(12);
+    const second = Promise.withResolvers<void>();
+    if (again) watch.queuedBehind(second.promise);
+    await vi.advanceTimersByTimeAsync(3);
+    expect(begun).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(begun).toHaveBeenCalledTimes(parts);
+    // Let both short waits last 6 ms. The last part can finish reading before the second wait ends.
+    if (again) await walks.idle();
+    vi.advanceTimersByTime(2);
+    second.resolve();
+    audit.release();
     await watch.settled();
-    expect({ parts, read: paths.map(path => reads.get(path)), held: held.most(), changes: judged(seer) }).toEqual({
-      parts: 1, read: [1, 1, 1], held: 2 * TWO_BRANCH_FILE_BYTES,
-      changes: names.map(name => `../w/src/${name}.py writer ${twoBranchText(name, 0)}`),
-    });
+    expect({ read: paths.map(path => reads.get(path)), held: held.most() })
+      .toEqual({ read: [1, 1, 1], held: files * TWO_BRANCH_FILE_BYTES });
   });
 
   // Three 10 ms parts run without a gap. The next look waits the whole 30 ms from the end of the third part.
@@ -1107,7 +1124,7 @@ async function afterSwitch({ writer, run }: AfterSwitch, chosen?: string) {
   await threeBranches(main);
   git(main, "worktree", "add", "--quiet", "-b", "w", worktree);
   checkouts.push(worktree);
-  const walks = new WorktreeWalks({ gapMs: 0, ...(chosen === undefined ? { textBytes: 2 * TWO_BRANCH_FILE_BYTES } : {}) });
+  const walks = new WorktreeWalks({ gapMs: 0, takeWaitMs: UNREACHED_WAIT_MS, ...(chosen === undefined ? { textBytes: 2 * TWO_BRANCH_FILE_BYTES } : {}) });
   const takes = heldTakes(walks);
   const seer = await session(main, checkouts, takes.walks);
   const read = (file: string): boolean => reads.has(join(worktree, "src", file));
@@ -1151,7 +1168,8 @@ interface CommandLook {
 /**
  * What the session meets after `command`, with walks that take change notices as the daemon's do and whose room for text
  * is `textBytes` (the default when none): the most text the walks held at once (`heldTexts`), how many times each file
- * of `read` was read, and each edit the session audited, by path.
+ * of `read` was read, and each edit the session audited, by path. Even with no time to wait behind another caller, the
+ * walk must wait out the take's own reads, Git verdicts and audits.
  */
 async function commandLook({ known, others, read, run }: CommandLook, textBytes?: number) {
   const { main, checkouts } = await repository([]);
@@ -1164,7 +1182,7 @@ async function commandLook({ known, others, read, run }: CommandLook, textBytes?
   if (known) added();
   const watch = new StampTreeWatch();
   const notices = new WorktreeNotices({ treeWatch: watch, platform: "darwin" });
-  const walks = new WorktreeWalks({ gapMs: 0, notices, ...(textBytes === undefined ? {} : { textBytes }) });
+  const walks = new WorktreeWalks({ gapMs: 0, notices, takeWaitMs: 0, ...(textBytes === undefined ? {} : { textBytes }) });
   const held = heldTexts(walks);
   const seer = await session(main, checkouts, held.walks);
   if (!known) added();
@@ -1307,7 +1325,7 @@ async function pacedLook() {
   const { main, checkouts, worktrees } = await repository(["w"]);
   const worktree = worktrees[0]!;
   vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
-  const walks = new WorktreeWalks({ gapMs: 5, textBytes: 2 * TWO_BRANCH_FILE_BYTES });
+  const walks = new WorktreeWalks({ gapMs: 5, textBytes: 2 * TWO_BRANCH_FILE_BYTES, takeWaitMs: 10 });
   const watching = vi.spyOn(walks, "watch");
   const held = heldTexts(walks);
   const takes = heldTakes(held.walks);

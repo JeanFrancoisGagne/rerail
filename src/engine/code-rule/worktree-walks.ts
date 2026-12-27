@@ -46,10 +46,17 @@ export const WORKTREE_WALK_GAP_MS = 5_000;
 const WALK_TEXT_BYTES = 64 * 1024 * 1024;
 
 /**
+ * How long the next part waits for each session's take behind other calls on a lane (`#taken`). The take's own
+ * reads, Git checks and audits cost none of this time. A session still queued when time runs out keeps each part
+ * it has not taken (`#deliver`), over the room if it must.
+ */
+const TAKE_WAIT_MS = 1_000;
+
+/**
  * The room one walk has for the text it keeps (`WALK_TEXT_BYTES`), shared by its reads of every worktree. A read takes
  * room for a file before it reads one whose text it may keep, and gives back what it did not keep; a file that does not
- * fit is left to the next walk. It starts without a gap once each session has taken this part or closed.
- * The first file always fits, so each walk reads on.
+ * fit is left to the next walk. It starts without a gap once each session this walk was for has taken it or spent
+ * `TAKE_WAIT_MS` queued behind other calls. The first file always fits, so each walk reads on.
  */
 export class TextRoom {
   readonly #bytes: number;
@@ -356,6 +363,8 @@ export interface WorktreeWatch {
    * one asked for while a look in parts reads on takes part in its next part (`TextRoom`).
    */
   request(): void;
+  /** The take queued work on a session's lane. `ahead` resolves when the last call ahead of it ends, even on failure. */
+  queuedBehind(ahead: Promise<void>): void;
   /** Whether a walk the session asked for has yet to be taken. */
   pending(): boolean;
   /**
@@ -389,8 +398,10 @@ interface Watching {
   leftForRoom: boolean;
   /** Its part in the walk it is taking now (`taking`): it takes that walk before any that begins meanwhile. */
   takingPart: WatcherWalk | undefined;
-  /** Closing this session releases the next part even if another call still holds its audit. */
-  releasePart: (() => void) | undefined;
+  /** Calls ahead of the take on a lane, if any. A take hands one share at a time, so it waits on only one lane. */
+  ahead: Promise<void> | undefined;
+  /** Counts time behind those calls while the next part waits for this session (`#taken`). */
+  countWait: ((ahead: Promise<void>) => void) | undefined;
   /** The worktrees it watched as the last walk began. */
   worktrees: ReadonlySet<string>;
   closed: boolean;
@@ -557,6 +568,13 @@ function readAgain(scan: SourceScan): boolean {
 function partialRoots(walk: WorktreeWalk): Set<string> {
   if ("error" in walk) return new Set();
   return new Set([...walk.found].filter(([, findings]) => findings.partial === true).map(([root]) => root));
+}
+
+/** Remember a queue wait even if the walk has not left files for the next: a later part can find it still waiting. */
+function queuedBehind(watching: Watching, ahead: Promise<void>): void {
+  watching.ahead = ahead;
+  watching.countWait?.(ahead);
+  void ahead.then(() => { watching.ahead = undefined; });
 }
 
 /** What a walk's Git lists of a worktree's checkouts for a session's first sight of it (`WorktreeFindings`). */
@@ -739,6 +757,8 @@ export class WorktreeWalks {
   readonly #looks: WorktreeLooks;
   /** The most text one walk keeps at once (`WALK_TEXT_BYTES`). */
   readonly textBytes: number;
+  /** The time each session's take may spend queued before the next part reads on (`TAKE_WAIT_MS`). */
+  readonly #takeWaitMs: number;
   /** Every session watching, in the order they started: a worktree is read through the first that watches it. */
   readonly #watching: Watching[] = [];
   readonly #kept = new Map<string, Kept>();
@@ -776,7 +796,8 @@ export class WorktreeWalks {
    * engine's. `looks`: what each walk looks at in a watched worktree (`WorktreeLooks`). `onWatching`: told `true` as a
    * first session starts watching, and `false` as the last stops. `sessionWatch`: a watch of a session folder through
    * the engine watch the notices come from, none by default (`sessionWatch()`). `textBytes`: the most text one walk keeps
-   * at once, `WALK_TEXT_BYTES` by default.
+   * at once, `WALK_TEXT_BYTES` by default. `takeWaitMs`: how long the next part waits for each session's take behind
+   * other calls, `TAKE_WAIT_MS` by default.
    */
   constructor(options: {
     gapMs?: number;
@@ -786,12 +807,14 @@ export class WorktreeWalks {
     onWatching?: (watching: boolean) => void;
     sessionWatch?: () => TreeWatch | undefined;
     textBytes?: number;
+    takeWaitMs?: number;
   } = {}) {
     this.#gapMs = options.gapMs ?? WORKTREE_WALK_GAP_MS;
     this.#fullWalkMs = options.fullWalkMs ?? WORKTREE_FULL_WALK_MS;
     this.#notices = options.notices ?? new WorktreeNotices();
     this.#looks = options.looks ?? new WorktreeLooks();
     this.textBytes = options.textBytes ?? WALK_TEXT_BYTES;
+    this.#takeWaitMs = options.takeWaitMs ?? TAKE_WAIT_MS;
     this.#onWatching = options.onWatching;
     this.#sessionWatch = options.sessionWatch;
   }
@@ -804,7 +827,7 @@ export class WorktreeWalks {
   watch(watcher: WorktreeWatcher): WorktreeWatch {
     const watching: Watching = {
       watcher, requested: false, asked: 0, answered: 0, nextWalkAt: 0, taking: undefined, waiting: [], leftForRoom: false,
-      takingPart: undefined, releasePart: undefined, worktrees: new Set(), closed: false,
+      takingPart: undefined, ahead: undefined, countWait: undefined, worktrees: new Set(), closed: false,
     };
     this.#watching.push(watching);
     if (this.#watching.length === 1) this.#onWatching?.(true);
@@ -812,6 +835,7 @@ export class WorktreeWalks {
       peerSources: this.#readPeers,
       forgetIndexes: roots => this.#looks.forgetIndexes(roots),
       request: () => this.#request(watching),
+      queuedBehind: ahead => queuedBehind(watching, ahead),
       pending: () => !watching.closed && watching.answered < watching.asked,
       settled: () => this.#settled(watching),
       close: () => this.#unwatch(watching),
@@ -989,7 +1013,6 @@ export class WorktreeWalks {
   async #unwatch(watching: Watching): Promise<void> {
     if (watching.closed) return;
     watching.closed = true;
-    watching.releasePart?.();
     watching.requested = false;
     watching.waiting = [];
     this.#watching.splice(this.#watching.indexOf(watching), 1);
@@ -1048,8 +1071,9 @@ export class WorktreeWalks {
 
   /**
    * After a walk that left files of the worktrees `partial` to the next for room (`TextRoom`): asks the next walk for
-   * every session watching one of them. Wait for each session to let go of this part's texts before reading the next.
-   * A busy session keeps this part rather than a queue of every part it has yet to take.
+   * every session watching one of them. Wait for each session this walk was for to let go of its texts, up to the
+   * limit on time queued behind other calls (`#taken`). Whether the next walk reads on (`#look`): one
+   * that finds no session asking, each having closed meanwhile, reads nothing and ends the look.
    */
   async #readOnOnceTaken(partial: ReadonlySet<string>, walking: ReadonlyMap<Watching, WatcherWalk>): Promise<boolean> {
     if (partial.size === 0) return false;
@@ -1058,13 +1082,28 @@ export class WorktreeWalks {
     return true;
   }
 
-  /** The session takes the part or closes. Only the current part needs a close listener. */
+  /**
+   * Wait out the take's own work. Only time queued behind another caller counts against this part's wait, across
+   * all the shares the take hands out. If a hook still holds the lane, read on and leave the session its parts in
+   * order (`#deliver`). A take that returns without reading, as a session closes, ends the wait at once.
+   */
   async #taken(watching: Watching): Promise<void> {
-    if (watching.closed || watching.taking === undefined) return;
-    const closed = Promise.withResolvers<void>();
-    watching.releasePart = closed.resolve;
-    await Promise.race([watching.taking, closed.promise]);
-    watching.releasePart = undefined;
+    const { taking, ahead } = watching;
+    if (taking === undefined) return;
+    const expired = Promise.withResolvers<void>();
+    let left = this.#takeWaitMs;
+    watching.countWait = previous => {
+      const start = pacingNow();
+      const timer = setTimeout(expired.resolve, Math.ceil(left)).unref();
+      void previous.then(() => {
+        clearTimeout(timer);
+        left -= pacingNow() - start;
+        if (left <= 0) expired.resolve();
+      });
+    };
+    if (ahead !== undefined) watching.countWait(ahead);
+    await Promise.race([taking, expired.promise]);
+    watching.countWait = undefined;
   }
 
   /** Each open session's part in the walk beginning now; one that cannot say has its request dropped. */
