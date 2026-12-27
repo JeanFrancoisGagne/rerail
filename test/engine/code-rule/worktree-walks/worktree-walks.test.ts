@@ -503,7 +503,9 @@ describe("WorktreeWalks", () => {
     const root = join(dirname(main), "w");
     git(main, "worktree", "add", "--quiet", "-b", "w", root);
     checkouts.push(root);
-    const takes = heldTakes(new WorktreeWalks({ gapMs: 0, textBytes: 2 * TWO_BRANCH_FILE_BYTES, takeWaitMs: UNREACHED_WAIT_MS }));
+    const takes = heldTakes(new WorktreeWalks({
+      gapMs: 0, textBytes: 2 * TWO_BRANCH_FILE_BYTES, takeWaitMs: UNREACHED_WAIT_MS, takeLimitMs: UNREACHED_WAIT_MS,
+    }));
     const parts = await session(main, checkouts, takes.walks);
     const full = await session(main, checkouts, new WorktreeWalks({ gapMs: 0 }));
     takes.hold();

@@ -849,7 +849,7 @@ If nothing matches, the edit reports its whole file, as `touched-files` does, un
 - the files a merge or rebase wrote when it stopped on a conflict;
 - a new linked worktree's checkout, not edits the agent already committed there.
 
-A commit records edits. It does not tell Rerail who wrote them. After a switch Rerail measures edits from the tree the switch wrote. If the same command commits edits before a merge or rebase, those edits still belong to the agent.
+A commit records edits. It does not tell Rerail who wrote them. After a switch Rerail measures edits from the tree the switch wrote. If a command commits a file and then merges, pulls or rebases cleanly, a file carried over unchanged from that commit stays the agent's edit. A file Git combined from both sides counts as Git's write. Rerail needs the earlier checkout reading and Git's recent history to tell which commits the command made.
 
 For a stopped merge that the agent commits, Rerail compares files with the two parents. For a continued rebase, including `git pull --rebase`, it uses the parent of the first resolution since it last looked and the old branch tip. If a side is a commit the command just made, Rerail looks back to the tree Git wrote before it.
 
