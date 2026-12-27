@@ -1,0 +1,80 @@
+diff --git a/src/cli/daemon-entry.ts b/src/cli/daemon-entry.ts
+index f75d921bcfac..77e6f51348f0 100644
+--- a/src/cli/daemon-entry.ts
++++ b/src/cli/daemon-entry.ts
+@@ -3,7 +3,6 @@
+  * layers above it provide, such as set-up's coding agent check and presentation's status lines, which the daemon layer
+  * may not import.
+  */
+-import { subscribe } from "node:diagnostics_channel";
+ import { join } from "node:path";
+ import Database from "better-sqlite3";
+ import { PACKAGE_ROOT } from "../engine/package-root.js";
+@@ -13,7 +12,6 @@ import { startGitInThread } from "../engine/git-starter/git-thread.js";
+ import { loadNativeBinding } from "../engine/native/native.js";
+ import { scrubWrites } from "../engine/secret-scrub.js";
+ import { runHomeDaemon } from "../daemon/daemon.js";
+-import { idleMemory } from "../daemon/idle-memory.js";
+ import { startDaemonTray } from "../daemon/tray.js";
+ import type { RerailApiStores } from "../api/operation.js";
+ import { keepClaudeStatusFiles } from "../presentation/claude-status-files.js";
+@@ -26,8 +24,6 @@ import { checkNodeVersion } from "../setup/node-version.js";
+ import { recordLateCheck } from "../engine/storage/hook-records/hook-failures.js";
+ import { stampLines } from "./daemon-log.js";
+ 
+-subscribe("http.server.request.start", idleMemory());
+-
+ // The daemon's stdout and stderr are `daemon.log`: what Rerail logs there is scrubbed of secrets, then each line starts
+ // with the time it was written. The wrapper set last runs first, so the time is added to text already scrubbed. The two
+ // streams write to one file, so they share one count of where a line starts.
+diff --git a/src/daemon/idle-memory.ts b/src/daemon/idle-memory.ts
+deleted file mode 100644
+index 356f29e6adf9..000000000000
+--- a/src/daemon/idle-memory.ts
++++ /dev/null
+@@ -1,45 +0,0 @@
+-import { ServerResponse } from "node:http";
+-import { setFlagsFromString } from "node:v8";
+-
+-// Leave V8 at full speed across back-to-back hooks, which normally arrive less than 150 ms apart.
+-const QUIET_MS = 150;
+-
+-/** Both HTTP servers announce a request before handing it to the code that reads its body and runs the checks. */
+-export function idleMemory({
+-  options = [...process.execArgv, process.env.NODE_OPTIONS ?? ""].join(" "),
+-  after = setTimeout,
+-  setFlags = setFlagsFromString,
+-} = {}): (message: unknown) => void {
+-  const flags = options.replaceAll("_", "-");
+-  if (flags.includes("memory-saver-mode") || flags.includes("freeze-flags-after-init")) return () => {};
+-
+-  let saving = false;
+-  let pending = 0;
+-  let timer: NodeJS.Timeout | undefined;
+-  function save(next: boolean): void {
+-    if (next === saving) return;
+-    try {
+-      setFlags(next ? "--memory-saver-mode" : "--no-memory-saver-mode");
+-      saving = next;
+-    } catch {
+-      // A Node version that refuses the option can still serve requests.
+-    }
+-  }
+-  function answered(): void {
+-    if (--pending === 0) timer = after(() => save(true), QUIET_MS).unref();
+-  }
+-  return message => {
+-    if (typeof message !== "object" || message === null || !("response" in message)) return;
+-    if (!(message.response instanceof ServerResponse)) return;
+-    save(false);
+-    clearTimeout(timer);
+-    pending++;
+-    // The dashboard keeps its change stream open for the life of the page, even when nothing changes.
+-    if (isChangeStream(message.response)) answered();
+-    else message.response.once("close", answered);
+-  };
+-}
+-
+-function isChangeStream({ req }: ServerResponse): boolean {
+-  return req.method === "GET" && req.url?.split("?", 1)[0] === "/api/changes";
+-}
