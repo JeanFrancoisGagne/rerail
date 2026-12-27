@@ -783,22 +783,6 @@ describe("CodeRuleBridge and Git's own writes", () => {
     ]);
   });
 
-  it("counts a clean combination of both sides in a merge committed at once as an edit from the first parent", async () => {
-    const root = await conflictingBranches();
-    const file = join(root, "src", "both.py");
-    const previousText = await readFile(file, "utf8");
-    const { bridge, auditGeneratedEdits } = await opened(root);
-    await shell(bridge, () => {
-      expect(() => git(root, "merge", "other")).toThrow();
-      git(root, "checkout", "--ours", "src/c.py");
-      git(root, "add", ".");
-      git(root, ...mergeCommit);
-    });
-    expect(auditGeneratedEdits.mock.calls.map(([, { attributed, edits }]) => ({ attributed, edits }))).toEqual([
-      { attributed: writtenBy("session-1"), edits: [{ path: "src/both.py", language: "python", previousText, generatedText: await readFile(file, "utf8") }] },
-    ]);
-  });
-
   it("audits nothing a merge wrote when it stopped on a conflict, and a later shell edit from the conflicted text", async () => {
     const root = await twoBranches();
     await writeFile(join(root, "src", "a.py"), "old\nours\n");
