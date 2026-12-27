@@ -843,13 +843,17 @@ If nothing matches, the edit reports its whole file, as `touched-files` does, un
 <details>
 <summary>What counts as Git's write</summary>
 
-- a file that now holds exactly its blob in the commit Git's last move of `HEAD` left, when anything but a commit moved `HEAD` (a checkout, switch, pull, merge, rebase, reset), even if the same command committed after it; or its `HEAD` blob with `HEAD` where it was (`git restore`, `git stash`);
-- a file that now holds exactly the blob a branch or remote-tracking branch has at its path (`git show origin/main:path > path`, `git checkout main -- path`, `git restore --source main path`), unless that branch's tip is a commit made since Rerail last looked;
-- a file a move removed;
-- the files a merge or rebase wrote when it stopped on a conflict (a later edit to one is an edit, even if the file still holds its side of the conflict);
-- a new linked worktree's files.
+- a file that matches the tree a checkout, switch, pull, merge, rebase or reset wrote, even if the same command committed afterwards, or its `HEAD` blob if `HEAD` stayed put (`git restore`, `git stash`);
+- a file that now holds exactly the blob a branch or remote-tracking branch has at its path (`git show origin/main:path > path`, `git checkout main -- path`, `git restore --source main path`), unless that tip records the command's own work;
+- a file the move removed;
+- the files a merge or rebase wrote when it stopped on a conflict. If the session saw the conflict, it measures the agent's resolution from that text;
+- a new linked worktree's checkout, not edits the agent already committed there.
 
-A file written and committed in one command stays an edit, measured from the tree before the commit. One written in the command that moved `HEAD` is measured from what Git wrote. Rerail goes by bytes: any write that leaves a file exactly as a branch has it counts as a restore, and a restore from a tag, a stash or another commit (`git show HEAD~3:path > path`) is an edit.
+A commit alone records edits. Rerail measures them from the tree before the commit. After a switch it uses the tree the switch wrote.
+
+When a command both starts and commits a stopped merge or pull, Rerail compares each file with both parents. For a continued rebase it compares with the parent of the first resolution since it last looked and the branch tip before the rebase. Text that matches either side, or a deletion where either side lacks the file, counts as Git's. If the session never saw the conflict, Rerail measures the resolution from the first side's text.
+
+Rerail goes by whole files. If Git combined both sides' changes cleanly while stopping on another file, the result can match neither side and count as an edit. A cherry-pick or squash committed in one command names no second parent, so a deletion counts as the agent's. A restore from a tag, a stash or another commit (`git show HEAD~3:path > path`) counts as an edit unless the bytes match a known restore.
 
 </details>
 
