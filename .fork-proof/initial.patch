@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -2490,7 +2490,7 @@
+ }
+ function startsLook(discovery: SourceDiscovery, walk: WalkStart, root: string): boolean {
+   if (partOfLook(discovery, walk, root)) return true;
+-  return walk.pendingHeads.has(root) && !discovery.heads.has(root) && walkKeeps(discovery, walk, root);
++  return false;
+ }
+ function endsLook(discovery: SourceDiscovery, walk: WalkStart, root: string): boolean {
+   if (walk.inSession && !walk.heads.has(root)) return false;

@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/tool-call-windows.ts
++++ b/src/engine/code-rule/tool-call-windows.ts
+@@ -104,7 +104,7 @@
+     for (const [toolCallId, call] of other.#running) if (!this.#running.has(toolCallId)) this.#running.set(toolCallId, call);
+     for (const window of other.#finished) {
+       this.#ends += 1;
+-      this.#finished.push({ ...window, ended: this.#ends });
++      this.#finished.push({ ...window, startPosition: ToolCallWindows.position, ended: this.#ends });
+     }
+     if (this.#finished.length > MAX_FINISHED_CALLS) this.#finished.splice(0, this.#finished.length - MAX_FINISHED_CALLS);
+   }

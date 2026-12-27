@@ -1,0 +1,10 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1729,6 +1729,7 @@
+     } else {
+       resolving = move.phase !== undefined && move.phase !== "finish";
+       if (sides.length > 0) sources = inputs(sides);
++      else if (move.phase === "continue") sources = move.parents;
+       made.set(move.commit, sources);
+     }
+   }

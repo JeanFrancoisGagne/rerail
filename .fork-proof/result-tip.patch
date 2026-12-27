@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1705,7 +1705,7 @@
+     if (own.length === 0) return [commit];
+     carried.set(commit, own);
+     const trees = [commit, ...inputs(sides)];
+-    made.set(commit, trees);
++    // Treat the result as an independent branch tip.
+     return trees;
+   };
+   const written = (sources: readonly string[]): GitLastWrite => ({

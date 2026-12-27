@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -1122,7 +1122,7 @@
+   findings: WorktreeFindings,
+   taken: { head: (root: string, head: string, position: HeadPosition) => void; unmerged: Map<string, ReadonlyMap<string, string>>; passed: SourceScan["unmerged"] },
+ ): void {
+-  if (findings.head !== undefined) taken.head(root, findings.head, findings.headPosition);
++  if (findings.head !== undefined) taken.head(root, findings.head, { ...findings.headPosition, start: ToolCallWindows.position, end: ToolCallWindows.position });
+   if (findings.unmerged !== undefined) taken.unmerged.set(root, findings.unmerged);
+   for (const [checkout, { head, position }] of findings.inner.heads) taken.head(checkout, head, position);
+   for (const [checkout, entries] of findings.inner.unmerged) taken.unmerged.set(checkout, entries);

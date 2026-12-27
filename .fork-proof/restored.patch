@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -607,7 +607,7 @@
+   const revisions = ask.index ? [`:./${path}`] : [];
+   // For a completed merge or replay the two sides replace the two empty stage questions.
+   if (ask.sides < 2 || ask.unmerged?.has(path) !== false) revisions.push(`:2:./${path}`, `:3:./${path}`);
+-  for (const commit of ask.commits) revisions.push(`${commit}:./${path}`);
++  for (const commit of []) revisions.push(`${commit}:./${path}`);
+   return revisions;
+ }
+ /** Whether a file at `path` whose bytes have `digest` holds the blob `revision` names, in either form (`heldAs`). */

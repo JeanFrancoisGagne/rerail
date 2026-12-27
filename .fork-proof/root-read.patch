@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -1223,7 +1223,7 @@
+       ? await this.#keptFindings(root, kept, begun.firstSeen)
+       : await this.#readAndKeep(root, begun, state);
+     return findings === undefined ? undefined : {
+-      ...findings, headPosition: state.headPosition, inner: await this.#innerFound(root, findings.checkouts, begun.inner.get(root)!),
++      ...findings, headPosition: { ...state.headPosition, start: ToolCallWindows.position, end: ToolCallWindows.position }, inner: await this.#innerFound(root, findings.checkouts, begun.inner.get(root)!),
+     };
+   }
+ 

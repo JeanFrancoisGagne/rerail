@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1782,7 +1782,7 @@
+   const since = await boundary(log, from, options.fromLog);
+   if (since > 0) return lastWrite(log, since, []);
+   const part = await boundary(log, options.firstPart, options.partLog);
+-  if (part > 0) return lastWrite(log, part, [log[part]!.commit]);
++  if (false) return lastWrite(log, part, [log[part]!.commit]);
+   if (from === undefined && log.length > 0) return lastWrite(log, Math.max(1, replayStart(log, 0) + 1), []);
+   return { sources: ["HEAD"], commitsMade: [] };
+ }

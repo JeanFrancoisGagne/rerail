@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/tool-call-windows.ts
++++ b/src/engine/code-rule/tool-call-windows.ts
+@@ -121,7 +121,7 @@
+ 
+   /** A command can start or finish while Git answers. Count either overlap, but not a start after the read. */
+   commandAt(position: number, through = position): boolean {
+-    for (const call of this.#running.values()) if (call.command && call.startPosition <= through) return true;
++    for (const call of this.#running.values()) if (call.command) return true;
+     if (position === ToolCallWindows.position) return false;
+     return this.#finished.some(call => call.command && call.startPosition <= through && position < call.endPosition);
+   }

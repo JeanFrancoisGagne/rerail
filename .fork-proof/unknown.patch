@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1784,7 +1784,7 @@
+   const part = await boundary(log, options.firstPart, options.partLog);
+   if (part > 0) return lastWrite(log, part, [log[part]!.commit]);
+   if (from === undefined && log.length > 0) return lastWrite(log, Math.max(1, replayStart(log, 0) + 1), []);
+-  return { sources: ["HEAD"], commitsMade: [] };
++  return { sources: [], commitsMade: [] };
+ }
+ 
+ /** One bounded reflog read gives the commits, their parents and the actions that moved `HEAD`, newest first. */

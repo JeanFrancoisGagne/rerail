@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1677,7 +1677,7 @@
+ function moveInputs(log: readonly HeadMove[], at: number): readonly string[] {
+   const start = replayStart(log, at);
+   if (start <= at || log[start + 1] === undefined) return log[at]!.parents;
+-  return [log[start + 1]!.commit, log[start]!.commit];
++  return [log[start]!.commit];
+ }
+ 
+ /** An advance to a commit we made keeps its inputs. Going back to an ancestor checks its files out again. */

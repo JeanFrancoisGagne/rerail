@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/tool-call-windows.ts
++++ b/src/engine/code-rule/tool-call-windows.ts
+@@ -77,7 +77,7 @@
+     if (call === undefined) return false;
+     this.#running.delete(toolCallId);
+     this.#ends += 1;
+-    this.#finished.push({ ...call, end: at, endPosition: ++ToolCallWindows.#position, ended: this.#ends });
++    this.#finished.push({ ...call, end: at, endPosition: ToolCallWindows.#position, ended: this.#ends });
+     if (this.#finished.length > MAX_FINISHED_CALLS) this.#finished.shift();
+     return true;
+   }

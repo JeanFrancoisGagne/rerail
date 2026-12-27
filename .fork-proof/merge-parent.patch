@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1676,7 +1676,7 @@
+ /** A replay replaces its old ancestry. Its inputs are the original tip and the tree it started on. */
+ function moveInputs(log: readonly HeadMove[], at: number): readonly string[] {
+   const start = replayStart(log, at);
+-  if (start <= at || log[start + 1] === undefined) return log[at]!.parents;
++  if (start <= at || log[start + 1] === undefined) return log[at]!.parents.length > 1 ? [] : log[at]!.parents;
+   return [log[start + 1]!.commit, log[start]!.commit];
+ }
+ 

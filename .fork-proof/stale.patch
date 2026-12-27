@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -634,7 +634,7 @@
+ }
+ /** A switch after an abort leaves a different starting tree. Its files are not resolutions of the old conflict. */
+ function resolvesConflict(view: GitBlobs, path: string): boolean {
+-  return view.written.sources.length >= 2 && view.written.sources[0] === view.before && view.unmergedBefore?.has(path) === true;
++  return view.written.commitsMade.length > 0 && view.unmergedBefore?.has(path) === true;
+ }
+ /**
+  * The index at a second stop already holds the resolution of the first one. Where the move names both sides,

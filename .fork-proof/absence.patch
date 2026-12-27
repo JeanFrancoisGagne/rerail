@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -646,7 +646,7 @@
+   return revisions;
+ }
+ function removedByGit(view: GitView, path: string): boolean {
+-  return gitSources(view, path).some(revision => (view.moved || revision.startsWith(":")) && !view.blobs.has(revision));
++  return gitSources(view, path).slice(0, 1).some(revision => (view.moved || revision.startsWith(":")) && !view.blobs.has(revision));
+ }
+ function holdsGitBlob(view: GitView, path: string, after: string): boolean {
+   return gitSources(view, path).some(revision => holdsBlob(view, path, revision, after));

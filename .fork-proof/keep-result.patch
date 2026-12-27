@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -456,7 +456,7 @@
+ function addVerdicts(made: GroupVerdicts, views: readonly GitView[], change: CheckoutEdit, verdictOf: VerdictOf): void {
+   made.conflicted ||= conflictedByGit(views[0]!, change.path, change.prior);
+   views.forEach((view, at) => {
+-    const verdict = verdictOf(fileView(view, change.path), change);
++    const verdict = verdictOf(view, change);
+     if (verdict !== undefined) made.verdicts[at]!.set(change.edit.path, verdict);
+   });
+ }

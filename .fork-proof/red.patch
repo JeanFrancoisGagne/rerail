@@ -1,0 +1,427 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index 76423b42ad4b..d8160bc1cc38 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -26,7 +26,6 @@ import {
+   gitBranchTips,
+   gitStashCommits,
+   type GitLastWrite,
+-  type ReflogPosition,
+   gitHead,
+   gitModifiedOrUntrackedListing,
+   gitModifiedOrUntrackedPaths,
+@@ -40,6 +39,7 @@ import {
+   type HeadListing,
+ } from "../git.js";
+ import { readGitCrlfPaths } from "../git-crlf-reader.js";
++import { readGitHead } from "../git-head-reader.js";
+ import { checkoutGitFolders, linkedWorktreeCommon, listedKind } from "../git-guard/git-folder.js";
+ import type { RewoundPaths } from "./rerail-steer.js";
+ import { compareDeterministicStrings } from "../stable-json.js";
+@@ -69,7 +69,7 @@ import { capturedOtherThanMade, placesBeforeWrite, type ReportedPreimage, report
+ import { type LentBytes, WalkReadBuffers } from "./walk-read-buffers.js";
+ import {
+   type FirstListing, type ReadTurn, stampedSince, tellTakeTurn, type TextRoom, unwrittenSinceWalk, type WatcherWalk, WORKTREE_FULL_WALK_MS, type WorktreeFindings,
+-  type HeadPosition, readWalkHead, type WorktreeScan,
++  type WorktreeScan,
+   type WorktreeScanned, type WorktreeSnapshot, WorktreeView, type WorktreeWalk, WorktreeWalks, type WorktreeWatch,
+ } from "./worktree-walks.js";
+ 
+@@ -156,16 +156,14 @@ export interface SessionWalkResume {
+    */
+   readonly gitSeen: WalkedGit;
+ }
+-type WalkHead = { readonly head: string; readonly log: ReflogPosition | undefined };
+ /** A walk's snapshot of Git, by checkout root (`SessionWalkResume.gitSeen`). */
+ export interface WalkedGit {
+   readonly heads: ReadonlyMap<string, string>;
+-  readonly logs: ReadonlyMap<string, ReflogPosition | undefined>;
+   readonly unmerged: ReadonlyMap<string, ReadonlyMap<string, string>>;
+   readonly passedCheckouts: ReadonlySet<string>;
+ }
+ /** What a session opened fresh has seen of Git: nothing yet. */
+-const NO_GIT_SEEN: WalkedGit = { heads: new Map(), logs: new Map(), unmerged: new Map(), passedCheckouts: new Set() };
++const NO_GIT_SEEN: WalkedGit = { heads: new Map(), unmerged: new Map(), passedCheckouts: new Set() };
+ /**
+  * A file the auditor may read: `unlisted` when no language lists it, so it is read as `UNLISTED_TEXT_LANGUAGE` and,
+  * being binary (a NUL byte in its first bytes, `binaryPrefix`, tested before it is read whole) or no regular file, is
+@@ -340,7 +338,6 @@ interface GitBlobs {
+   readonly blobs: ReadonlyMap<string, Buffer>;
+   /** `HEAD` now. */
+   readonly head: string;
+-  readonly log: ReflogPosition | undefined;
+   /** The first verdict read HEAD while a command could still be writing this checkout. */
+   readonly pending: boolean;
+   /** `HEAD` moved since the last walk. */
+@@ -463,22 +460,22 @@ function addVerdicts(made: GroupVerdicts, views: readonly GitView[], change: Che
+ /** A nested checkout's first verdict can be its first HEAD read. Check the command window here too. */
+ async function verdictHead(discovery: SourceDiscovery, checkout: string) {
+   const { git, toolCalls } = discovery;
+-  const { head, position } = await readWalkHead(git, checkout);
++  const head = await git.run(signal => readGitHead(checkout, { signal }));
+   if (head === undefined) return undefined;
+-  const pending = !discovery.heads.has(checkout) && toolCalls.commandAt(position.start, position.end);
+-  return { head, pending, log: position.log };
++  const pending = !discovery.heads.has(checkout) && toolCalls.commandAt(ToolCallWindows.position);
++  return { head, pending };
+ }
+ async function readGitState(discovery: SourceDiscovery, checkout: string): Promise<GitState | undefined> {
+   const reading = await verdictHead(discovery, checkout);
+   if (reading === undefined) return undefined;
+   const { head } = reading;
+-  const part = discovery.lookHeads.get(checkout);
++  const firstPart = discovery.lookHeads.get(checkout);
+   const from = discovery.heads.get(checkout);
+   const unmerged = await readUnmergedView(discovery, checkout);
+-  const moved = from?.head !== head;
+-  const before = earlierHead((from ?? part)?.head, head);
+-  const written = moved || earlierHead(part?.head, head) !== undefined
+-    ? await discovery.git.run(signal => commitGitWroteSince(checkout, from?.head, { signal, firstPart: part?.head, fromLog: from?.log, partLog: part?.log }))
++  const moved = from !== head;
++  const before = earlierHead(from ?? firstPart, head);
++  const written = moved || (firstPart !== undefined && firstPart !== head)
++    ? await discovery.git.run(signal => commitGitWroteSince(checkout, from, { signal, firstPart }))
+     : { sources: ["HEAD"], commitsMade: [] };
+   return { ...reading, moved, written, before, ...unmerged };
+ }
+@@ -522,11 +519,11 @@ async function gitEntryAbsent(root: string): Promise<boolean> {
+ }
+ /** A shared walk brings the position at each read. Only a command open then can have supplied that HEAD. */
+ function walkedHeads(calls: ToolCallWindows) {
+-  const heads = new Map<string, WalkHead>();
++  const heads = new Map<string, string>();
+   const pendingHeads = new Set<string>();
+-  const takeHead = (root: string, head: string, position: HeadPosition): void => {
+-    heads.set(root, { head, log: position.log });
+-    if (calls.commandAt(position.start, position.end)) pendingHeads.add(root);
++  const takeHead = (root: string, head: string, position: number): void => {
++    heads.set(root, head);
++    if (calls.commandAt(position)) pendingHeads.add(root);
+   };
+   return { heads, pendingHeads, takeHead };
+ }
+@@ -535,9 +532,9 @@ function walkedHeads(calls: ToolCallWindows) {
+ async function readHeads(discovery: SourceDiscovery, roots: Iterable<string>, unmerged: Map<string, ReadonlyMap<string, string>>) {
+   const { heads, pendingHeads, takeHead } = walkedHeads(discovery.toolCalls);
+   for (const root of roots) {
+-    const { head, position } = await readWalkHead(discovery.git, root);
++    const head = await discovery.git.run(signal => readGitHead(root, { signal }));
+     if (head === undefined) continue;
+-    takeHead(root, head, position);
++    takeHead(root, head, ToolCallWindows.position);
+     await readEntriesInto(discovery, root, unmerged);
+   }
+   return { heads, pendingHeads };
+@@ -553,7 +550,7 @@ async function readUnmergedView(discovery: SourceDiscovery, checkout: string): P
+  * never from an earlier reading's.
+  */
+ function keepFirstSnapshot(discovery: SourceDiscovery, checkout: string, view: GitReadingView): void {
+-  if (!discovery.heads.has(checkout)) discovery.heads.set(checkout, { head: view.head, log: view.log });
++  if (!discovery.heads.has(checkout)) discovery.heads.set(checkout, view.head);
+   if (!discovery.unmerged.has(checkout) && view.unmerged !== undefined) discovery.unmerged.set(checkout, view.unmerged);
+ }
+ /**
+@@ -1120,7 +1117,7 @@ function takenErrors(worktree: string, errors: readonly ScanError[], takes: (pat
+ function takeCheckouts(
+   root: string,
+   findings: WorktreeFindings,
+-  taken: { head: (root: string, head: string, position: HeadPosition) => void; unmerged: Map<string, ReadonlyMap<string, string>>; passed: SourceScan["unmerged"] },
++  taken: { head: (root: string, head: string, position: number) => void; unmerged: Map<string, ReadonlyMap<string, string>>; passed: SourceScan["unmerged"] },
+ ): void {
+   if (findings.head !== undefined) taken.head(root, findings.head, findings.headPosition);
+   if (findings.unmerged !== undefined) taken.unmerged.set(root, findings.unmerged);
+@@ -1388,9 +1385,9 @@ interface SourceDiscovery {
+   /** The stamp each file in `unread` was last reported with this session. */
+   readonly reported: Map<string, string>;
+   /** Each checkout's `HEAD` before the changes still to judge, including those left to a shell command's result. */
+-  readonly heads: Map<string, WalkHead>;
++  readonly heads: Map<string, string>;
+   /** The first HEAD of an unfinished look, either a walk in parts or a command active at the very first read. */
+-  readonly lookHeads: Map<string, WalkHead>;
++  readonly lookHeads: Map<string, string>;
+   /**
+    * Every Git read the session's walks and ignore rules start, which `close` stops and waits out: a walk is never waited
+    * for, and on Windows a Git it left running would hold the checkout after the session ended.
+@@ -1624,7 +1621,7 @@ interface WalkStart {
+   readonly listed?: ReadonlyMap<string, symbol>;
+   readonly previous: ReadonlyMap<string, ObservedSource>;
+   readonly versions: ReadonlyMap<string, number>;
+-  readonly heads: ReadonlyMap<string, WalkHead>;
++  readonly heads: ReadonlyMap<string, string>;
+   /** Checkouts whose HEAD was read while a command ran. */
+   readonly pendingHeads: ReadonlySet<string>;
+   readonly unmerged: ReadonlyMap<string, ReadonlyMap<string, string>>;
+@@ -3212,8 +3209,7 @@ export class CodeRuleBridge {
+       startedAt: from.since, walkedFrom: from.since, root, commonGit: from.commonGit, cancelled: false, idle: undefined, baselineComplete: false, requested: undefined,
+       wholeAsked: false, wholePreparing: false, observed: this.#resumedObservations(root, from.commonGit), view: this.#detached.view,
+       versions: new Map(), rewinding: new Map(), baselineRoots: new Set(), withdrawn: new Set(), worktrees: worktreeDiscovery(), gaps: [], unread: new Map(), reported: new Map(), pendingReported: false,
+-      heads: new Map([...from.gitSeen.heads].map(([path, head]) => [path, { head, log: from.gitSeen.logs.get(path) }])),
+-      lookHeads: new Map(), git: new GitReads(), unmerged: new Map(from.gitSeen.unmerged), passedCheckouts: new Set(from.gitSeen.passedCheckouts),
++      heads: new Map(from.gitSeen.heads), lookHeads: new Map(), git: new GitReads(), unmerged: new Map(from.gitSeen.unmerged), passedCheckouts: new Set(from.gitSeen.passedCheckouts),
+       readUnmerged: gitUnmergedReader(), toolCalls: this.#unwatched,
+       late: new Set(), askingAgain: new Map(), listingsAgain: new Set(), listingSlots: { free: LISTINGS_AGAIN_AT_ONCE, waiting: [] },
+       // A write no notice tells of is found by a whole walk at the first command result ten minutes after the last
+@@ -3438,10 +3434,7 @@ export class CodeRuleBridge {
+     return {
+       since: Math.min(discovery.walkedFrom, discovery.worktrees.walkedFrom ?? discovery.walkedFrom),
+       held,
+-      gitSeen: {
+-        heads: new Map([...heads].map(([path, value]) => [path, value.head])), logs: new Map([...heads].map(([path, value]) => [path, value.log])),
+-        unmerged: new Map(unmerged), passedCheckouts: new Set(passedCheckouts),
+-      },
++      gitSeen: { heads: new Map(heads), unmerged: new Map(unmerged), passedCheckouts: new Set(passedCheckouts) },
+     };
+   }
+ 
+@@ -5162,7 +5155,7 @@ export class CodeRuleBridge {
+     const scope: WalkScope = { root: request.root, startedAt: request.startedAt, get cancelled() { return abandoned(); } };
+     const seen = { folders: new Set<string>(), leftOut: new Set<string>() };
+     let gitEntry: Dirent | undefined;
+-    const gitCommon = once(async () => request.commonGit ?? await gitCommonFolder(request.root, gitEntry));
++    const gitCommon = once(() => gitCommonFolder(request.root, gitEntry));
+     const scan = await this.#observeSources({
+       discovery: scope, checkoutOf: path => this.#owningCheckout(discovery.root, named(path)), view,
+       observedAt: request.observedAt, previousSources: request.previous, captureChanges: request.captureChanges,
+diff --git a/src/engine/code-rule/tool-call-windows.ts b/src/engine/code-rule/tool-call-windows.ts
+index 65509c5d5aae..c68469fdae7e 100644
+--- a/src/engine/code-rule/tool-call-windows.ts
++++ b/src/engine/code-rule/tool-call-windows.ts
+@@ -119,11 +119,11 @@ export class ToolCallWindows {
+     return this.#finished.some(window => window.start <= stamp && window.end >= stamp && named(window));
+   }
+ 
+-  /** A command can start or finish while Git answers. Count either overlap, but not a start after the read. */
+-  commandAt(position: number, through = position): boolean {
+-    for (const call of this.#running.values()) if (call.command && call.startPosition <= through) return true;
++  /** Whether a command was open at the HEAD read, even if it finished before the reader took the result. */
++  commandAt(position: number): boolean {
++    for (const call of this.#running.values()) if (call.command && call.startPosition <= position) return true;
+     if (position === ToolCallWindows.position) return false;
+-    return this.#finished.some(call => call.command && call.startPosition <= through && position < call.endPosition);
++    return this.#finished.some(call => call.command && call.startPosition <= position && position < call.endPosition);
+   }
+ 
+   /**
+diff --git a/src/engine/code-rule/worktree-walks.ts b/src/engine/code-rule/worktree-walks.ts
+index a4f966bc4a8f..263ca2c7bbff 100644
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -18,7 +18,7 @@ import { join, sep } from "node:path";
+ import { FolderPlaces } from "../catalog/checkouts/folder-places.js";
+ import { watchRuleFiles } from "../catalog/watch/rule-file-reads.js";
+ import { fileStamp } from "../file-stamp.js";
+-import { gitFirstSightListing, GitReads, reflogPosition, type ReflogPosition, type FirstSightListing, type HeadListing } from "../git.js";
++import { gitFirstSightListing, GitReads, type FirstSightListing, type HeadListing } from "../git.js";
+ import { readGitHead } from "../git-head-reader.js";
+ import { CheckoutReaders } from "./attribution/checkout-reader.js";
+ import { RepositoryClaims } from "./attribution/claims.js";
+@@ -168,15 +168,6 @@ export interface WorktreeSnapshot {
+   readonly sources: ReadonlyMap<string, ObservedSource>;
+ }
+ 
+-export type HeadPosition = { start: number; end: number; log: ReflogPosition | undefined };
+-
+-/** Keep the command interval with the reading, not the later time each session receives it. */
+-export async function readWalkHead(git: GitReads, root: string) {
+-  const start = ToolCallWindows.position;
+-  const [log, head] = await git.run(signal => Promise.all([reflogPosition(root), readGitHead(root, { signal })]));
+-  return { head, position: { start, end: ToolCallWindows.position, log } };
+-}
+-
+ /** What one walk found in one worktree; paths are relative to the worktree, `""` for the worktree itself. */
+ export interface WorktreeFindings {
+   readonly snapshot: WorktreeSnapshot;
+@@ -185,7 +176,7 @@ export interface WorktreeFindings {
+   /** The worktree's `HEAD` as the walk began; undefined when Git could not say. */
+   readonly head: string | undefined;
+   /** This walk's position among tool calls at the HEAD read, even when it reuses the last snapshot. */
+-  readonly headPosition: HeadPosition;
++  readonly headPosition: number;
+   /** Its index's unmerged entries as the walk began (`gitUnmergedReader`); undefined when Git could not list them. */
+   readonly unmerged: ReadonlyMap<string, string> | undefined;
+   /** The checkouts that own the files the walk found, each one whose `.git` entry it passed (the worktree's own first). */
+@@ -228,7 +219,7 @@ export interface WorktreeFindings {
+  */
+ export interface InnerCheckouts {
+   /** `HEAD` as the walk began, of each one a watching session holds a `HEAD` of (`WatcherWalk.heads`). */
+-  readonly heads: ReadonlyMap<string, { head: string; position: HeadPosition }>;
++  readonly heads: ReadonlyMap<string, { head: string; position: number }>;
+   /**
+    * The unmerged entries as the walk began (`gitUnmergedReader`), of each one the last read passed or a watching session
+    * holds entries or a `HEAD` of (`WatcherWalk.unmerged`, `WatcherWalk.heads`).
+@@ -250,8 +241,6 @@ export type WorktreeWalk =
+ export interface WorktreeScan {
+   /** The worktree, physical. */
+   readonly root: string;
+-  /** The shared folder if this walk already looked it up to find the linked checkout's HEAD log. */
+-  readonly commonGit?: string | undefined;
+   /** The last snapshot's sources: one whose stamp holds is not read again. */
+   readonly previous: ReadonlyMap<string, ObservedSource>;
+   /** Keep the text of every source whose digest changed; without it, only of those stamped at or after `startedAt`. */
+@@ -1258,13 +1247,13 @@ export class WorktreeWalks {
+    * reader like every other walk's, and the unmerged entries of each. One whose `HEAD` names no commit is left out.
+    */
+   async #readCheckoutsInside(git: GitReads, checkouts: ReadonlySet<string>, asked: ReadonlySet<string>): Promise<Omit<InnerCheckouts, "passed">> {
+-    const heads = new Map<string, { head: string; position: HeadPosition }>();
++    const heads = new Map<string, { head: string; position: number }>();
+     const unmerged = new Map<string, ReadonlyMap<string, string>>();
+     for (const checkout of checkouts) {
+       if (asked.has(checkout)) {
+-        const { head, position } = await readWalkHead(git, checkout);
++        const head = await git.run(signal => readGitHead(checkout, { signal }));
+         if (head === undefined) continue;
+-        heads.set(checkout, { head, position });
++        heads.set(checkout, { head, position: ToolCallWindows.position });
+       }
+       const entries = await git.run(signal => this.#looks.readUnmerged(checkout, { signal }));
+       if (entries !== undefined) unmerged.set(checkout, entries);
+@@ -1344,7 +1333,8 @@ export class WorktreeWalks {
+     const checkouts = new Map<string, CheckoutState>();
+     const git = this.#git;
+     for (const root of roots) {
+-      const { head, position: headPosition } = await readWalkHead(git, root);
++      const head = await git.run(signal => readGitHead(root, { signal }));
++      const headPosition = ToolCallWindows.position;
+       if (head === undefined) {
+         checkouts.set(root, { head, headPosition, unmerged: undefined, trackedIgnored: undefined });
+         continue;
+@@ -1366,7 +1356,6 @@ export class WorktreeWalks {
+     const own = new OwnListing(this.#git, root);
+     const request: WorktreeScan = {
+       root,
+-      commonGit: begun.checkouts.get(root)?.headPosition.log?.commonGit,
+       ...this.#lastRead(root),
+       held: path => watchers.every(walk => walk.holdsRefusal(root, path)),
+       withdrawn: this.#withdrawnIn(root),
+diff --git a/src/engine/git.ts b/src/engine/git.ts
+index ba96c6fe5264..471666525e69 100644
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -18,8 +18,6 @@ import {
+ } from "./git-start.js";
+ export { gitStartCounts, type GitQuestion, type GitQuestionCount, type GitStartCounts };
+ import { fileStamp } from "./file-stamp.js";
+-import { checkoutGitFolders } from "./git-guard/git-folder.js";
+-import { openNoFollow } from "./no-follow.js";
+ import { withinCheckout } from "./catalog/checkout-control.js";
+ import { CallGuard, OLDER_GIT, READS_NO_WORKTREE, stdoutOrFailure, unanswered, type AskLater, type GitVariables } from "./git-guard/call-guard.js";
+ import { guardedCall, inTurn, type StartLater } from "./git-guard/guarded-diff.js";
+@@ -1673,25 +1671,17 @@ function inputsOf(log: readonly HeadMove[], at: number, resolving: boolean): rea
+   return resolving ? [] : replayInputs(log, at);
+ }
+ 
+-/** A replay replaces its old ancestry. Its inputs are the original tip and the tree it started on. */
+-function moveInputs(log: readonly HeadMove[], at: number): readonly string[] {
++/** A merge starts on its first parent, whatever action Git recorded. For a run of clean picks compare the
++ * whole replay with the original tip and the tree Git started it on, not with a pick that already holds edits. */
++function cleanInputs(log: readonly HeadMove[], at: number): readonly string[] {
++  const move = log[at]!;
++  if (move.parents.length > 1 && move.parents[0] === log[at + 1]?.commit) return move.parents;
++  if (move.phase !== "pick") return [];
+   const start = replayStart(log, at);
+-  if (start <= at || log[start + 1] === undefined) return log[at]!.parents;
++  if (start < 0 || log[start + 1] === undefined) return [];
+   return [log[start + 1]!.commit, log[start]!.commit];
+ }
+ 
+-/** An advance to a commit we made keeps its inputs. Going back to an ancestor checks its files out again. */
+-function advances(log: readonly HeadMove[], at: number): boolean {
+-  const previous = log[at + 1]?.commit;
+-  const parents = new Map(log.map(move => [move.commit, move.parents]));
+-  const ancestors = new Set([log[at]!.commit]);
+-  for (const id of ancestors) {
+-    if (id === previous) return true;
+-    for (const parent of parents.get(id) ?? []) ancestors.add(parent);
+-  }
+-  return false;
+-}
+-
+ /** Map each commit made in this interval back to the trees Git wrote before it. */
+ function intervalCommits(log: readonly HeadMove[]) {
+   const made = new Map<string, readonly string[]>();
+@@ -1699,8 +1689,9 @@ function intervalCommits(log: readonly HeadMove[]) {
+   const inputs = (ids: readonly string[]) => [...new Set(ids.flatMap(id => made.get(id) ?? [id]))];
+   const destination = (at: number): readonly string[] => {
+     const { commit } = log[at]!;
+-    if (made.has(commit)) return advances(log, at) ? inputs([commit]) : [commit];
+-    const sides = moveInputs(log, at);
++    // A switch at the same tip leaves the command's files in place. A checkout back to a different tip writes it.
++    if (commit === log[at + 1]?.commit) return inputs([commit]);
++    const sides = cleanInputs(log, at);
+     const own = sides.filter(id => made.has(id));
+     if (own.length === 0) return [commit];
+     carried.set(commit, own);
+@@ -1735,64 +1726,25 @@ function lastWrite(log: readonly HeadMove[], since: number, fallback: readonly s
+   return written(sources === before ? fallback : sources);
+ }
+ 
+-export type ReflogPosition = { readonly path: string; readonly size: number; readonly file: string; readonly commonGit?: string | undefined };
+-
+-/** A checkout may visit one commit several times. Keep the end of its own HEAD log, also in a linked worktree. */
+-export async function reflogPosition(root: string): Promise<ReflogPosition | undefined> {
+-  const at = async (dir: string, commonGit?: string) => {
+-    const path = join(dir, "logs", "HEAD");
+-    const info = await stat(path, { bigint: true });
+-    return info.isFile() ? { path, size: Number(info.size), file: `${info.dev}:${info.ino}`, commonGit } : undefined;
+-  };
+-  try {
+-    return await at(join(root, ".git"));
+-  } catch {
+-    const folders = await checkoutGitFolders(root);
+-    return typeof folders === "object" ? await at(folders.own, folders.common).catch(() => undefined) : undefined;
+-  }
+-}
+-
+-/** Count only appended records. Git still supplies the commits and parents, never the file we count. */
+-async function appended(mark: ReflogPosition): Promise<number | undefined> {
+-  const file = await openNoFollow(mark.path, constants.O_RDONLY | constants.O_NONBLOCK);
+-  try {
+-    const now = await file.stat({ bigint: true });
+-    const length = Number(now.size) - mark.size;
+-    if (!now.isFile() || `${now.dev}:${now.ino}` !== mark.file || length <= 0 || length > GIT_OUTPUT_MAX_BYTES) return undefined;
+-    const bytes = Buffer.alloc(length);
+-    await file.read(bytes, 0, length, mark.size);
+-    return bytes.at(-1) === 10 ? bytes.toString("latin1").split("\n").length - 1 : undefined;
+-  } finally {
+-    await file.close();
+-  }
+-}
+-
+-/** Where no file position is available, Git's own list is all the reader has. */
+-async function boundary(log: readonly HeadMove[], id: string | undefined, mark: ReflogPosition | undefined): Promise<number> {
+-  if (id === undefined) return -1;
+-  if (mark === undefined) return log.findIndex(move => move.commit === id);
+-  const count = await appended(mark).catch(() => undefined);
+-  return count !== undefined && log[count]?.commit === id ? count : -1;
+-}
+-
+-type HistoryRead = GitReadOptions & { firstPart?: string | undefined; fromLog?: ReflogPosition | undefined; partLog?: ReflogPosition | undefined };
+-
+-/** Use the last whole walk, then the first part. With neither, consider only the newest operation. */
+-async function writeSince(log: readonly HeadMove[], from: string | undefined, options: HistoryRead): Promise<GitLastWrite> {
+-  const since = await boundary(log, from, options.fromLog);
++/**
++ * Use the last whole walk's boundary, or the first part's when only that is still in the log. With no earlier walk
++ * consider only the newest operation: a rebase can leave several entries, even for a single command.
++ */
++function writeSince(log: readonly HeadMove[], from: string | undefined, firstPart: string | undefined): GitLastWrite {
++  const since = log.findIndex(move => move.commit === from);
+   if (since > 0) return lastWrite(log, since, []);
+-  const part = await boundary(log, options.firstPart, options.partLog);
++  const part = log.findIndex(move => move.commit === firstPart);
+   if (part > 0) return lastWrite(log, part, [log[part]!.commit]);
+   if (from === undefined && log.length > 0) return lastWrite(log, Math.max(1, replayStart(log, 0) + 1), []);
+   return { sources: ["HEAD"], commitsMade: [] };
+ }
+ 
+ /** One bounded reflog read gives the commits, their parents and the actions that moved `HEAD`, newest first. */
+-export async function commitGitWroteSince(cwd: string, from: string | undefined, options: HistoryRead = {}): Promise<GitLastWrite> {
++export async function commitGitWroteSince(cwd: string, from: string | undefined, options: GitReadOptions & { firstPart?: string | undefined } = {}): Promise<GitLastWrite> {
+   const args = ["reflog", "show", "-n", String(MAX_REFLOG_ENTRIES), "--format=%H %P%x09%gs", "HEAD"];
+   const reflog = await gitOutput(cwd, args, options.signal, "read-history");
+   const log = reflog ? reflog.split("\n").map(headMove) : [];
+-  return await writeSince(log, from, options);
++  return writeSince(log, from, options.firstPart);
+ }
+ 
+ /** A branch's tip ({@link gitBranchTips}): its commit, and the commit's root tree where Git listed it with the tip. */

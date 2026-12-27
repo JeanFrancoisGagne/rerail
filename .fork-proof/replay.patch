@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1670,7 +1670,7 @@
+   if (move.subject.startsWith("commit (merge):")) return move.parents;
+   if (COMMIT_SUBJECT.test(move.subject)) return [];
+   if (move.phase === undefined || move.phase === "start") return undefined;
+-  return resolving ? [] : replayInputs(log, at);
++  return undefined;
+ }
+ 
+ /** A replay replaces its old ancestry. Its inputs are the original tip and the tree it started on. */

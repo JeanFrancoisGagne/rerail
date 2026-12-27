@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1696,7 +1696,7 @@
+ function intervalCommits(log: readonly HeadMove[]) {
+   const made = new Map<string, readonly string[]>();
+   const carried = new Map<string, readonly string[]>();
+-  const inputs = (ids: readonly string[]) => [...new Set(ids.flatMap(id => made.get(id) ?? [id]))];
++  const inputs = (ids: readonly string[]) => [...new Set(ids.flatMap(id => [id]))];
+   const destination = (at: number): readonly string[] => {
+     const { commit } = log[at]!;
+     if (made.has(commit)) return advances(log, at) ? inputs([commit]) : [commit];

@@ -1,0 +1,10 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1633,6 +1633,7 @@
+ 
+ /** Git names the action after its caller, which can change from pull to rebase between start and continue. */
+ function replayPhase(subject: string): string | undefined {
++  if (!subject.startsWith("rebase (")) return undefined;
+   const [action = ""] = subject.split(": ", 1);
+   const phase = / \(([^()]+)\)$/u.exec(action)?.[1];
+   return COMMIT_SUBJECT.test(subject) || phase === "abort" ? undefined : phase;

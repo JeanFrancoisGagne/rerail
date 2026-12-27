@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -446,7 +446,7 @@
+     const result = at(id);
+     return !written.carried?.get(id)?.some(input => {
+       const original = at(input);
+-      return original === result || (original !== undefined && result?.equals(original));
++      return original !== undefined && result?.equals(original);
+     });
+   });
+   return { ...view, written: { ...written, sources } };

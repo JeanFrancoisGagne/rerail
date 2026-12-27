@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/tool-call-windows.ts
++++ b/src/engine/code-rule/tool-call-windows.ts
+@@ -123,7 +123,7 @@
+   commandAt(position: number, through = position): boolean {
+     for (const call of this.#running.values()) if (call.command && call.startPosition <= through) return true;
+     if (position === ToolCallWindows.position) return false;
+-    return this.#finished.some(call => call.command && call.startPosition <= through && position < call.endPosition);
++    return this.#finished.some(call => call.command && call.startPosition < through && position < call.endPosition);
+   }
+ 
+   /**

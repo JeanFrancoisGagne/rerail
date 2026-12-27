@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -428,7 +428,7 @@
+   const { written, before, unmerged } = ask.view;
+   const commits = new Set(written.sources);
+   if (written.carried) {
+-    for (const source of written.sources) written.carried.get(source)?.forEach(id => commits.add(id));
++    for (const source of written.sources) commits.add(source);
+   }
+   if (before !== undefined) commits.add(before);
+   const blobAsk = { commits, sides: written.sources.length, unmerged, index: ask.index };

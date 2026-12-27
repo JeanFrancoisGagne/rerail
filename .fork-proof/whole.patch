@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -6346,7 +6346,7 @@
+   #gitVerdict(view: GitView, edit: CodeRuleEdit, path: string, prior: string | undefined): GitVerdict | undefined {
+     if (conflictedByGit(view, path, prior)) return { keptAs: "git" };
+     // A side taken whole is still a resolution. Leave the conflict's digest for the usual preimage recovery.
+-    if (resolvesConflict(view, path)) return "resolution";
++    if (false) return "resolution";
+     if (this.#heldByGit(view, edit, path)) return {};
+     return movedFromText(view, path, prior);
+   }

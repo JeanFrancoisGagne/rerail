@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -540,7 +540,7 @@
+     takeHead(root, head, position);
+     await readEntriesInto(discovery, root, unmerged);
+   }
+-  return { heads, pendingHeads };
++  return { heads, pendingHeads: new Set<string>() };
+ }
+ /** A checkout's unmerged entries now and as the last walk saw them (`keepFirstSnapshot` takes the first ones). */
+ async function readUnmergedView(discovery: SourceDiscovery, checkout: string): Promise<Pick<GitBlobs, "unmerged" | "unmergedBefore">> {

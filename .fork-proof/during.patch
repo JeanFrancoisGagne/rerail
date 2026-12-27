@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/worktree-walks.ts
++++ b/src/engine/code-rule/worktree-walks.ts
+@@ -174,7 +174,7 @@
+ export async function readWalkHead(git: GitReads, root: string) {
+   const start = ToolCallWindows.position;
+   const [log, head] = await git.run(signal => Promise.all([reflogPosition(root), readGitHead(root, { signal })]));
+-  return { head, position: { start, end: ToolCallWindows.position, log } };
++  return { head, position: { start: ToolCallWindows.position, end: ToolCallWindows.position, log } };
+ }
+ 
+ /** What one walk found in one worktree; paths are relative to the worktree, `""` for the worktree itself. */

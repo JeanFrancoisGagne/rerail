@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -1124,7 +1124,7 @@
+ ): void {
+   if (findings.head !== undefined) taken.head(root, findings.head, findings.headPosition);
+   if (findings.unmerged !== undefined) taken.unmerged.set(root, findings.unmerged);
+-  for (const [checkout, { head, position }] of findings.inner.heads) taken.head(checkout, head, position);
++  for (const [checkout, { head, position }] of findings.inner.heads) taken.head(checkout, head, { ...position, start: ToolCallWindows.position, end: ToolCallWindows.position });
+   for (const [checkout, entries] of findings.inner.unmerged) taken.unmerged.set(checkout, entries);
+   for (const [checkout, entries] of findings.inner.passed) taken.passed.set(checkout, entries);
+ }

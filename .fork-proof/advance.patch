@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1699,7 +1699,7 @@
+   const inputs = (ids: readonly string[]) => [...new Set(ids.flatMap(id => made.get(id) ?? [id]))];
+   const destination = (at: number): readonly string[] => {
+     const { commit } = log[at]!;
+-    if (made.has(commit)) return advances(log, at) ? inputs([commit]) : [commit];
++    if (made.has(commit)) return commit === log[at + 1]?.commit ? inputs([commit]) : [commit];
+     const sides = moveInputs(log, at);
+     const own = sides.filter(id => made.has(id));
+     if (own.length === 0) return [commit];

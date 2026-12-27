@@ -1,0 +1,11 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -465,7 +465,7 @@
+   const { git, toolCalls } = discovery;
+   const { head, position } = await readWalkHead(git, checkout);
+   if (head === undefined) return undefined;
+-  const pending = !discovery.heads.has(checkout) && toolCalls.commandAt(position.start, position.end);
++  const pending = false;
+   return { head, pending, log: position.log };
+ }
+ async function readGitState(discovery: SourceDiscovery, checkout: string): Promise<GitState | undefined> {

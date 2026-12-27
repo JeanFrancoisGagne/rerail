@@ -1,0 +1,11 @@
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1668,7 +1668,7 @@
+ function inputsOf(log: readonly HeadMove[], at: number, resolving: boolean): readonly string[] | undefined {
+   const move = log[at]!;
+   if (move.subject.startsWith("commit (merge):")) return move.parents;
+-  if (COMMIT_SUBJECT.test(move.subject)) return [];
++  if (COMMIT_SUBJECT.test(move.subject)) return undefined;
+   if (move.phase === undefined || move.phase === "start") return undefined;
+   return resolving ? [] : replayInputs(log, at);
+ }
