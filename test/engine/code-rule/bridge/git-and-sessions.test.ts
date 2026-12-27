@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { CodeRuleBridge, type SourceObservationCache } from "../../../../src/engine/code-rule/code-rule-bridge.js";
 import { RepositoryClaims } from "../../../../src/engine/code-rule/attribution/claims.js";
+import * as heads from "../../../../src/engine/git-head-reader.js";
 import type { CodeRuleEditBatch } from "../../../../src/engine/code-rule/code-rule.js";
 import { effectOf } from "../../../support/engine/tool-effects.js";
 import { asyncGitCalls, batchWrites, discovery } from "./support/bridge-mocks.js";
@@ -634,19 +635,28 @@ describe("CodeRuleBridge and Git's own writes", () => {
     ]);
   });
 
-  it("keeps a nested checkout's first resolution when another command sees the new file first", async () => {
+  it("keeps a nested checkout's first resolution when its command ends as another command reads HEAD", async () => {
     const { root, nested, extra } = await nestedCheckout();
     git(nested, "config", "core.autocrlf", "false");
     const { bridge, auditGeneratedEdits } = await opened(root, extra);
-    await shell(bridge, async () => {
-      expect(() => git(nested, "merge", "other")).toThrow();
-      await writeFile(join(nested, "src", "gone.py"), "resolved\n");
-      await writeFile(join(nested, "src", "mine.py"), "new\n");
-      git(nested, "add", "src");
-      git(nested, ...mergeCommit);
-      await bridge.begin("other", effectOf("shell", { command: "ls" }), { command: "ls" });
-      await bridge.finish("other");
+    await bridge.unwatchedCall("merge", { effect: effectOf("shell", { command: "./run.sh" }) });
+    expect(() => git(nested, "merge", "other")).toThrow();
+    await writeFile(join(nested, "src", "gone.py"), "resolved\n");
+    await writeFile(join(nested, "src", "mine.py"), "new\n");
+    git(nested, "add", "src");
+    git(nested, ...mergeCommit);
+    // The new file gets a verdict now. The resolution waits for the writer's next walk.
+    const read = heads.readGitHead;
+    const reading = vi.spyOn(heads, "readGitHead").mockImplementation(async (checkout, options) => {
+      const head = await read(checkout, options);
+      if (checkout === nested) {
+        reading.mockRestore();
+        await bridge.unwatchedResult("merge");
+      }
+      return head;
     });
+    await shell(bridge, () => undefined);
+    await bridge.checkpoint("turn");
     const writer = { attributed: writtenBy("session-1"), mode: undefined };
     expect(auditGeneratedEdits.mock.calls.map(auditBatch)).toEqual([
       { ...writer, edits: [{ path: "lib/src/mine.py", language: "python", generatedText: "new\n" }] },
