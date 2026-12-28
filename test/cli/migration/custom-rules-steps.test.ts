@@ -65,8 +65,17 @@ function state(home: string, repo: string): unknown {
   }
 }
 
+function onlyRuleBackup(home: string): string {
+  const backups = join(home, "backups");
+  const folders = readdirSync(backups);
+  expect(folders).toHaveLength(1);
+  const backup = join(backups, folders[0]!);
+  expect(readdirSync(backup).sort()).toEqual(["backup.json", "files", "personal-rules.json"]);
+  return backup;
+}
+
 describe("personal-rules step", () => {
-  it.each(["update", "migrate --apply"])("rerail %s saves the first rule for restore without copying sessions", async command => {
+  it.each(["update", "migrate --apply"])("the personal-rules step of rerail %s saves the first rule for restore without copying sessions", async command => {
     const db = await temporaryDatabase();
     const home = dirname(db.$client.name);
     db.run(sql`INSERT INTO sessions (session_id, host, cwd, started_at, ended_at) VALUES ('past', 'omp', ${home}, 1, 2)`);
@@ -76,11 +85,7 @@ describe("personal-rules step", () => {
     else expect(await runMigrateCommand(["--apply"], { cwd: home, env: { RERAIL_HOME: home }, out: { write: () => true } })).toBe(0);
 
     expect(existsSync(join(home, "rules.json"))).toBe(true);
-    const backups = join(home, "backups");
-    const folders = readdirSync(backups);
-    expect(folders).toHaveLength(1);
-    const backup = join(backups, folders[0]!);
-    expect(readdirSync(backup).sort()).toEqual(["backup.json", "files", "personal-rules.json"]);
+    const backup = onlyRuleBackup(home);
     const rows = JSON.parse(readFileSync(join(backup, "personal-rules.json"), "utf8"));
     const [saved] = rows["local:no-print"];
     expect(saved.record).toBeNull();
@@ -90,6 +95,25 @@ describe("personal-rules step", () => {
     db.run(sql`UPDATE library_rules SET document_json = '{}' WHERE rule_id = 'local:no-print'`);
     db.run(sql`UPDATE library_rules SET document_json = ${saved.rule.document_json} WHERE rule_id = 'local:no-print'`);
     expect(getLibraryRule(db, "local:no-print")).toEqual(before);
+  });
+
+  it("backs up the changed rows and rules.json when the update refresh retires a merged copy", async () => {
+    const { home, repo } = await machine();
+    const answers = new Map([["team:local:no-print", "team"], ["team:local:schema-talk", "personal"]]);
+    await applyMigration({ home, repository: repo, steps: [personalRulesStep, customRulesStep], repositoryFiles: true, answers }, { backup: false });
+    git(repo, "add", ".rerail/rules");
+    git(repo, "commit", "--quiet", "-m", "Share the no-print rule");
+    const config = join(home, "rules.json");
+    const before = readFileSync(config, "utf8");
+    expect(Object.values(JSON.parse(before).rules["local:no-print"].repositories)).toEqual([[""]]);
+
+    await migrateLibraryRulesOnRefresh(home);
+    expect(JSON.parse(readFileSync(config, "utf8")).rules["local:no-print"].repositories).toEqual({});
+    const backup = onlyRuleBackup(home);
+    const rows = JSON.parse(readFileSync(join(backup, "personal-rules.json"), "utf8"));
+    expect(rows["local:no-print"]).toMatchObject([{ attachments: [], record: { rule_id: "local:no-print" } }]);
+    restoreMigrationFiles(backup);
+    expect(readFileSync(config, "utf8")).toBe(before);
   });
 
   it("saves the original's off setting before turning it back on for a broken copy", async () => {
