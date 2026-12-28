@@ -172,16 +172,12 @@ describe("session records in a checkout", () => {
 
   it("let the session open during the records folder repair but wait for its last icacls at close", async () => {
     const { checkout, storageRoot, databasePath } = await checkoutWithSessionStorage();
-    const published = Promise.withResolvers<void>();
+    const repairing = Promise.withResolvers<void>();
+    const repaired = Promise.withResolvers<void>();
     const opening = Promise.withResolvers<void>();
-    let exited = false;
-    repairEnd.mockImplementationOnce(async () => {
-      await published.promise;
-      await new Promise(done => setImmediate(done));
-      exited = true;
-    });
-    watchFileCalls(storageRoot, call => {
-      if (call.kind === "publish" && call.path.endsWith("checkpoint.json")) return () => published.resolve();
+    repairEnd.mockImplementationOnce(() => {
+      repairing.resolve();
+      return repaired.promise;
     });
     const runtime = new RerailRuntime({
       storageRoot, databasePath, workspaceRoot: checkout, autostart: false, embedder: testEmbedder,
@@ -191,12 +187,17 @@ describe("session records in a checkout", () => {
       }),
     });
     try {
-      await runtime.openSession({ host: "claude-code", sessionId: "repair", cwd: checkout });
-      expect(exited).toBe(false);
-      await runtime.closeSession("repair");
-      expect(exited).toBe(true);
+      // A native session has no checkpoint write to keep close pending on its own.
+      await runtime.openSession({ host: "omp", sessionId: "repair", cwd: checkout });
+      await repairing.promise;
+      let closed = false;
+      const closing = runtime.closeSession("repair").then(() => { closed = true; });
+      await new Promise(done => setImmediate(done));
+      expect(closed).toBe(false);
+      repaired.resolve();
+      await closing;
     } finally {
-      published.resolve();
+      repaired.resolve();
       opening.resolve();
       await runtime.dispose();
       repairEnd.mockReset();

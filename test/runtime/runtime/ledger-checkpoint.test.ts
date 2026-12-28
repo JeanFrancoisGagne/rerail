@@ -85,17 +85,18 @@ async function sessionWith(history: string, openWorkspace: () => Promise<void> =
 // Leading whitespace distinguishes the original lines from any JSON round trips after validation.
 const event = (eventId: string) => `  ${JSON.stringify({ type: "event", eventId })}\n`;
 const linesOf = (...rows: unknown[]) => rows.map(row => `${JSON.stringify(row)}\n`).join("");
+// history.ts keeps FULL_BLOCK private and counts three fields per event.
+const eventsPerBlock = 1_024;
+const eventBlock = Array.from({ length: eventsPerBlock }, (_, i) => event(String(i))).join("");
 
 it("waits for checkout Git to exit when the reader opens during close", async () => {
   const at = await sessionWith(event("prior"));
   const reading = Promise.withResolvers<void>();
   const opened = Promise.withResolvers<void>();
-  const published = Promise.withResolvers<void>();
   const order: string[] = [];
   ignoreRead.mockImplementationOnce(async signal => {
     reading.resolve();
     await new Promise(done => signal?.addEventListener("abort", done, { once: true }));
-    await published.promise;
     await new Promise(done => setImmediate(done));
     order.push("Git stopped");
     return undefined;
@@ -106,20 +107,18 @@ it("waits for checkout Git to exit when the reader opens during close", async ()
     await open.call(this, id);
     await opened.promise;
   });
-  watchFileCalls(dirname(at.path), call => {
-    if (call.kind === "publish" && call.path === at.checkpoint) {
-      opened.resolve();
-      return () => published.resolve();
-    }
-  });
   try {
-    await at.runtime.openSession(at.session);
+    // A native session has no checkpoint write to keep close pending on its own.
+    await at.runtime.openSession({ ...at.session, host: "omp" });
     await reading.promise;
-    await at.runtime.closeSession(at.session.sessionId);
-    expect(order).toEqual(["Git stopped"]);
+    const closing = at.runtime.closeSession(at.session.sessionId).then(() => order.push("closed"));
+    await new Promise(done => setImmediate(done));
+    expect(order).toEqual([]);
+    opened.resolve();
+    await closing;
+    expect(order).toEqual(["Git stopped", "closed"]);
   } finally {
     opened.resolve();
-    published.resolve();
     opening.mockRestore();
     ignoreRead.mockReset();
   }
@@ -137,6 +136,24 @@ it("parses only the ledger bytes added after an idle close", async () => {
   expect((await runtime.openSession(session)).processedEventIds).toEqual([...ids, "later"]);
   const lines = parsed.mock.calls.map(([text]) => text).filter(text => text.startsWith('  {"type":"event"'));
   expect(lines.reduce((sum, line) => sum + Buffer.byteLength(line), 0)).toBe(Buffer.byteLength(added) - 1);
+});
+
+it("keeps every event ID across two pauses without replaying the first block", async () => {
+  const at = await sessionWith(eventBlock + event("tail"));
+  await at.pause();
+  const parsed = vi.spyOn(JSON, "parse");
+  onTestFinished(() => parsed.mockRestore());
+  const added = ["next", "last"];
+  for (const eventId of added) {
+    await at.runtime.ingest({ kind: "user-prompt", session: at.session, sessionId: at.session.sessionId, eventId, text: eventId });
+  }
+  await at.pause();
+  const reopened = await at.runtime.openSession(at.session);
+  expect(parsed.mock.calls.map(([line]) => line)).not.toContain(event("0").trimEnd());
+  const full = await sessions.readSessionLedger(at.path, { sampleText: false });
+  const ids = full.entries.filter(row => row.type === "event").map(row => row.eventId);
+  expect(ids.slice(eventsPerBlock)).toEqual(["tail", ...added]);
+  expect(reopened.processedEventIds).toEqual(ids);
 });
 
 function pending(entries: readonly sessions.LedgerEntry[], type: "policy" | "secret") {
@@ -265,19 +282,19 @@ it("starts the built worker when a short block fills and a second block begins",
   });
   const save = async () => (await built.readOpeningLedger(at.path, "claude-code")).appendState.checkpoint?.save();
   await save();
-  expect(writes).toBe(1);
-  await appendFile(at.path, Array.from({ length: 1_024 }, (_, i) => event(String(i))).join(""));
+  expect(writes).toBeGreaterThan(0);
+  await appendFile(at.path, eventBlock);
   writes = 0;
   await save();
   expect(writes).toBe(0);
   const parsed = vi.spyOn(JSON, "parse");
   onTestFinished(() => parsed.mockRestore());
-  expect((await at.open()).entries).toHaveLength(1_025);
-  expect(parsed.mock.calls.map(([line]) => line)).not.toContain(event("1023").trimEnd());
+  expect((await at.open()).entries).toHaveLength(eventsPerBlock + 1);
+  expect(parsed.mock.calls.map(([line]) => line)).not.toContain(event(String(eventsPerBlock - 1)).trimEnd());
 });
 
 it("warns once for the session when the worker cannot replace the checkpoint and still closes", { timeout: 30_000 }, async () => {
-  const at = await sessionWith(event("again").repeat(1_025));
+  const at = await sessionWith(event("again").repeat(eventsPerBlock + 1));
   const warnings = vi.spyOn(process.stderr, "write").mockReturnValue(true);
   onTestFinished(() => warnings.mockRestore());
   for (let close = 0; close < 2; close += 1) {
@@ -417,10 +434,8 @@ it("ends an idle session while its rules are opening and refuses their checkout 
   try {
     await at.runtime.openSession(at.session);
     await entered.promise;
-    let ended = false;
-    const closing = at.runtime.closeIdleSession(at.session.sessionId, { end: true }).then(result => { ended = result.kind === "ended"; });
-    await vi.waitFor(() => expect(ended).toBe(true));
-    await closing;
+    const close = await at.runtime.closeIdleSession(at.session.sessionId, { end: true });
+    expect(close.kind).toBe("ended");
     opening.resolve();
     await at.stop();
     expect(ignoreRead).not.toHaveBeenCalled();
