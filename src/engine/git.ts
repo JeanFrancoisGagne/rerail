@@ -1767,12 +1767,12 @@ async function appended(mark: ReflogPosition): Promise<number | undefined> {
   }
 }
 
-/** Where no file position is available, Git's own list is all the reader has. */
+/** The position identifies the exact visit. If Git rewrote the log, start at the newest match to leave earlier commands out. */
 async function boundary(log: readonly HeadMove[], id: string | undefined, mark: ReflogPosition | undefined): Promise<number> {
   if (id === undefined) return -1;
-  if (mark === undefined) return log.findIndex(move => move.commit === id);
-  const count = await appended(mark).catch(() => undefined);
-  return count !== undefined && log[count]?.commit === id ? count : -1;
+  const count = mark === undefined ? undefined : await appended(mark).catch(() => undefined);
+  if (count !== undefined && log[count]?.commit === id) return count;
+  return log.findIndex(move => move.commit === id);
 }
 
 type HistoryRead = GitReadOptions & { firstPart?: string | undefined; fromLog?: ReflogPosition | undefined; partLog?: ReflogPosition | undefined };
