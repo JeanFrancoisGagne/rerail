@@ -1,0 +1,3 @@
+build	900	-	cp "$STEP_FILES/probe-looks.test.ts" test/engine/code-rule/worktree-walks/ && bash "$STEP_FILES/verify-source.sh" HEAD && npm run build:js
+looks-head	600	build	npx vitest run test/engine/code-rule/worktree-walks/probe-looks.test.ts
+looks-main	600	build	bash "$STEP_FILES/probe-patch.sh" red5.patch npx vitest run test/engine/code-rule/worktree-walks/probe-looks.test.ts
