@@ -970,7 +970,7 @@ interface RuntimeSessionState {
   codeRuleWorkspace: Promise<CodeRuleBridge | undefined>;
   /** The evaluator has opened: what it observes may be delivered. */
   codeRuleReady: boolean;
-  /** While opening, the evaluator releases itself. Close joins it once it has a checkout reader. */
+  /** While opening, the evaluator releases itself. An idle close joins that release even before Git starts. */
   codeRuleOpening: boolean;
   /**
    * Which of its code-rule boundaries wait for its rules while they open (`RulesWait`): `needed` in a hook host, as it
@@ -3788,13 +3788,21 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     }
   }
 
+  /**
+   * A session-end hook need not wait for rules still compiling. Once the evaluator joins a reader, or clears
+   * codeRuleBridge to release it, close waits for Git. An idle close or shutdown also waits before the join:
+   * the evaluator can start its first Git read on the next turn, after the checkout has gone.
+   */
+  #canFinishOpeningLater(sessionId: string, state: RuntimeSessionState): boolean {
+    return !state.keepsOwed && state.codeRuleOpening && state.codeRuleBridge !== undefined
+      && this.#worktreeWalks.readers.session(sessionId) !== state.codeRuleBridge;
+  }
+
   async #releaseSession(sessionId: string, state: RuntimeSessionState): Promise<void> {
     this.#worktreeWalks.registrations.release(sessionId);
     this.#worktreeWalks.readers.disown(sessionId, state.steerOwner);
     await state.folderRepair;
-    // A still-opening evaluator need not hold close. Once it joins a reader, its opening promise also owns
-    // the reader's release. It clears codeRuleBridge before leaving the reader and waiting for Git to exit.
-    if (state.codeRuleOpening && state.codeRuleBridge !== undefined && this.#worktreeWalks.readers.session(sessionId) !== state.codeRuleBridge) return;
+    if (this.#canFinishOpeningLater(sessionId, state)) return;
     try {
       const bridge = await state.codeRuleWorkspace;
       // The claim may have been refused or another runtime may already own the id. End only this evaluator's scans.

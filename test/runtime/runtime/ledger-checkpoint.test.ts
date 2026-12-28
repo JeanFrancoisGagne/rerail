@@ -86,7 +86,7 @@ async function sessionWith(history: string, opening?: Promise<void>) {
 const event = (eventId: string) => `  ${JSON.stringify({ type: "event", eventId })}\n`;
 const linesOf = (...rows: unknown[]) => rows.map(row => `${JSON.stringify(row)}\n`).join("");
 
-it("waits for checkout Git to exit when the reader opens during the pause", async () => {
+it("waits for checkout Git to exit when the reader opens during close", async () => {
   const at = await sessionWith(event("prior"));
   const reading = Promise.withResolvers<void>();
   const opened = Promise.withResolvers<void>();
@@ -115,7 +115,7 @@ it("waits for checkout Git to exit when the reader opens during the pause", asyn
   try {
     await at.runtime.openSession(at.session);
     await reading.promise;
-    await at.pause();
+    await at.runtime.closeSession(at.session.sessionId);
     expect(order).toEqual(["Git stopped"]);
   } finally {
     opened.resolve();
