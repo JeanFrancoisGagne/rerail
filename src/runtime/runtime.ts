@@ -970,8 +970,10 @@ interface RuntimeSessionState {
   codeRuleWorkspace: Promise<CodeRuleBridge | undefined>;
   /** The evaluator has opened: what it observes may be delivered. */
   codeRuleReady: boolean;
-  /** While opening, the evaluator releases itself. An idle close joins that release even before Git starts. */
+  /** The evaluator is opening and will release itself if the session closes. */
   codeRuleOpening: boolean;
+  /** Once admitted, the reader can start Git. Close must join it even during its release. */
+  readerAdmitted: boolean;
   /**
    * Which of its code-rule boundaries wait for its rules while they open (`RulesWait`): `needed` in a hook host, as it
    * starts or opens again (after an idle close, a daemon restart or a resume), `turn-end` once a tool call or result
@@ -1116,6 +1118,19 @@ export type IdleClose =
  */
 function recordsCoverage(state: RuntimeSessionState | undefined): state is RuntimeSessionState {
   return state !== undefined && !state.closed && state.ownerClaim !== undefined;
+}
+
+/**
+ * The bridge joins a checkout reader on a successful open. Decide before returning to it, without a gap in
+ * which close could miss the reader. A refused open takes the bridge's usual path for releasing early claims.
+ */
+function admitReader(auditor: CodeRuleAuditor, state: RuntimeSessionState): void {
+  const open = auditor.openWorkspace.bind(auditor);
+  auditor.openWorkspace = async sessionId => {
+    if (!state.closed) await open(sessionId);
+    if (state.closed) throw new Error("Session closed before its checkout reader opened");
+    state.readerAdmitted = true;
+  };
 }
 
 /** The bridge option that resumes the session's walks where `suspension` left them; none for a fresh open. */
@@ -3285,6 +3300,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     // The agent that started the session: as its host told it, else as a launcher recorded it (`provenance_dispatch`),
     // which a session open before the record takes when it opens again.
     const dispatchedBy = session.dispatchedBy ?? this.#sessionStore.storedLineage(session.sessionId);
+    admitReader(auditor, opened);
     return new CodeRuleBridge(checkout.cwd, auditor, {
       // Its calls are claimed for it from the first, while its rules still open.
       sessionId: session.sessionId,
@@ -3513,6 +3529,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
       codeRuleWorkspace: Promise.resolve(undefined),
       codeRuleReady: false,
       codeRuleOpening: false,
+      readerAdmitted: false,
       rulesWait: "none",
       auditRequestWork: undefined,
       mergeAssistNotesInFlight: new Set(),
@@ -3788,21 +3805,12 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     }
   }
 
-  /**
-   * A session-end hook need not wait for rules still compiling. Once the evaluator joins a reader, or clears
-   * codeRuleBridge to release it, close waits for Git. An idle close or shutdown also waits before the join:
-   * the evaluator can start its first Git read on the next turn, after the checkout has gone.
-   */
-  #canFinishOpeningLater(sessionId: string, state: RuntimeSessionState): boolean {
-    return !state.keepsOwed && state.codeRuleOpening && state.codeRuleBridge !== undefined
-      && this.#worktreeWalks.readers.session(sessionId) !== state.codeRuleBridge;
-  }
-
   async #releaseSession(sessionId: string, state: RuntimeSessionState): Promise<void> {
     this.#worktreeWalks.registrations.release(sessionId);
     this.#worktreeWalks.readers.disown(sessionId, state.steerOwner);
     await state.folderRepair;
-    if (this.#canFinishOpeningLater(sessionId, state)) return;
+    // Rules still compiling cannot acquire a reader once the session is closed.
+    if (state.codeRuleOpening && !state.readerAdmitted) return;
     try {
       const bridge = await state.codeRuleWorkspace;
       // The claim may have been refused or another runtime may already own the id. End only this evaluator's scans.
