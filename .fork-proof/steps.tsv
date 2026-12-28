@@ -1,0 +1,8 @@
+source	90	-	bash "$STEP_FILES/verify-source.sh" HEAD
+build	900	source	npm run build:js
+hotspots	300	source	npm run report:hotspots -- --branch --ref 2042ceaef32b90dc25a0f513a7d3da51df40c906 --head HEAD
+store	900	build	nice -n 19 npx vitest run --maxWorkers="$STEP_JOBS" test/runtime/session-store/
+service	1200	build	nice -n 19 npx vitest run --maxWorkers="$STEP_JOBS" test/runtime/engine-service/
+imp-head	3300	build	bash "$STEP_FILES/verify-source.sh" HEAD && nice -n 19 npx vitest run --dir test --maxWorkers="$STEP_JOBS" $(<"$STEP_FILES/importers.txt") --reporter=default --reporter=json --outputFile.json="$STEP_OUT.json"
+imp-base	3900	imp-head	bash "$STEP_FILES/probe-patch.sh" base.patch nice -n 19 npx vitest run --dir test --maxWorkers="$STEP_JOBS" $(<"$STEP_FILES/importers.txt") --reporter=default --reporter=json --outputFile.json="$STEP_OUT.json"
+final	90	build	bash "$STEP_FILES/verify-source.sh" HEAD

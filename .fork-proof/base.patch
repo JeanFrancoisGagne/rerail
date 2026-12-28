@@ -1,0 +1,82 @@
+diff --git a/src/runtime/session-store.ts b/src/runtime/session-store.ts
+index 30b88f106fe2..2c816bbcea4a 100644
+--- a/src/runtime/session-store.ts
++++ b/src/runtime/session-store.ts
+@@ -3,7 +3,7 @@ import { readdirSync, readFileSync, rmSync } from "node:fs";
+ import { mkdir, writeFile } from "node:fs/promises";
+ import { join } from "node:path";
+ import { deserialize, serialize } from "node:v8";
+-import { and, asc, count, desc, eq, gt, gte, inArray, isNull, lt, ne, notExists, or, sql, type SQL } from "drizzle-orm";
++import { and, asc, count, desc, eq, gt, gte, inArray, isNull, lt, ne, or, sql, type SQL } from "drizzle-orm";
+ import { z } from "zod";
+ import type { AdapterSession, AgentRef, RerailHost } from "../engine/adapter-contract.js";
+ import type { ViolationHistoryOutcomeFilter, ViolationHistoryQuery } from "../engine/audit/audit-store.js";
+@@ -20,7 +20,7 @@ import { borrowConnection, flushRecordWrites, openRecordWriter, type BorrowedCon
+ import { nameOnce, type StoredListLog } from "../engine/storage/stored-list.js";
+ import { ruleConfigurationSignature } from "../engine/catalog/rule-configuration.js";
+ import type { RuleCatalog } from "../engine/catalog/repository-model.js";
+-import { auditClaimants, audits, auditViolations, checkouts, events, inRepositories, ownedByRepository, policySessionOwners, ruleViolationRollup, sessionInCheckout, sessions, sessionsMatchingScope, steerFeedback, workLinks, type WorkLinkRow } from "../engine/storage/schema.js";
++import { auditClaimants, audits, auditViolations, checkouts, events, inRepositories, ownedByRepository, ruleViolationRollup, sessionInCheckout, sessions, sessionsMatchingScope, steerFeedback, workLinks, type WorkLinkRow } from "../engine/storage/schema.js";
+ import { violationIdentity } from "../engine/storage/audit-history.js";
+ import { stableJsonText } from "../engine/stable-json.js";
+ import { scrubSecrets } from "../engine/secret-scrub.js";
+@@ -1139,13 +1139,7 @@ export class SqliteSessionStore {
+ 
+   closeSession(sessionId: string, endedAt = Date.now()): void {
+     this.#sessionRepositories.delete(sessionId);
+-    this.#records.write(database => {
+-      // The runtime queues its release before this write. A claim can still be waiting for the lock at close,
+-      // so only here do we know whether another runtime holds the session.
+-      const activeOwner = database.select().from(policySessionOwners)
+-        .where(and(eq(policySessionOwners.sessionId, sessionId), eq(policySessionOwners.active, true)));
+-      database.update(sessions).set({ endedAt }).where(and(eq(sessions.sessionId, sessionId), notExists(activeOwner))).run();
+-    });
++    this.#records.write(database => database.update(sessions).set({ endedAt }).where(eq(sessions.sessionId, sessionId)).run());
+   }
+ 
+   /**
+diff --git a/test/runtime/engine-service/engine-service-runtimes.test.ts b/test/runtime/engine-service/engine-service-runtimes.test.ts
+index 75d0f0f23ef5..23f5a8e1afe0 100644
+--- a/test/runtime/engine-service/engine-service-runtimes.test.ts
++++ b/test/runtime/engine-service/engine-service-runtimes.test.ts
+@@ -1006,7 +1006,6 @@ describe("the engine service's idle close", () => {
+       services.splice(services.indexOf(service), 1);
+       await service.close();
+       expect(controls.listAuditRequests("b").find(request => request.id === queued.id)?.status).toBe("queued");
+-      expect(endedAt(databasePath, "b")).toBeNull();
+     } finally {
+       stderr.mockRestore();
+       lockWaitGate.held = undefined;
+@@ -1048,7 +1047,6 @@ describe("the engine service's idle close", () => {
+       const queued = await controls.requestAudit("b", { scope: "repository" });
+       await send({ kind: "session-end", eventId: "b:end", sessionId: "b", session: session("b") });
+       expect(controls.listAuditRequests("b").find(request => request.id === queued.id)?.status).toBe("queued");
+-      expect(endedAt(databasePath, "b")).toBeNull();
+     } finally {
+       stderr.mockRestore();
+       lockWaitGate.held = undefined;
+@@ -1078,16 +1076,12 @@ describe("the engine service's idle close", () => {
+       // This thread holds the lock's holder too: returning while the lock is held, with the end queued instead of
+       // writing synchronously or failing on `busy_timeout`, proves it did not wait for the lock.
+       expect(ended("a")).toBeNull();
+-      // Unlike `a`, `c` ends before its claim is made. Nobody else claims it, so its end must follow the claim.
+-      await start("c");
+-      await send({ kind: "session-end", eventId: "c:end", sessionId: "c", session: session("c") });
+       writer.exec("ROLLBACK");
+       // The end's writes wait in this process's record writer until its lock wait finds the lock given back, which
+       // another connection learns only from the database.
+       await vi.waitFor(() => {
+         expect(ended("a")).not.toBeNull();
+         expect(live("a")).toBe(false);
+-        expect(ended("c")).toEqual(expect.any(Number));
+       }, { timeout: 10_000, interval: 20 });
+       expect(live("b")).toBe(true);
+     } finally {
+@@ -1122,7 +1116,6 @@ describe("the engine service's idle close", () => {
+       await vi.waitFor(() => expect(stderr.mock.calls.map(([text]) => String(text)))
+         .toContain("rerail: the claim on session b was not made, so this process does not own it\n"), { timeout: 10_000, interval: 20 });
+       expect(controls.listAuditRequests("b").find(request => request.id === "owner-scan")?.status).toBe("queued");
+-      expect(endedAt(databasePath, "b")).toBeNull();
+     } finally {
+       stderr.mockRestore();
+       lockWaitGate.held = undefined;
