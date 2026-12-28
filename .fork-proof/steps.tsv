@@ -1,0 +1,4 @@
+source	180	-	bash "$STEP_FILES/verify-source.sh" HEAD
+reset	480	source	bash "$STEP_FILES/judge.sh" passed
+skip-first	480	reset	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" skip-first.patch bash "$STEP_FILES/judge.sh" failed
+final	180	source	bash "$STEP_FILES/verify-source.sh" HEAD

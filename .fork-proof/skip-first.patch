@@ -1,0 +1,12 @@
+diff --git a/src/engine/git.ts b/src/engine/git.ts
+--- a/src/engine/git.ts
++++ b/src/engine/git.ts
+@@ -1848,7 +1848,7 @@ async function writeSince(log: readonly HeadMove[], from: string | undefined, options: HistoryRead): Promise<GitLastWrite> {
+   if (since > 0) return lastWrite(log, since);
+   const part = await boundary(log, options.firstPart, options.partLog);
+   // The first part can see the command in progress. Include that move: a switch wrote files, a commit did not.
+-  if (part > 0) return lastWrite(log, part + 1);
++  if (part > 0) return lastWrite(log, part);
+   if (from === undefined && log.length > 0) return lastWrite(log, Math.max(1, replayStart(log, 0) + 1));
+   return { sources: ["HEAD"], commitsMade: [] };
+ }
