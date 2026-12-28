@@ -126,7 +126,7 @@ it("waits for checkout Git to exit when the reader opens during close", async ()
 });
 
 it("parses only the ledger bytes added after an idle close", async () => {
-  const ids = Array.from({ length: 2_048 }, (_, index) => `hook-${index}`);
+  const ids = Array.from({ length: 2_048 }, (_, index) => `événement-${index}`);
   const { session, path, runtime } = await sessionWith(ids.map(event).join(""));
   await runtime.openSession(session);
   expect((await runtime.closeIdleSession(session.sessionId)).kind).toBe("suspended");

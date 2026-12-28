@@ -26,10 +26,16 @@ export function turnAfter(turn: number, entry: LedgerEntry): number {
   return entry.type === "rule-match" ? Math.max(turn, entry.turn) : turn;
 }
 
-/** Flat triples keep event order, including repeated ids and legacy events without a kind or time.
- * Seal a block at a time so closing a session never has to clone a whole array of event objects to a worker. */
+/** A full block never changes. Share its bytes with the writer instead of copying the history at every pause. */
+function seal(block: string): SharedArrayBuffer {
+  const bytes = new SharedArrayBuffer(Buffer.byteLength(block));
+  Buffer.from(bytes).write(block);
+  return bytes;
+}
+
+/** Flat triples keep event order, including repeated ids and legacy events without a kind or time. */
 class Events {
-  readonly #blocks: string[] = [];
+  readonly #blocks: SharedArrayBuffer[] = [];
   readonly #pending: (string | number | null)[] = [];
   // not checkout-keyed: event kinds in one session
   readonly #kinds = new Set<string>();
@@ -38,12 +44,12 @@ class Events {
     this.#pending.push(event.eventId, event.kind ?? null, event.observedAt ?? null);
     if (event.kind !== undefined) this.#kinds.add(event.kind);
     if (this.#pending.length === FULL_BLOCK) {
-      this.#blocks.push(JSON.stringify(this.#pending));
+      this.#blocks.push(seal(JSON.stringify(this.#pending)));
       this.#pending.length = 0;
     }
   }
 
-  snapshot(): string[] {
+  snapshot(): readonly (SharedArrayBuffer | string)[] {
     return this.#pending.length ? [...this.#blocks, JSON.stringify(this.#pending)] : this.#blocks;
   }
 
@@ -61,7 +67,7 @@ class Events {
   #unpack(fields: readonly unknown[], block: string, events: Event[]): void {
     // Reuse full blocks. Continue the last short block rather than adding a block per pause.
     const full = fields.length === FULL_BLOCK;
-    if (full) this.#blocks.push(block);
+    if (full) this.#blocks.push(seal(block));
     for (let i = 0; i < fields.length; i += 3) {
       const event = eventOf(fields[i], fields[i + 1], fields[i + 2]);
       if (!full) this.add(event);

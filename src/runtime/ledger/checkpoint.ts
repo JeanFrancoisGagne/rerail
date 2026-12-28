@@ -24,7 +24,11 @@ const Header = z.object({
 });
 const File = z.object({ header: Header, events: z.array(z.string()), digest: z.string() });
 type Data = Omit<z.infer<typeof File>, "digest">;
-export interface Publication { path: string; prefix: string; data: Data }
+export interface Publication {
+  path: string;
+  prefix: string;
+  data: { header: Data["header"]; events: readonly (SharedArrayBuffer | string)[] };
+}
 
 /** Bind both the ledger prefix and the saved state. A valid JSON edit of either invalidates the checkpoint. */
 function digest(prefix: string, { header, events }: Data): string {
@@ -34,7 +38,8 @@ function digest(prefix: string, { header, events }: Data): string {
   return hash.digest("hex");
 }
 
-export async function publish({ path, prefix, data }: Publication): Promise<void> {
+export async function publish({ path, prefix, data: { header, events } }: Publication): Promise<void> {
+  const data = { header, events: events.map(block => typeof block === "string" ? block : Buffer.from(block).toString()) };
   await writeRecord(SESSION_CHECKPOINT, path, new LedgerCheckpoint({ ...data, digest: digest(prefix, data) }));
 }
 
