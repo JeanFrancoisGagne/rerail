@@ -1,0 +1,11 @@
+--- a/src/runtime/merge-assist/conflict-detect.ts
++++ b/src/runtime/merge-assist/conflict-detect.ts
+@@ -466,7 +466,7 @@
+ ): Promise<StoredConflict> {
+   const { file } = overlap;
+   const anchor = await pass.reader.anchor(file, overlap.theirs);
+-  const question = overlapQuestion(file, anchor);
++  const question = file;
+   const mine = await mySide(pass, file, overlap.ours);
+   const theirs = await theirSide(pass, ref, tip, own, overlap);
+   const symbol = enclosingSymbol(overlap.theirs);

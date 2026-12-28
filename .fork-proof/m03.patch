@@ -1,0 +1,11 @@
+--- a/src/runtime/merge-assist/conflict-store.ts
++++ b/src/runtime/merge-assist/conflict-store.ts
+@@ -60,7 +60,7 @@
+   const found = detected.map(entry => {
+     const before = prior.get(entry.conflict.id);
+     if (before === undefined) return entry;
+-    if (before.conflict.status !== "open") return before;
++    if (before.conflict.status !== "open") return entry;
+     return { ...entry, conflict: { ...entry.conflict, detectedAt: before.conflict.detectedAt, hook: before.conflict.hook } };
+   });
+   const ids = new Set(found.map(entry => entry.conflict.id));

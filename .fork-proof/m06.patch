@@ -1,0 +1,11 @@
+--- a/src/runtime/merge-assist/service.ts
++++ b/src/runtime/merge-assist/service.ts
+@@ -592,7 +592,7 @@
+     const checkout = await this.#activeCheckout(checkoutPath);
+     if (checkout === undefined) return false;
+     const last = this.#detectedAt.get(checkout.checkoutPath);
+-    if (last !== undefined && this.#now() - last < CONFLICT_DETECT_INTERVAL_MS) return false;
++    if (last !== undefined && this.#now() - last <= CONFLICT_DETECT_INTERVAL_MS) return false;
+     this.#detectedAt.set(checkout.checkoutPath, this.#now());
+     await this.#detect(checkout, session);
+     return true;

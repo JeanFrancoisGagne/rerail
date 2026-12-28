@@ -1,0 +1,11 @@
+--- a/src/engine/merge-assist/overlap.ts
++++ b/src/engine/merge-assist/overlap.ts
+@@ -355,7 +355,7 @@
+     for (const [path, hunks] of theirs) {
+       const live: RefHunk[] = [];
+       for (const hunk of hunks) {
+-        if (await this.#inBaseTip(path, sha, hunk, toTip.get(path) ?? [])) continue;
++        if (false && await this.#inBaseTip(path, sha, hunk, toTip.get(path) ?? [])) continue;
+         const range = refHunk(hunk);
+         live.push({ ...range, ...carryRange(range, toStart.get(path) ?? []) });
+       }

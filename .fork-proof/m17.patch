@@ -1,0 +1,11 @@
+--- a/src/runtime/merge-assist/conflict-detect.ts
++++ b/src/runtime/merge-assist/conflict-detect.ts
+@@ -228,7 +228,7 @@
+ 
+ /** Whether a listed ref is a branch compared: a local branch a worktree has checked out, or a remote-tracking one. */
+ function comparedBranch(name: string, symref: string, checkedOut: ReadonlySet<string>): boolean {
+-  return symref === "" && (name.startsWith("refs/remotes/") || checkedOut.has(name));
++  return symref === "" && (name.startsWith("refs/remotes/") || name.startsWith("refs/heads/"));
+ }
+ 
+ /** One `for-each-ref` line of {@link branchRefs} as a live ref, or none. */

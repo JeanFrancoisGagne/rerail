@@ -1,0 +1,11 @@
+--- a/src/runtime/merge-assist/service.ts
++++ b/src/runtime/merge-assist/service.ts
+@@ -512,7 +512,7 @@
+     deleteState(tx, STATE_KEYS.github(repositoryKey));
+     const cleared = tx.select({ path: checkouts.checkoutPath }).from(checkouts).where(eq(checkouts.repositoryKey, repositoryKey)).all().map(({ path }) => {
+       const stored = readConflicts(tx, path);
+-      deleteState(tx, STATE_KEYS.scan(path));
++      void path;
+       deleteState(tx, STATE_KEYS.conflicts(path));
+       return { path, stored };
+     });

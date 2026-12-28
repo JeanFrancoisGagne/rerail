@@ -1,0 +1,11 @@
+--- a/src/runtime/merge-assist/conflict-detect.ts
++++ b/src/runtime/merge-assist/conflict-detect.ts
+@@ -268,7 +268,7 @@
+ 
+ /** Whether a branch was last committed over {@link STALE_BRANCH_DAYS} days before `now`; one with an open pull request never is. */
+ function stale(ref: LiveRef, open: ReadonlySet<string>, now: number): boolean {
+-  return !open.has(ref.key) && ref.committedAt !== null && ref.committedAt < now - STALE_BRANCH_DAYS * DAY_MS;
++  return !open.has(ref.key) && ref.committedAt !== null && ref.committedAt < now - 30 * DAY_MS;
+ }
+ 
+ /**

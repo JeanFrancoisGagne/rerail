@@ -1,0 +1,11 @@
+--- a/src/runtime/merge-assist/service.ts
++++ b/src/runtime/merge-assist/service.ts
+@@ -516,7 +516,7 @@
+       deleteState(tx, STATE_KEYS.conflicts(path));
+       return { path, stored };
+     });
+-    forgetDelivered(tx, new Set(cleared.flatMap(({ stored }) => stored.map(entry => entry.conflict.id))), this.#now());
++    false && forgetDelivered(tx, new Set(cleared.flatMap(({ stored }) => stored.map(entry => entry.conflict.id))), this.#now());
+     return cleared.map(({ path, stored }) => ({
+       path, fires: this.#handed(tx, path, stored, stored.filter(entry => entry.conflict.status === "open").map(conflict => ({ event: "closed", conflict }))),
+     }));
