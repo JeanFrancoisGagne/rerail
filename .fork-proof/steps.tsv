@@ -1,0 +1,7 @@
+build	900	-	npm run build:js && df -h "$HOME" && nproc
+main-1	1500	build	bash "$STEP_FILES/probe-patch.sh" main.patch bash "$STEP_FILES/first-start.sh" 5000000000
+head-1	1500	build	bash "$STEP_FILES/verify-source.sh" HEAD && bash "$STEP_FILES/first-start.sh" 5000000000
+main-2	1500	build	bash "$STEP_FILES/probe-patch.sh" main.patch bash "$STEP_FILES/first-start.sh" 5000000000
+head-2	1500	build	bash "$STEP_FILES/verify-source.sh" HEAD && bash "$STEP_FILES/first-start.sh" 5000000000
+main-3	1500	build	bash "$STEP_FILES/probe-patch.sh" main.patch bash "$STEP_FILES/first-start.sh" 5000000000
+head-3	1500	build	bash "$STEP_FILES/verify-source.sh" HEAD && bash "$STEP_FILES/first-start.sh" 5000000000
