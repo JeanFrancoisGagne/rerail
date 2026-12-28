@@ -102,10 +102,12 @@ describe("personal-rules step", () => {
     const setting = sql`SELECT * FROM rule_settings WHERE target_id = 'loose'`;
     const before = db.get(setting);
     db.run(sql`UPDATE library_rules SET document_json = json_set(document_json, '$.rule.clauses', json('[]'))`);
-    const { backup } = await applyMigration({ home, steps: [personalRulesStep], answers: new Map([["original:loose-copy", "on"]]) });
+    const { backup, steps } = await applyMigration({ home, steps: [personalRulesStep], answers: new Map([["original:loose-copy", "on"]]) });
+    expect(steps[0]).toMatchObject({ database: true, applied: true });
     expect(db.get(setting)).toMatchObject({ on: 1 });
-    expect(existsSync(join(backup!, RERAIL_DATABASE_FILE))).toBe(false);
-    expect(JSON.parse(readFileSync(join(backup!, "personal-rules.json"), "utf8")).loose[0].settings).toEqual([before]);
+    expect(readdirSync(backup!).sort()).toEqual(["backup.json", "files", "personal-rules.json"]);
+    const rows = JSON.parse(readFileSync(join(backup!, "personal-rules.json"), "utf8"));
+    expect(rows.loose?.[0]?.settings).toEqual([before]);
   });
 
   it("stopped before any one of its writes, the next rerail migrate finishes it to the state of a run never stopped", async () => {
