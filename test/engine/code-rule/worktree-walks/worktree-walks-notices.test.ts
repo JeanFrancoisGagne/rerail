@@ -428,7 +428,8 @@ describe("a walk of the other worktrees with change notices", () => {
       // by its own duration even with `gapMs: 0`, so without settling, the two asks coalesce into one walk.
       await watching.bridge.settleWorktreeWalk();
       await turn(watching);
-      expect(statsUnder(main, worktrees[1]!, worktrees[2]!)).toEqual([0, 0, 3]);
+      // `w3` read whole (three looks), and `src/a.py` once more before its change is called the command's.
+      expect(statsUnder(main, worktrees[1]!, worktrees[2]!)).toEqual([0, 0, 4]);
       await watching.bridge.begin("shell-2", effectOf("shell", { command: "./run.sh" }), { command: "./run.sh" }, undefined, worktrees[1]!);
       await watch.unnoticed(worktrees[1]!, () => writeFile(join(worktrees[1]!, "src", "a.py"), "old\nmine\n"));
       watch.end(worktrees[1]!);
@@ -438,8 +439,8 @@ describe("a walk of the other worktrees with change notices", () => {
       await turn(watching);
       // An ended watch has `w2` read whole (three looks), with a look at its folder first to tell another folder there
       // (`folderAt`), on every walk until it is watched again: the command's end's and the turn's. The other worktrees
-      // stay unread.
-      expect(statsUnder(main, worktrees[1]!, worktrees[2]!)).toEqual([0, 8, 0]);
+      // stay unread. `src/a.py` is looked at once more before its change is called the command's.
+      expect(statsUnder(main, worktrees[1]!, worktrees[2]!)).toEqual([0, 9, 0]);
       expect(audited(watching)).toEqual([[["written ../w3/src/a.py"], undefined], [["written ../w2/src/a.py"], undefined]]);
     } finally {
       vi.useRealTimers();

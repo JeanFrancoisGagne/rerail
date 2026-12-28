@@ -1184,7 +1184,8 @@ function leftToCommand(commandSince: number | undefined): LeftToCommand {
  * `read`, a file changed again since a walk found it as `found`, stamped when it last changed, as its own times say:
  * who wrote it is asked of that time, as a walk reading it now would ask, not of the time of the change the walk found.
  * The times come from the open file's stat before its text is read, so a write between the two keeps the earlier time
- * (#1973), until the claims are about to name an agent for the change: they read the file's times once more (`#claimsOn`).
+ * (#1973), until the claims are about to name an agent for the change: they read the file's times once more
+ * (`#savedBeforeRead`).
  */
 function stampedAsRead(read: Source, found: Source): Source {
   const modifiedAt = read.stamp === undefined ? found.modifiedAt : stampTime(read.stamp);
@@ -5716,7 +5717,7 @@ export class CodeRuleBridge {
     if (!this.#readers.hand({ checkout, path, stamp, before: uncaptured.get(edit.path), after: observed?.digest })) return undefined;
     const since = walk.previous.get(edit.path)?.observedAt ?? discovery.startedAt;
     const change = stamp === undefined ? { path, checkout, stamp: walk.observedAt, since } : { path, checkout, stamp };
-    const { agents } = await this.#claimsOn(change, observed, checkoutOf);
+    const { agents } = await this.#claimsOn(discovery.root, change, observed, checkoutOf);
     this.#readers.attributed(path, agents);
     return agents;
   }
@@ -5725,16 +5726,28 @@ export class CodeRuleBridge {
    * Who the claims name for `change`, a file the walk observed as `observed`. A walk that no command of the session
    * runs beside dates what it read by its look at the file, a stat taken before the read (`stampOfRead`), and a save
    * between the two leaves bytes that time does not date: the time can fall in an agent's command though another
-   * program wrote them. So before a change is called an agent's, the file's times are read once more
-   * (`changedSinceRead`), and a file changed since that stat is asked of when it last changed, as a late reread is
-   * (`stampedAsRead`). A save after this read is the next walk's: the observation keeps the stamp of the look, so that
-   * walk reads the file again and asks who wrote what it reads at that file's own time.
+   * program wrote them. So before a change is called an agent's, the file's times are read once more, and a file saved
+   * between that stat and the read is asked of when it last changed, as a late reread is (`#savedBeforeRead`).
    */
-  async #claimsOn(change: ObservedChange, observed: ObservedSource | undefined, checkoutOf: (folder: string) => string): Promise<Claims> {
+  async #claimsOn(root: string, change: ObservedChange, observed: ObservedSource | undefined, checkoutOf: (folder: string) => string): Promise<Claims> {
     const claims = this.#claimsAt(change, checkoutOf);
     if (claims.agents.length === 0 || change.since !== undefined) return claims;
-    const changedAt = await changedSinceRead(change.path, observed?.stamp);
+    const changedAt = await this.#savedBeforeRead(root, change.path, observed);
     return changedAt === undefined ? claims : this.#claimsAt({ ...change, stamp: changedAt }, checkoutOf);
+  }
+
+  /**
+   * When the file at `absolute`, observed as `observed`, last changed, where its times moved since the stat that stamped
+   * what was read of it (`changedSinceRead`) though it still holds the bytes read: those bytes may have been saved after
+   * that stat. Undefined where the stamp holds, and where the file holds other bytes now or cannot be read: a save after
+   * the read, which leaves what was read dated as it was. The observation keeps the stamp of the look, so the next walk
+   * reads the file again and asks who wrote what it finds at that file's own time.
+   */
+  async #savedBeforeRead(root: string, absolute: string, observed: ObservedSource | undefined): Promise<number | undefined> {
+    const changedAt = await changedSinceRead(absolute, observed?.stamp);
+    if (changedAt === undefined) return undefined;
+    const now = await this.#readSource(root, absolute);
+    return now?.digest !== undefined && now.digest === observed?.digest ? changedAt : undefined;
   }
 
   /** The repository's claims on `change`, a program's declared writers at its stamp among them (none with no stamp of its own). */
