@@ -41,7 +41,7 @@ async function ledgerWith(history: string) {
   return { root, session, storageRoot, path, checkpoint, open, save };
 }
 
-async function sessionWith(history: string, opening?: Promise<void>) {
+async function sessionWith(history: string, openWorkspace: () => Promise<void> = async () => undefined) {
   const { root, session, storageRoot, path, checkpoint } = await ledgerWith(history);
   const databasePath = join(root, "rerail.sqlite");
   const live = new Set<sessions.RerailRuntime>();
@@ -55,7 +55,7 @@ async function sessionWith(history: string, opening?: Promise<void>) {
         take: () => { const taken = kept; kept = undefined; return taken; },
       },
       createAuditor: () => ({
-        openWorkspace: async () => opening,
+        openWorkspace,
         acceptsPath: () => false,
         auditGeneratedEdits: async (_id, batch) => ({ revision: batch.revision, disposition: "continue", violations: [], failures: [] }),
         close: async () => undefined,
@@ -396,7 +396,7 @@ it("adds to and clears the latest owed entry without parsing earlier events whil
 
 it("starts no checkout Git after the pause when the evaluator has not yet joined the reader", async () => {
   const opening = Promise.withResolvers<void>();
-  const at = await sessionWith(event("prior"), opening.promise);
+  const at = await sessionWith(event("prior"), () => opening.promise);
   let paused = false;
   const starts: boolean[] = [];
   ignoreRead.mockImplementationOnce(async () => { starts.push(paused); return undefined; });
@@ -412,5 +412,25 @@ it("starts no checkout Git after the pause when the evaluator has not yet joined
   } finally {
     opening.resolve();
     ignoreRead.mockReset();
+  }
+});
+
+it("ends an idle session while its rules are opening and refuses their checkout reader", async () => {
+  const entered = Promise.withResolvers<void>();
+  const opening = Promise.withResolvers<void>();
+  const at = await sessionWith(event("prior"), async () => { entered.resolve(); await opening.promise; });
+  ignoreRead.mockClear();
+  try {
+    await at.runtime.openSession(at.session);
+    await entered.promise;
+    let ended = false;
+    const closing = at.runtime.closeIdleSession(at.session.sessionId, { end: true }).then(result => { ended = result.kind === "ended"; });
+    await vi.waitFor(() => expect(ended).toBe(true));
+    await closing;
+    opening.resolve();
+    await at.stop();
+    expect(ignoreRead).not.toHaveBeenCalled();
+  } finally {
+    opening.resolve();
   }
 });
