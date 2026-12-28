@@ -1732,6 +1732,34 @@ interface HandedShare {
   /** Changes claimed by agents whose sessions no reader holds, those no agent claims at a worktree's first read, and Git's (`#sortUnownedWrite`). */
   readonly unowned: GitWrite[];
 }
+/** A walk's changes on their way to the sessions (`#handWalkEdits`): what it hands each, built change by change. */
+interface WalkHanding {
+  readonly discovery: SourceDiscovery;
+  readonly walk: WalkStart;
+  /** The sessions reading the walk's folder as it began handing its changes on. */
+  readonly members: readonly CodeRuleBridge[];
+  readonly shares: Map<CodeRuleBridge, HandedShare>;
+}
+/** What the walk of `handing` hands `target`, begun empty. */
+function shareOf(handing: WalkHanding, target: CodeRuleBridge): HandedShare {
+  let found = handing.shares.get(target);
+  if (found === undefined) handing.shares.set(target, (found = { audits: new Map(), adopted: [], refreshed: [], unowned: [] }));
+  return found;
+}
+/**
+ * The audit of `share` for the changes attributed to `agents`, begun with none: a change no agent claims is audited in
+ * `log` mode as unattributed, one agent's as the `writer`'s, and two or more agents' as a `tie`.
+ */
+function auditOf(share: HandedShare, agents: readonly AgentRef[]): HandedAudit {
+  const unclaimed = agents.length === 0;
+  const attributed: AuditAttributed = unclaimed
+    ? { attribution: "unattributed", logReason: "unattributed" }
+    : { attribution: agents.length > 1 ? "tie" : "writer", claimants: agents };
+  const key = JSON.stringify(agents);
+  const audit = share.audits.get(key) ?? { edits: [], attributed, mode: unclaimed ? "log" : undefined, revision: undefined };
+  share.audits.set(key, audit);
+  return audit;
+}
 /**
  * A change no agent claims, to a file agents wrote (docs/attribution-registry.md, C18): each of `to` hears of it as a
  * note once the file is quiet, its digest still `digest` at the first pass of the reader's folder begun after the note
@@ -5636,45 +5664,72 @@ export class CodeRuleBridge {
   async #handWalkEdits(discovery: SourceDiscovery, walk: WalkStart, edits: readonly CodeRuleEdit[], uncaptured: Map<string, string>): Promise<void> {
     const { unwritten, byGit } = await this.#separateGitWrites(discovery, walk, edits, uncaptured);
     const checkpoints = discoveryCheckpoints(strongerCheckpoint(walk.checkpoint, discovery.requested));
-    const members = this.#membersOf(discovery);
-    const shares = new Map<CodeRuleBridge, HandedShare>();
-    const share = (target: CodeRuleBridge): HandedShare => {
-      let found = shares.get(target);
-      if (found === undefined) shares.set(target, (found = { audits: new Map(), adopted: [], refreshed: [], unowned: [] }));
-      return found;
-    };
-    for (const sorted of byGit) for (const member of members) share(member).unowned.push(sorted);
+    const handing: WalkHanding = { discovery, walk, members: this.#membersOf(discovery), shares: new Map() };
+    for (const sorted of byGit) for (const member of handing.members) shareOf(handing, member).unowned.push(sorted);
     // A walk's changes share a few folders: each folder's checkout is asked of the disk once for them all.
     const checkouts = new Map<string, string>();
     for (const edit of unwritten) {
       const agents = await this.#attribute(discovery, walk, edit, uncaptured, checkouts);
-      if (agents === undefined) continue;
-      const claimants = this.#liveSessions(agents);
-      const unclaimed = agents.length === 0;
-      // A change no agent claims, stamped no later than the tick the session's reading began, is the checkout's first
-      // sight (C17): a clock coarser than the writes (Linux's) gives a file written just before the session that stamp.
-      const stamp = this.#observedSource(edit.path)?.modifiedAt;
-      const firstSight = unclaimed && edit.previousReadError === CHANGED_IN_INITIAL_DISCOVERY && stamp !== undefined && stamp <= discovery.startedAt;
-      // A claimant open elsewhere, whose reader this one does not share, is handed the change by its own reader.
-      const elsewhere = claimants.length === 0 && agents.some(agent => this.#sharedClaims().live(agent.sessionId));
-      if (claimants.length === 0 && (this.#uncheckedFirstRead(discovery, walk, edit.path) || firstSight || elsewhere)) {
-        for (const member of members) share(member).unowned.push({ edit, keptAs: "other-writer" });
-        continue;
-      }
-      const holders = this.#holders(discovery, edit.path, members);
-      if (unclaimed) this.#awaitQuiet(discovery, edit.path, holders);
-      const attributed: AuditAttributed = unclaimed
-        ? { attribution: "unattributed", logReason: "unattributed" }
-        : { attribution: agents.length > 1 ? "tie" : "writer", claimants: agents };
-      const [first = members[0]!, ...others] = claimants;
-      const key = JSON.stringify(agents);
-      const audits = share(first).audits;
-      const audit = audits.get(key) ?? { edits: [], attributed, mode: unclaimed ? "log" : undefined, revision: undefined };
-      audits.set(key, audit);
-      audit.edits.push(edit);
-      for (const other of others) share(other).adopted.push({ edit, by: first.#sessionId!, audit });
-      for (const holder of holders) if (holder !== first && !claimants.includes(holder)) share(holder).refreshed.push({ edit, unclaimed });
+      if (agents !== undefined) this.#shareWalkEdit(handing, edit, agents);
     }
+    await this.#runShares(handing, uncaptured, checkpoints);
+  }
+
+  /** Puts `edit`, attributed to `agents`, in the share of each session the walk of `handing` hands it to. */
+  #shareWalkEdit(handing: WalkHanding, edit: CodeRuleEdit, agents: readonly AgentRef[]): void {
+    const claimants = this.#liveSessions(agents);
+    if (this.#unownedAtWalk(handing, edit, agents, claimants)) {
+      for (const member of handing.members) shareOf(handing, member).unowned.push({ edit, keptAs: "other-writer" });
+    } else {
+      this.#shareClaimed(handing, edit, agents, claimants);
+    }
+  }
+
+  /**
+   * Whether `edit`, attributed to `agents` (whose open sessions are `claimants`), is another writer's to each session
+   * reading the folder: none of its claimants is open there, and it came at a worktree's first read, at the checkout's
+   * first sight, or is a claimant's whose session reads another folder.
+   */
+  #unownedAtWalk(handing: WalkHanding, edit: CodeRuleEdit, agents: readonly AgentRef[], claimants: readonly CodeRuleBridge[]): boolean {
+    const firstSight = this.#firstSight(handing.discovery, edit, agents.length === 0);
+    // A claimant open elsewhere, whose reader this one does not share, is handed the change by its own reader.
+    const elsewhere = claimants.length === 0 && agents.some(agent => this.#sharedClaims().live(agent.sessionId));
+    return claimants.length === 0 && (this.#uncheckedFirstRead(handing.discovery, handing.walk, edit.path) || firstSight || elsewhere);
+  }
+
+  /**
+   * Whether `edit`, which no agent claims where `unclaimed`, is the checkout's first sight (C17): a change no agent claims,
+   * stamped no later than the tick the session's reading began. A clock coarser than the writes (Linux's) gives a file
+   * written just before the session that stamp.
+   */
+  #firstSight(discovery: SourceDiscovery, edit: CodeRuleEdit, unclaimed: boolean): boolean {
+    const stamp = this.#observedSource(edit.path)?.modifiedAt;
+    return unclaimed && edit.previousReadError === CHANGED_IN_INITIAL_DISCOVERY && stamp !== undefined && stamp <= discovery.startedAt;
+  }
+
+  /**
+   * Puts `edit`, attributed to `agents` (none for a change no agent claims), in the audit of its first open claimant
+   * (`claimants`; else the first session reading the folder), as a change each other claimant adopts and each other
+   * session holding the file refreshes (`#handWalkEdits`).
+   */
+  #shareClaimed(handing: WalkHanding, edit: CodeRuleEdit, agents: readonly AgentRef[], claimants: readonly CodeRuleBridge[]): void {
+    const unclaimed = agents.length === 0;
+    const holders = this.#holders(handing.discovery, edit.path, handing.members);
+    if (unclaimed) this.#awaitQuiet(handing.discovery, edit.path, holders);
+    const [first = handing.members[0]!, ...others] = claimants;
+    const audit = auditOf(shareOf(handing, first), agents);
+    audit.edits.push(edit);
+    for (const other of others) shareOf(handing, other).adopted.push({ edit, by: first.#sessionId!, audit });
+    for (const holder of holders) if (holder !== first && !claimants.includes(holder)) shareOf(handing, holder).refreshed.push({ edit, unclaimed });
+  }
+
+  /**
+   * Hands each session its share of the walk of `handing`, on that session's lane: the audits first, so a tie's other
+   * claimants take its change at the revision its audit had. One that fails puts back what the reader saw of its
+   * changes, and the next walk hands them again; the first failure is thrown once every share ran.
+   */
+  async #runShares(handing: WalkHanding, uncaptured: Map<string, string>, checkpoints: CodeRuleCheckpoint[]): Promise<void> {
+    const { discovery, walk } = handing;
     let failure: unknown;
     const run = async (target: CodeRuleBridge, handed: readonly CodeRuleEdit[], work: () => Promise<void>): Promise<void> => {
       try {
@@ -5687,10 +5742,10 @@ export class CodeRuleBridge {
         for (const edit of handed) this.#readers.unhand(resolve(discovery.root, edit.path));
       }
     };
-    for (const [target, { audits }] of shares) {
+    for (const [target, { audits }] of handing.shares) {
       for (const audit of audits.values()) await run(target, audit.edits, async () => { audit.revision = await target.#auditHanded(discovery.root, audit, uncaptured, checkpoints); });
     }
-    for (const [target, part] of shares) await run(target, part.unowned.map(({ edit }) => edit), () => target.#takeShare(discovery.root, part, checkpoints));
+    for (const [target, part] of handing.shares) await run(target, part.unowned.map(({ edit }) => edit), () => target.#takeShare(discovery.root, part, checkpoints));
     if (failure !== undefined) throw failure;
   }
 
