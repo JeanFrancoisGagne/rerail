@@ -1,0 +1,10 @@
+diff --git a/src/runtime/ledger/checkpoint.ts b/src/runtime/ledger/checkpoint.ts
+--- a/src/runtime/ledger/checkpoint.ts
++++ b/src/runtime/ledger/checkpoint.ts
+@@ -40,5 +40,5 @@
+
+ /** A short session avoids starting a thread. Resolve the worker from the package even when the caller is bundled. */
+ async function replace(file: Publication): Promise<void> {
+-  if (file.data.events.length <= 1) return await publish(file);
++  if (file.data.events.length <= 2) return await publish(file);
+   const worker = new Worker(join(PACKAGE_ROOT, "dist/runtime/ledger/checkpoint-worker.js"), { workerData: file });
