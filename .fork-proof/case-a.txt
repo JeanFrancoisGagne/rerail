@@ -1,0 +1,1 @@
+backs up the rule's rows and files, never the database

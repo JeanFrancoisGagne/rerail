@@ -1,0 +1,9 @@
+--- a/src/daemon/home-rules-sync.ts
++++ b/src/daemon/home-rules-sync.ts
+@@ -37,3 +37,5 @@
+   return migrationWriter(write => {
+-    if (write.kind === "database") backup.saveRuleRows(db, ids);
++    if (write.kind === "database") {
++      if (!write.label.endsWith(" from its file")) backup.saveRuleRows(db, ids);
++    }
+     else backup.save({ files: [{ path: write.path }], database: false });

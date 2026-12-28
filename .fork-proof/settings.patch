@@ -1,0 +1,7 @@
+--- a/src/engine/migration/upgrade-migration.ts
++++ b/src/engine/migration/upgrade-migration.ts
+@@ -551,3 +551,3 @@
+         attachments: db.$client.prepare("SELECT * FROM rule_attachments WHERE source_kind = 'library_rule' AND source_id = ?").all(id),
+-        settings: db.$client.prepare("SELECT * FROM rule_settings WHERE target_kind = 'rule' AND target_id = ?").all(id),
++        settings: db.$client.prepare("SELECT * FROM rule_settings WHERE target_kind = 'pack' AND target_id = ?").all(id),
+         identity: db.$client.prepare("SELECT * FROM rule_catalog_identities WHERE rule_id = ?").get(id) ?? null,

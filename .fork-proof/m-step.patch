@@ -1,0 +1,6 @@
+--- a/src/cli/migration/steps/personal-rules-step.ts
++++ b/src/cli/migration/steps/personal-rules-step.ts
+@@ -73,3 +73,2 @@
+   },
+-  backup: "under-lock",
+   async apply(context, _plan, backup = new MigrationBackup(context.home, true)) {

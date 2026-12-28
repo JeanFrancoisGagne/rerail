@@ -1,0 +1,15 @@
+build	900	-	npm run build:js
+src	300	build	bash "$STEP_FILES/verify-source.sh" HEAD
+green	900	src	npx vitest run --maxWorkers=2 test/daemon/home-rules-sync.test.ts test/cli/migration/custom-rules-steps.test.ts --reporter=default --reporter=json --outputFile="$STEP_OUT.json"
+settings	900	green	bash "$STEP_FILES/case.sh" settings.patch test/daemon/home-rules-sync.test.ts case-b.txt failed 1
+refresh	900	green	bash "$STEP_FILES/case.sh" refresh.patch test/cli/migration/custom-rules-steps.test.ts refresh.txt failed 1
+converted	900	green	bash "$STEP_FILES/case.sh" converted.patch test/daemon/home-rules-sync.test.ts converted.txt failed 1
+red-daemon	900	green	bash "$STEP_FILES/case.sh" red.patch test/daemon/home-rules-sync.test.ts daemon.txt failed 3
+red-cli	900	green	bash "$STEP_FILES/case.sh" red.patch test/cli/migration/custom-rules-steps.test.ts cli.txt failed 4
+original	900	green	bash "$STEP_FILES/case.sh" m-original.patch test/cli/migration/custom-rules-steps.test.ts original.txt failed 1
+step	900	green	bash "$STEP_FILES/case.sh" m-step.patch test/cli/migration/custom-rules-steps.test.ts cli.txt failed 4
+rows	900	green	bash "$STEP_FILES/case.sh" m-rows.patch test/cli/migration/custom-rules-steps.test.ts exports.txt failed 2
+copy	900	green	bash "$STEP_FILES/case.sh" reversal2.patch test/daemon/home-rules-sync.test.ts case-a.txt failed 1
+late	900	green	bash "$STEP_FILES/case.sh" m-late.patch test/daemon/home-rules-sync.test.ts both-rows.txt failed 2
+restored	300	build	bash "$STEP_FILES/verify-source.sh" HEAD
+near	2700	restored	npx vitest run --maxWorkers=2 test/cli/migration/ test/engine/migration/ test/daemon/ --reporter=default --reporter=json --outputFile="$STEP_OUT.json"

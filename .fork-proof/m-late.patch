@@ -1,0 +1,12 @@
+--- a/src/daemon/home-rules-sync.ts
++++ b/src/daemon/home-rules-sync.ts
+@@ -36,5 +36,8 @@
+   const ids = homeRuleBackupIds(plan);
++  let databaseWrites = 0;
+   return migrationWriter(write => {
+-    if (write.kind === "database") backup.saveRuleRows(db, ids);
++    if (write.kind === "database") {
++      if (databaseWrites++ > 0) backup.saveRuleRows(db, ids);
++    }
+     else backup.save({ files: [{ path: write.path }], database: false });
+   }, home);

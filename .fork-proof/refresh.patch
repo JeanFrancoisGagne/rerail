@@ -1,0 +1,7 @@
+--- a/src/cli/migration/steps/personal-rules-step.ts
++++ b/src/cli/migration/steps/personal-rules-step.ts
+@@ -81,3 +81,3 @@
+         const before = planHomeRuleSync(db, options);
+-        if (before.database) backup.saveRuleRows(db, homeRuleBackupIds(before, context.answers));
++        if (before.database && !before.started) backup.saveRuleRows(db, homeRuleBackupIds(before, context.answers));
+         backup.save({ files: before.files, database: false });
