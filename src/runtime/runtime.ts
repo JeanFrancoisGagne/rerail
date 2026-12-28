@@ -3592,7 +3592,8 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
       return undefined;
     }
     if (state.closed) {
-      // The session closed while the evaluator opened: close did not wait, so the evaluator is released here, unobserved.
+      // The session closed while the evaluator opened, which close waits for only once its reader was admitted. Either
+      // way the evaluator is released here, unobserved.
       delete state.codeRuleBridge;
       await bridge.close(this.#lateRelease()).catch(() => undefined);
       return undefined;
