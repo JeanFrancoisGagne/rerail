@@ -3834,8 +3834,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
    */
   #markClosed(sessionId: string, state: RuntimeSessionState): number | null {
     state.closed = true;
-    // A suspension keeps the session live. A refused claim leaves its record to the runtime that owns it.
-    const endedAt = state.suspending || state.ownerClaim === undefined ? null : state.endsAt ?? Date.now();
+    const endedAt = state.suspending ? null : state.endsAt ?? Date.now();
     this.#closedSessions.set(sessionId, {
       descriptor: state.descriptor, startedAt: state.startedAt, endedAt, repositoryKey: this.#repositoryKey(state.checkout),
     });
