@@ -1,0 +1,1 @@
+owner	5400	-	f=0; for i in $(seq 100); do timeout 120 npx vitest run test/engine/catalog/checkouts/checkout-owner.test.ts > one.log 2>&1 || { f=$((f+1)); sed "s/\x1b\[[0-9;]*m//g" one.log | grep -E "^ *×|AssertionError|^Error" | head -4; }; done; echo "FAILED $f of 100"
