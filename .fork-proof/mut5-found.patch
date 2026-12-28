@@ -1,0 +1,13 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index 00a8e6a1b6e0..64b7c99fb9e8 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -1204,7 +1204,7 @@ function leftToCommand(commandSince: number | undefined): LeftToCommand {
+  * (`#claimsOn`).
+  */
+ function stampedAsRead(read: Source, found: Source): Source {
+-  const modifiedAt = read.stamp === undefined ? found.modifiedAt : stampTime(read.stamp);
++  const modifiedAt = found.modifiedAt;
+   const { observedAt } = found;
+   return { ...read, ...(modifiedAt === undefined ? {} : { modifiedAt }), ...(observedAt === undefined ? {} : { observedAt }) };
+ }

@@ -1,0 +1,13 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index 00a8e6a1b6e0..611c6cd5a107 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -5800,7 +5800,7 @@ export class CodeRuleBridge {
+     const now = await stampsNow(asked.filter(toLookAgain).map(({ change }) => change.path));
+     const attributed: Array<{ readonly edit: CodeRuleEdit; readonly agents: readonly AgentRef[] }> = [];
+     for (const handed of asked) {
+-      const { agents } = await this.#claimsOn(discovery.root, handed, now.get(handed.change.path), checkoutOf);
++      const { agents } = await this.#claimsOn(discovery.root, handed, undefined, checkoutOf);
+       if (toLookAgain(handed)) this.#readers.attributed(handed.change.path, agents);
+       attributed.push({ edit: handed.edit, agents });
+     }

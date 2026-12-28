@@ -1,0 +1,12 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index 00a8e6a1b6e0..5c0d2cbb5aa3 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -6764,6 +6764,7 @@ export class CodeRuleBridge {
+     read: LentBytes,
+   ): Promise<Source | undefined> {
+     if (walk.discovery.cancelled) return undefined;
++    await lookAt(location.absolute);
+     const modifiedAt = await stampOfRead(walk, location.absolute, stamped.modifiedAt, at => undatedRead(previous, read.bytes, at));
+     if (walk.discovery.cancelled) return undefined;
+     // A baseline walk keeps what was seen of a file a command may be writing, and leaves the file to the walk after.

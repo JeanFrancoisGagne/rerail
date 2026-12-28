@@ -1,0 +1,19 @@
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -5458,7 +5458,7 @@
+       if (!this.#textMissing(discovery, walk, after)) continue;
+       const before = walk.previous.get(path);
+       if (left(before, after)) kept.set(path, before);
+-      else takeReread(path, await this.#reread(discovery, after), walk, scan, kept);
++      else takeReread(path, lookDated(await this.#reread(discovery, after), after, walk.observedAt), walk, scan, kept);
+     }
+     return true;
+   }
+@@ -7052,3 +7052,7 @@
+     return await pending;
+   }
+ }
++/** Mutant: a reread that changed again, dated at the look of the walk taken. */
++function lookDated(read: Source | "gone" | "unread", after: Source, at: number): Source | "gone" | "unread" {
++  return typeof read === "string" || read.digest === after.digest ? read : { ...read, modifiedAt: at };
++}

@@ -1,0 +1,13 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index 00a8e6a1b6e0..530a53a9177b 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -5856,7 +5856,7 @@ export class CodeRuleBridge {
+     const changedAt = changedSinceRead(now, observed?.stamp);
+     if (changedAt === undefined) return undefined;
+     const read = await this.#readSource(root, absolute);
+-    return read?.digest !== undefined && read.digest === observed?.digest ? changedAt : undefined;
++    return read === undefined ? changedAt : changedAt;
+   }
+ 
+   /** The repository's claims on `change`, a program's declared writers at its stamp among them (none with no stamp of its own). */

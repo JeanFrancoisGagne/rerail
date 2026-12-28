@@ -1,0 +1,13 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index 00a8e6a1b6e0..82f37c236a35 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -1769,7 +1769,7 @@ interface AskedChange {
+  * (`since`), or no claimant, is never looked at again.
+  */
+ function toLookAgain({ change, observed, claims }: AskedChange): boolean {
+-  return claims.agents.length > 0 && change.since === undefined && observed?.stamp !== undefined;
++  return change.since === undefined && observed?.stamp !== undefined;
+ }
+ /** What the walk of `handing` hands `target`, begun empty. */
+ function shareOf(handing: WalkHanding, target: CodeRuleBridge): HandedShare {
