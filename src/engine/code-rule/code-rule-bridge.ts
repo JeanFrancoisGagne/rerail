@@ -61,7 +61,7 @@ import { WorktreeLooks } from "./worktree-look.js";
 import { type ObservedFiles, shareObservation } from "./attribution/observation-strings.js";
 import { CheckoutReaders, type CheckoutReader } from "./attribution/checkout-reader.js";
 import { FolderPaths, folderAuditor } from "./attribution/folder-auditor.js";
-import { type CallOutcome, type ClaimingCall, type ObservedChange, RepositoryClaims } from "./attribution/claims.js";
+import { type CallOutcome, type ClaimingCall, type Claims, type ObservedChange, RepositoryClaims } from "./attribution/claims.js";
 import { commandReach, stashesApplied } from "./attribution/command-reach.js";
 import { ownCheckouts, type SessionCheckouts } from "./attribution/registrations.js";
 import { ToolCallWindows } from "./tool-call-windows.js";
@@ -5716,7 +5716,7 @@ export class CodeRuleBridge {
     if (!this.#readers.hand({ checkout, path, stamp, before: uncaptured.get(edit.path), after: observed?.digest })) return undefined;
     const since = walk.previous.get(edit.path)?.observedAt ?? discovery.startedAt;
     const change = stamp === undefined ? { path, checkout, stamp: walk.observedAt, since } : { path, checkout, stamp };
-    const agents = await this.#claimsOn(change, observed, checkoutOf);
+    const { agents } = await this.#claimsOn(change, observed, checkoutOf);
     this.#readers.attributed(path, agents);
     return agents;
   }
@@ -5730,17 +5730,17 @@ export class CodeRuleBridge {
    * (`stampedAsRead`). A save after this read is the next walk's: the observation keeps the stamp of the look, so that
    * walk reads the file again and asks who wrote what it reads at that file's own time.
    */
-  async #claimsOn(change: ObservedChange, observed: ObservedSource | undefined, checkoutOf: (folder: string) => string): Promise<readonly AgentRef[]> {
-    const agents = this.#claimsAt(change, checkoutOf);
-    if (agents.length === 0 || change.since !== undefined) return agents;
+  async #claimsOn(change: ObservedChange, observed: ObservedSource | undefined, checkoutOf: (folder: string) => string): Promise<Claims> {
+    const claims = this.#claimsAt(change, checkoutOf);
+    if (claims.agents.length === 0 || change.since !== undefined) return claims;
     const changedAt = await changedSinceRead(change.path, observed?.stamp);
-    return changedAt === undefined ? agents : this.#claimsAt({ ...change, stamp: changedAt }, checkoutOf);
+    return changedAt === undefined ? claims : this.#claimsAt({ ...change, stamp: changedAt }, checkoutOf);
   }
 
-  /** The agents the repository's claims name for `change`, a program's declared writers at its stamp among them (none with no stamp of its own). */
-  #claimsAt(change: ObservedChange, checkoutOf: (folder: string) => string): readonly AgentRef[] {
+  /** The repository's claims on `change`, a program's declared writers at its stamp among them (none with no stamp of its own). */
+  #claimsAt(change: ObservedChange, checkoutOf: (folder: string) => string): Claims {
     const declared = change.since === undefined ? this.#declaredWriters?.(change.path, change.stamp) ?? [] : [];
-    return this.#sharedClaims().claimsOn(change, checkoutOf, declared).agents;
+    return this.#sharedClaims().claimsOn(change, checkoutOf, declared);
   }
 
   /** The open sessions of `agents`, each once, in the order the claims gave them. */

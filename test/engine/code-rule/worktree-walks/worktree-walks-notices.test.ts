@@ -218,6 +218,8 @@ describe("a walk of the other worktrees with change notices", () => {
     const { worktrees, checkouts } = await repository();
     const files = Array.from({ length: 40 }, (_, index) => join(worktrees[2]!, "src", `m${index}.py`));
     for (const file of files) await writeFile(file, "m = 1\n");
+    git(worktrees[2]!, "add", ".");
+    git(worktrees[2]!, "commit", "--quiet", "-m", "files");
     // Each count of `lstat` calls naming one of `files`, once.
     const timesRead = (): number[] => [...new Set(files.map(file => stats.filter(path => path === file).length))];
     stats.length = 0;
