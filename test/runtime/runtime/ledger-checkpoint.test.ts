@@ -397,21 +397,15 @@ it("adds to and clears the latest owed entry without parsing earlier events whil
 it("starts no checkout Git after the pause when the evaluator has not yet joined the reader", async () => {
   const opening = Promise.withResolvers<void>();
   const at = await sessionWith(event("prior"), () => opening.promise);
-  let paused = false;
-  const starts: boolean[] = [];
-  ignoreRead.mockImplementationOnce(async () => { starts.push(paused); return undefined; });
-  watchFileCalls(dirname(at.path), call => {
-    if (call.kind === "publish" && call.path === at.checkpoint) return () => { setImmediate(() => opening.resolve()); };
-  });
   try {
     await at.pause();
-    paused = true;
-    // Disposal joins even an evaluator left opening. Count any Git it started after the pause returned.
+    // A rename can finish before the pause returns. Release the evaluator only after suspension.
+    ignoreRead.mockClear();
+    opening.resolve();
     await at.stop();
-    expect(starts).not.toContain(true);
+    expect(ignoreRead).not.toHaveBeenCalled();
   } finally {
     opening.resolve();
-    ignoreRead.mockReset();
   }
 });
 
