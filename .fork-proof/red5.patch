@@ -1,0 +1,343 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index 00a8e6a1b6e0..a77ffdf70f30 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -61,7 +61,7 @@ import { WorktreeLooks } from "./worktree-look.js";
+ import { type ObservedFiles, shareObservation } from "./attribution/observation-strings.js";
+ import { CheckoutReaders, type CheckoutReader } from "./attribution/checkout-reader.js";
+ import { FolderPaths, folderAuditor } from "./attribution/folder-auditor.js";
+-import { type CallOutcome, type ClaimingCall, type Claims, type ObservedChange, RepositoryClaims } from "./attribution/claims.js";
++import { type CallOutcome, type ClaimingCall, RepositoryClaims } from "./attribution/claims.js";
+ import { commandReach, stashesApplied } from "./attribution/command-reach.js";
+ import { ownCheckouts, type SessionCheckouts } from "./attribution/registrations.js";
+ import { ToolCallWindows } from "./tool-call-windows.js";
+@@ -94,11 +94,6 @@ const MAX_SESSION_TEXT_BYTES = 64 * 1024 * 1024;
+ const FIRST_SIGHT_TEXT_BYTES = 8 * 1024 * 1024;
+ /** Paths observed per wave; on network or virtualised mounts each lstat/read is a round trip, so latency, not bandwidth, bounds the walk. */
+ const OBSERVATION_CONCURRENCY = 16;
+-/**
+- * Files whose times a walk reads again together before it calls their changes an agent's (`stampsNow`): a command can
+- * change thousands, and one look awaited after another would add every look's round trip to the walk's hand-on.
+- */
+-const LOOKS_AT_ONCE = 64;
+ /**
+  * How many listings asked again (`#startListingAgain`) hold a slot to ask Git at once, and how long one holds its slot
+  * at most before the next listing asked takes it: until Git answers, or `LISTING_AGAIN_WAIT_MS`. The slots are each
+@@ -710,27 +705,6 @@ async function stampOfRead(walk: SourceWalk, absolute: string, modifiedAt: numbe
+ function baselineStamp(walk: SourceWalk, after: number, undated: (at: number) => boolean): number | undefined {
+   return walk.commandRuns?.() === true && undated(after) ? undefined : after;
+ }
+-/**
+- * When a file last changed, as its stamp now (`now`, `stampsNow`) says, where it changed since the stat that stamped
+- * what was read of it (`stamp`: a walk's look, or a late reread's stat). Undefined where that stamp holds, for a file
+- * read with no stamp, and for one that could not be looked at again (gone): its time stands as read.
+- */
+-function changedSinceRead(now: string | undefined, stamp: string | undefined): number | undefined {
+-  return now === undefined || stamp === undefined || now === stamp ? undefined : stampTime(now);
+-}
+-/**
+- * The stamp (`fileStamp`) each of `paths` (absolute) has now, `LOOKS_AT_ONCE` looked at together; none for a file that
+- * cannot be looked at (gone).
+- */
+-async function stampsNow(paths: readonly string[]): Promise<Map<string, string | undefined>> {
+-  const stamps = new Map<string, string | undefined>();
+-  for (let at = 0; at < paths.length; at += LOOKS_AT_ONCE) {
+-    const group = paths.slice(at, at + LOOKS_AT_ONCE);
+-    const found = await Promise.all(group.map(async path => await lookAt(path).then(fileStamp, () => undefined)));
+-    group.forEach((path, index) => stamps.set(path, found[index]));
+-  }
+-  return stamps;
+-}
+ /**
+  * Whether a walk read other bytes than `previous`, the observation of the file it compares with (the session's last, or
+  * in a baseline walk the folder's shared one), though the file's times, `at`, have not moved past that observation's.
+@@ -1200,8 +1174,7 @@ function leftToCommand(commandSince: number | undefined): LeftToCommand {
+  * `read`, a file changed again since a walk found it as `found`, stamped when it last changed, as its own times say:
+  * who wrote it is asked of that time, as a walk reading it now would ask, not of the time of the change the walk found.
+  * The times come from the open file's stat before its text is read, so a write between the two keeps the earlier time
+- * (#1973), until the claims are about to name an agent for the change: they read the file's times once more
+- * (`#claimsOn`).
++ * (#1973).
+  */
+ function stampedAsRead(read: Source, found: Source): Source {
+   const modifiedAt = read.stamp === undefined ? found.modifiedAt : stampTime(read.stamp);
+@@ -1748,49 +1721,6 @@ interface HandedShare {
+   /** Changes claimed by agents whose sessions no reader holds, those no agent claims at a worktree's first read, and Git's (`#sortUnownedWrite`). */
+   readonly unowned: GitWrite[];
+ }
+-/** A walk's changes on their way to the sessions (`#handWalkEdits`): what it hands each, built change by change. */
+-interface WalkHanding {
+-  readonly discovery: SourceDiscovery;
+-  readonly walk: WalkStart;
+-  /** The sessions reading the walk's folder as it began handing its changes on. */
+-  readonly members: readonly CodeRuleBridge[];
+-  readonly shares: Map<CodeRuleBridge, HandedShare>;
+-}
+-/** A change a walk hands on (`#attribute`): its file as the walk observed it, and the claims on it as it was handed. */
+-interface AskedChange {
+-  readonly edit: CodeRuleEdit;
+-  readonly change: ObservedChange;
+-  readonly observed: ObservedSource | undefined;
+-  readonly claims: Claims;
+-}
+-/**
+- * Whether the claims on `handed` name an agent by its stamp, the walk's look at its file before the read: the file's
+- * times are read once more before the change is called that agent's (`#claimsOn`). A change with no stamp of its own
+- * (`since`), or no claimant, is never looked at again.
+- */
+-function toLookAgain({ change, observed, claims }: AskedChange): boolean {
+-  return claims.agents.length > 0 && change.since === undefined && observed?.stamp !== undefined;
+-}
+-/** What the walk of `handing` hands `target`, begun empty. */
+-function shareOf(handing: WalkHanding, target: CodeRuleBridge): HandedShare {
+-  let found = handing.shares.get(target);
+-  if (found === undefined) handing.shares.set(target, (found = { audits: new Map(), adopted: [], refreshed: [], unowned: [] }));
+-  return found;
+-}
+-/**
+- * The audit of `share` for the changes attributed to `agents`, begun with none: a change no agent claims is audited in
+- * `log` mode as unattributed, one agent's as the `writer`'s, and two or more agents' as a `tie`.
+- */
+-function auditOf(share: HandedShare, agents: readonly AgentRef[]): HandedAudit {
+-  const unclaimed = agents.length === 0;
+-  const attributed: AuditAttributed = unclaimed
+-    ? { attribution: "unattributed", logReason: "unattributed" }
+-    : { attribution: agents.length > 1 ? "tie" : "writer", claimants: agents };
+-  const key = JSON.stringify(agents);
+-  const audit = share.audits.get(key) ?? { edits: [], attributed, mode: unclaimed ? "log" : undefined, revision: undefined };
+-  share.audits.set(key, audit);
+-  return audit;
+-}
+ /**
+  * A change no agent claims, to a file agents wrote (docs/attribution-registry.md, C18): each of `to` hears of it as a
+  * note once the file is quiet, its digest still `digest` at the first pass of the reader's folder begun after the note
+@@ -5671,7 +5601,7 @@ export class CodeRuleBridge {
+   /**
+    * Hands each change a walk found once (docs/attribution-registry.md, "Attribution order"). Git's writes and first
+    * sight are judged first (`#separateGitWrites`); each change left that no reader or tool result handed before
+-   * (`CheckoutReaders.hand`) is attributed once by the repository's claims (`#attributeAll`), and then:
++   * (`CheckoutReaders.hand`) is attributed once by the repository's claims (`#attribute`), and then:
+    *
+    * - one agent's change is audited by its session's evaluator, in the session's mode, recorded as the `writer`'s;
+    * - a tie is audited once, by its first claimant's evaluator, recorded as a `tie` with every claimant; each other
+@@ -5695,67 +5625,45 @@ export class CodeRuleBridge {
+   async #handWalkEdits(discovery: SourceDiscovery, walk: WalkStart, edits: readonly CodeRuleEdit[], uncaptured: Map<string, string>): Promise<void> {
+     const { unwritten, byGit } = await this.#separateGitWrites(discovery, walk, edits, uncaptured);
+     const checkpoints = discoveryCheckpoints(strongerCheckpoint(walk.checkpoint, discovery.requested));
+-    const handing: WalkHanding = { discovery, walk, members: this.#membersOf(discovery), shares: new Map() };
+-    for (const sorted of byGit) for (const member of handing.members) shareOf(handing, member).unowned.push(sorted);
+-    for (const { edit, agents } of await this.#attributeAll(discovery, walk, unwritten, uncaptured)) this.#shareWalkEdit(handing, edit, agents);
+-    await this.#runShares(handing, uncaptured, checkpoints);
+-  }
+-
+-  /** Puts `edit`, attributed to `agents`, in the share of each session the walk of `handing` hands it to. */
+-  #shareWalkEdit(handing: WalkHanding, edit: CodeRuleEdit, agents: readonly AgentRef[]): void {
+-    const claimants = this.#liveSessions(agents);
+-    if (this.#unownedAtWalk(handing, edit, agents, claimants)) {
+-      for (const member of handing.members) shareOf(handing, member).unowned.push({ edit, keptAs: "other-writer" });
+-    } else {
+-      this.#shareClaimed(handing, edit, agents, claimants);
++    const members = this.#membersOf(discovery);
++    const shares = new Map<CodeRuleBridge, HandedShare>();
++    const share = (target: CodeRuleBridge): HandedShare => {
++      let found = shares.get(target);
++      if (found === undefined) shares.set(target, (found = { audits: new Map(), adopted: [], refreshed: [], unowned: [] }));
++      return found;
++    };
++    for (const sorted of byGit) for (const member of members) share(member).unowned.push(sorted);
++    // A walk's changes share a few folders: each folder's checkout is asked of the disk once for them all.
++    const checkouts = new Map<string, string>();
++    for (const edit of unwritten) {
++      const agents = await this.#attribute(discovery, walk, edit, uncaptured, checkouts);
++      if (agents === undefined) continue;
++      const claimants = this.#liveSessions(agents);
++      const unclaimed = agents.length === 0;
++      // A change no agent claims, stamped no later than the tick the session's reading began, is the checkout's first
++      // sight (C17): a clock coarser than the writes (Linux's) gives a file written just before the session that stamp.
++      const stamp = this.#observedSource(edit.path)?.modifiedAt;
++      const firstSight = unclaimed && edit.previousReadError === CHANGED_IN_INITIAL_DISCOVERY && stamp !== undefined && stamp <= discovery.startedAt;
++      // A claimant open elsewhere, whose reader this one does not share, is handed the change by its own reader.
++      const elsewhere = claimants.length === 0 && agents.some(agent => this.#sharedClaims().live(agent.sessionId));
++      if (claimants.length === 0 && (this.#uncheckedFirstRead(discovery, walk, edit.path) || firstSight || elsewhere)) {
++        for (const member of members) share(member).unowned.push({ edit, keptAs: "other-writer" });
++        continue;
++      }
++      const holders = this.#holders(discovery, edit.path, members);
++      if (unclaimed) this.#awaitQuiet(discovery, edit.path, holders);
++      const attributed: AuditAttributed = unclaimed
++        ? { attribution: "unattributed", logReason: "unattributed" }
++        : { attribution: agents.length > 1 ? "tie" : "writer", claimants: agents };
++      const [first = members[0]!, ...others] = claimants;
++      const key = JSON.stringify(agents);
++      const audits = share(first).audits;
++      const audit = audits.get(key) ?? { edits: [], attributed, mode: unclaimed ? "log" : undefined, revision: undefined };
++      audits.set(key, audit);
++      audit.edits.push(edit);
++      for (const other of others) share(other).adopted.push({ edit, by: first.#sessionId!, audit });
++      for (const holder of holders) if (holder !== first && !claimants.includes(holder)) share(holder).refreshed.push({ edit, unclaimed });
+     }
+-  }
+-
+-  /**
+-   * Whether `edit`, attributed to `agents` (whose open sessions are `claimants`), is another writer's to each session
+-   * reading the folder: none of its claimants is open there, and it came at a worktree's first read, at the checkout's
+-   * first sight, or is a claimant's whose session reads another folder.
+-   */
+-  #unownedAtWalk(handing: WalkHanding, edit: CodeRuleEdit, agents: readonly AgentRef[], claimants: readonly CodeRuleBridge[]): boolean {
+-    const firstSight = this.#firstSight(handing.discovery, edit, agents.length === 0);
+-    // A claimant open elsewhere, whose reader this one does not share, is handed the change by its own reader.
+-    const elsewhere = claimants.length === 0 && agents.some(agent => this.#sharedClaims().live(agent.sessionId));
+-    return claimants.length === 0 && (this.#uncheckedFirstRead(handing.discovery, handing.walk, edit.path) || firstSight || elsewhere);
+-  }
+-
+-  /**
+-   * Whether `edit`, which no agent claims where `unclaimed`, is the checkout's first sight (C17): a change no agent claims,
+-   * stamped no later than the tick the session's reading began. A clock coarser than the writes (Linux's) gives a file
+-   * written just before the session that stamp.
+-   */
+-  #firstSight(discovery: SourceDiscovery, edit: CodeRuleEdit, unclaimed: boolean): boolean {
+-    const stamp = this.#observedSource(edit.path)?.modifiedAt;
+-    return unclaimed && edit.previousReadError === CHANGED_IN_INITIAL_DISCOVERY && stamp !== undefined && stamp <= discovery.startedAt;
+-  }
+-
+-  /**
+-   * Puts `edit`, attributed to `agents` (none for a change no agent claims), in the audit of its first open claimant
+-   * (`claimants`; else the first session reading the folder), as a change each other claimant adopts and each other
+-   * session holding the file refreshes (`#handWalkEdits`).
+-   */
+-  #shareClaimed(handing: WalkHanding, edit: CodeRuleEdit, agents: readonly AgentRef[], claimants: readonly CodeRuleBridge[]): void {
+-    const unclaimed = agents.length === 0;
+-    const holders = this.#holders(handing.discovery, edit.path, handing.members);
+-    if (unclaimed) this.#awaitQuiet(handing.discovery, edit.path, holders);
+-    const [first = handing.members[0]!, ...others] = claimants;
+-    const audit = auditOf(shareOf(handing, first), agents);
+-    audit.edits.push(edit);
+-    for (const other of others) shareOf(handing, other).adopted.push({ edit, by: first.#sessionId!, audit });
+-    for (const holder of holders) if (holder !== first && !claimants.includes(holder)) shareOf(handing, holder).refreshed.push({ edit, unclaimed });
+-  }
+-
+-  /**
+-   * Hands each session its share of the walk of `handing`, on that session's lane: the audits first, so a tie's other
+-   * claimants take its change at the revision its audit had. One that fails puts back what the reader saw of its
+-   * changes, and the next walk hands them again; the first failure is thrown once every share ran.
+-   */
+-  async #runShares(handing: WalkHanding, uncaptured: Map<string, string>, checkpoints: CodeRuleCheckpoint[]): Promise<void> {
+-    const { discovery, walk } = handing;
+     let failure: unknown;
+     const run = async (target: CodeRuleBridge, handed: readonly CodeRuleEdit[], work: () => Promise<void>): Promise<void> => {
+       try {
+@@ -5768,55 +5676,28 @@ export class CodeRuleBridge {
+         for (const edit of handed) this.#readers.unhand(resolve(discovery.root, edit.path));
+       }
+     };
+-    for (const [target, { audits }] of handing.shares) {
++    for (const [target, { audits }] of shares) {
+       for (const audit of audits.values()) await run(target, audit.edits, async () => { audit.revision = await target.#auditHanded(discovery.root, audit, uncaptured, checkpoints); });
+     }
+-    for (const [target, part] of handing.shares) await run(target, part.unowned.map(({ edit }) => edit), () => target.#takeShare(discovery.root, part, checkpoints));
++    for (const [target, part] of shares) await run(target, part.unowned.map(({ edit }) => edit), () => target.#takeShare(discovery.root, part, checkpoints));
+     if (failure !== undefined) throw failure;
+   }
+ 
+   /**
+-   * Who each change of `unwritten` is attributed to, in order, leaving out those a reader, or the edit tool's result
+-   * that checked it, handed already (`#attribute`). Each is handed and its claims asked in turn, with no wait between
+-   * them but a gone file's folder stamp, and goes to the readers as attributed (`CheckoutReaders.attributed`). Then the
+-   * files of the changes those claims put to an agent are looked at again together (`stampsNow`), each saved between the
+-   * walk's look at it and its read is asked again (`#claimsOn`), and each goes to the readers with that answer.
++   * Who the change `edit` is attributed to, decided once (`RepositoryClaims.claimsOn`); undefined where a reader, or the
++   * edit tool's result that checked it, handed it already (`CheckoutReaders.hand`). It is stamped when the walk observed
++   * it, or for a file gone when its folder was (removing an entry stamps the folder; a later change there moves the
++   * stamp on); with no stamp to go by, a call that ran at some point since the walk that last saw the file began claims
++   * it. A file a program declared an agent wrote claims it for that agent too (`declaredWriters`).
+    */
+-  async #attributeAll(
+-    discovery: SourceDiscovery, walk: WalkStart, unwritten: readonly CodeRuleEdit[], uncaptured: ReadonlyMap<string, string>,
+-  ): Promise<Array<{ readonly edit: CodeRuleEdit; readonly agents: readonly AgentRef[] }>> {
+-    // A walk's changes share a few folders: each folder's checkout is asked of the disk once for them all.
+-    const checkouts = new Map<string, string>();
++  async #attribute(
++    discovery: SourceDiscovery, walk: WalkStart, edit: CodeRuleEdit, uncaptured: ReadonlyMap<string, string>, checkouts: Map<string, string>,
++  ): Promise<readonly AgentRef[] | undefined> {
+     const checkoutOf = (folder: string): string => {
+       let checkout = checkouts.get(folder);
+       if (checkout === undefined) checkouts.set(folder, checkout = this.#checkoutOfFolder(discovery.root, folder));
+       return checkout;
+     };
+-    const asked: AskedChange[] = [];
+-    for (const edit of unwritten) {
+-      const handed = await this.#attribute(discovery, walk, edit, uncaptured, checkoutOf);
+-      if (handed !== undefined) asked.push(handed);
+-    }
+-    const now = await stampsNow(asked.filter(toLookAgain).map(({ change }) => change.path));
+-    const attributed: Array<{ readonly edit: CodeRuleEdit; readonly agents: readonly AgentRef[] }> = [];
+-    for (const handed of asked) {
+-      const { agents } = await this.#claimsOn(discovery.root, handed, now.get(handed.change.path), checkoutOf);
+-      if (toLookAgain(handed)) this.#readers.attributed(handed.change.path, agents);
+-      attributed.push({ edit: handed.edit, agents });
+-    }
+-    return attributed;
+-  }
+-
+-  /**
+-   * The change `edit` as it is handed, with the claims on it (`RepositoryClaims.claimsOn`), each change once; undefined
+-   * where a reader, or the edit tool's result that checked it, handed it already (`CheckoutReaders.hand`). It is stamped
+-   * when the walk observed it, or for a file gone when its folder was (removing an entry stamps the folder; a later
+-   * change there moves the stamp on); with no stamp to go by, a call that ran at some point since the walk that last saw
+-   * the file began claims it. A file a program declared an agent wrote claims it for that agent too (`declaredWriters`).
+-   */
+-  async #attribute(
+-    discovery: SourceDiscovery, walk: WalkStart, edit: CodeRuleEdit, uncaptured: ReadonlyMap<string, string>, checkoutOf: (folder: string) => string,
+-  ): Promise<AskedChange | undefined> {
+     const path = resolve(discovery.root, edit.path);
+     const observed = this.#observedSource(edit.path);
+     const stamp = observed?.modifiedAt ?? (edit.deleted === true ? await folderStamp(discovery.root, edit.path) : undefined);
+@@ -5825,44 +5706,10 @@ export class CodeRuleBridge {
+     if (!this.#readers.hand({ checkout, path, stamp, before: uncaptured.get(edit.path), after: observed?.digest })) return undefined;
+     const since = walk.previous.get(edit.path)?.observedAt ?? discovery.startedAt;
+     const change = stamp === undefined ? { path, checkout, stamp: walk.observedAt, since } : { path, checkout, stamp };
+-    const handed: AskedChange = { edit, change, observed, claims: this.#claimsAt(change, checkoutOf) };
+-    // The readers hear who a change went to as it is handed; for a file looked at again, once that look answered.
+-    if (!toLookAgain(handed)) this.#readers.attributed(path, handed.claims.agents);
+-    return handed;
+-  }
+-
+-  /**
+-   * Who the claims name for `handed`, given its file's stamp now where it was looked at again (`now`, `toLookAgain`). A
+-   * walk that no command of the session runs beside dates what it read by its look at the file, a stat taken before the
+-   * read (`stampOfRead`), and a save between the two leaves bytes that time does not date: the time can fall in an
+-   * agent's command though another program wrote them. So before a change is called an agent's, the file's times are
+-   * read once more, and a file saved between that stat and the read is asked of when it last changed, as a late reread
+-   * is (`#savedBeforeRead`).
+-   */
+-  async #claimsOn(root: string, handed: AskedChange, now: string | undefined, checkoutOf: (folder: string) => string): Promise<Claims> {
+-    const changedAt = await this.#savedBeforeRead(root, handed.change.path, handed.observed, now);
+-    return changedAt === undefined ? handed.claims : this.#claimsAt({ ...handed.change, stamp: changedAt }, checkoutOf);
+-  }
+-
+-  /**
+-   * When the file at `absolute`, observed as `observed` and stamped `now` as it was looked at again, last changed, where
+-   * its times moved since the stat that stamped what was read of it (`changedSinceRead`) though it still holds the bytes
+-   * read: those bytes may have been saved after that stat. Undefined where the stamp holds, and where the file holds
+-   * other bytes now or cannot be read: a save after the read, which leaves what was read dated as it was. The
+-   * observation keeps the stamp of the look, so the next walk reads the file again and asks who wrote what it finds at
+-   * that file's own time.
+-   */
+-  async #savedBeforeRead(root: string, absolute: string, observed: ObservedSource | undefined, now: string | undefined): Promise<number | undefined> {
+-    const changedAt = changedSinceRead(now, observed?.stamp);
+-    if (changedAt === undefined) return undefined;
+-    const read = await this.#readSource(root, absolute);
+-    return read?.digest !== undefined && read.digest === observed?.digest ? changedAt : undefined;
+-  }
+-
+-  /** The repository's claims on `change`, a program's declared writers at its stamp among them (none with no stamp of its own). */
+-  #claimsAt(change: ObservedChange, checkoutOf: (folder: string) => string): Claims {
+-    const declared = change.since === undefined ? this.#declaredWriters?.(change.path, change.stamp) ?? [] : [];
+-    return this.#sharedClaims().claimsOn(change, checkoutOf, declared);
++    const declared = stamp === undefined ? [] : this.#declaredWriters?.(path, stamp) ?? [];
++    const { agents } = this.#sharedClaims().claimsOn(change, checkoutOf, declared);
++    this.#readers.attributed(path, agents);
++    return agents;
+   }
+ 
+   /** The open sessions of `agents`, each once, in the order the claims gave them. */

@@ -1,0 +1,6 @@
+build	900	-	bash "$STEP_FILES/verify-source.sh" HEAD && npm run build:js && rm -rf dist-head && cp -r dist dist-head
+main-build	900	build	bash "$STEP_FILES/probe-patch.sh" red5.patch bash -c 'rm -rf dist-main && cp -r dist dist-main'
+lean-build	900	main-build	bash "$STEP_FILES/probe-patch.sh" var-lean.patch bash -c 'rm -rf dist-lean && cp -r dist dist-lean'
+cb-build	900	lean-build	bash "$STEP_FILES/probe-patch.sh" var-callback.patch bash -c 'rm -rf dist-cb && cp -r dist dist-cb'
+pairs-lean	3600	cb-build	rm -rf dist-kept && mv dist-head dist-kept && cp -r dist-lean dist-head && bash "$STEP_FILES/command-cost-pairs.sh" 30 4000 1 100 4000; e=$?; rm -rf dist-head; mv dist-kept dist-head; exit $e
+pairs-cb	3600	pairs-lean	rm -rf dist-kept && mv dist-head dist-kept && cp -r dist-cb dist-head && bash "$STEP_FILES/command-cost-pairs.sh" 30 4000 1 100 4000; e=$?; rm -rf dist-head; mv dist-kept dist-head; exit $e

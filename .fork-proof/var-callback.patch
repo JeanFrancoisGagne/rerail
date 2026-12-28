@@ -1,0 +1,30 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index 00a8e6a1b6e0..cce941632821 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -1,5 +1,5 @@
+ import { createHash, randomBytes } from "node:crypto";
+-import { type BigIntStats, constants, type Dirent, statSync } from "node:fs";
++import { type BigIntStats, constants, type Dirent, lstat as lstatCallback, statSync } from "node:fs";
+ import { access, type FileHandle, lstat, mkdtemp, open, opendir, realpath, stat, unlink } from "node:fs/promises";
+ import { tmpdir } from "node:os";
+ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+@@ -726,8 +726,16 @@ async function stampsNow(paths: readonly string[]): Promise<Map<string, string |
+   const stamps = new Map<string, string | undefined>();
+   for (let at = 0; at < paths.length; at += LOOKS_AT_ONCE) {
+     const group = paths.slice(at, at + LOOKS_AT_ONCE);
+-    const found = await Promise.all(group.map(async path => await lookAt(path).then(fileStamp, () => undefined)));
+-    group.forEach((path, index) => stamps.set(path, found[index]));
++    await new Promise<void>(done => {
++      let left = group.length;
++      for (const path of group) {
++        lstatCallback(path, { bigint: true }, (error, stats) => {
++          stamps.set(path, error === null ? fileStamp(new FoundEntry(stats)) : undefined);
++          left -= 1;
++          if (left === 0) done();
++        });
++      }
++    });
+   }
+   return stamps;
+ }

@@ -1,0 +1,13 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index 00a8e6a1b6e0..7c037551f47e 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -726,7 +726,7 @@ async function stampsNow(paths: readonly string[]): Promise<Map<string, string |
+   const stamps = new Map<string, string | undefined>();
+   for (let at = 0; at < paths.length; at += LOOKS_AT_ONCE) {
+     const group = paths.slice(at, at + LOOKS_AT_ONCE);
+-    const found = await Promise.all(group.map(async path => await lookAt(path).then(fileStamp, () => undefined)));
++    const found = await Promise.all(group.map(path => lstat(path, { bigint: true }).then(stats => fileStamp(new FoundEntry(stats)), () => undefined)));
+     group.forEach((path, index) => stamps.set(path, found[index]));
+   }
+   return stamps;
