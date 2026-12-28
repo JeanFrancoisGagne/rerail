@@ -1,0 +1,4 @@
+build	900	-	npm run build:js
+source	300	build	bash "$STEP_FILES/verify-source.sh" HEAD
+pycx-5000	2400	source	bash "$STEP_FILES/large.sh" 5000 python,complexity
+py-5000	2400	source	bash "$STEP_FILES/large.sh" 5000 python
