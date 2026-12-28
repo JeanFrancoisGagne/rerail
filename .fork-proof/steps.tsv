@@ -1,0 +1,4 @@
+build	900	-	bash "$STEP_FILES/verify-source.sh" HEAD && npm run build:js
+orders	600	build	npx vitest run --maxWorkers=1 test/runtime/engine-service/engine-service-runtimes.test.ts -t 'leaves the owner.s scans queued' --reporter=verbose
+orders-main	900	orders	bash "$STEP_FILES/orders.sh" orders-main.patch
+orders-head	900	orders	bash "$STEP_FILES/orders.sh" claim-orders.patch

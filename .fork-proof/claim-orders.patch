@@ -1,0 +1,27 @@
+diff --git a/test/runtime/engine-service/engine-service-runtimes.test.ts b/test/runtime/engine-service/engine-service-runtimes.test.ts
+--- a/test/runtime/engine-service/engine-service-runtimes.test.ts
++++ b/test/runtime/engine-service/engine-service-runtimes.test.ts
+@@ -1006,6 +1006,7 @@
+       services.splice(services.indexOf(service), 1);
+       await service.close();
+       expect(controls.listAuditRequests("b").find(request => request.id === queued.id)?.status).toBe("queued");
++      expect(endedAt(databasePath, "b")).toBeNull();
+     } finally {
+       stderr.mockRestore();
+       lockWaitGate.held = undefined;
+@@ -1047,6 +1048,7 @@
+       const queued = await controls.requestAudit("b", { scope: "repository" });
+       await send({ kind: "session-end", eventId: "b:end", sessionId: "b", session: session("b") });
+       expect(controls.listAuditRequests("b").find(request => request.id === queued.id)?.status).toBe("queued");
++      expect(endedAt(databasePath, "b")).toBeNull();
+     } finally {
+       stderr.mockRestore();
+       lockWaitGate.held = undefined;
+@@ -1116,6 +1118,7 @@
+       await vi.waitFor(() => expect(stderr.mock.calls.map(([text]) => String(text)))
+         .toContain("rerail: the claim on session b was not made, so this process does not own it\n"), { timeout: 10_000, interval: 20 });
+       expect(controls.listAuditRequests("b").find(request => request.id === "owner-scan")?.status).toBe("queued");
++      expect(endedAt(databasePath, "b")).toBeNull();
+     } finally {
+       stderr.mockRestore();
+       lockWaitGate.held = undefined;

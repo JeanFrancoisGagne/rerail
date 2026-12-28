@@ -1,0 +1,930 @@
+diff --git a/src/cli/scrub-cli.ts b/src/cli/scrub-cli.ts
+index 0d049aac1672..3c91932f581e 100644
+--- a/src/cli/scrub-cli.ts
++++ b/src/cli/scrub-cli.ts
+@@ -781,20 +781,16 @@ async function scrubWhole(store: WholeStore | undefined, path: string, report: S
+     if (leftToItsWriter(path, report)) return;
+     const outcome = await underHookLock(store, path, () => rewriteWhole(store, path));
+     if (Buffer.isBuffer(outcome)) return countLines(report, await rewriteLineCopy(path, outcome));
+-    if (outcome === "scrubbed") countWhole(store, path, report);
++    if (outcome === "scrubbed") {
++      report.pendingFiles += 1;
++      if (store === undefined) reportCopy(path);
++    }
+     if (outcome === "no JSON") report.damaged.push(path);
+   } catch (error) {
+     report.skipped.push(`${path} (${message(error)})`);
+   }
+ }
+ 
+-function countWhole(store: WholeStore | undefined, path: string, report: SessionFilesReport): void {
+-  // Scrub discards a session checkpoint. It is neither a held steer file nor a rewritten ledger line.
+-  if (store?.folder === "session") return;
+-  report.pendingFiles += 1;
+-  if (store === undefined) reportCopy(path);
+-}
+-
+ function reportCopy(path: string): void {
+   process.stdout.write(`Scrubbed copy ${scrubSecrets(path)}.\n`);
+ }
+diff --git a/src/engine/storage/ledger-paths.ts b/src/engine/storage/ledger-paths.ts
+index d43084843157..a37a937d986c 100644
+--- a/src/engine/storage/ledger-paths.ts
++++ b/src/engine/storage/ledger-paths.ts
+@@ -116,8 +116,6 @@ async function keepMadeFolder(at: PathFolder, folder: string, machine: PrivateMa
+ export interface LedgerFolderOptions extends PrivateMachine {
+   /** The daemon opening a session: the session records folder is kept private whoever made it ({@link keepRecordsFolderPrivate}). */
+   readonly repair?: boolean;
+-  /** The session can start once its own folder is private, but must join the parent repair before it closes. */
+-  readonly onRepair?: (kept: FoundFolderRepair["kept"]) => void;
+ }
+ 
+ /**
+@@ -150,10 +148,8 @@ function recordsFolderOf(directory: string): string | undefined {
+  * file in it, and a person or a release before 0.1.5 may have made it, each with its parent's ACL on Windows, which
+  * every record in it took.
+  */
+-async function keepRecordsFolderPrivate(directory: string, folder: string, found: BigIntStats | undefined, since: number, options: LedgerFolderOptions): Promise<void> {
+-  const { onRepair, ...machine } = options;
++async function keepRecordsFolderPrivate(directory: string, folder: string, found: BigIntStats | undefined, since: number, machine: PrivateMachine): Promise<void> {
+   const repair = await recordsFolderRepair(folder, machine, found);
+-  onRepair?.(repair.kept);
+   // A storage root that is `.rerail` itself makes each session's folder the records folder, whose repair is its own.
+   await (resolve(directory) === folder ? repair.kept : repair.keepInside(directory, since));
+ }
+diff --git a/src/runtime/ledger/checkpoint-worker.ts b/src/runtime/ledger/checkpoint-worker.ts
+deleted file mode 100644
+index b2dc4359b0a1..000000000000
+--- a/src/runtime/ledger/checkpoint-worker.ts
++++ /dev/null
+@@ -1,5 +0,0 @@
+-import { workerData } from "node:worker_threads";
+-import { publish, type Publication } from "./checkpoint.js";
+-
+-// The parent supplies a complete projection. Exit only after the record has synced and replaced its predecessor.
+-await publish(workerData as Publication);
+diff --git a/src/runtime/ledger/checkpoint.ts b/src/runtime/ledger/checkpoint.ts
+deleted file mode 100644
+index 53a03a1b9c03..000000000000
+--- a/src/runtime/ledger/checkpoint.ts
++++ /dev/null
+@@ -1,191 +0,0 @@
+-import { createHash, type Hash } from "node:crypto";
+-import { constants } from "node:fs";
+-import type { FileHandle } from "node:fs/promises";
+-import { dirname, join } from "node:path";
+-import { Worker } from "node:worker_threads";
+-import { z } from "zod/v4";
+-import { PACKAGE_ROOT } from "../../engine/package-root.js";
+-import { eachLine } from "../../engine/storage/file-lines.js";
+-import { readLedgerFile, readLedgerLines } from "../../engine/storage/ledger-paths.js";
+-import { nameOnce } from "../../engine/storage/stored-list.js";
+-import type { LedgerEntry } from "../runtime.js";
+-import { LedgerCheckpoint, openRecordLines, SESSION_CHECKPOINT, SESSION_LEDGER, writeRecord } from "../session-records.js";
+-import { HookHistory } from "./history.js";
+-
+-/** The line reader counts empty lines for diagnostics, but not for the HUD's history check. */
+-export function lineReader() {
+-  return { read: readLedgerLines, physical: 0, unread: { count: 0, first: 0 } };
+-}
+-
+-const count = z.number().int().nonnegative();
+-const Header = z.object({
+-  version: z.literal(1), bytes: count, lines: count, physical: count,
+-  unread: z.object({ count, first: count }), samples: count, edited: z.boolean(), turn: count, entries: z.array(z.unknown()),
+-});
+-const File = z.object({ header: Header, events: z.array(z.string()), digest: z.string() });
+-type Data = Omit<z.infer<typeof File>, "digest">;
+-export interface Publication { path: string; prefix: string; data: Data }
+-
+-/** Bind both the ledger prefix and the saved state. A valid JSON edit of either invalidates the checkpoint. */
+-function digest(prefix: string, { header, events }: Data): string {
+-  // The schema gives the fields the same order on write and on read.
+-  const hash = createHash("sha256").update(prefix).update(JSON.stringify(Header.parse(header)));
+-  for (const block of events) hash.update(block);
+-  return hash.digest("hex");
+-}
+-
+-export async function publish({ path, prefix, data }: Publication): Promise<void> {
+-  await writeRecord(SESSION_CHECKPOINT, path, new LedgerCheckpoint({ ...data, digest: digest(prefix, data) }));
+-}
+-
+-/** A short session avoids starting a thread. Resolve the worker from the package even when the caller is bundled. */
+-async function replace(file: Publication): Promise<void> {
+-  if (file.data.events.length <= 1) return await publish(file);
+-  const worker = new Worker(join(PACKAGE_ROOT, "dist/runtime/ledger/checkpoint-worker.js"), { workerData: file });
+-  await new Promise<void>((resolve, reject) => {
+-    worker.once("error", reject);
+-    worker.once("exit", code => code === 0 ? resolve() : reject(new Error(`Checkpoint worker exited with ${code}`)));
+-  });
+-}
+-
+-/** Read the covered bytes without decoding any lines. Keep hashing on the same descriptor for the tail. */
+-async function prefixHash(handle: FileHandle, end: number): Promise<Hash> {
+-  const hash = createHash("sha256");
+-  const chunk = Buffer.allocUnsafe(1024 * 1024);
+-  for (let at = 0; at < end;) {
+-    const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, end - at), at);
+-    if (!bytesRead) throw new Error("Shorter ledger");
+-    at += bytesRead;
+-    if (at === end && chunk[bytesRead - 1] !== 10) throw new Error("Not a line boundary");
+-    hash.update(chunk.subarray(0, bytesRead));
+-  }
+-  return hash;
+-}
+-
+-type Parse = (value: unknown, unreadOwed?: () => void) => LedgerEntry | undefined;
+-
+-/** One open and its subsequent writes. The checkpoint describes bytes read or successfully appended, never
+- * the size seen at close. Another writer's append stays in the tail. A rewrite fails the next prefix check. */
+-export class LedgerReader {
+-  readonly source = lineReader();
+-  readonly #path: string;
+-  #history: HookHistory;
+-  readonly #parse: Parse;
+-  readonly #owedOnly: boolean;
+-  #hash = createHash("sha256");
+-  #bytes = 0;
+-  #lines = 0;
+-  #complete = true;
+-  #events: LedgerEntry[] = [];
+-
+-  constructor(path: string, parse: Parse, isEdit: HookHistory["isEdit"], owedOnly: boolean) {
+-    this.#owedOnly = owedOnly;
+-    this.#path = join(dirname(path), SESSION_CHECKPOINT.file);
+-    this.#history = new HookHistory(isEdit);
+-    this.#parse = parse;
+-  }
+-
+-  async open(path: string): Promise<void> {
+-    // readLedgerFile checks all the parent folders, including when the checkpoint is missing.
+-    const text = await readLedgerFile(this.#path, dirname(path)).catch(() => null);
+-    if (text === null) {
+-      this.#complete = false;
+-      return;
+-    }
+-    const file = await openRecordLines(SESSION_LEDGER, path, constants.O_RDONLY).catch((error: NodeJS.ErrnoException) => {
+-      if (error.code !== "ENOENT") throw error;
+-      return undefined;
+-    });
+-    if (!file) {
+-      this.source.read = async () => undefined;
+-      return;
+-    }
+-    if (text) await this.#restore(file, text).catch(() => undefined);
+-    this.source.read = async (_path, _directory, onLine) => {
+-      this.source.read = readLedgerLines;
+-      try { return await this.#tail(file, onLine); } finally { await file.close(); }
+-    };
+-  }
+-
+-  async #restore(file: FileHandle, text: string): Promise<void> {
+-    const saved = File.parse(JSON.parse(text));
+-    const { header } = saved;
+-    const hash = await prefixHash(file, header.bytes);
+-    if (digest(hash.copy().digest("hex"), saved) !== saved.digest) return;
+-    // Validate into a separate history. A bad last block must leave no part of the prefix in the fallback.
+-    const history = new HookHistory(this.#history.isEdit);
+-    for (const value of header.entries) {
+-      const entry = this.#parse(value);
+-      if (!entry) return;
+-      history.add(entry);
+-    }
+-    history.samples = header.samples;
+-    history.edited = header.edited;
+-    history.turn = header.turn;
+-    this.#events = this.#owedOnly ? [] : history.events.restore(saved.events);
+-    this.#history = history;
+-    this.#hash = hash;
+-    this.#bytes = header.bytes;
+-    this.#lines = header.lines;
+-    this.source.physical = header.physical;
+-    this.source.unread = header.unread;
+-  }
+-
+-  async #tail(file: FileHandle, onLine: (line: string) => void) {
+-    const start = this.#bytes;
+-    const last = await eachLine({
+-      read: async (buffer, offset, length, position) => {
+-        const read = await file.read(buffer, offset, length, start + position);
+-        this.#hash.update(buffer.subarray(offset, offset + read.bytesRead));
+-        return read;
+-      },
+-    }, onLine);
+-    this.#bytes += last.end;
+-    this.#complete &&= last.start === last.end;
+-    return { text: last.text, start: start + last.start, end: start + last.end };
+-  }
+-
+-  take(value: unknown): void {
+-    this.#lines += 1;
+-    // A future owed format warns on each read. Leave it in the tail so the warning survives a pause.
+-    const entry = this.#parse(value, () => { this.#complete = false; });
+-    if (!entry || (this.#owedOnly && entry.type !== "owed")) return;
+-    this.#history.take(entry, value);
+-    if (entry.type === "event") this.#events.push(entry);
+-  }
+-
+-  result() {
+-    const entries = this.#events.concat(this.#history.entries());
+-    this.#events = [];
+-    const { samples, edited, turn } = this.#history;
+-    return { entries, lines: this.#lines + this.source.unread.count, samples, edited, turn };
+-  }
+-
+-  appended(size: number, line: string, entry: LedgerEntry): void {
+-    if (!this.#complete || size !== this.#bytes) return;
+-    try {
+-      this.#hash.update(line).update("\n");
+-      this.#bytes += Buffer.byteLength(line) + 1;
+-      this.source.physical += 1;
+-      this.#lines += 1;
+-      this.#history.add(entry);
+-    } catch {
+-      this.#complete = false;
+-    }
+-  }
+-
+-  async save(): Promise<void> {
+-    if (!this.#complete) return;
+-    try {
+-      const snapshot = this.#history.snapshot();
+-      if (!snapshot) return;
+-      const { physical, unread } = this.source;
+-      const { events, ...state } = snapshot;
+-      const header = { version: 1 as const, bytes: this.#bytes, lines: this.#lines, physical, unread, ...state };
+-      await replace({ path: this.#path, prefix: this.#hash.copy().digest("hex"), data: { header, events } });
+-    } catch {
+-      nameOnce(process.stderr, { file: this.#path, place: "checkpoint" },
+-        `rerail: could not save ${this.#path}; the session can still read its ledger\n`);
+-    }
+-  }
+-}
+diff --git a/src/runtime/ledger/history.ts b/src/runtime/ledger/history.ts
+deleted file mode 100644
+index 2bbd51e0ccfe..000000000000
+--- a/src/runtime/ledger/history.ts
++++ /dev/null
+@@ -1,159 +0,0 @@
+-import { scrubSecrets } from "../../engine/secret-scrub.js";
+-import type { LedgerEntry } from "../runtime.js";
+-import { SESSION_LEDGER } from "../session-records.js";
+-
+-type Event = Extract<LedgerEntry, { type: "event" }>;
+-type Call = Extract<LedgerEntry, { type: "policy-call" }>;
+-const FULL_BLOCK = 3 * 1024;
+-
+-/** Both replay and a live checkpoint pair a result with the last call of its kind and id. */
+-export function pairPolicyCall(pending: Map<string, Call>, entry: LedgerEntry): boolean {
+-  if (entry.type === "policy-call") pending.set(entry.toolCallId, entry);
+-  else if (entry.type === "policy-result") pending.delete(entry.toolCallId);
+-  else return false;
+-  return true;
+-}
+-
+-export function pairSecretCall(pending: Set<string>, entry: LedgerEntry): boolean {
+-  if (entry.type === "secret-call") pending.add(entry.toolCallId);
+-  else if (entry.type === "secret-result") pending.delete(entry.toolCallId);
+-  else return false;
+-  return true;
+-}
+-
+-export function turnAfter(turn: number, entry: LedgerEntry): number {
+-  if (entry.type === "turn") return turn + 1;
+-  return entry.type === "rule-match" ? Math.max(turn, entry.turn) : turn;
+-}
+-
+-/** Flat triples keep event order, including repeated ids and legacy events without a kind or time.
+- * Seal a block at a time so closing a session never has to clone a whole array of event objects to a worker. */
+-class Events {
+-  readonly #blocks: string[] = [];
+-  readonly #pending: (string | number | null)[] = [];
+-  // not checkout-keyed: event kinds in one session
+-  readonly #kinds = new Set<string>();
+-
+-  add(event: Event): void {
+-    this.#pending.push(event.eventId, event.kind ?? null, event.observedAt ?? null);
+-    if (event.kind !== undefined) this.#kinds.add(event.kind);
+-    if (this.#pending.length === FULL_BLOCK) {
+-      this.#blocks.push(JSON.stringify(this.#pending));
+-      this.#pending.length = 0;
+-    }
+-  }
+-
+-  snapshot(): string[] {
+-    return this.#pending.length ? [...this.#blocks, JSON.stringify(this.#pending)] : this.#blocks;
+-  }
+-
+-  /** Expand only the event triples for the open's duplicate and lost-row checks. */
+-  restore(blocks: readonly string[]): Event[] {
+-    const events: Event[] = [];
+-    for (const block of blocks) {
+-      const fields: unknown = JSON.parse(block);
+-      if (!Array.isArray(fields) || this.#pending.length) throw new Error("Invalid event block");
+-      this.#unpack(fields, block, events);
+-    }
+-    return events;
+-  }
+-
+-  #unpack(fields: readonly unknown[], block: string, events: Event[]): void {
+-    // Reuse full blocks. Continue the last short block rather than adding a block per pause.
+-    const full = fields.length === FULL_BLOCK;
+-    if (full) this.#blocks.push(block);
+-    for (let i = 0; i < fields.length; i += 3) {
+-      const event = eventOf(fields[i], fields[i + 1], fields[i + 2]);
+-      if (!full) this.add(event);
+-      else if (event.kind !== undefined) this.#kinds.add(event.kind);
+-      events.push(event);
+-    }
+-  }
+-
+-  safe(): boolean {
+-    return [...this.#kinds].every(kind => scrubSecrets(kind) === kind);
+-  }
+-}
+-
+-function eventOf(id: unknown, kind: unknown, time: unknown): Event {
+-  if (typeof id !== "string") throw new Error("Invalid event id");
+-  const event: Event = { type: "event", eventId: id };
+-  if (typeof kind === "string") event.kind = kind;
+-  else if (kind !== null) throw new Error("Invalid event kind");
+-  if (time !== null) event.observedAt = observedTime(time);
+-  return event;
+-}
+-
+-function observedTime(time: unknown): number {
+-  if (typeof time !== "number" || !Number.isSafeInteger(time)) throw new Error("Invalid event time");
+-  return time;
+-}
+-
+-/** Only the inputs to replay, never the rules or path bases that happened to be in effect last time. */
+-export class HookHistory {
+-  readonly events = new Events();
+-  readonly #rules: LedgerEntry[] = [];
+-  // not checkout-keyed: pending tool call ids in one session
+-  readonly #calls = new Map<string, Call>();
+-  // not checkout-keyed: secret tool call ids in one session
+-  readonly #secrets = new Set<string>();
+-  // not checkout-keyed: withheld event ids in one session
+-  readonly #results = new Map<string, Extract<LedgerEntry, { type: "secret-result" }>>();
+-  #owed: Extract<LedgerEntry, { type: "owed" }> | undefined;
+-  #tracking = false;
+-  samples = 0;
+-  edited = false;
+-  turn = 0;
+-
+-  constructor(readonly isEdit: (call: Call) => boolean) {}
+-
+-  add(entry: LedgerEntry): void {
+-    if (entry.type === "event") this.events.add(entry);
+-    else if (entry.type === "sample") this.samples += 1;
+-    else if (entry.type === "hud-tracking-start") this.#tracking = true;
+-    else if (entry.type === "owed") this.#owed = entry;
+-    else if (entry.type !== "delivery") this.#ruleOrCall(entry);
+-  }
+-
+-  #ruleOrCall(entry: LedgerEntry): void {
+-    if (pairPolicyCall(this.#calls, entry)) {
+-      if (entry.type === "policy-call") this.edited ||= this.isEdit(entry);
+-    } else if (pairSecretCall(this.#secrets, entry)) {
+-      if (entry.type === "secret-result") this.#results.set(entry.eventId, entry);
+-    } else this.#rule(entry);
+-  }
+-
+-  #rule(entry: LedgerEntry): void {
+-    this.turn = turnAfter(this.turn, entry);
+-    if (entry.type !== "turn") this.#rules.push(entry);
+-  }
+-
+-  /** Completed secret results first: an open call can reuse a completed call's id. */
+-  entries(): LedgerEntry[] {
+-    const entries: LedgerEntry[] = [...this.#rules, ...this.#calls.values(), ...this.#results.values()];
+-    for (const toolCallId of this.#secrets) entries.push({ type: "secret-call", toolCallId });
+-    if (this.#tracking) entries.push({ type: "hud-tracking-start" });
+-    if (this.#owed) entries.push(this.#owed);
+-    return entries;
+-  }
+-
+-  // The replay schema drops secretTarget. Check the original while its call is pending, not the stripped value.
+-  readonly #original = new WeakMap<Call, unknown>();
+-
+-  take(entry: LedgerEntry, original: unknown): void {
+-    if (entry.type === "policy-call") this.#original.set(entry, original);
+-    this.add(entry);
+-  }
+-
+-  #safe(entry: LedgerEntry): boolean {
+-    const value = entry.type === "policy-call" ? this.#original.get(entry) ?? entry : entry;
+-    return SESSION_LEDGER.form(value) === value;
+-  }
+-
+-  /** An old ledger can predate a redaction. Never copy a secret or silently change what that ledger restores. */
+-  snapshot() {
+-    const entries = this.entries();
+-    if (!this.events.safe() || !entries.every(entry => this.#safe(entry))) return undefined;
+-    return { entries, events: this.events.snapshot(), turn: this.turn, samples: this.samples, edited: this.edited };
+-  }
+-}
+diff --git a/src/runtime/runtime.ts b/src/runtime/runtime.ts
+index 0751511a98e4..6b20d95c4e51 100644
+--- a/src/runtime/runtime.ts
++++ b/src/runtime/runtime.ts
+@@ -51,9 +51,7 @@ import { CheckoutOwners } from "../engine/catalog/checkout-owner.js";
+ import { checkoutRealpath, physicalPath } from "../engine/catalog/checkout-control.js";
+ import { CheckoutCodeRuleRouter } from "../engine/code-rule/checkout-code-rule-router.js";
+ import { defaultRerailDatabasePath, failWhileWriteLocked } from "../engine/storage/database.js";
+-import { type LedgerFolderOptions, makeLedgerFolder, readLedgerFile } from "../engine/storage/ledger-paths.js";
+-import { LedgerReader, lineReader } from "./ledger/checkpoint.js";
+-import { pairPolicyCall, pairSecretCall, turnAfter } from "./ledger/history.js";
++import { makeLedgerFolder, readLedgerFile, readLedgerLines } from "../engine/storage/ledger-paths.js";
+ import { keepFolderPrivate } from "../engine/storage/private-files.js";
+ import { openRecordWriter, type RecordWriter } from "../engine/storage/record-writes.js";
+ import { callNamesSecretPath, WITHHELD_OUTPUT, type Withheld } from "../engine/transcript-boundary.js";
+@@ -356,11 +354,10 @@ function sampleOwner(source: AdapterSample["source"]): "user" | "assistant" | "t
+ const OwedTypeSchema = z.object({ type: z.literal("owed") });
+ 
+ /** A value of a ledger line as this build reads it: its entry, or undefined for a line it does not know. */
+-function ledgerEntryOf(value: unknown, unreadOwed?: () => void): LedgerEntry | undefined {
++function ledgerEntryOf(value: unknown): LedgerEntry | undefined {
+   const parsed = LedgerEntrySchema.safeParse(value);
+   if (parsed.success) return compactValidated<LedgerEntry>(parsed.data);
+   if (!OwedTypeSchema.safeParse(value).success) return undefined;
+-  unreadOwed?.();
+   // An `owed` line this build cannot read (a later build's) may say that what an earlier one listed has gone out: the
+   // session owes nothing from either, rather than give it out again.
+   process.stderr.write("rerail: a session's ledger holds an owed entry this version cannot read; the session owes nothing from it\n");
+@@ -391,18 +388,6 @@ export async function readSessionLedger(path: string, keep: { readonly sampleTex
+   return { entries: kept.entries, lines: lines + unread, appendState };
+ }
+ 
+-export { replayLedger, restoredEffect };
+-
+-/** A hook session needs sample counts but not text. Native sessions still read their content from the ledger. */
+-export async function readOpeningLedger(path: string, need: RerailHost | "owed") {
+-  if (need !== "owed" && keepsSamples(need)) return { ...await readSessionLedger(path, { sampleText: true }), samples: 0, edited: false, turn: 0 };
+-  const reader = new LedgerReader(path, ledgerEntryOf, call => restoredEffect(call).kind === "edit", need === "owed");
+-  await reader.open(path);
+-  const { appendState } = await readLines(path, value => reader.take(value), reader.source);
+-  if (need !== "owed") appendState.checkpoint = reader;
+-  return { ...reader.result(), appendState };
+-}
+-
+ /**
+  * A session's ledger entries as an open keeps them. A code-rule call's preimages, the text each file it edits held
+  * before the edit, are let go once its result is read, or once a later call takes its id: only a call still open is
+@@ -557,7 +542,10 @@ function answeringAgent(pending: readonly PendingCodeRuleCall[], event: AdapterE
+  */
+ function unresolvedCodeRuleCalls(ledger: readonly LedgerEntry[], checkout: StartingCheckout): Extract<LedgerEntry, { type: "policy-call" }>[] {
+   const pending = new Map<string, Extract<LedgerEntry, { type: "policy-call" }>>();
+-  for (const entry of ledger) pairPolicyCall(pending, entry);
++  for (const entry of ledger) {
++    if (entry.type === "policy-call") pending.set(entry.toolCallId, entry);
++    else if (entry.type === "policy-result") pending.delete(entry.toolCallId);
++  }
+   const folder = folderBelowCheckout(checkout);
+   return [...pending.values()].map(call => withCheckoutPreimages(call, folder));
+ }
+@@ -587,8 +575,11 @@ function secretCallsOf(ledger: readonly LedgerEntry[]): { calls: Set<string>; re
+   const calls = new Set<string>();
+   const results = new Set<string>();
+   for (const entry of ledger) {
+-    pairSecretCall(calls, entry);
+-    if (entry.type === "secret-result") results.add(entry.eventId);
++    if (entry.type === "secret-call") calls.add(entry.toolCallId);
++    else if (entry.type === "secret-result") {
++      calls.delete(entry.toolCallId);
++      results.add(entry.eventId);
++    }
+   }
+   return { calls, results };
+ }
+@@ -942,8 +933,6 @@ interface RuntimeSessionState {
+   /** Gives the session a steer for its agents while no reader holds it (`CheckoutReaders.own`), while it is open here. */
+   steerOwner?: SessionOwner;
+   ledgerAppendState: JsonlAppendState;
+-  /** Windows can still be passing the records folder's permissions on after this session opens. */
+-  folderRepair?: Promise<unknown>;
+   sampleSequence: number;
+   registry?: ConversationRuleRegistry;
+   ruleSync: LiveConversationRules | undefined;
+@@ -970,7 +959,7 @@ interface RuntimeSessionState {
+   codeRuleWorkspace: Promise<CodeRuleBridge | undefined>;
+   /** The evaluator has opened: what it observes may be delivered. */
+   codeRuleReady: boolean;
+-  /** While opening, the evaluator releases itself. An idle close joins that release even before Git starts. */
++  /** The evaluator is still opening and owns its own release: closing the session does not wait for it. */
+   codeRuleOpening: boolean;
+   /**
+    * Which of its code-rule boundaries wait for its rules while they open (`RulesWait`): `needed` in a hook host, as it
+@@ -1171,14 +1160,14 @@ async function writeOwed(suspension: SessionSuspension, steer: UnheldSteer): Pro
+   try {
+     const scope = await sessionScope(descriptor, steer.files);
+     const digests: FileDigests = Object.fromEntries(await Promise.all(steer.files.map(async (file, index) => [scope[index]!, await fileDigest(file)] as const)));
+-    const { entries, appendState } = await readOpeningLedger(ledgerPath, "owed");
+-    const owed = entries.findLast((entry): entry is OwedEntry => entry.type === "owed") ?? { steers: [], findings: [] };
+-    const kept = owed.steers;
++    const { entries, appendState } = await readSessionLedger(ledgerPath, { sampleText: false });
++    const owed = entries.findLast((entry): entry is OwedEntry => entry.type === "owed");
++    const kept = owed?.steers ?? [];
+     const added = unheldDeliveries(descriptor, steer)
+       .map((delivery): OwedSteer => ({ delivery, scope, digests }))
+       .filter(added => !kept.some(other => JSON.stringify([other.delivery, other.scope]) === JSON.stringify([added.delivery, added.scope])));
+     if (added.length === 0) return;
+-    await appendLedgerEntry(ledgerPath, { type: "owed", steers: [...kept, ...added], findings: owed.findings }, appendState);
++    await appendLedgerEntry(ledgerPath, { type: "owed", steers: [...kept, ...added], findings: owed?.findings ?? [] }, appendState);
+   } catch (error) {
+     process.stderr.write(`rerail: could not keep a steer for session ${descriptor.sessionId}: ${error instanceof Error ? error.message : String(error)}\n`);
+   }
+@@ -1263,10 +1252,6 @@ interface OpenedLedger {
+   readonly path: string;
+   readonly entries: readonly LedgerEntry[];
+   readonly appendState: JsonlAppendState;
+-  /** What the hook ledger has already counted instead of keeping each sample, closed call and turn. */
+-  readonly samples: number;
+-  readonly edited: boolean;
+-  readonly turn: number;
+   /** Whether this opening is the session's first observed Rerail participation. */
+   readonly completeTracking: boolean;
+ }
+@@ -1323,10 +1308,11 @@ function unreadLinesNote(path: string, { count, first }: { count: number; first:
+  * change takes again. Keep the byte range of a last line that lacks a newline and is no JSON. The next append checks
+  * the file's size and last byte before cutting it off, and supplies any missing newline from the live file.
+  */
+-async function readLines(path: string, take: (value: unknown) => void, source = lineReader()): Promise<{ appendState: JsonlAppendState; unread: number }> {
+-  const { unread } = source;
+-  const last = await source.read(path, dirname(path), line => {
+-    source.physical += 1;
++async function readLines(path: string, take: (value: unknown) => void): Promise<{ appendState: JsonlAppendState; unread: number }> {
++  const unread = { count: 0, first: 0 };
++  let number = 0;
++  const last = await readLedgerLines(path, dirname(path), line => {
++    number += 1;
+     if (line === "") return;
+     const read = lineValue(line);
+     if (read !== undefined) {
+@@ -1334,7 +1320,7 @@ async function readLines(path: string, take: (value: unknown) => void, source =
+       return;
+     }
+     unread.count += 1;
+-    if (unread.count === 1) unread.first = source.physical;
++    if (unread.count === 1) unread.first = number;
+   });
+   if (unread.count > 0) process.stderr.write(unreadLinesNote(path, unread));
+   const appendState: JsonlAppendState = { cut: null };
+@@ -1489,9 +1475,14 @@ async function whoseUnreadable(stats: Stats, storageRoot: string): Promise<"anot
+ function replayLedger(registry: ConversationRuleRegistry, ledger: readonly LedgerEntry[]): number {
+   let turn = 0;
+   for (const entry of ledger) {
+-    if (entry.type === "rule-mutation") applyRuleMutation(registry, entry.mutation);
+-    else if (entry.type === "rule-match") registry.restoreDelivery(entry.ruleId, entry.turn);
+-    turn = turnAfter(turn, entry);
++    if (entry.type === "rule-mutation") {
++      applyRuleMutation(registry, entry.mutation);
++    } else if (entry.type === "rule-match") {
++      registry.restoreDelivery(entry.ruleId, entry.turn);
++      turn = Math.max(turn, entry.turn);
++    } else if (entry.type === "turn") {
++      turn += 1;
++    }
+   }
+   return turn;
+ }
+@@ -1950,7 +1941,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
+   async #dropLedgerOwed(sessionId: string): Promise<void> {
+     const path = join(sessionDirectory(this.#storageRoot, sessionId), SESSION_LEDGER.file);
+     try {
+-      const { entries, appendState } = await readOpeningLedger(path, "owed");
++      const { entries, appendState } = await readSessionLedger(path, { sampleText: false });
+       if (restoredOwed(entries).recorded === 0) return;
+       await appendLedgerEntry(path, { type: "owed", steers: [], findings: [] } satisfies OwedEntry, appendState);
+     } catch (error) {
+@@ -2680,7 +2671,6 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
+     const steers = [...owed.kept.steers, ...await this.#withDigests(state, owed.found.steers)];
+     const findings = [...owed.kept.findings, ...await this.#withDigests(state, owed.found.findings)];
+     if (steers.length + findings.length > 0 || state.owed.recorded > 0) await this.#recordOwed(state, this.#owedEntry(state, steers, findings));
+-    await state.ledgerAppendState.checkpoint?.save();
+   }
+ 
+   /**
+@@ -3221,26 +3211,20 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
+    */
+   async #restoredState(session: AdapterSession, suspension: SessionSuspension | undefined, recordedStart: number | undefined, startTime: number) {
+     if (suspension !== undefined) await ledgerWrites.get(suspension.ledgerPath);
+-    let folderRepair: Promise<unknown> = Promise.resolve();
+-    try {
+-      const ledger = await this.#ledgerWhilePlaced(session, recordedStart === undefined, {
+-        repair: this.#storageRootIsDefault, onRepair: kept => { folderRepair = kept; },
+-      });
+-      // A session whose row is gone started when its ledger's first dated event came, not now.
+-      const startedAt = recordedStart ?? firstDatedEvent(ledger.entries) ?? startTime;
+-      const checkout = this.#startingCheckout(session);
+-      const restored = await this.#restoreRegistry(session, ledger, checkout);
+-      const watermarks = await JsonlWatermarkStore.open(join(ledger.directory, WATERMARKS.file));
+-      const auditSettings = this.#controls.getWorkspaceSettings(checkout.cwd);
+-      const steerStrategy = effectiveSteerStrategy(auditSettings ?? this.#auditSettings);
+-      const opened = this.#initialSessionState({ session, checkout, startedAt, ledger, restored, watermarks, steerStrategy });
+-      opened.folderRepair = folderRepair;
+-      return { ledger, startedAt, checkout, auditSettings, opened };
+-    } catch (error) {
+-      // No session will close to join this repair.
+-      await folderRepair;
+-      throw error;
+-    }
++    // What the checkout's first events ask Git is learnt here without blocking the daemon (`placeCheckout`), so the
++    // steps below find it kept: every other session's events are answered meanwhile, and this session's wait in order.
++    const ledger = await this.#ledgerWhilePlaced(session, recordedStart === undefined);
++    // A session whose row is gone (a power cut took it with its first commits, or `rerail reset` took an ended one's)
++    // started when its ledger's first dated event came, not now.
++    const startedAt = recordedStart ?? firstDatedEvent(ledger.entries) ?? startTime;
++    const checkout = this.#startingCheckout(session);
++    const restored = await this.#restoreRegistry(session, ledger.entries, checkout);
++    const watermarks = await JsonlWatermarkStore.open(join(ledger.directory, WATERMARKS.file));
++    // Saved settings win over the runtime's defaults; `#scheduleAuditRequests` keeps the strategy current.
++    const auditSettings = this.#controls.getWorkspaceSettings(checkout.cwd);
++    const steerStrategy = effectiveSteerStrategy(auditSettings ?? this.#auditSettings);
++    const opened = this.#initialSessionState({ session, checkout, startedAt, ledger, restored, watermarks, steerStrategy });
++    return { ledger, startedAt, checkout, auditSettings, opened };
+   }
+ 
+   /**
+@@ -3444,8 +3428,8 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
+    * before it answers or fails, so an open that fails leaves no Git of its placement running in the checkout. The other
+    * checkouts are placed as the session's calls first reach them (`placeReached`).
+    */
+-  async #ledgerWhilePlaced(session: AdapterSession, unrecorded: boolean, folder: LedgerFolderOptions): Promise<OpenedLedger> {
+-    const [ledger, placed] = await Promise.allSettled([this.#openLedger(session, unrecorded, folder), this.#placeCheckout(session)]);
++  async #ledgerWhilePlaced(session: AdapterSession, unrecorded: boolean): Promise<OpenedLedger> {
++    const [ledger, placed] = await Promise.allSettled([this.#openLedger(session, unrecorded), this.#placeCheckout(session)]);
+     if (ledger.status === "rejected") throw ledger.reason;
+     if (placed.status === "rejected") throw placed.reason;
+     return ledger.value;
+@@ -3458,23 +3442,23 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
+   }
+ 
+   /** Makes the session's ledger folder, reads its ledger back and marks where history tracking began. */
+-  async #openLedger(session: AdapterSession, unrecorded: boolean, folder: LedgerFolderOptions): Promise<OpenedLedger> {
++  async #openLedger(session: AdapterSession, unrecorded: boolean): Promise<OpenedLedger> {
+     const directory = sessionDirectory(this.#storageRoot, session.sessionId);
+     // A root RERAIL_STORAGE_ROOT names elsewhere is the person's own and used as it is: no .gitignore is written there,
+     // and the folder below a `.rerail` on its path keeps its mode and ACL. In the default root the .gitignore is
+     // written before the folder's repair starts, so on Windows the new ACL Windows passes on reaches it too.
+-    if (folder.repair) await ignoreInGit(this.#storageRoot);
+-    await makeLedgerFolder(directory, folder);
++    if (this.#storageRootIsDefault) await ignoreInGit(this.#storageRoot);
++    await makeLedgerFolder(directory, { repair: this.#storageRootIsDefault });
+     keepFolderPrivate(directory);
+     const path = join(directory, SESSION_LEDGER.file);
+-    const { entries, lines, appendState, samples, edited, turn } = await readOpeningLedger(path, session.host);
++    const { entries, lines, appendState } = await readSessionLedger(path, { sampleText: keepsSamples(session.host) });
+     // The ledger marker survives a database reset. Never mistake resumed or reset history for a fresh session.
+     // With no DB, ledger, or native replay history, this is the session's first observed Rerail participation.
+-    const completeTracking = unrecorded && lines === 0 && (!this.#nativeSession || this.#nativeSession.turn === 0);
++    const completeTracking = unrecorded && lines === 0 && (this.#nativeSession?.turn ?? 0) === 0;
+     if (!entries.some(entry => entry.type === "hud-tracking-start")) {
+       await appendLedgerEntry(path, { type: "hud-tracking-start" }, appendState);
+     }
+-    return { directory, path, entries, appendState, samples, edited, turn, completeTracking };
++    return { directory, path, entries, appendState, completeTracking };
+   }
+ 
+   /** A session's state as its ledger restores it, before anything of the session is live. */
+@@ -3495,7 +3479,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
+       projections: new Map(),
+       ledgerPath: ledger.path,
+       ledgerAppendState: ledger.appendState,
+-      sampleSequence: items.length + ledger.samples,
++      sampleSequence: items.length,
+       ...(registry === undefined ? {} : { registry }),
+       ruleSync,
+       turn,
+@@ -3517,7 +3501,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
+       auditRequestWork: undefined,
+       mergeAssistNotesInFlight: new Set(),
+       mergeAssistEdits: new Set(),
+-      editToolHooked: ledger.edited || ledger.entries.some(entry => entry.type === "policy-call" && restoredEffect(entry).kind === "edit"),
++      editToolHooked: ledger.entries.some(entry => entry.type === "policy-call" && restoredEffect(entry).kind === "edit"),
+       repositoryAudit: undefined,
+       // Restored whether or not the evaluator opens, so their results still close them in the ledger.
+       pendingCodeRuleCalls: openCalls.map(call => ({
+@@ -3625,11 +3609,9 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
+       this.#sessionStore.closeSession(sessionId);
+     }
+     try {
+-      await auditor?.close(this.#lateRelease());
++      await auditor?.close();
+     } catch {
+       // Cleanup must not replace the initialization error.
+-    } finally {
+-      await opened.folderRepair;
+     }
+   }
+ 
+@@ -3769,55 +3751,49 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
+     // Read or taken before any await: the cap may evict the closed entry while the close below awaits, which gave the
+     // session's row the time its close finished rather than its recorded end, and would end a suspended session's row.
+     let endedAt = this.#closedSessions.get(sessionId)?.endedAt;
++    let bridge: CodeRuleBridge | undefined;
+     try {
+-      if (state === undefined) return;
+-      // Take what the session owes before marking it closed empties it. Keep its evaluator for the file digests.
+-      const owed = this.#owedAtClose(state);
+-      endedAt = this.#markClosed(sessionId, state);
+-      this.#worktreeWalks.registrations.release(sessionId);
+-      await this.#keepOwed(state, owed);
++      if (state !== undefined) {
++        // Taken first: closing empties what the session holds, and the close keeps what it owes before its evaluator goes.
++        const owed = this.#owedAtClose(state);
++        endedAt = this.#markClosed(sessionId, state);
++        this.#worktreeWalks.registrations.release(sessionId);
++        await this.#keepOwed(state, owed);
++      }
++      // An evaluator still opening is not waited for: it finds the session closed once it has opened and releases itself,
++      // ending only its own audits. The session's other audits end now, while this runtime still owns the id.
++      if (state?.codeRuleOpening === true) this.#audits.interrupt(sessionId);
++      else {
++        bridge = await state?.codeRuleWorkspace;
++        bridge?.interrupt();
++        await state?.auditRequestWork;
++      }
+     } finally {
++      if (state !== undefined) {
++        this.#worktreeWalks.registrations.release(sessionId);
++        this.#worktreeWalks.readers.disown(sessionId, state.steerOwner);
++        if (bridge === undefined && state.codeRuleOpening !== true) {
++          bridge = await state.codeRuleWorkspace.catch(() => undefined);
++          bridge?.interrupt();
++        }
++      }
+       try {
+-        if (state !== undefined) await this.#releaseSession(sessionId, state);
++        try {
++          await bridge?.close();
++        } finally {
++          await state?.repositoryAudit;
++        }
+       } finally {
+         this.#sessions.delete(sessionId);
+         this.#pollControlsWhileSessionsOpen();
++        // The runtime outlives its sessions, and their walks of the other worktrees looked up every folder of each.
+         if (this.#sessions.size === 0) this.#owners.forgetFolders();
+-        if (endedAt !== null) this.#sessionStore.closeSession(sessionId, endedAt);
++        // A suspended session's record stays open: its agent may still be at work.
++        if (endedAt !== null && state?.suspending !== true) this.#sessionStore.closeSession(sessionId, endedAt);
+       }
+     }
+   }
+ 
+-  /**
+-   * A session-end hook need not wait for rules still compiling. Once the evaluator joins a reader, or clears
+-   * codeRuleBridge to release it, close waits for Git. An idle close or shutdown also waits before the join:
+-   * the evaluator can start its first Git read on the next turn, after the checkout has gone.
+-   */
+-  #canFinishOpeningLater(sessionId: string, state: RuntimeSessionState): boolean {
+-    return !state.keepsOwed && state.codeRuleOpening && state.codeRuleBridge !== undefined
+-      && this.#worktreeWalks.readers.session(sessionId) !== state.codeRuleBridge;
+-  }
+-
+-  async #releaseSession(sessionId: string, state: RuntimeSessionState): Promise<void> {
+-    this.#worktreeWalks.registrations.release(sessionId);
+-    this.#worktreeWalks.readers.disown(sessionId, state.steerOwner);
+-    await state.folderRepair;
+-    if (this.#canFinishOpeningLater(sessionId, state)) return;
+-    try {
+-      const bridge = await state.codeRuleWorkspace;
+-      // The claim may have been refused or another runtime may already own the id. End only this evaluator's scans.
+-      const release = this.#lateRelease();
+-      try {
+-        bridge?.interrupt(release);
+-        await state.auditRequestWork;
+-      } finally {
+-        await bridge?.close(release);
+-      }
+-    } finally {
+-      await state.repositoryAudit;
+-    }
+-  }
+-
+   /**
+    * Stops what `state`'s session delivers and what it runs, ends its ownership (`#endOwnership`) and returns the time its
+    * record ends at: null while it is being suspended (`closeIdleSession`), whose record stays open; the idle close's
+@@ -3825,8 +3801,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
+    */
+   #markClosed(sessionId: string, state: RuntimeSessionState): number | null {
+     state.closed = true;
+-    // A suspension keeps the session live. A refused claim leaves its record to the runtime that owns it.
+-    const endedAt = state.suspending || state.ownerClaim === undefined ? null : state.endsAt ?? Date.now();
++    const endedAt = state.suspending ? null : state.endsAt ?? Date.now();
+     this.#closedSessions.set(sessionId, {
+       descriptor: state.descriptor, startedAt: state.startedAt, endedAt, repositoryKey: this.#repositoryKey(state.checkout),
+     });
+@@ -3844,8 +3819,6 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
+    */
+   #endOwnership(sessionId: string, state: RuntimeSessionState): void {
+     if (state.ownerClaim === undefined) return;
+-    // Only the owner may interrupt by session id, and only before it gives that id back.
+-    this.#audits.interrupt(sessionId);
+     this.#controls.interruptRepositoryAudit(sessionId);
+     if (!state.suspending) endHeldOwnership(this.#controls, sessionId, state.ownerClaim);
+   }
+@@ -4565,7 +4538,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
+ 
+   async #restoreRegistry(
+     session: AdapterSession,
+-    ledger: OpenedLedger,
++    ledger: readonly LedgerEntry[],
+     checkout: StartingCheckout,
+   ): Promise<RestoredRegistry> {
+     if (this.#nativeSession !== undefined) return this.#nativeSession;
+@@ -4578,7 +4551,7 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
+     await withRuleFilesRead(() => ruleSync.prime());
+     return {
+       registry,
+-      turn: Math.max(ledger.turn, replayLedger(registry, ledger.entries)),
++      turn: replayLedger(registry, ledger),
+       ruleSync,
+     };
+   }
+diff --git a/src/runtime/session-records.ts b/src/runtime/session-records.ts
+index c612bd2bf42f..9071c69a36b6 100644
+--- a/src/runtime/session-records.ts
++++ b/src/runtime/session-records.ts
+@@ -349,15 +349,6 @@ const TRANSCRIPT_MARK_KEPT: ReadonlySet<keyof CursorTranscriptState> = new Set(
+ export const SESSION_LEDGER: LineStore = listed({
+   kind: "lines", folder: "session", file: "events.jsonl", noun: "session ledger", form: ledgerLineForDisk,
+ });
+-/** Only the writer can supply a fresh projection of scrubbed ledger values. Scrub discards an existing one:
+- * a rewrite can move its boundary or change the text that an open call held. The ledger remains authoritative. */
+-export class LedgerCheckpoint {
+-  constructor(readonly value: unknown) {}
+-}
+-export const SESSION_CHECKPOINT: WholeStore = listed({
+-  kind: "whole", folder: "session", file: "checkpoint.json", noun: "session checkpoint",
+-  form: (value: unknown) => value instanceof LedgerCheckpoint ? value.value : null,
+-});
+ /** The session's watermark assignments, a line for each revision (`watermarksLineForDisk`). */
+ export const WATERMARKS: LineStore = listed({
+   kind: "lines", folder: "session", file: "watermarks.jsonl", noun: "watermarks file", form: watermarksLineForDisk,
+@@ -410,7 +401,7 @@ export const RECORDS_GITIGNORE: FixedStore = listed({
+  * hold (`assertListed`).
+  */
+ export const SESSION_RECORD_STORES: readonly RecordStore[] = [
+-  SESSION_LEDGER, SESSION_CHECKPOINT, WATERMARKS, HELD_STEERS, CURSOR_CLOUD_START, CODEX_PATCH_CALLS, CURSOR_TOOL_CALLS, CURSOR_TRANSCRIPT_MARK,
++  SESSION_LEDGER, WATERMARKS, HELD_STEERS, CURSOR_CLOUD_START, CODEX_PATCH_CALLS, CURSOR_TOOL_CALLS, CURSOR_TRANSCRIPT_MARK,
+   CLAUDE_BACKGROUND_MARK, RECORDS_GITIGNORE,
+ ];
+ 
+@@ -432,11 +423,6 @@ type Cut = Pick<LastLine, "start" | "end">;
+ /** The unfinished bytes seen on open or after a failed append, if any. */
+ export interface JsonlAppendState {
+   cut: Cut | null;
+-  /** Extend the checkpoint with the exact bytes of successful, contiguous writes only. */
+-  checkpoint?: {
+-    appended(size: number, line: string, entry: LedgerEntry): void;
+-    save(): Promise<void>;
+-  };
+ }
+ 
+ /**
+@@ -451,14 +437,11 @@ export async function appendRecordLine(store: LineStore, path: string, value: un
+   state.cut = null;
+   const handle = await openLedgerFile(path, constants.O_RDWR | constants.O_APPEND | constants.O_CREAT);
+   try {
+-    const stored = store.form(value);
+-    const text = JSON.stringify(stored);
++    const text = JSON.stringify(store.form(value));
+     const { size } = await handle.stat();
+     const prefix = linePrefix(handle.fd, size);
+     try {
+       await handle.appendFile(`${prefix}${text}\n`, "utf8");
+-      // Only appendLedgerEntry writes with a checkpoint. The ledger form redacts text but preserves the entry type.
+-      if (!prefix && store === SESSION_LEDGER) state.checkpoint?.appended(size, text, stored as LedgerEntry);
+     } catch (error) {
+       await noteCut(handle, size, state);
+       throw error;
+diff --git a/test/runtime/engine-service/engine-service-runtimes.test.ts b/test/runtime/engine-service/engine-service-runtimes.test.ts
+--- a/test/runtime/engine-service/engine-service-runtimes.test.ts
++++ b/test/runtime/engine-service/engine-service-runtimes.test.ts
+@@ -1006,6 +1006,7 @@
+       services.splice(services.indexOf(service), 1);
+       await service.close();
+       expect(controls.listAuditRequests("b").find(request => request.id === queued.id)?.status).toBe("queued");
++      expect(endedAt(databasePath, "b")).toBeNull();
+     } finally {
+       stderr.mockRestore();
+       lockWaitGate.held = undefined;
+@@ -1047,6 +1048,7 @@
+       const queued = await controls.requestAudit("b", { scope: "repository" });
+       await send({ kind: "session-end", eventId: "b:end", sessionId: "b", session: session("b") });
+       expect(controls.listAuditRequests("b").find(request => request.id === queued.id)?.status).toBe("queued");
++      expect(endedAt(databasePath, "b")).toBeNull();
+     } finally {
+       stderr.mockRestore();
+       lockWaitGate.held = undefined;
+@@ -1116,6 +1118,7 @@
+       await vi.waitFor(() => expect(stderr.mock.calls.map(([text]) => String(text)))
+         .toContain("rerail: the claim on session b was not made, so this process does not own it\n"), { timeout: 10_000, interval: 20 });
+       expect(controls.listAuditRequests("b").find(request => request.id === "owner-scan")?.status).toBe("queued");
++      expect(endedAt(databasePath, "b")).toBeNull();
+     } finally {
+       stderr.mockRestore();
+       lockWaitGate.held = undefined;
