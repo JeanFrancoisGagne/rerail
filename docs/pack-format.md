@@ -806,10 +806,19 @@ To see every false positive and false negative of one ported rule:
 It returns each check's failures and each rule's status (`ok`, `failed` or `not-supported-yet`).
 
 `test/engine/catalog/packs.test.ts` calls it for every directory under `packs/` whose rules are JSON documents, with one
-test per check and per rule, plus the validator's own tests over the fixture packs in `fixtures/packs/`. A pack with
-rules written in `.rerail` takes seconds a rule to validate, so those packs are split over the four files of
-`test/engine/catalog/packs-rerail/`, balanced by their count of such rules, which CI's time-balanced unit shards place
-apart (`test/engine/support/pack-suite.ts`). They run with this repository's core in `npm test`, and in
+test per check and per rule, plus the validator's own tests over the fixture packs in `fixtures/packs/`.
+
+A `.rerail` rule can take seconds to validate. `test/engine/support/pack-suite.ts` estimates each rule's work from the
+`.test` blocks in its documents and its example pair, both dearer for a rule whose main document names Python, and a
+pack's eight checks from the number of rules it lists; its first `.rerail` rule carries them. The weights fit the times
+of CI's runners. Starting with the heaviest rule, the suite gives each rule to the lightest of the sixteen files in
+`test/engine/catalog/packs-rerail/`. Rules with neither tests nor examples stay with the pack's first `.rerail` rule.
+
+That file runs the pack's checks and tests its JSON rules. It passes its own `.rerail` rule IDs as `rerailRules` to
+`validatePack`. The other files call `validateRerailRules` for their part of checks 2 and 3, so CI can test parts of
+one pack in parallel without repeating the whole pack's checks.
+
+The tests run with this repository's core in `npm test`, and in
 `release-packs.yml` on a pull request from this repository touching `packs/` and before each publish
 ([release](#release)).
 
