@@ -1,12 +1,13 @@
 /**
  * Real Git repositories, a Rerail database, and a stand-in for `gh`, for Merge Assist's service-level tests. Nothing
- * here reaches the network.
+ * here reaches the network. A file can prepare common commits once. Only copy a plain repository: linked worktrees
+ * store absolute paths, and recording a checkout gives the repository its own identity. Both happen after the copy.
  */
-import { existsSync, mkdirSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync } from "node:fs";
 import { mkdtemp, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach } from "vitest";
+import { afterAll, afterEach, beforeAll } from "vitest";
 import { removeFolder } from "../platform/remove-folder.js";
 import {
   openRerailDatabase,
@@ -101,8 +102,8 @@ export interface Workspace {
   readonly repositoryKey: string;
   /** A Merge Assist over the workspace's database, with this `gh` stand-in. */
   service(options?: { github?: GithubClient; now?: () => number; noteWaitMs?: number; answersOnce?: boolean }): MergeAssistRuntime;
-  /** A linked worktree of the repository at `<folder>/<name>`, on a new branch from `main`. */
-  worktree(name: string, options?: { record?: boolean }): string;
+  /** A linked worktree at `<folder>/<name>`, on a new branch from `main` or one already prepared. */
+  worktree(name: string, options?: { record?: boolean; existing?: boolean }): string;
   /**
    * Push `branch` from `checkout` (force: a rewritten branch replaces the pushed one) to the workspace's bare remote at
    * `<folder>/origin.git`, then fetch every branch of it into the main checkout's `refs/remotes/origin/*`, pruning
@@ -113,26 +114,48 @@ export interface Workspace {
   deleteRemoteBranch(branch: string): void;
 }
 
+function initRepo(repo: string, files: Record<string, string> | undefined, template?: string): void {
+  if (template !== undefined && files === undefined) {
+    cpSync(template, repo, { recursive: true });
+    return;
+  }
+  mkdirSync(repo, { recursive: true });
+  git(repo, "init", "-q", "-b", "main");
+  git(repo, "config", "user.name", "Alex Kim");
+  commit(repo, { "src/api/client.ts": "export const client = { get: (path: string) => fetch(path) };\n", ...files }, "start");
+  git(repo, "switch", "-q", "-c", "mine");
+  commit(repo, { "src/api/orders.ts": ORDERS_CLEAN }, "orders");
+}
+
+type WorkspaceOptions = { setUp?: boolean; remote?: string; files?: Record<string, string> };
+
 /**
  * A fresh workspace per call, removed after the test: a repository with a commit on `main`, the main checkout on a
  * branch `mine` with a commit of its own (`src/api/orders.ts`), recorded, set up and started (unless `setUp` is false:
- * then only started), with Merge Assist off.
+ * then only started), with Merge Assist off. Passing `files` for one call starts it from scratch instead of the template.
  */
-export function mergeAssistWorkspaces(): (options?: { setUp?: boolean; remote?: string; files?: Record<string, string> }) => Promise<Workspace> {
+export function mergeAssistWorkspaces(seed?: { files: Record<string, string>; prepare(repo: string): void }): (options?: WorkspaceOptions) => Promise<Workspace> {
+  let template: string | undefined;
+  if (seed !== undefined) {
+    beforeAll(async () => {
+      template = await mkdtemp(join(tmpdir(), "rerail-merge-assist-template-"));
+      initRepo(template, seed.files);
+      seed.prepare(template);
+    });
+    afterAll(async () => {
+      if (template !== undefined) await removeFolder(template);
+    });
+  }
   const cleanups: Array<() => Promise<void>> = [];
   afterEach(async () => {
     for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
   });
-  return async ({ setUp = true, remote, files = {} } = {}) => {
+  return async ({ setUp = true, remote, files } = {}) => {
     const folder = await realpath(await mkdtemp(join(tmpdir(), "rerail-merge-assist-")));
+    cleanups.push(() => removeFolder(folder));
     const repo = join(folder, "repo");
-    mkdirSync(repo);
-    git(repo, "init", "-q", "-b", "main");
-    git(repo, "config", "user.name", "Alex Kim");
+    initRepo(repo, files, template);
     if (remote !== undefined) git(repo, "remote", "add", "origin", remote);
-    commit(repo, { "src/api/client.ts": "export const client = { get: (path: string) => fetch(path) };\n", ...files }, "start");
-    git(repo, "switch", "-q", "-c", "mine");
-    commit(repo, { "src/api/orders.ts": ORDERS_CLEAN }, "orders");
     const databasePath = join(folder, "rerail.sqlite");
     const database = openRerailDatabase(databasePath);
     const { repositoryKey } = recordCheckout(database, repo, "person");
@@ -152,7 +175,6 @@ export function mergeAssistWorkspaces(): (options?: { setUp?: boolean; remote?: 
       // The conflict hook's handlers run in the background: let them finish before the database closes.
       await Promise.all(services.map(service => service.settled()));
       database.$client.close();
-      await removeFolder(folder);
     });
     return {
       folder,
@@ -171,9 +193,10 @@ export function mergeAssistWorkspaces(): (options?: { setUp?: boolean; remote?: 
         services.push(service);
         return service;
       },
-      worktree: (name, { record = false } = {}) => {
+      worktree: (name, { record = false, existing = false } = {}) => {
         const path = join(folder, name);
-        git(repo, "worktree", "add", "-q", "-b", name, path, "main");
+        if (existing) git(repo, "worktree", "add", "-q", path, name);
+        else git(repo, "worktree", "add", "-q", "-b", name, path, "main");
         if (record) recordCheckout(database, path, "person");
         return path;
       },

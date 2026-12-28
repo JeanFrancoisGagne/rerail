@@ -10,8 +10,6 @@ import { withExperiments } from "../../support/environment/experiments.js";
 // Merge Assist is experimental: every test here runs with it on, as a daemon started with the variable does.
 withExperiments("MERGE_ASSIST");
 
-const workspace = mergeAssistWorkspaces();
-
 const MODEL = "src/api/model.ts";
 const GUIDE = "docs/guide.md";
 /** `export function model() {`, then 38 indented lines, then `}`: git names the function in a hunk's header. */
@@ -22,15 +20,19 @@ const BASE_FILES = { [MODEL]: lines(), [GUIDE]: lines() };
 /** Their change to line 20 of the model: the line, and five lines that build on it. */
 const SHARED = ["  const line20 = \"shared\";", ...Array.from({ length: 5 }, (_, index) => `  const shared${index} = line20;`)].join("\n");
 
-/**
- * A teammate's branch `jdoe-model` from main changing line 20 of the model (and building five lines on it) and of
- * the guide, committed, and this checkout's uncommitted edits two lines below both: one overlap in the model, and one
- * quiet overlap in the guide (it is docs).
- */
+const workspace = mergeAssistWorkspaces({
+  files: BASE_FILES,
+  prepare(repo) {
+    git(repo, "switch", "-q", "-c", "jdoe-model", "main");
+    commit(repo, { [MODEL]: lines({ 20: SHARED }), [GUIDE]: lines({ 20: "guide 20" }) }, "Share compiled matchers");
+    git(repo, "switch", "-q", "mine");
+  },
+});
+
+/** Our uncommitted edits two lines below theirs: one overlap in the model and a quiet one in the guide. */
 async function overlapping(options: { remote?: string } = {}): Promise<{ ws: Workspace; theirs: string }> {
-  const ws = await workspace({ ...options, files: BASE_FILES });
-  const theirs = ws.worktree("jdoe-model");
-  commit(theirs, { [MODEL]: lines({ 20: SHARED }), [GUIDE]: lines({ 20: "guide 20" }) }, "Share compiled matchers");
+  const ws = await workspace(options);
+  const theirs = ws.worktree("jdoe-model", { existing: true });
   writeFiles(ws.repo, { [MODEL]: lines({ 22: "  const line22 = \"cloned\";" }), [GUIDE]: lines({ 22: "guide 22" }) });
   return { ws, theirs };
 }
@@ -229,19 +231,19 @@ describe("which work is theirs", { timeout: 30_000 }, () => {
     expect(() => git(ws.repo, "merge-base", "--is-ancestor", "origin/jdoe-model", "origin/main")).toThrow();
     expect((await service.scan(ws.repo)).conflicts).toEqual([]);
   });
-  it("leaves out this branch's own pushed copy after an amend, with or without an upstream", async () => {
-    for (const upstream of [true, false]) {
-      const { ws } = await overlapping();
-      commit(ws.repo, { [MODEL]: lines({ 21: "  const line21 = 0;" }) }, "Mine, first take");
-      ws.push(ws.repo, "mine", { upstream });
-      writeFiles(ws.repo, { [MODEL]: lines({ 21: "  const line21 = 1;" }) });
-      git(ws.repo, "commit", "-q", "--amend", "-am", "Mine, second take");
-      const service = ws.service();
-      await service.setEnabled(ws.repo, true);
-      const theirs = (await service.scan(ws.repo)).conflicts.map(conflict => conflict.theirs.ref);
-      expect(theirs, `upstream: ${upstream}`).not.toContain("origin/mine");
-      expect(theirs, `upstream: ${upstream}`).toContain("jdoe-model");
-    }
+
+  it.each([true, false])("leaves out this branch's own pushed copy after an amend, upstream: %s", async upstream => {
+    // Git needs origin's fetch mapping to resolve mine@{upstream} when the branch tracks origin/mine.
+    const { ws } = await overlapping({ remote: "../origin.git" });
+    commit(ws.repo, { [MODEL]: lines({ 21: "  const line21 = 0;" }) }, "Mine, first take");
+    ws.push(ws.repo, "mine", { upstream });
+    writeFiles(ws.repo, { [MODEL]: lines({ 21: "  const line21 = 1;" }) });
+    git(ws.repo, "commit", "-q", "--amend", "-am", "Mine, second take");
+    const service = ws.service();
+    await service.setEnabled(ws.repo, true);
+    const theirs = (await service.scan(ws.repo)).conflicts.map(conflict => conflict.theirs.ref);
+    expect(theirs, `upstream: ${upstream}`).not.toContain("origin/mine");
+    expect(theirs, `upstream: ${upstream}`).toContain("jdoe-model");
   });
 
   it("leaves out the branch being rebased while HEAD is detached", async () => {
