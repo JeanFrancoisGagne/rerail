@@ -1,0 +1,4 @@
+build	900	-	nice -n 19 npm run build:js
+source	300	build	bash "$STEP_FILES/verify-source.sh" HEAD
+take-packs-spec	1800	source	SCENE_SCRIPT=py-take.mjs SCENE_REPS=3 nice -n 19 bash "$STEP_FILES/py-scene.sh" take-packs-spec take-packs-spec
+take-none-spec	1800	source	SCENE_SCRIPT=py-take.mjs SCENE_REPS=3 nice -n 19 bash "$STEP_FILES/py-scene.sh" take-none-spec take-none-spec
