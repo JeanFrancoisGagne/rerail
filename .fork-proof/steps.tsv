@@ -1,0 +1,4 @@
+build	900	-	bash "$STEP_FILES/verify-source.sh" HEAD && npm run build:js
+changed	600	build	bash "$STEP_FILES/verify-source.sh" HEAD && npx vitest run --maxWorkers=2 test/runtime/runtime/ledger-checkpoint.test.ts test/runtime/audit-control-polling.test.ts test/runtime/session-records-gitignore.test.ts test/cli/scrub-cli.test.ts --reporter=verbose
+quiet	600	build	bash "$STEP_FILES/verify-source.sh" HEAD && npx vitest run --maxWorkers=2 test/daemon/daemon-quiet-session.test.ts test/runtime/engine-service/engine-service-runtimes.test.ts test/engine/code-rule/code-rule-runtime-lifecycle.test.ts test/engine/storage/windows-acl.test.ts --reporter=verbose
+hotspots	300	build	npm run report:hotspots -- --branch --ref c833faeb91ba3c3d3104d7fdfc34eb98c303de60 --head HEAD
