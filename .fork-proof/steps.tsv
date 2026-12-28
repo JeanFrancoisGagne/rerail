@@ -1,0 +1,5 @@
+source	180	-	bash "$STEP_FILES/verify-source.sh" HEAD
+two-commits	900	source	node node_modules/vitest/vitest.mjs run test/engine/code-rule/bridge/git-and-sessions.test.ts -t 'first HEAD read falls between two commits' --maxWorkers=1 --retry=0 --repeats=24 --reporter=verbose
+build	1200	source	npm run build:js
+folders	3600	build	bash "$STEP_FILES/verify-source.sh" HEAD && node node_modules/vitest/vitest.mjs run test/engine/code-rule/bridge/ test/engine/code-rule/worktree-walks/ test/engine/code-rule/many-worktrees/ test/engine/git*.test.ts --maxWorkers="${STEP_JOBS:-2}" --reporter=default --reporter=json --outputFile.json="$STEP_OUT.json"
+final	180	source	bash "$STEP_FILES/verify-source.sh" HEAD
