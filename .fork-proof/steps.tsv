@@ -1,0 +1,23 @@
+setup	600	-	bash "$STEP_FILES/verify-source.sh" HEAD && npm run build:js > /dev/null && cp "$STEP_FILES/open-cost.test.ts" "$STEP_FILES/outside-git.test.ts" test/engine/code-rule/ && nproc
+count-main	420	setup	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" main.patch bash "$STEP_FILES/one.sh" main outside-git.test.ts
+count-head	420	setup	bash "$STEP_FILES/one.sh" head outside-git.test.ts
+main-01	420	setup	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" main.patch bash "$STEP_FILES/one.sh" main open-cost.test.ts
+head-01	420	setup	bash "$STEP_FILES/one.sh" head open-cost.test.ts
+head-02	420	setup	bash "$STEP_FILES/one.sh" head open-cost.test.ts
+main-02	420	setup	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" main.patch bash "$STEP_FILES/one.sh" main open-cost.test.ts
+main-03	420	setup	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" main.patch bash "$STEP_FILES/one.sh" main open-cost.test.ts
+head-03	420	setup	bash "$STEP_FILES/one.sh" head open-cost.test.ts
+head-04	420	setup	bash "$STEP_FILES/one.sh" head open-cost.test.ts
+main-04	420	setup	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" main.patch bash "$STEP_FILES/one.sh" main open-cost.test.ts
+main-05	420	setup	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" main.patch bash "$STEP_FILES/one.sh" main open-cost.test.ts
+head-05	420	setup	bash "$STEP_FILES/one.sh" head open-cost.test.ts
+head-06	420	setup	bash "$STEP_FILES/one.sh" head open-cost.test.ts
+main-06	420	setup	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" main.patch bash "$STEP_FILES/one.sh" main open-cost.test.ts
+main-07	420	setup	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" main.patch bash "$STEP_FILES/one.sh" main open-cost.test.ts
+head-07	420	setup	bash "$STEP_FILES/one.sh" head open-cost.test.ts
+head-08	420	setup	bash "$STEP_FILES/one.sh" head open-cost.test.ts
+main-08	420	setup	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" main.patch bash "$STEP_FILES/one.sh" main open-cost.test.ts
+main-09	420	setup	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" main.patch bash "$STEP_FILES/one.sh" main open-cost.test.ts
+head-09	420	setup	bash "$STEP_FILES/one.sh" head open-cost.test.ts
+head-10	420	setup	bash "$STEP_FILES/one.sh" head open-cost.test.ts
+main-10	420	setup	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" main.patch bash "$STEP_FILES/one.sh" main open-cost.test.ts
