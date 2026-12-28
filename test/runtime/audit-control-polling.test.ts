@@ -439,7 +439,8 @@ describe("The runtime's audit control polling", () => {
       const closing = second.closeSession("shared");
       expect(other.listAuditRequests("shared").find(request => request.id === queued.id)?.status).toBe("queued");
       await closing;
-      expect(running.get(id)?.status).toBe("running");
+      const { session } = recorded(databasePath, "shared", "start-shared");
+      expect({ session, scan: running.get(id)?.status }).toEqual({ session: { endedAt: null }, scan: "running" });
       running.finish(id, { status: "completed", violations: [], failures: [] });
       await vi.waitFor(() => {
         expect(other.listAuditRequests("shared").find(request => request.id === queued.id)?.status).toBe("completed");
