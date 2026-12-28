@@ -1,0 +1,9 @@
+build	900	-	bash "$STEP_FILES/verify-source.sh" HEAD && npm run build:js
+green	600	build	bash "$STEP_FILES/verify-source.sh" HEAD && npx vitest run --maxWorkers=2 test/runtime/runtime/ledger-checkpoint.test.ts test/runtime/audit-control-polling.test.ts test/runtime/session-records-gitignore.test.ts test/cli/scrub-cli.test.ts --reporter=verbose
+header	900	green	bash "$STEP_FILES/judge.sh" header 'reads through a missing' 166
+parent	900	green	bash "$STEP_FILES/judge.sh" parent 'starts the built worker' 272
+warn-before	900	green	bash "$STEP_FILES/judge.sh" before 'warns once for the session when the worker cannot replace the checkpoint and still closes' 290
+silent	900	green	bash "$STEP_FILES/judge.sh" silent 'warns once for the session when the worker cannot replace the checkpoint and still closes' 290
+main-replay	900	green	bash "$STEP_FILES/judge.sh" base 'parses only the ledger bytes' 139
+main-scrub	900	green	bash "$STEP_FILES/judge.sh" base 'clears a session checkpoint' 524 test/cli/scrub-cli.test.ts
+scrub	900	green	bash "$STEP_FILES/scrub.sh" compare
