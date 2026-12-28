@@ -1,0 +1,5 @@
+source	90	-	bash "$STEP_FILES/verify-source.sh" HEAD && bash "$STEP_FILES/verify-source.sh" 074b61cc6b6d9f6b21b06787513f198c0c52b160
+build	900	source	npm run build:js
+imp-head	3900	build	RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1 nice -n 19 npx vitest run --dir test --maxWorkers="$STEP_JOBS" $(<"$STEP_FILES/importers.txt") --reporter=default --reporter=json --outputFile.json="$STEP_OUT.json"
+imp-base	4200	imp-head	RERAIL_PACK_FIXTURES_IN_CONFORMANCE=1 bash "$STEP_FILES/probe-patch.sh" base.patch nice -n 19 npx vitest run --dir test --maxWorkers="$STEP_JOBS" $(<"$STEP_FILES/importers.txt") --reporter=default --reporter=json --outputFile.json="$STEP_OUT.json"
+final	90	build	bash "$STEP_FILES/verify-source.sh" HEAD && bash "$STEP_FILES/verify-source.sh" 074b61cc6b6d9f6b21b06787513f198c0c52b160
