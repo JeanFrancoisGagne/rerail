@@ -1,0 +1,338 @@
+diff --git a/test/runtime/merge-assist/conflicts.test.ts b/test/runtime/merge-assist/conflicts.test.ts
+index 99a587105f8..dbd9d407bf9 100644
+--- a/test/runtime/merge-assist/conflicts.test.ts
++++ b/test/runtime/merge-assist/conflicts.test.ts
+@@ -10,6 +10,8 @@ import { withExperiments } from "../../support/environment/experiments.js";
+ // Merge Assist is experimental: every test here runs with it on, as a daemon started with the variable does.
+ withExperiments("MERGE_ASSIST");
+ 
++const workspace = mergeAssistWorkspaces();
++
+ const MODEL = "src/api/model.ts";
+ const GUIDE = "docs/guide.md";
+ /** `export function model() {`, then 38 indented lines, then `}`: git names the function in a hunk's header. */
+@@ -20,19 +22,15 @@ const BASE_FILES = { [MODEL]: lines(), [GUIDE]: lines() };
+ /** Their change to line 20 of the model: the line, and five lines that build on it. */
+ const SHARED = ["  const line20 = \"shared\";", ...Array.from({ length: 5 }, (_, index) => `  const shared${index} = line20;`)].join("\n");
+ 
+-const workspace = mergeAssistWorkspaces({
+-  files: BASE_FILES,
+-  prepare(repo) {
+-    git(repo, "switch", "-q", "-c", "jdoe-model", "main");
+-    commit(repo, { [MODEL]: lines({ 20: SHARED }), [GUIDE]: lines({ 20: "guide 20" }) }, "Share compiled matchers");
+-    git(repo, "switch", "-q", "mine");
+-  },
+-});
+-
+-/** Our uncommitted edits two lines below theirs: one overlap in the model and a quiet one in the guide. */
++/**
++ * A teammate's branch `jdoe-model` from main changing line 20 of the model (and building five lines on it) and of
++ * the guide, committed, and this checkout's uncommitted edits two lines below both: one overlap in the model, and one
++ * quiet overlap in the guide (it is docs).
++ */
+ async function overlapping(options: { remote?: string } = {}): Promise<{ ws: Workspace; theirs: string }> {
+-  const ws = await workspace(options);
+-  const theirs = ws.worktree("jdoe-model", { existing: true });
++  const ws = await workspace({ ...options, files: BASE_FILES });
++  const theirs = ws.worktree("jdoe-model");
++  commit(theirs, { [MODEL]: lines({ 20: SHARED }), [GUIDE]: lines({ 20: "guide 20" }) }, "Share compiled matchers");
+   writeFiles(ws.repo, { [MODEL]: lines({ 22: "  const line22 = \"cloned\";" }), [GUIDE]: lines({ 22: "guide 22" }) });
+   return { ws, theirs };
+ }
+@@ -156,28 +154,20 @@ describe("in-flight conflicts", { timeout: 30_000 }, () => {
+     expect(await service.detectAfterEdit(ws.repo)).toBe(true);
+   });
+ 
+-  it("clears this checkout's conflicts and scans, dismissals included, when Merge Assist is turned off", async () => {
++  it("clears every checkout's conflicts and scans, dismissals included, when Merge Assist is turned off", async () => {
+     const { ws } = await overlapping();
+     const service = ws.service();
+     await service.setEnabled(ws.repo, true);
+     const { id } = modelConflict((await service.scan(ws.repo)).conflicts);
+     await service.dismissConflict(ws.repo, id);
+-
+-    expect(await service.setEnabled(ws.repo, false)).toMatchObject({ enabled: false, lastScan: null, conflicts: [] });
+-    await service.setEnabled(ws.repo, true);
+-    expect(modelConflict((await service.scan(ws.repo)).conflicts)).toMatchObject({ id, status: "open" });
+-  });
+-
+-  it("clears another checkout's conflicts and scan too when Merge Assist is turned off", async () => {
+-    const { ws } = await overlapping();
+-    const service = ws.service();
+-    await service.setEnabled(ws.repo, true);
+     const other = ws.worktree("mine-again", { record: true });
+     writeFiles(other, { [MODEL]: lines({ 22: "  const line22 = \"cloned\";" }) });
+     expect((await service.scan(other)).conflicts).not.toEqual([]);
+ 
+-    await service.setEnabled(ws.repo, false);
++    expect(await service.setEnabled(ws.repo, false)).toMatchObject({ enabled: false, lastScan: null, conflicts: [] });
+     expect(await service.status(other)).toMatchObject({ lastScan: null, conflicts: [] });
++    await service.setEnabled(ws.repo, true);
++    expect(modelConflict((await service.scan(ws.repo)).conflicts)).toMatchObject({ id, status: "open" });
+   });
+ 
+   it("tells a running session again of a conflict found again after Merge Assist was turned off and on", async () => {
+@@ -195,8 +185,7 @@ describe("in-flight conflicts", { timeout: 30_000 }, () => {
+ });
+ 
+ describe("which work is theirs", { timeout: 30_000 }, () => {
+-  /** Their branch in a worktree and pushed, with a pull request; this checkout's conflict with it is dismissed. */
+-  const dismissedPull = async () => {
++  it("is one peer per branch: a pull request, its worktree and remote-tracking branches are one conflict, whose id and dismissal hold when gh fails", async () => {
+     const { ws, theirs } = await overlapping({ remote: "https://github.com/acme/app.git" });
+     ws.push(theirs, "jdoe-model");
+     const pull: PullRequestSummary = {
+@@ -208,25 +197,20 @@ describe("which work is theirs", { timeout: 30_000 }, () => {
+     const service = ws.service({ github });
+     await service.setEnabled(ws.repo, true);
+     const models = async (): Promise<Conflict[]> => (await service.scan(ws.repo)).conflicts.filter(conflict => conflict.mine.location?.startsWith(MODEL) === true);
++
+     const [first, ...others] = await models();
+     expect(others).toEqual([]);
+     expect(first!.theirs).toMatchObject({ label: "PR #12", author: "jdoe" });
+     await service.dismissConflict(ws.repo, first!.id);
+-    return { ws, theirs, github, models, id: first!.id };
+-  };
+ 
+-  it("is one peer per branch: a pull request, its worktree and remote-tracking branches are one conflict, whose id and dismissal hold when gh fails", async () => {
+-    const { github, models, id } = await dismissedPull();
+-    // The same branch arrives as a branch.
++    // gh fails: the same branch arrives as a branch, and is the same conflict, still dismissed.
+     github.options.pullsError = true;
+-    expect(await models()).toEqual([expect.objectContaining({ id, status: "dismissed" })]);
+-  });
+-
+-  it("is one peer per branch that gained a commit its pull request's listing does not know yet: the same conflict, still dismissed", async () => {
+-    const { ws, theirs, models, id } = await dismissedPull();
++    expect(await models()).toEqual([expect.objectContaining({ id: first!.id, status: "dismissed" })]);
++    // The branch gained a commit the listing does not know yet: still one conflict.
++    github.options.pullsError = false;
+     commit(theirs, { "src/api/other.ts": "export {};\n" }, "More");
+     ws.push(theirs, "jdoe-model");
+-    expect(await models()).toEqual([expect.objectContaining({ id, status: "dismissed" })]);
++    expect(await models()).toEqual([expect.objectContaining({ id: first!.id, status: "dismissed" })]);
+   });
+ 
+   it("leaves out a branch whose work was squash-merged into the base and left behind", async () => {
+@@ -245,22 +229,19 @@ describe("which work is theirs", { timeout: 30_000 }, () => {
+     expect(() => git(ws.repo, "merge-base", "--is-ancestor", "origin/jdoe-model", "origin/main")).toThrow();
+     expect((await service.scan(ws.repo)).conflicts).toEqual([]);
+   });
+-
+-  it.each([
+-    { copy: "by its name", pushed: "mine", upstream: false },
+-    { copy: "by its upstream, pushed under another name", pushed: "mine-for-review", upstream: true },
+-  ])("leaves out this branch's own pushed copy after an amend, known $copy", async ({ pushed, upstream }) => {
+-    // Git needs origin's fetch mapping to resolve mine@{upstream} when the branch tracks a branch of origin.
+-    const { ws } = await overlapping({ remote: "../origin.git" });
+-    commit(ws.repo, { [MODEL]: lines({ 21: "  const line21 = 0;" }) }, "Mine, first take");
+-    ws.push(ws.repo, "mine", { as: pushed, upstream });
+-    writeFiles(ws.repo, { [MODEL]: lines({ 21: "  const line21 = 1;" }) });
+-    git(ws.repo, "commit", "-q", "--amend", "-am", "Mine, second take");
+-    const service = ws.service();
+-    await service.setEnabled(ws.repo, true);
+-    const theirs = (await service.scan(ws.repo)).conflicts.map(conflict => conflict.theirs.ref);
+-    expect(theirs).not.toContain(`origin/${pushed}`);
+-    expect(theirs).toContain("jdoe-model");
++  it("leaves out this branch's own pushed copy after an amend, with or without an upstream", async () => {
++    for (const upstream of [true, false]) {
++      const { ws } = await overlapping();
++      commit(ws.repo, { [MODEL]: lines({ 21: "  const line21 = 0;" }) }, "Mine, first take");
++      ws.push(ws.repo, "mine", { upstream });
++      writeFiles(ws.repo, { [MODEL]: lines({ 21: "  const line21 = 1;" }) });
++      git(ws.repo, "commit", "-q", "--amend", "-am", "Mine, second take");
++      const service = ws.service();
++      await service.setEnabled(ws.repo, true);
++      const theirs = (await service.scan(ws.repo)).conflicts.map(conflict => conflict.theirs.ref);
++      expect(theirs, `upstream: ${upstream}`).not.toContain("origin/mine");
++      expect(theirs, `upstream: ${upstream}`).toContain("jdoe-model");
++    }
+   });
+ 
+   it("leaves out the branch being rebased while HEAD is detached", async () => {
+@@ -317,19 +298,17 @@ describe("which work is still in flight", { timeout: 30_000 }, () => {
+     expect(await labels(await pushedOnly(GITHUB), new FakeGithub())).toEqual({ labels: [], problems: [] });
+   });
+ 
+-  it.each([
+-    {
+-      when: "gh is not signed in", github: { readiness: { state: "signed-out" as const, login: null, repository: "acme/app" } },
+-      why: "gh is not signed in to GitHub, so remote-tracking branches committed in the last 14 days were compared",
+-    },
+-    { when: "gh cannot list pull requests", github: { pullsError: true }, why: "Rerail could not list open pull requests (HTTP 502)" },
+-  ])("compares recent remote-tracking branches instead when $when, and says why", async ({ github, why }) => {
+-    expect(await labels(await pushedOnly(GITHUB), new FakeGithub(github))).toEqual({
+-      labels: ["origin/jdoe-model", "origin/jdoe-model"], problems: [expect.stringContaining(why)],
++  it("compares recent remote-tracking branches instead when pull requests could not be read, and says why", async () => {
++    const signedOut = new FakeGithub({ readiness: { state: "signed-out", login: null, repository: "acme/app" } });
++    expect(await labels(await pushedOnly(GITHUB), signedOut)).toEqual({
++      labels: ["origin/jdoe-model", "origin/jdoe-model"],
++      problems: [expect.stringContaining("gh is not signed in to GitHub, so remote-tracking branches committed in the last 14 days were compared")],
+     });
+-  });
+-
+-  it("compares recent remote-tracking branches off GitHub, where that is how it always reads: no problem", async () => {
++    expect(await labels(await pushedOnly(GITHUB), new FakeGithub({ pullsError: true }))).toEqual({
++      labels: ["origin/jdoe-model", "origin/jdoe-model"],
++      problems: [expect.stringContaining("Rerail could not list open pull requests (HTTP 502)")],
++    });
++    // Off GitHub, remote-tracking branches are how it always reads: no problem.
+     expect(await labels(await pushedOnly())).toEqual({ labels: ["origin/jdoe-model", "origin/jdoe-model"], problems: [] });
+   });
+ 
+@@ -339,15 +318,18 @@ describe("which work is still in flight", { timeout: 30_000 }, () => {
+     expect((await labels(ws)).labels).toEqual([]);
+   });
+ 
+-  it.each([
+-    { days: 15, pull: false, found: [] },
+-    { days: 13, pull: false, found: ["jdoe-model", "jdoe-model"] },
+-    { days: 15, pull: true, found: ["PR #12", "PR #12"] },
+-  ])("leaves out a branch last committed over 14 days ago, unless it has an open pull request: $days days, pull request $pull", async ({ days, pull, found }) => {
++  it("leaves out a branch last committed over 14 days ago, unless it has an open pull request", async () => {
+     const { ws, theirs } = await overlapping({ remote: GITHUB });
+-    const github = new FakeGithub(pull ? { pullRequests: [pullOf(12, git(theirs, "rev-parse", "HEAD"))] } : {});
+-    const service = ws.service({ github, now: () => Date.now() + days * DAY });
+-    await service.setEnabled(ws.repo, true);
+-    expect((await service.scan(ws.repo)).conflicts.map(conflict => conflict.theirs.label)).toEqual(found);
++    const github = new FakeGithub();
++    const later = (days: number) => ws.service({ github, now: () => Date.now() + days * DAY });
++    const scan = async (days: number): Promise<string[]> => {
++      const service = later(days);
++      await service.setEnabled(ws.repo, true);
++      return (await service.scan(ws.repo)).conflicts.filter(conflict => conflict.status === "open").map(conflict => conflict.theirs.label);
++    };
++    expect(await scan(15)).toEqual([]);
++    expect(await scan(13)).toEqual(["jdoe-model", "jdoe-model"]);
++    github.options.pullRequests = [pullOf(12, git(theirs, "rev-parse", "HEAD"))];
++    expect(await scan(15)).toEqual(["PR #12", "PR #12"]);
+   });
+ });
+diff --git a/test/support/merge-assist/workspace.ts b/test/support/merge-assist/workspace.ts
+index a9eb4c3db26..3b9bd94179d 100644
+--- a/test/support/merge-assist/workspace.ts
++++ b/test/support/merge-assist/workspace.ts
+@@ -1,13 +1,12 @@
+ /**
+  * Real Git repositories, a Rerail database, and a stand-in for `gh`, for Merge Assist's service-level tests. Nothing
+- * here reaches the network. A file can prepare common commits once. Only copy a plain repository: linked worktrees
+- * store absolute paths, and recording a checkout gives the repository its own identity. Both happen after the copy.
++ * here reaches the network.
+  */
+-import { cpSync, existsSync, mkdirSync } from "node:fs";
++import { existsSync, mkdirSync } from "node:fs";
+ import { mkdtemp, realpath } from "node:fs/promises";
+ import { tmpdir } from "node:os";
+ import { join } from "node:path";
+-import { afterAll, afterEach, beforeAll } from "vitest";
++import { afterEach } from "vitest";
+ import { removeFolder } from "../platform/remove-folder.js";
+ import {
+   openRerailDatabase,
+@@ -102,60 +101,38 @@ export interface Workspace {
+   readonly repositoryKey: string;
+   /** A Merge Assist over the workspace's database, with this `gh` stand-in. */
+   service(options?: { github?: GithubClient; now?: () => number; noteWaitMs?: number; answersOnce?: boolean }): MergeAssistRuntime;
+-  /** A linked worktree at `<folder>/<name>`, on a new branch from `main` or one already prepared. */
+-  worktree(name: string, options?: { record?: boolean; existing?: boolean }): string;
++  /** A linked worktree of the repository at `<folder>/<name>`, on a new branch from `main`. */
++  worktree(name: string, options?: { record?: boolean }): string;
+   /**
+    * Push `branch` from `checkout` (force: a rewritten branch replaces the pushed one) to the workspace's bare remote at
+    * `<folder>/origin.git`, then fetch every branch of it into the main checkout's `refs/remotes/origin/*`, pruning
+-   * the deleted ones. `as` names it otherwise there; with `upstream`, the main checkout's local `branch` tracks that copy.
++   * the deleted ones; with `upstream`, the main checkout's local `branch` tracks `origin/<branch>`.
+    */
+-  push(checkout: string, branch: string, options?: { as?: string; upstream?: boolean }): void;
++  push(checkout: string, branch: string, options?: { upstream?: boolean }): void;
+   /** Delete `branch` from the bare remote and prune it from the main checkout's remote-tracking branches. */
+   deleteRemoteBranch(branch: string): void;
+ }
+ 
+-function initRepo(repo: string, files: Record<string, string> | undefined, template?: string): void {
+-  if (template !== undefined && files === undefined) {
+-    cpSync(template, repo, { recursive: true });
+-    return;
+-  }
+-  mkdirSync(repo, { recursive: true });
+-  git(repo, "init", "-q", "-b", "main");
+-  git(repo, "config", "user.name", "Alex Kim");
+-  commit(repo, { "src/api/client.ts": "export const client = { get: (path: string) => fetch(path) };\n", ...files }, "start");
+-  git(repo, "switch", "-q", "-c", "mine");
+-  commit(repo, { "src/api/orders.ts": ORDERS_CLEAN }, "orders");
+-}
+-
+-type WorkspaceOptions = { setUp?: boolean; remote?: string; files?: Record<string, string> };
+-
+ /**
+  * A fresh workspace per call, removed after the test: a repository with a commit on `main`, the main checkout on a
+  * branch `mine` with a commit of its own (`src/api/orders.ts`), recorded, set up and started (unless `setUp` is false:
+- * then only started), with Merge Assist off. Passing `files` for one call starts it from scratch instead of the template.
++ * then only started), with Merge Assist off.
+  */
+-export function mergeAssistWorkspaces(seed?: { files: Record<string, string>; prepare(repo: string): void }): (options?: WorkspaceOptions) => Promise<Workspace> {
+-  let template: string | undefined;
+-  if (seed !== undefined) {
+-    beforeAll(async () => {
+-      template = await mkdtemp(join(tmpdir(), "rerail-merge-assist-template-"));
+-      initRepo(template, seed.files);
+-      seed.prepare(template);
+-    });
+-    afterAll(async () => {
+-      if (template !== undefined) await removeFolder(template);
+-    });
+-  }
++export function mergeAssistWorkspaces(): (options?: { setUp?: boolean; remote?: string; files?: Record<string, string> }) => Promise<Workspace> {
+   const cleanups: Array<() => Promise<void>> = [];
+   afterEach(async () => {
+     for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+   });
+-  return async ({ setUp = true, remote, files } = {}) => {
++  return async ({ setUp = true, remote, files = {} } = {}) => {
+     const folder = await realpath(await mkdtemp(join(tmpdir(), "rerail-merge-assist-")));
+-    cleanups.push(() => removeFolder(folder));
+     const repo = join(folder, "repo");
+-    initRepo(repo, files, template);
++    mkdirSync(repo);
++    git(repo, "init", "-q", "-b", "main");
++    git(repo, "config", "user.name", "Alex Kim");
+     if (remote !== undefined) git(repo, "remote", "add", "origin", remote);
++    commit(repo, { "src/api/client.ts": "export const client = { get: (path: string) => fetch(path) };\n", ...files }, "start");
++    git(repo, "switch", "-q", "-c", "mine");
++    commit(repo, { "src/api/orders.ts": ORDERS_CLEAN }, "orders");
+     const databasePath = join(folder, "rerail.sqlite");
+     const database = openRerailDatabase(databasePath);
+     const { repositoryKey } = recordCheckout(database, repo, "person");
+@@ -175,6 +152,7 @@ export function mergeAssistWorkspaces(seed?: { files: Record<string, string>; pr
+       // The conflict hook's handlers run in the background: let them finish before the database closes.
+       await Promise.all(services.map(service => service.settled()));
+       database.$client.close();
++      await removeFolder(folder);
+     });
+     return {
+       folder,
+@@ -193,19 +171,18 @@ export function mergeAssistWorkspaces(seed?: { files: Record<string, string>; pr
+         services.push(service);
+         return service;
+       },
+-      worktree: (name, { record = false, existing = false } = {}) => {
++      worktree: (name, { record = false } = {}) => {
+         const path = join(folder, name);
+-        if (existing) git(repo, "worktree", "add", "-q", path, name);
+-        else git(repo, "worktree", "add", "-q", "-b", name, path, "main");
++        git(repo, "worktree", "add", "-q", "-b", name, path, "main");
+         if (record) recordCheckout(database, path, "person");
+         return path;
+       },
+-      push: (checkout, branch, { as = branch, upstream = false } = {}) => {
+-        git(checkout, "push", "-q", "--force", bareRemote(), `refs/heads/${branch}:refs/heads/${as}`);
++      push: (checkout, branch, { upstream = false } = {}) => {
++        git(checkout, "push", "-q", "--force", bareRemote(), `refs/heads/${branch}:refs/heads/${branch}`);
+         fetchRemote();
+         if (upstream) {
+           git(repo, "config", `branch.${branch}.remote`, "origin");
+-          git(repo, "config", `branch.${branch}.merge`, `refs/heads/${as}`);
++          git(repo, "config", `branch.${branch}.merge`, `refs/heads/${branch}`);
+         }
+       },
+       deleteRemoteBranch: branch => {

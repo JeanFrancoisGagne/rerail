@@ -1,0 +1,11 @@
+--- a/src/runtime/merge-assist/conflict-detect.ts
++++ b/src/runtime/merge-assist/conflict-detect.ts
+@@ -301,7 +301,7 @@
+   const [opened, listed] = await Promise.all([pullRefs(root, view, pulls, context.login ?? null), branchRefs(root, view, context.pulls === null)]);
+   const keys = new Set(view.own);
+   const shas = new Set<string>();
+-  const kept = [...opened, ...(listed ?? []).filter(ref => !stale(ref, open, now))].filter(ref => {
++  const kept = [...opened, ...(listed ?? []).filter(ref => !stale(ref, open, now))].reverse().filter(ref => {
+     if (keys.has(ref.key) || shas.has(ref.sha)) return false;
+     keys.add(ref.key);
+     shas.add(ref.sha);

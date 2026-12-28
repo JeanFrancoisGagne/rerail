@@ -1,0 +1,11 @@
+--- a/src/runtime/merge-assist/conflict-detect.ts
++++ b/src/runtime/merge-assist/conflict-detect.ts
+@@ -469,7 +469,7 @@
+   const question = overlapQuestion(file, anchor);
+   const mine = await mySide(pass, file, overlap.ours);
+   const theirs = await theirSide(pass, ref, tip, own, overlap);
+-  const symbol = enclosingSymbol(overlap.theirs);
++  const symbol = null;
+   const id = conflictId(question, ref.key);
+   const conflict: Conflict = {
+     id, kind: "overlap", status: "open", shortId: shortConflictId(id), quiet: quietFiles([file]), question,

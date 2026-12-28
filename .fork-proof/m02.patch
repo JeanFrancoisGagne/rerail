@@ -1,0 +1,11 @@
+--- a/src/runtime/merge-assist/notes.ts
++++ b/src/runtime/merge-assist/notes.ts
+@@ -61,7 +61,7 @@
+ 
+ /** The open conflicts the session and the person hear about: every one but the quiet ones (those stay on the page and in the CLI). */
+ function surfacedConflicts(db: StateQueries, checkoutPath: string): StoredConflict[] {
+-  return readConflicts(db, checkoutPath).filter(({ conflict }) => conflict.status === "open" && !conflict.quiet);
++  return readConflicts(db, checkoutPath).filter(({ conflict }) => conflict.status === "open");
+ }
+ 
+ /** What the person's conflict hook command added for the agent, when it answered. */

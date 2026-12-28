@@ -1,0 +1,11 @@
+--- a/src/engine/merge-assist/overlap.ts
++++ b/src/engine/merge-assist/overlap.ts
+@@ -148,7 +148,7 @@
+  * A diff's options: no colour, no external diff or textconv program (a repository's config would choose them), no
+  * renames, and no hunks joined across unchanged lines (`diff.interHunkContext`).
+  */
+-const DIFF_ARGS = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--inter-hunk-context=0"] as const;
++const DIFF_ARGS = ["diff", "--no-color", "--no-ext-diff", "--no-renames", "--inter-hunk-context=0"] as const;
+ /** Paths one `git diff` names on its command line: far below any system's argument limit. */
+ const PATHS_PER_DIFF = 200;
+ 

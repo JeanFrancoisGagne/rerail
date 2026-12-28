@@ -1,0 +1,31 @@
+green	360	-	bash "$STEP_FILES/verify-source.sh" HEAD && nice -n 19 node_modules/.bin/vitest run --maxWorkers=1 --reporter=default --reporter=json --outputFile.json="$STEP_OUT.json" test/runtime/merge-assist/conflicts.test.ts
+m01	360	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" m01.patch bash "$STEP_FILES/judge-mutant.sh" 'finds overlapping work on a scan' 57 && bash "$STEP_FILES/verify-source.sh" HEAD
+m02	360	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" m02.patch bash "$STEP_FILES/judge-mutant.sh" 'tells each session' 81 && bash "$STEP_FILES/verify-source.sh" HEAD
+m03	360	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" m03.patch bash "$STEP_FILES/judge-mutant.sh" 'dismisses an open conflict' 109 && bash "$STEP_FILES/verify-source.sh" HEAD
+m04	360	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" m04.patch bash "$STEP_FILES/judge-mutant.sh" 'refuses to dismiss twice' 126 && bash "$STEP_FILES/verify-source.sh" HEAD
+m05	360	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" m05.patch bash "$STEP_FILES/judge-mutant.sh" 'never dismisses another' 140 && bash "$STEP_FILES/verify-source.sh" HEAD
+m06	360	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" m06.patch bash "$STEP_FILES/judge-mutant.sh" 'finds conflicts after edits' 156 && bash "$STEP_FILES/verify-source.sh" HEAD
+m07	360	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" m07.patch bash "$STEP_FILES/judge-mutant.sh" 'clears this checkout' 166 && bash "$STEP_FILES/verify-source.sh" HEAD
+m07b	360	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" m07.patch bash "$STEP_FILES/judge-mutant.sh" 'clears another checkout' 180 && bash "$STEP_FILES/verify-source.sh" HEAD
+m08	360	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" m08.patch bash "$STEP_FILES/judge-mutant.sh" 'tells a running session again' 193 && bash "$STEP_FILES/verify-source.sh" HEAD
+m09	360	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" m09.patch bash "$STEP_FILES/judge-mutant.sh" 'is one peer per branch: a pull request' 213 && bash "$STEP_FILES/verify-source.sh" HEAD
+m09b	360	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" m09.patch bash "$STEP_FILES/judge-mutant.sh" 'is one peer per branch that gained' 213 && bash "$STEP_FILES/verify-source.sh" HEAD
+m10	360	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" m10.patch bash "$STEP_FILES/judge-mutant.sh" 'work was squash-merged' 246 && bash "$STEP_FILES/verify-source.sh" HEAD
+m11	360	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" m11.patch bash "$STEP_FILES/judge-mutant.sh" 'known by its upstream' 262 && bash "$STEP_FILES/verify-source.sh" HEAD
+m12	360	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" m12.patch bash "$STEP_FILES/judge-mutant.sh" 'known by its name' 262 && bash "$STEP_FILES/verify-source.sh" HEAD
+m13	360	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" m13.patch bash "$STEP_FILES/judge-mutant.sh" 'being rebased while HEAD is detached' 279 && bash "$STEP_FILES/verify-source.sh" HEAD
+m14	360	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" m14.patch bash "$STEP_FILES/judge-mutant.sh" 'runs no textconv program' 291 && bash "$STEP_FILES/verify-source.sh" HEAD
+m15	360	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" m15.patch bash "$STEP_FILES/judge-mutant.sh" 'compares branches checked out' 317 && bash "$STEP_FILES/verify-source.sh" HEAD
+m16	360	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" m16.patch bash "$STEP_FILES/judge-mutant.sh" 'gh is not signed in' 327 && bash "$STEP_FILES/verify-source.sh" HEAD
+m17	360	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" m17.patch bash "$STEP_FILES/judge-mutant.sh" 'never compares a local branch' 339 && bash "$STEP_FILES/verify-source.sh" HEAD
+m18	360	green	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" m18.patch bash "$STEP_FILES/judge-mutant.sh" '15 days, pull request false' 351 && bash "$STEP_FILES/verify-source.sh" HEAD
+count-head	360	-	bash "$STEP_FILES/verify-source.sh" HEAD && bash "$STEP_FILES/case.sh"
+count-base	360	count-head	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" base.patch bash "$STEP_FILES/case.sh" && bash "$STEP_FILES/verify-source.sh" HEAD && git diff --exit-code HEAD -- test
+file-head1	650	-	bash "$STEP_FILES/verify-source.sh" HEAD && bash "$STEP_FILES/timing.sh" test/runtime/merge-assist/conflicts.test.ts
+file-base1	650	file-head1	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" base.patch bash "$STEP_FILES/timing.sh" test/runtime/merge-assist/conflicts.test.ts && bash "$STEP_FILES/verify-source.sh" HEAD && git diff --exit-code HEAD -- test
+file-head2	650	-	bash "$STEP_FILES/verify-source.sh" HEAD && bash "$STEP_FILES/timing.sh" test/runtime/merge-assist/conflicts.test.ts
+file-base2	650	file-head1	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" base.patch bash "$STEP_FILES/timing.sh" test/runtime/merge-assist/conflicts.test.ts && bash "$STEP_FILES/verify-source.sh" HEAD && git diff --exit-code HEAD -- test
+file-head3	650	-	bash "$STEP_FILES/verify-source.sh" HEAD && bash "$STEP_FILES/timing.sh" test/runtime/merge-assist/conflicts.test.ts
+file-base3	650	file-head1	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" base.patch bash "$STEP_FILES/timing.sh" test/runtime/merge-assist/conflicts.test.ts && bash "$STEP_FILES/verify-source.sh" HEAD && git diff --exit-code HEAD -- test
+build	900	-	bash "$STEP_FILES/verify-source.sh" HEAD && nice -n 19 npm run build:js
+imp-head	1200	build	bash "$STEP_FILES/verify-source.sh" HEAD && nice -n 19 node_modules/.bin/vitest run --maxWorkers=2 --reporter=default --reporter=json --outputFile.json="$STEP_OUT.json" $(cat "$STEP_FILES/importers.txt")

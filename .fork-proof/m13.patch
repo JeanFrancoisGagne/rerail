@@ -1,0 +1,11 @@
+--- a/src/runtime/merge-assist/conflict-detect.ts
++++ b/src/runtime/merge-assist/conflict-detect.ts
+@@ -153,7 +153,7 @@
+   const branch = checkedOut ?? await branchBeingRebased(root);
+   if (branch === null) return { checkedOut, branch, own: new Set() };
+   const upstream = await upstreamOf(root, branch);
+-  return { checkedOut, branch, own: new Set(upstream === null ? [branch] : [branch, branchKey(upstream)]) };
++  return { checkedOut, branch: checkedOut, own: new Set(upstream === null ? [branch] : [branch, branchKey(upstream)]) };
+ }
+ 
+ /** This checkout's side, or why it has none: no commit or base branch, or a base that shares no history with it. */

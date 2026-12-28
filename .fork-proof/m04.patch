@@ -1,0 +1,11 @@
+--- a/src/runtime/merge-assist/service.ts
++++ b/src/runtime/merge-assist/service.ts
+@@ -560,7 +560,7 @@
+       const before = readConflicts(tx, root);
+       const stored = before.find(entry => entry.conflict.id === conflictId);
+       if (stored === undefined) throw new MergeAssistError("not-found", `This checkout has no conflict ${conflictId}.`);
+-      if (stored.conflict.status !== "open") throw new MergeAssistError("invalid-state", `Conflict ${conflictId} is already dismissed.`);
++      if (stored.conflict.status !== "open") throw new MergeAssistError("not-found", `Conflict ${conflictId} is already dismissed.`);
+       const entry = dismissedConflict(stored, name, this.#now());
+       replaceConflict(tx, root, entry, this.#now());
+       return this.#handed(tx, root, before, [{ event: "closed", conflict: entry }]);
