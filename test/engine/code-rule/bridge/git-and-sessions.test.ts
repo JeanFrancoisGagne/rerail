@@ -611,6 +611,27 @@ describe("CodeRuleBridge and Git's own writes", () => {
     ]);
   });
 
+  it("audits an edit when the first HEAD read falls between two commits of the same command", async () => {
+    const root = await workspace();
+    git(root, "init", "--quiet");
+    git(root, "config", "core.autocrlf", "false");
+    const file = join(root, "src", "a.py");
+    await writeFile(file, "old\n");
+    await awaitClockAfter(file);
+    const { bridge, auditGeneratedEdits } = await opened(root);
+    const input = { command: "./commit.sh" };
+    await bridge.begin("writer", effectOf("shell", input), input);
+    await writeFile(file, "old\nmine\n");
+    git(root, "add", "src/a.py");
+    git(root, "commit", "-qm", "first");
+    await shell(bridge, () => undefined);
+    git(root, "commit", "--allow-empty", "-qm", "second");
+    await bridge.finish("writer");
+    expect(auditGeneratedEdits.mock.calls.map(auditBatch)).toEqual([
+      { attributed: writtenBy("session-1"), mode: undefined, edits: [{ path: "src/a.py", language: "python", previousText: "old\n", generatedText: "old\nmine\n" }] },
+    ]);
+  });
+
   // Another command's result sees the incoming file while the edit still waits for its writer.
   it.each([
     ["merge", "before", mergeCommit, "old\nours\n"],
