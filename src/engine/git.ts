@@ -2019,8 +2019,8 @@ export interface FirstSightListing {
   /**
    * What the listings say of each file against the commit `head` (`HeadListing`). Undefined when any listing failed,
    * ran past its time limit or passed `MAX_LISTED_PATH_BYTES`, without `head`, and unless `HEAD`'s newest move is
-   * known to be no commit (`headNewestMove`): a commit may hold what a command wrote, and a reflog Git could not read
-   * does not say. `ls-files -v` prints the whole index under that bound (64 MiB, about a million paths), so the checkout
+   * known to be no commit and no step of a rebase (`headNewestMove`): either may hold what a command wrote, and a reflog
+   * Git could not read does not say. `ls-files -v` prints the whole index under that bound (64 MiB, about a million paths), so the checkout
    * of a larger index goes to Git's reading.
    */
   readonly byHead: HeadListing | undefined;
