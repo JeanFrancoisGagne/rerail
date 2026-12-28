@@ -1,0 +1,5 @@
+source	180	-	bash "$STEP_FILES/verify-source.sh" HEAD
+start	360	source	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" case.patch node node_modules/vitest/vitest.mjs run test/engine/code-rule/bridge/git-and-sessions.test.ts --maxWorkers=1 -t 'first HEAD read falls between two commits' --reporter=verbose
+restored	180	source	bash "$STEP_FILES/verify-source.sh" HEAD
+main	360	restored	PROBE_BUILD=true bash "$STEP_FILES/probe-patch.sh" main.patch node node_modules/vitest/vitest.mjs run test/engine/code-rule/bridge/git-and-sessions.test.ts --maxWorkers=1 -t 'first HEAD read falls between two commits' --reporter=verbose
+final	180	restored	bash "$STEP_FILES/verify-source.sh" HEAD
