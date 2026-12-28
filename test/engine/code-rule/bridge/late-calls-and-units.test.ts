@@ -658,6 +658,7 @@ describe("ToolCallWindows", () => {
     opening.finish("shell", 5);
     const after = ToolCallWindows.position;
     reader.takeFrom(opening);
+    reader.begin("edit", 5); // Put `after` in the past so it tests the finished command's end.
     expect([before, during, after].map(at => reader.commandAt(at))).toEqual([false, true, false]);
   });
 

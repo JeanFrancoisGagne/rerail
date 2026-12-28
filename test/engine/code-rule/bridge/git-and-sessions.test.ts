@@ -247,9 +247,10 @@ describe("CodeRuleBridge and Git's own writes", () => {
     expect(auditGeneratedEdits).not.toHaveBeenCalled();
   });
 
-  it("keeps auditing a file written and committed in one command, against the tree before the commit", async () => {
+  it("keeps auditing a file written and committed in one command after Git rewrites the HEAD log", async () => {
     const root = await twoBranches();
     const { bridge, auditGeneratedEdits } = await opened(root);
+    git(root, "reflog", "expire", "--all");
     await shell(bridge, async () => {
       await writeFile(join(root, "src", "a.py"), "old\nmine\n");
       git(root, "commit", "--quiet", "-am", "mine");
@@ -261,11 +262,13 @@ describe("CodeRuleBridge and Git's own writes", () => {
 
   // The file holds `HEAD`'s blob, as one the switch wrote would, but the branch's tip the switch wrote has no such file.
   it.each([
-    ["a switch", ["switch", "--quiet", "other"]],
-    ["a switch to a new branch", ["switch", "--quiet", "-c", "mine", "other"]],
-  ])("audits a file written and committed in the command that made %s", async (_name, command) => {
+    ["a switch", ["switch", "--quiet", "other"], false],
+    ["a switch to a new branch after a reflog rewrite", ["switch", "--quiet", "-c", "mine", "other"], true],
+  ])("audits a file written and committed in the command that made %s", async (_name, command, rewrite) => {
     const root = await twoBranches();
     const { bridge, auditGeneratedEdits } = await opened(root);
+    // The oldest visit to main would put the earlier commit on other inside this command.
+    if (rewrite) git(root, "reflog", "expire", "--all");
     await shell(bridge, async () => {
       git(root, ...command);
       await writeFile(join(root, "src", "mine.py"), "violation\nmine\n");
