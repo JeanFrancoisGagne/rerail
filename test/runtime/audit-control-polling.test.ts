@@ -5,7 +5,7 @@ import Database from "better-sqlite3";
 import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
-import { auditSettings, audits, codeRuleSchema, NativeCodeRuleEnforcer, openRerailDatabase, recordCheckout, SqliteAuditControlStore } from "../../src/engine/index.js";
+import { auditSettings, audits, codeRuleSchema, NativeCodeRuleEnforcer, openRerailDatabase, recordCheckout, SqliteAuditControlStore, SqliteAuditStore } from "../../src/engine/index.js";
 import { RerailRuntime, type RerailRuntimeOptions } from "../../src/runtime/runtime.js";
 import { openRuntimeDatabase, SqliteSessionStore } from "../../src/runtime/session-store.js";
 import { temporaryDirectories, testEmbedder } from "../support/hook-events.js";
@@ -420,6 +420,7 @@ describe("The runtime's audit control polling", () => {
       createAuditor: options => new NativeCodeRuleEnforcer(catalog(), options),
     });
     const other = new SqliteAuditControlStore(databasePath);
+    const running = new SqliteAuditStore(databasePath);
     const holder = new Database(databasePath);
     const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
     try {
@@ -429,10 +430,17 @@ describe("The runtime's audit control polling", () => {
       holder.exec("ROLLBACK");
       // Both claims are made in one pass of this thread once the record writer's wait finds the lock free.
       await vi.waitFor(() => expect(ownerRow(databasePath, "shared")).toMatchObject({ active: 1 }), { timeout: 10_000, interval: 20 });
+      // The owner can already be running a scan by the time the refused runtime closes.
+      const id = running.start({
+        sessionId: "shared", workspaceRoot: root, scope: "repository", mode: "log",
+        revision: 0, catalogRevision: "test", ruleRevisions: [], paths: [],
+      });
       const queued = await other.requestAudit("shared", { scope: "repository" });
       const closing = second.closeSession("shared");
       expect(other.listAuditRequests("shared").find(request => request.id === queued.id)?.status).toBe("queued");
       await closing;
+      expect(running.get(id)?.status).toBe("running");
+      running.finish(id, { status: "completed", violations: [], failures: [] });
       await vi.waitFor(() => {
         expect(other.listAuditRequests("shared").find(request => request.id === queued.id)?.status).toBe("completed");
       }, { timeout: 10_000, interval: 50 });
@@ -443,6 +451,7 @@ describe("The runtime's audit control polling", () => {
     } finally {
       if (holder.inTransaction) holder.exec("ROLLBACK");
       holder.close();
+      running.close();
       other.close();
       await second.dispose();
       await owner.dispose();
