@@ -1802,7 +1802,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.proof_commit }}
-          fetch-depth: 1
+          # The whole history: a table's row may compare the branch with main (report:hotspots -- --branch).
+          fetch-depth: 0
           persist-credentials: false
 
       - id: verify
