@@ -18,7 +18,7 @@ import {
 } from "../../../src/engine/index.js";
 import { runProgram } from "../../support/processes/run-program.js";
 import { addRepository, codeRule, conversation, temporaryDatabase, temporaryDirectory } from "../../support/rule-configuration-builders.js";
-import { restoreMigrationFiles } from "../../support/upgrade/migration-backup.js";
+import { filesHolding, restoreMigrationFiles } from "../../support/upgrade/migration-backup.js";
 
 function git(cwd: string, ...args: string[]): string {
   return runProgram("git", ["-c", "user.name=Rerail", "-c", "user.email=rerail@local", ...args], { cwd }).trim();
@@ -78,7 +78,11 @@ describe("personal-rules step", () => {
   it.each(["update", "migrate --apply"])("the personal-rules step of rerail %s saves the first rule for restore without copying sessions", async command => {
     const db = await temporaryDatabase();
     const home = dirname(db.$client.name);
-    db.run(sql`INSERT INTO sessions (session_id, host, cwd, started_at, ended_at) VALUES ('past', 'omp', ${home}, 1, 2)`);
+    const sessionId = "session-before-the-first-export";
+    db.run(sql`INSERT INTO sessions (session_id, host, cwd, started_at, ended_at) VALUES (${sessionId}, 'omp', ${home}, 1, 2)`);
+    // Even a plain file copy must contain the session, not just the write-ahead log.
+    db.$client.pragma("wal_checkpoint(TRUNCATE)");
+    expect(filesHolding(home, sessionId)).toContain(RERAIL_DATABASE_FILE);
     upsertLibraryRule(db, loadRuleCatalog(home), codeRule("local:no-print"), "code");
     const before = getLibraryRule(db, "local:no-print");
     if (command === "update") await migrateLibraryRulesOnRefresh(home);
@@ -86,6 +90,7 @@ describe("personal-rules step", () => {
 
     expect(existsSync(join(home, "rules.json"))).toBe(true);
     const backup = onlyRuleBackup(home);
+    expect(filesHolding(backup, sessionId)).toEqual([]);
     const rows = JSON.parse(readFileSync(join(backup, "personal-rules.json"), "utf8"));
     const [saved] = rows["local:no-print"];
     expect(saved.record).toBeNull();

@@ -10,6 +10,7 @@ import {
 import { SqliteSessionStore } from "../../src/runtime/index.js";
 import { addRepository, codeRule, REPOSITORY, temporaryDatabase, temporaryDirectory } from "../support/rule-configuration-builders.js";
 import { compatibleControl } from "../support/upgrade/compatible-controls.js";
+import { filesHolding } from "../support/upgrade/migration-backup.js";
 
 function onlyBackup(home: string): string {
   const backups = join(home, "backups");
@@ -292,9 +293,7 @@ describe("the daemon's personal rules", () => {
       }
       const backup = onlyBackup(home);
       expect(readdirSync(backup).sort()).toEqual(["backup.json", "files", "personal-rules.json"]);
-      for (const entry of readdirSync(backup, { recursive: true, withFileTypes: true })) {
-        if (entry.isFile()) expect(readFileSync(join(entry.parentPath, entry.name)).includes(sessionId), entry.name).toBe(false);
-      }
+      expect(filesHolding(backup, sessionId)).toEqual([]);
       expect(JSON.parse(readFileSync(join(backup, "backup.json"), "utf8"))).toEqual({
         files: [{ original: join(home, "rules.json"), copy: null }, { original: file, copy: null }],
         database: null,
