@@ -1,0 +1,59 @@
+diff --git a/src/engine/code-rule/code-rule-bridge.ts b/src/engine/code-rule/code-rule-bridge.ts
+index f939d20..b2c28e8 100644
+--- a/src/engine/code-rule/code-rule-bridge.ts
++++ b/src/engine/code-rule/code-rule-bridge.ts
+@@ -1,5 +1,5 @@
+ import { createHash, randomBytes } from "node:crypto";
+-import { type BigIntStats, constants, type Dirent, statSync } from "node:fs";
++import { type BigIntStats, constants, type Dirent, lstatSync, statSync } from "node:fs";
+ import { access, type FileHandle, lstat, mkdtemp, open, opendir, realpath, stat, unlink } from "node:fs/promises";
+ import { tmpdir } from "node:os";
+ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+@@ -710,10 +710,15 @@ function baselineStamp(walk: SourceWalk, after: number, undated: (at: number) =>
+  * read of it (`stamp`: a walk's look, or a late reread's stat). Undefined where that stamp holds, for a file read with
+  * no stamp, and for one that cannot be looked at now (gone): its time stands as read.
+  */
+-async function changedSinceRead(absolute: string, stamp: string | undefined): Promise<number | undefined> {
++function changedSinceRead(absolute: string, stamp: string | undefined): number | undefined {
+   if (stamp === undefined) return undefined;
+-  const now = await lookAt(absolute).then(fileStamp, () => undefined);
+-  return now === undefined || now === stamp ? undefined : stampTime(now);
++  let now: string | undefined;
++  try {
++    now = fileStamp(new FoundEntry(lstatSync(absolute, { bigint: true })));
++  } catch {
++    return undefined;
++  }
++  return now === stamp ? undefined : stampTime(now);
+ }
+ /**
+  * Whether a walk read other bytes than `previous`, the observation of the file it compares with (the session's last, or
+@@ -5732,22 +5737,15 @@ export class CodeRuleBridge {
+   async #claimsOn(root: string, change: ObservedChange, observed: ObservedSource | undefined, checkoutOf: (folder: string) => string): Promise<Claims> {
+     const claims = this.#claimsAt(change, checkoutOf);
+     if (claims.agents.length === 0 || change.since !== undefined) return claims;
+-    const changedAt = await this.#savedBeforeRead(root, change.path, observed);
+-    return changedAt === undefined ? claims : this.#claimsAt({ ...change, stamp: changedAt }, checkoutOf);
++    const changedAt = changedSinceRead(change.path, observed?.stamp);
++    const holds = changedAt !== undefined && await this.#stillHolds(root, change.path, observed);
++    return holds ? this.#claimsAt({ ...change, stamp: changedAt }, checkoutOf) : claims;
+   }
+ 
+-  /**
+-   * When the file at `absolute`, observed as `observed`, last changed, where its times moved since the stat that stamped
+-   * what was read of it (`changedSinceRead`) though it still holds the bytes read: those bytes may have been saved after
+-   * that stat. Undefined where the stamp holds, and where the file holds other bytes now or cannot be read: a save after
+-   * the read, which leaves what was read dated as it was. The observation keeps the stamp of the look, so the next walk
+-   * reads the file again and asks who wrote what it finds at that file's own time.
+-   */
+-  async #savedBeforeRead(root: string, absolute: string, observed: ObservedSource | undefined): Promise<number | undefined> {
+-    const changedAt = await changedSinceRead(absolute, observed?.stamp);
+-    if (changedAt === undefined) return undefined;
++  /** Whether the file at `absolute` still holds the bytes it was observed with (`observed`): not where it cannot be read. */
++  async #stillHolds(root: string, absolute: string, observed: ObservedSource | undefined): Promise<boolean> {
+     const now = await this.#readSource(root, absolute);
+-    return now?.digest !== undefined && now.digest === observed?.digest ? changedAt : undefined;
++    return now?.digest !== undefined && now.digest === observed?.digest;
+   }
+ 
+   /** The repository's claims on `change`, a program's declared writers at its stamp among them (none with no stamp of its own). */
