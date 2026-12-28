@@ -208,9 +208,25 @@ describe("a walk of the other worktrees with change notices", () => {
     stats.length = 0;
     await commandWrites([second], worktrees[2]!, noticing, worktrees[2]!, join(worktrees[2]!, "src", "a.py"), "old\nmine\n");
     await turn(first, second);
-    // `w3`, its `src` and `src/a.py`, once for both sessions.
-    expect(statsUnder(main, worktrees[2]!)).toEqual([0, 3]);
+    // `w3`, its `src` and `src/a.py`, once for both sessions, and `src/a.py` once more before its change is called the
+    // command's.
+    expect(statsUnder(main, worktrees[2]!)).toEqual([0, 4]);
     expect([attributed(first), attributed(second)]).toEqual([[], [[["../w3/src/a.py"], undefined, "writer"]]]);
+  });
+
+  it("reads each file's time once at a walk of many files no session changed, and at their first walk once more, after its read", async () => {
+    const { worktrees, checkouts } = await repository();
+    const files = Array.from({ length: 40 }, (_, index) => join(worktrees[2]!, "src", `m${index}.py`));
+    for (const file of files) await writeFile(file, "m = 1\n");
+    // Each count of `lstat` calls naming one of `files`, once.
+    const timesRead = (): number[] => [...new Set(files.map(file => stats.filter(path => path === file).length))];
+    stats.length = 0;
+    const watching = await session(worktrees[0]!, checkouts, noticedWalks());
+    const first = timesRead();
+    stats.length = 0;
+    for (const file of files) await writeFile(file, "m = 10\n");
+    await turn(watching);
+    expect({ first, changed: timesRead() }).toEqual({ first: [2], changed: [1] });
   });
 
   it.skipIf(!gitNamesItsConfigFiles())("asks Git for no worktree's HEAD at the walks after their first, while the files Git reads it from hold", async () => {

@@ -61,7 +61,7 @@ import { WorktreeLooks } from "./worktree-look.js";
 import { type ObservedFiles, shareObservation } from "./attribution/observation-strings.js";
 import { CheckoutReaders, type CheckoutReader } from "./attribution/checkout-reader.js";
 import { FolderPaths, folderAuditor } from "./attribution/folder-auditor.js";
-import { type CallOutcome, type ClaimingCall, RepositoryClaims } from "./attribution/claims.js";
+import { type CallOutcome, type ClaimingCall, type ObservedChange, RepositoryClaims } from "./attribution/claims.js";
 import { commandReach, stashesApplied } from "./attribution/command-reach.js";
 import { ownCheckouts, type SessionCheckouts } from "./attribution/registrations.js";
 import { ToolCallWindows } from "./tool-call-windows.js";
@@ -706,6 +706,16 @@ function baselineStamp(walk: SourceWalk, after: number, undated: (at: number) =>
   return walk.commandRuns?.() === true && undated(after) ? undefined : after;
 }
 /**
+ * When the file at `absolute` last changed, as its times say now, where it changed since the stat that stamped what was
+ * read of it (`stamp`: a walk's look, or a late reread's stat). Undefined where that stamp holds, for a file read with
+ * no stamp, and for one that cannot be looked at now (gone): its time stands as read.
+ */
+async function changedSinceRead(absolute: string, stamp: string | undefined): Promise<number | undefined> {
+  if (stamp === undefined) return undefined;
+  const now = await lookAt(absolute).then(fileStamp, () => undefined);
+  return now === undefined || now === stamp ? undefined : stampTime(now);
+}
+/**
  * Whether a walk read other bytes than `previous`, the observation of the file it compares with (the session's last, or
  * in a baseline walk the folder's shared one), though the file's times, `at`, have not moved past that observation's.
  * Those times do not say when the bytes were written: a file system can show a change before it stamps it, as Linux
@@ -1174,7 +1184,7 @@ function leftToCommand(commandSince: number | undefined): LeftToCommand {
  * `read`, a file changed again since a walk found it as `found`, stamped when it last changed, as its own times say:
  * who wrote it is asked of that time, as a walk reading it now would ask, not of the time of the change the walk found.
  * The times come from the open file's stat before its text is read, so a write between the two keeps the earlier time
- * (#1973).
+ * (#1973), until the claims are about to name an agent for the change: they read the file's times once more (`#claimsOn`).
  */
 function stampedAsRead(read: Source, found: Source): Source {
   const modifiedAt = read.stamp === undefined ? found.modifiedAt : stampTime(read.stamp);
@@ -5706,10 +5716,31 @@ export class CodeRuleBridge {
     if (!this.#readers.hand({ checkout, path, stamp, before: uncaptured.get(edit.path), after: observed?.digest })) return undefined;
     const since = walk.previous.get(edit.path)?.observedAt ?? discovery.startedAt;
     const change = stamp === undefined ? { path, checkout, stamp: walk.observedAt, since } : { path, checkout, stamp };
-    const declared = stamp === undefined ? [] : this.#declaredWriters?.(path, stamp) ?? [];
-    const { agents } = this.#sharedClaims().claimsOn(change, checkoutOf, declared);
+    const agents = await this.#claimsOn(change, observed, checkoutOf);
     this.#readers.attributed(path, agents);
     return agents;
+  }
+
+  /**
+   * Who the claims name for `change`, a file the walk observed as `observed`. A walk that no command of the session
+   * runs beside dates what it read by its look at the file, a stat taken before the read (`stampOfRead`), and a save
+   * between the two leaves bytes that time does not date: the time can fall in an agent's command though another
+   * program wrote them. So before a change is called an agent's, the file's times are read once more
+   * (`changedSinceRead`), and a file changed since that stat is asked of when it last changed, as a late reread is
+   * (`stampedAsRead`). A save after this read is the next walk's: the observation keeps the stamp of the look, so that
+   * walk reads the file again and asks who wrote what it reads at that file's own time.
+   */
+  async #claimsOn(change: ObservedChange, observed: ObservedSource | undefined, checkoutOf: (folder: string) => string): Promise<readonly AgentRef[]> {
+    const agents = this.#claimsAt(change, checkoutOf);
+    if (agents.length === 0 || change.since !== undefined) return agents;
+    const changedAt = await changedSinceRead(change.path, observed?.stamp);
+    return changedAt === undefined ? agents : this.#claimsAt({ ...change, stamp: changedAt }, checkoutOf);
+  }
+
+  /** The agents the repository's claims name for `change`, a program's declared writers at its stamp among them (none with no stamp of its own). */
+  #claimsAt(change: ObservedChange, checkoutOf: (folder: string) => string): readonly AgentRef[] {
+    const declared = change.since === undefined ? this.#declaredWriters?.(change.path, change.stamp) ?? [] : [];
+    return this.#sharedClaims().claimsOn(change, checkoutOf, declared).agents;
   }
 
   /** The open sessions of `agents`, each once, in the order the claims gave them. */

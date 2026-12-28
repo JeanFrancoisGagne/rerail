@@ -697,7 +697,9 @@ describe("WorktreeWalks", () => {
   it("asks who wrote a file its command rewrote after the walk it takes found another writer's change, at the file's last change", async () => {
     const { checkouts, worktrees } = await repository();
     const { first, second, path, release } = await heldTake(checkouts, worktrees, "other");
-    // The first session's next command adds to `a.py`, and the first session reads it again while that command runs.
+    // The first session's next command, begun on a later tick than the other writer's change, adds to `a.py`, and the
+    // first session reads it again while that command runs.
+    await awaitClockAfter(path);
     await commanded([first], worktrees[2]!, async () => {
       await writeFile(path, "old\nmine\nmore\n");
       release();
@@ -709,6 +711,30 @@ describe("WorktreeWalks", () => {
     expect(attributions(first)).toEqual([
       [[{ path: "../w3/src/g.py", language: "python", generatedText: "g = 1\n" }], "unattributed"],
       [[{ path: "../w3/src/a.py", language: "python", previousText: "old\n", generatedText: "old\nmine\nmore\n" }], "writer"],
+    ]);
+  });
+
+  it("asks who wrote a file saved again between the walk's look at it and its read, at the file's last change", async () => {
+    const { checkouts, worktrees } = await repository();
+    const first = await session(worktrees[0]!, checkouts, new WorktreeWalks({ gapMs: 0 }));
+    const path = join(worktrees[2]!, "src", "a.py");
+    // A command of the session writes `a.py` in `w3` and ends; the walk at its result looks at `a.py`, stamped in the
+    // command, and is held as it opens the file.
+    await first.bridge.begin("command", effectOf("shell", { command: "./run.sh" }), { command: "./run.sh" }, undefined, worktrees[2]!);
+    await writeFile(path, "old\nmine\n");
+    const opening = holdOpening(path);
+    const finished = first.bridge.finish("command");
+    await opening.entered;
+    // Another writer adds to `a.py` after the command ended, and the walk reads its text.
+    const tick = join(dirname(worktrees[2]!), "tick");
+    await writeFile(tick, "");
+    await awaitClockAfter(tick);
+    await writeFile(path, "old\nmine\nmore\n");
+    opening.release();
+    await finished;
+    await turn(first);
+    expect(attributions(first)).toEqual([
+      [[{ path: "../w3/src/a.py", language: "python", previousText: "old\n", generatedText: "old\nmine\nmore\n" }], "unattributed"],
     ]);
   });
 
