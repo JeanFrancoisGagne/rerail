@@ -33,6 +33,7 @@ import {
   gitHeldAtTips,
   GitReads,
   gitUnmergedReader,
+  withGitSearch,
   readGitBlobGroups,
   readGitBlobIds,
   type ChangedPathsListing,
@@ -3883,7 +3884,7 @@ export class CodeRuleBridge {
       await this.#noteIgnoreRules([]);
       return responses;
     }
-    return await this.#enqueue(async () => await this.#finishEdit(discovery, toolCallId, failed, options));
+    return await this.#enqueue(() => withGitSearch(() => this.#finishEdit(discovery, toolCallId, failed, options)));
   }
 
   /** The queued part of `finish` for a call that edits files: its edits read against their preimages and audited. */
@@ -4982,7 +4983,7 @@ export class CodeRuleBridge {
     discovery.requested = undefined;
     discovery.wholeAsked = false;
     try {
-      await this.#walkSources(discovery, checkpoint, wholeAsked);
+      await withGitSearch(() => this.#walkSources(discovery, checkpoint, wholeAsked));
     } finally {
       discovery.wholePreparing = false;
     }
@@ -5266,7 +5267,7 @@ export class CodeRuleBridge {
     if (this.#abandoned(discovery)) return;
     tellTakeTurn(part.snapshots.size);
     if (begins !== undefined) this.#beginTake(discovery, begins);
-    await this.#applyWalk(discovery, this.#takeSnapshots(discovery, part), part.scan);
+    await withGitSearch(() => this.#applyWalk(discovery, this.#takeSnapshots(discovery, part), part.scan));
     if (last) this.#observations?.set(discovery.root, new Map(this.#observed));
   }
 
