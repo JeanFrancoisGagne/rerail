@@ -52,7 +52,7 @@ export function registerBridgeCleanup(): void {
   });
 }
 
-export function holdDiscovery(kind: "reads" | "directories" | "opens", path: string): DiscoveryGate {
+export function holdDiscovery(kind: "reads" | "directories" | "opens" | "looks", path: string): DiscoveryGate {
   const entered = Promise.withResolvers<void>();
   const released = Promise.withResolvers<void>();
   const gate = { entered: entered.promise, release: released.resolve, started: false };
@@ -317,6 +317,31 @@ export async function twoBranches(): Promise<string> {
   git(root, "commit", "--quiet", "-m", "other");
   git(root, "switch", "--quiet", "main");
   await awaitClockAfter(join(root, "src", "a.py"), join(root, "src", "gone.py"));
+  return root;
+}
+
+/** `twoBranches` with `core.autocrlf=true`, as Git for Windows' installer sets it, its files checked out again in CRLF. */
+export async function crlfBranches(): Promise<string> {
+  const root = await twoBranches();
+  git(root, "config", "core.autocrlf", "true");
+  await rm(join(root, "src", "a.py"));
+  await rm(join(root, "src", "gone.py"));
+  git(root, "checkout", "--", ".");
+  await awaitClockAfter(join(root, "src", "a.py"), join(root, "src", "gone.py"));
+  return root;
+}
+
+/** `modifyDeleteBranches` with `src/c.py` changed on both sides, so a merge of `other` stops on two conflicts. */
+export async function conflictingBranches(): Promise<string> {
+  const root = await workspace();
+  await modifyDeleteBranches(root, true);
+  for (const side of ["other", "ours"]) {
+    git(root, "switch", "--quiet", side);
+    await writeFile(join(root, "src", "c.py"), `${side}\n`);
+    git(root, "add", "src/c.py");
+    git(root, "commit", "--quiet", "-m", side);
+  }
+  await awaitClockAfter(join(root, "src", "c.py"), join(root, "src", "both.py"));
   return root;
 }
 

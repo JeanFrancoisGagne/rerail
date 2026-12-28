@@ -35,6 +35,7 @@ const WINDOWS_SHARD_ONE = actionsLog([
   '\u001b[36;1mnode_modules/.bin/vitest run --dir test --shard=1/5 "$@"\u001b[0m',
   "env:",
   "  TESTS: ",
+  "  UNIT: all",
   "##[endgroup]",
   " \u001b[32m✓\u001b[39m test/engine/a.test.ts \u001b[2m(45 tests)\u001b[22m\u001b[33m 353000\u001b[2mms\u001b[22m\u001b[39m",
   "\u001b[2m   Duration \u001b[22m 300.00s\u001b[2m (tests 91%)\u001b[22m",
@@ -49,8 +50,11 @@ function jobsListing(...jobs) {
   return `${jobs.map((job) => JSON.stringify(job)).join("\n")}\n`;
 }
 
-/** A first shard's log of a run that select-tests gave some files: the suite ran `file` alone, then the coverage gate. */
-function selectionLog(file, ms) {
+/**
+ * A first shard's log of a run that select-tests gave some files: the suite ran `file` alone, with `tests` tests, then
+ * the coverage gate.
+ */
+function selectionLog(file, ms, tests = 2) {
   return actionsLog([
     '##[group]Run read -ra tests <<< "$TESTS"',
     'npm test -- "${some[@]}" --shard=1/1 "${tests[@]}"',
@@ -58,7 +62,7 @@ function selectionLog(file, ms) {
     `  TESTS: ${file}`,
     "  UNIT: some",
     "##[endgroup]",
-    ` \u001b[32m✓\u001b[39m ${file} \u001b[2m(2 tests)\u001b[22m ${ms}ms`,
+    ` \u001b[32m✓\u001b[39m ${file} \u001b[2m(${tests} tests)\u001b[22m ${ms}ms`,
     "\u001b[2m   Duration \u001b[22m 1.00s",
     "##[group]Run npm run test:coverage:lint-config",
     "\u001b[2m   Duration \u001b[22m 9.00s",
@@ -68,7 +72,14 @@ function selectionLog(file, ms) {
 /** A times file as the generator writes it. */
 const timesFile = (times) => `export const UNIT_TEST_TIMES: TestTimes = ${JSON.stringify(times, null, 2)};\n`;
 
-const QUEUE_RUNS = "repos/{owner}/{repo}/actions/workflows/ci.yml/runs?event=pull_request&actor=mergify%5Bbot%5D&per_page=12&status=success";
+/** Whether `path` asks for ci.yml's successful pull request runs by the merge queue's bot, at any page size, and no less. */
+function queueRuns(path) {
+  const [where, query] = path.split("?");
+  const parameters = new URLSearchParams(query);
+  const asked = ["event", "actor", "status"].map((name) => parameters.get(name));
+  return where === "repos/{owner}/{repo}/actions/workflows/ci.yml/runs" && asked.join(" ") === "pull_request mergify[bot] success"
+    && [...parameters.keys()].sort().join(" ") === "actor event per_page status";
+}
 
 describe("unit-test-times", () => {
   it("allows escape sequences when reading a job log", () => {
@@ -168,7 +179,7 @@ describe("unit-test-times", () => {
   it("reads the merge queue's runs whose tree reached main, beside main's own", () => {
     const gh = vi.fn((args) => {
       const path = args[0] === "--paginate" ? args[1] : args[0];
-      if (path === QUEUE_RUNS) {
+      if (queueRuns(path)) {
         return JSON.stringify({
           workflow_runs: [
             { id: 303, created_at: "2026-12-22T03:00:00Z", head_branch: "mergify/merge-queue/a", head_commit: { tree_id: "landed" } },
@@ -185,11 +196,11 @@ describe("unit-test-times", () => {
     expect(latestUnitRuns(3, gh).map(({ run }) => run)).toEqual(["303", "101"]);
   });
 
-  it("keeps the table's row for a file the named runs did not run, and its first shard's step unless a run of every file times it", () => {
+  it("keeps the table's row for a file the named runs did not run, and its first shard's step when they ran a selection", () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
-    const ran = "test/scripts/unit-test-times.test.mjs";
-    const alsoRan = "test/support/shards/time-balanced-sequencer.test.ts";
-    const notRun = "test/scripts/check/test-selection.test.mjs";
+    const ran = "test/ran.test.ts";
+    const alsoRan = "test/also-ran.test.ts";
+    const notRun = "test/not-run.test.ts";
     const answers = new Map([
       ["--paginate repos/{owner}/{repo}/actions/runs/11/jobs --jq .jobs[] | tojson", jobsListing({ id: 1, name: "Unit tests (1/1)", conclusion: "success" })],
       ["--paginate repos/{owner}/{repo}/actions/runs/12/jobs --jq .jobs[] | tojson", jobsListing({ id: 2, name: "Unit tests (1/1)", conclusion: "success" })],
@@ -197,17 +208,65 @@ describe("unit-test-times", () => {
       ["repos/{owner}/{repo}/actions/jobs/2/logs --allow-escape-sequences", selectionLog(alsoRan, 24)],
     ]);
     const previous = {
-      linux: { firstShardExtraMs: 50, files: { [ran]: 10, [alsoRan]: 20, [notRun]: 30, "test/gone.test.ts": 5 } },
+      linux: { firstShardExtraMs: 50, files: { [ran]: 10, [alsoRan]: 20, [notRun]: 30 } },
       win32: { firstShardExtraMs: 70, files: { [notRun]: 40 } },
     };
     const written = [];
 
-    main(["11", "12"], (args) => answers.get(args.join(" ")), { read: () => timesFile(previous), write: (text) => written.push(text) });
+    const file = { read: () => timesFile(previous), write: (text) => written.push(text) };
+    main(["11", "12"], (args) => answers.get(args.join(" ")), file, () => [ran, alsoRan, notRun]);
 
     expect(written.map(readTimes)).toEqual([{
       linux: { firstShardExtraMs: 50, files: { [ran]: 12, [alsoRan]: 24, [notRun]: 30 } },
       win32: { firstShardExtraMs: 70, files: { [notRun]: 40 } },
     }]);
+  });
+
+  // GitHub numbers runs in the order they start, so run 14 is the newest, though it is named neither first nor last. Run
+  // 13 is the first after both files changed: each takes its median from runs 13 and 14, the one that grew and the one
+  // split, though more runs timed them as they were.
+  it("weighs a file from the runs that ran as many of its tests as its newest run did", () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const grown = "test/grown.test.ts";
+    const split = "test/split.test.ts";
+    const runs = {
+      10: [selectionLog(grown, 10, 2), selectionLog(split, 100, 6)],
+      11: [selectionLog(grown, 11, 2), selectionLog(split, 110, 6)],
+      12: [selectionLog(grown, 12, 2), selectionLog(split, 120, 6)],
+      13: [selectionLog(grown, 30, 6), selectionLog(split, 12, 2)],
+      14: [selectionLog(grown, 40, 6), selectionLog(split, 16, 2)],
+    };
+    const answers = new Map(Object.entries(runs).flatMap(([run, logs]) => [
+      [
+        `--paginate repos/{owner}/{repo}/actions/runs/${run}/jobs --jq .jobs[] | tojson`,
+        jobsListing(...logs.map((_, shard) => ({ id: `${run}${shard}`, name: `Unit tests (${shard + 1}/2)`, conclusion: "success" }))),
+      ],
+      ...logs.map((log, shard) => [`repos/{owner}/{repo}/actions/jobs/${run}${shard}/logs --allow-escape-sequences`, log]),
+    ]));
+    const written = [];
+    const previous = { linux: { firstShardExtraMs: 50, files: { [grown]: 10, [split]: 100 } } };
+    const file = { read: () => timesFile(previous), write: (text) => written.push(text) };
+
+    main(["11", "14", "13", "10", "12"], (args) => answers.get(args.join(" ")), file, () => [grown, split]);
+
+    expect(written.map(readTimes)).toEqual([{ linux: { firstShardExtraMs: 50, files: { [grown]: 35, [split]: 14 } } }]);
+  });
+
+  // The checkout has test/scripts/ensure-sqlite.test.mjs, and vitest.config.ts excludes it, so no run times it again.
+  it("drops the row of a file the checkout has but no unit run collects", () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const ran = "test/scripts/unit-test-times.test.mjs";
+    const excluded = "test/scripts/ensure-sqlite.test.mjs";
+    const answers = new Map([
+      ["--paginate repos/{owner}/{repo}/actions/runs/11/jobs --jq .jobs[] | tojson", jobsListing({ id: 1, name: "Unit tests (1/1)", conclusion: "success" })],
+      ["repos/{owner}/{repo}/actions/jobs/1/logs --allow-escape-sequences", selectionLog(ran, 12)],
+    ]);
+    const written = [];
+    const file = { read: () => timesFile({ linux: { firstShardExtraMs: 50, files: { [ran]: 10, [excluded]: 30 } } }), write: (text) => written.push(text) };
+
+    main(["11"], (args) => answers.get(args.join(" ")), file, () => [ran]);
+
+    expect(written.map(readTimes)).toEqual([{ linux: { firstShardExtraMs: 50, files: { [ran]: 12 } } }]);
   });
 
   it("knows the unit test jobs by name, and each one's platform and shard", () => {
@@ -231,9 +290,14 @@ describe("unit-test-times", () => {
     expect(log.extraMs).toBe(60000);
   });
 
+  it("reads a suite step that echoes UNIT: all as a run of every file, and one that echoes UNIT: some as a selection", () => {
+    expect(parseUnitLog(WINDOWS_SHARD_ONE).selected).toBe(false);
+    expect(parseUnitLog(selectionLog("test/a.test.ts", 1)).selected).toBe(true);
+  });
+
   it("refuses a platform whose jobs give no test file's time, rather than writing it with none", () => {
     const jobs = [
-      { platform: "linux", shard: 1, log: { files: new Map([["a.test.ts", 5]]), suiteMs: 5, extraMs: 0 } },
+      { platform: "linux", shard: 1, log: { files: new Map([["a.test.ts", 5]]), tests: new Map([["a.test.ts", 1]]), suiteMs: 5, extraMs: 0 } },
       { platform: "win32", shard: 1, log: { files: new Map(), suiteMs: 0, extraMs: 0 } },
     ];
     expect(() => unitTestTimes(jobs, () => true)).toThrow(/win32/u);
@@ -246,7 +310,9 @@ describe("unit-test-times", () => {
   });
 
   it("keeps each file's median per platform, the files the checkout has, and the extra step as test-file time", () => {
-    const log = (files, suiteMs = 0, extraMs = 0) => ({ files: new Map(Object.entries(files)), suiteMs, extraMs });
+    const log = (files, suiteMs = 0, extraMs = 0) => ({
+      files: new Map(Object.entries(files)), tests: new Map(Object.keys(files).map((path) => [path, 1])), suiteMs, extraMs,
+    });
     const jobs = [
       { platform: "linux", shard: 1, log: log({ "a.test.ts": 30, "gone.test.ts": 5 }, 20, 10) },
       { platform: "linux", shard: 2, log: log({ "a.test.ts": 10, "b.test.ts": 7 }) },
