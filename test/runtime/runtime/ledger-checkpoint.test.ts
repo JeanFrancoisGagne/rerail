@@ -41,7 +41,7 @@ async function ledgerWith(history: string) {
   return { root, session, storageRoot, path, checkpoint, open, save };
 }
 
-async function sessionWith(history: string) {
+async function sessionWith(history: string, opening?: Promise<void>) {
   const { root, session, storageRoot, path, checkpoint } = await ledgerWith(history);
   const databasePath = join(root, "rerail.sqlite");
   const live = new Set<sessions.RerailRuntime>();
@@ -55,7 +55,7 @@ async function sessionWith(history: string) {
         take: () => { const taken = kept; kept = undefined; return taken; },
       },
       createAuditor: () => ({
-        openWorkspace: async () => undefined,
+        openWorkspace: async () => opening,
         acceptsPath: () => false,
         auditGeneratedEdits: async (_id, batch) => ({ revision: batch.revision, disposition: "continue", violations: [], failures: [] }),
         close: async () => undefined,
@@ -392,4 +392,25 @@ it("adds to and clears the latest owed entry without parsing earlier events whil
   const { entries } = await sessions.readSessionLedger(at.path, { sampleText: false });
   expect(entries.filter(row => row.type === "owed").map(row => row.steers.map(item => item.delivery.content)))
     .toEqual([["later"], ["later", "added"], []]);
+});
+
+it("starts no checkout Git after the pause when the evaluator has not yet joined the reader", async () => {
+  const opening = Promise.withResolvers<void>();
+  const at = await sessionWith(event("prior"), opening.promise);
+  let paused = false;
+  const starts: boolean[] = [];
+  ignoreRead.mockImplementationOnce(async () => { starts.push(paused); return undefined; });
+  watchFileCalls(dirname(at.path), call => {
+    if (call.kind === "publish" && call.path === at.checkpoint) return () => { setImmediate(() => opening.resolve()); };
+  });
+  try {
+    await at.pause();
+    paused = true;
+    // Disposal joins even an evaluator left opening. Count any Git it started after the pause returned.
+    await at.stop();
+    expect(starts).not.toContain(true);
+  } finally {
+    opening.resolve();
+    ignoreRead.mockReset();
+  }
 });
