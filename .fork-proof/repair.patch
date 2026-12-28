@@ -1,0 +1,7 @@
+diff --git a/src/runtime/runtime.ts b/src/runtime/runtime.ts
+--- a/src/runtime/runtime.ts
++++ b/src/runtime/runtime.ts
+@@ -3803,3 +3803,2 @@
+     this.#worktreeWalks.readers.disown(sessionId, state.steerOwner);
+-    await state.folderRepair;
+     if (this.#canFinishOpeningLater(sessionId, state)) return;

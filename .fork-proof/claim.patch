@@ -1,0 +1,10 @@
+diff --git a/src/runtime/runtime.ts b/src/runtime/runtime.ts
+--- a/src/runtime/runtime.ts
++++ b/src/runtime/runtime.ts
+@@ -3837,5 +3837,5 @@
+   #endOwnership(sessionId: string, state: RuntimeSessionState): void {
+-    if (state.ownerClaim === undefined) return;
+     // Only the owner may interrupt by session id, and only before it gives that id back.
+     this.#audits.interrupt(sessionId);
++    if (state.ownerClaim === undefined) return;
+     this.#controls.interruptRepositoryAudit(sessionId);

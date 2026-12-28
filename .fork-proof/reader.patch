@@ -1,0 +1,9 @@
+diff --git a/src/runtime/runtime.ts b/src/runtime/runtime.ts
+--- a/src/runtime/runtime.ts
++++ b/src/runtime/runtime.ts
+@@ -3796,4 +3796,3 @@
+   #canFinishOpeningLater(sessionId: string, state: RuntimeSessionState): boolean {
+-    return !state.keepsOwed && state.codeRuleOpening && state.codeRuleBridge !== undefined
+-      && this.#worktreeWalks.readers.session(sessionId) !== state.codeRuleBridge;
++    return !state.keepsOwed && state.codeRuleOpening;
+   }

@@ -1,0 +1,8 @@
+diff --git a/src/runtime/runtime.ts b/src/runtime/runtime.ts
+--- a/src/runtime/runtime.ts
++++ b/src/runtime/runtime.ts
+@@ -3820,3 +3820,3 @@
+     // A suspension keeps the session live. A refused claim leaves its record to the runtime that owns it.
+-    const endedAt = state.suspending || state.ownerClaim === undefined ? null : state.endsAt ?? Date.now();
++    const endedAt = state.suspending ? null : state.endsAt ?? Date.now();
+     this.#closedSessions.set(sessionId, {

@@ -1,0 +1,12 @@
+build	900	-	bash "$STEP_FILES/verify-source.sh" HEAD && npm run build:js
+green	600	build	bash "$STEP_FILES/verify-source.sh" HEAD && npx vitest run --maxWorkers=2 test/runtime/runtime/ledger-checkpoint.test.ts test/runtime/audit-control-polling.test.ts test/runtime/session-records-gitignore.test.ts test/cli/scrub-cli.test.ts --reporter=verbose
+quiet	600	build	bash "$STEP_FILES/verify-source.sh" HEAD && npx vitest run --maxWorkers=2 test/daemon/daemon-quiet-session.test.ts test/runtime/engine-service/engine-service-runtimes.test.ts test/engine/code-rule/code-rule-runtime-lifecycle.test.ts test/engine/storage/windows-acl.test.ts --reporter=verbose
+reader	900	green	bash "$STEP_FILES/judge.sh" reader 'waits for checkout Git' 119
+late	900	green	bash "$STEP_FILES/judge.sh" late 'starts no checkout Git' 411
+repair	900	green	bash "$STEP_FILES/judge.sh" repair 'wait for its last icacls' 197 test/runtime/session-records-gitignore.test.ts
+claim	900	green	bash "$STEP_FILES/judge.sh" claim 'lets go of a claim refused' 443 test/runtime/audit-control-polling.test.ts
+ended	900	green	bash "$STEP_FILES/judge.sh" ended 'lets go of a claim refused' 443 test/runtime/audit-control-polling.test.ts
+start-reader	900	green	bash "$STEP_FILES/judge.sh" start 'waits for checkout Git' 119
+start-late	900	green	bash "$STEP_FILES/judge.sh" start 'starts no checkout Git' 411
+start-repair	900	green	bash "$STEP_FILES/judge.sh" start 'wait for its last icacls' 197 test/runtime/session-records-gitignore.test.ts
+start-claim	900	green	bash "$STEP_FILES/judge.sh" start 'lets go of a claim refused' 443 test/runtime/audit-control-polling.test.ts
