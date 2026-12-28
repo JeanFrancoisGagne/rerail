@@ -497,7 +497,10 @@ describe("WorktreeWalks", () => {
     expect({ all, two }).toStrictEqual({ all: { name: two.name, total, first: total, edits }, two: { name: two.name, total, first: 2, edits } });
   });
 
-  it("judges both writers as a fresh full walk does when a part saw the switch and commit during the command", async () => {
+  it.each([
+    ["left to the next part for room", false],
+    ["kept the text of", true],
+  ])("judges both writers as a fresh full walk does when a part saw the switch and commit during the command, the second on a file it %s", async (_case, kept) => {
     const { main, checkouts } = await repository([]);
     await twoBranches(main);
     const root = join(dirname(main), "w");
@@ -520,9 +523,13 @@ describe("WorktreeWalks", () => {
       fresh = holdOpening(join(root, ".git"));
     });
     // Only the partial walk has seen the commit. The second writer acts outside both command windows, on a file the
-    // switch wrote that the part left to the next for room, whichever two it read first.
-    const name = TWO_BRANCH_FILES.slice(1).find(file => !texts.has(join(root, "src", file)))!.slice(0, 2);
+    // switch wrote, whichever two the part read first. One it kept is written once the next part handed it on without text.
+    const name = TWO_BRANCH_FILES.slice(1).find(file => texts.has(join(root, "src", file)) === kept)!.slice(0, 2);
     await fresh!.entered;
+    if (kept) {
+      takes.release();
+      await takes.hold();
+    }
     const tick = join(dirname(main), "tick");
     await writeFile(tick, "");
     await awaitClockAfter(tick);
@@ -1410,10 +1417,13 @@ async function heldWrite(seer: Session, folder: string): Promise<() => Promise<v
   };
 }
 
-/** Hold each take before its first read from `hold` until `release`. `entered` resolves as the first take is held. */
-function heldTakes(walks: WorktreeWalks): { walks: WorktreeWalks; hold: () => void; entered: Promise<void>; release: () => void; count: () => number } {
+/**
+ * Hold each take before its first read from `hold` until `release`. `entered` resolves as the first take is held, and
+ * the promise `hold` returns as the next one is.
+ */
+function heldTakes(walks: WorktreeWalks): { walks: WorktreeWalks; hold: () => Promise<void>; entered: Promise<void>; release: () => void; count: () => number } {
   const entered = Promise.withResolvers<void>();
-  const state = { holding: false, count: 0, released: Promise.withResolvers<void>() };
+  const state = { holding: false, count: 0, released: Promise.withResolvers<void>(), next: Promise.withResolvers<void>() };
   const release = (): void => { state.released.resolve(); };
   releases.push(release);
   const held = (walk: WatcherWalk | undefined): WatcherWalk | undefined => walk === undefined ? undefined : {
@@ -1422,6 +1432,7 @@ function heldTakes(walks: WorktreeWalks): { walks: WorktreeWalks; hold: () => vo
       if (state.holding) {
         state.count += 1;
         entered.resolve();
+        state.next.resolve();
         await state.released.promise;
       }
       await walk.take(taken, turn);
@@ -1434,9 +1445,11 @@ function heldTakes(walks: WorktreeWalks): { walks: WorktreeWalks; hold: () => vo
   } as unknown as WorktreeWalks;
   // A session through them is one of the daemon of the sessions given `walks` itself.
   daemons.set(through, daemonOf(walks));
-  const hold = (): void => {
+  const hold = (): Promise<void> => {
     state.holding = true;
     state.released = Promise.withResolvers<void>();
+    state.next = Promise.withResolvers<void>();
+    return state.next.promise;
   };
   return { walks: through, hold, entered: entered.promise, release, count: () => state.count };
 }
