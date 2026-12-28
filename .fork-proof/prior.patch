@@ -1,0 +1,37 @@
+diff --git b/src/engine/git.ts a/src/engine/git.ts
+index ac7db0046d38..2e55220f3b21 100644
+--- b/src/engine/git.ts
++++ a/src/engine/git.ts
+@@ -1780,7 +1780,7 @@ function intervalCommits(log: readonly HeadMove[]) {
+ }
+ 
+ /** Follow the moves oldest first. A commit alone records the current sources without writing any files. */
+-function lastWrite(log: readonly HeadMove[], since: number): GitLastWrite {
++function lastWrite(log: readonly HeadMove[], since: number, fallback: readonly string[]): GitLastWrite {
+   const { made, inputs, destination, written } = intervalCommits(log);
+   const before = log.slice(since, since + 1).map(move => move.commit);
+   let sources: readonly string[] = before;
+@@ -1797,7 +1797,7 @@ function lastWrite(log: readonly HeadMove[], since: number): GitLastWrite {
+       made.set(move.commit, sources);
+     }
+   }
+-  return written(sources === before ? [] : sources);
++  return written(sources === before ? fallback : sources);
+ }
+ 
+ export type ReflogPosition = { readonly path: string; readonly size: number; readonly file: string; readonly commonGit?: string | undefined };
+@@ -1845,11 +1845,10 @@ type HistoryRead = GitReadOptions & { firstPart?: string | undefined; fromLog?:
+ /** Use the last whole walk, then the first part. With neither, consider only the newest operation. */
+ async function writeSince(log: readonly HeadMove[], from: string | undefined, options: HistoryRead): Promise<GitLastWrite> {
+   const since = await boundary(log, from, options.fromLog);
+-  if (since > 0) return lastWrite(log, since);
++  if (since > 0) return lastWrite(log, since, []);
+   const part = await boundary(log, options.firstPart, options.partLog);
+-  // The first part can see the command in progress. Include that move: a switch wrote files, a commit did not.
+-  if (part > 0) return lastWrite(log, part + 1);
+-  if (from === undefined && log.length > 0) return lastWrite(log, Math.max(1, replayStart(log, 0) + 1));
++  if (part > 0) return lastWrite(log, part, [log[part]!.commit]);
++  if (from === undefined && log.length > 0) return lastWrite(log, Math.max(1, replayStart(log, 0) + 1), []);
+   return { sources: ["HEAD"], commitsMade: [] };
+ }
+ 
