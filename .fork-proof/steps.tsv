@@ -1,0 +1,4 @@
+build	900	-	npm run build:js
+source	300	build	bash "$STEP_FILES/verify-source.sh" HEAD
+py-2000-mem12000	2400	source	bash "$STEP_FILES/large.sh" 2000 python mem=12000
+py-2000-store	2400	source	bash "$STEP_FILES/large.sh" 2000 python store=checkout
