@@ -515,19 +515,6 @@ function damageAudits(
 }
 
 describe("rerail scrub alongside running sessions", () => {
-  it("clears a session checkpoint without counting it as a held steer file", async () => {
-    const { ledger, live, printed } = await scrubFixture();
-    try {
-      const checkpoint = join(ledger, "..", "checkpoint.json");
-      writeFileSync(checkpoint, JSON.stringify({ header: { version: 1 }, events: ["old"] }));
-      expect(await runScrubCommand([], () => "usage")).toBe(0);
-      expect(readFileSync(checkpoint, "utf8")).toBe("null");
-      expect(printed()).toContain("Scrubbed 0 lines in 0 session ledgers and 0 held steer files across 1 checkout; 0 lines of daemon.log.\n");
-    } finally {
-      live.$client.close();
-    }
-  });
-
   it("scrubs past unreadable event copies, rebuilding only those with a JSON payload", async () => {
     const { home, checkout, token, live, printed } = await scrubFixture();
     try {
@@ -1313,6 +1300,19 @@ describe("rerail scrub under a key the record's writer does not use", () => {
       expect(readFileSync(path, "utf8")).toBe(`key ${token}`);
       unlinkSync(path);
       expect(await runScrubCommand([], () => "usage")).toBe(0);
+    } finally {
+      live.$client.close();
+    }
+  });
+
+  it("clears a session checkpoint without counting it as a held steer file", async () => {
+    const { ledger, live, printed } = await scrubFixture();
+    try {
+      const checkpoint = join(ledger, "..", "checkpoint.json");
+      writeFileSync(checkpoint, JSON.stringify({ header: { version: 1 }, events: ["old"] }));
+      expect(await runScrubCommand([], () => "usage")).toBe(0);
+      expect(readFileSync(checkpoint, "utf8")).toBe("null");
+      expect(printed()).toContain("Scrubbed 0 lines in 0 session ledgers and 0 held steer files across 1 checkout; 0 lines of daemon.log.\n");
     } finally {
       live.$client.close();
     }
