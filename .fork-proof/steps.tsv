@@ -1,0 +1,8 @@
+build	900	-	npm run build:js
+older	300	build	git fetch -q --depth 1 https://github.com/neralabs/rerail.git 977061ebd00e6f31f0962ec81c1089c1989229ad && mkdir -p "$RUNNER_TEMP/older" && git archive 977061ebd00e6f31f0962ec81c1089c1989229ad packs/python packs/complexity | tar -x -C "$RUNNER_TEMP/older" && grep -h version "$RUNNER_TEMP"/older/packs/*/package.json && [ "$(ls "$RUNNER_TEMP"/older/packs/python/rules/*.json | wc -l)" = 538 ] && [ "$(ls "$RUNNER_TEMP"/older/packs/complexity/rules/*.json | wc -l)" = 8 ]
+apply-older	900	older	PACK_DIR="$RUNNER_TEMP/older/packs" bash "$STEP_FILES/py-apply.sh" packs
+take-older-spec	1800	older	PACK_DIR="$RUNNER_TEMP/older/packs" SCENE_SCRIPT=py-take.mjs SCENE_REPS=3 bash "$STEP_FILES/py-scene.sh" take-packs-spec take-packs-spec
+take-older	1800	older	PACK_DIR="$RUNNER_TEMP/older/packs" SCENE_SCRIPT=py-take.mjs SCENE_REPS=3 bash "$STEP_FILES/py-scene.sh" take-packs take-packs
+take-older-bread	1800	older	PACK_DIR="$RUNNER_TEMP/older/packs" SCENE_SCRIPT=py-take.mjs SCENE_REPS=3 bash "$STEP_FILES/py-scene.sh" take-packs-bread take-packs-bread
+edit-older	2400	older	PACK_DIR="$RUNNER_TEMP/older/packs" bash "$STEP_FILES/py-scene.sh" edit-packs edit-packs
+checkout-older	2400	older	PACK_DIR="$RUNNER_TEMP/older/packs" bash "$STEP_FILES/py-scene.sh" checkout-packs checkout-packs
