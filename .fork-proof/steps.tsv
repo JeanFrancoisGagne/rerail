@@ -1,0 +1,2 @@
+source	90	-	bash "$STEP_FILES/verify-source.sh" HEAD
+red	180	source	nice -n 19 npx vitest run test/runtime/engine-service/engine-service-runtimes.test.ts --reporter=verbose -t "leaves the owner's scans queued|ends a session at once while another process holds the write lock"
