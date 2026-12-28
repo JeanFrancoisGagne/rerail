@@ -697,13 +697,19 @@ describe("WorktreeWalks", () => {
   it("asks who wrote a file its command rewrote after the walk it takes found another writer's change, at the file's last change", async () => {
     const { checkouts, worktrees } = await repository();
     const { first, second, path, release } = await heldTake(checkouts, worktrees, "other");
-    // The first session's next command, begun on a later tick than the other writer's change, adds to `a.py`, and the
-    // first session reads it again while that command runs.
-    await awaitClockAfter(path);
+    // The first session's next command, begun on a later tick than the walk that found the other writer's change, adds to
+    // `a.py`, and the first session reads it again while that command runs.
+    const tick = join(dirname(worktrees[2]!), "tick");
+    await writeFile(tick, "");
+    await awaitClockAfter(tick);
+    // That reading waits at `a.py` before the command writes it, so it is of the walk that found the other writer's
+    // change: a walk begun after the write would see the command's.
+    const reading = holdOpening(path);
     await commanded([first], worktrees[2]!, async () => {
-      await writeFile(path, "old\nmine\nmore\n");
       release();
-      await first.bridge.settleWorktreeWalk();
+      await reading.entered;
+      await writeFile(path, "old\nmine\nmore\n");
+      reading.release();
     });
     await turn(second);
     await first.bridge.settleWorktreeWalk();
