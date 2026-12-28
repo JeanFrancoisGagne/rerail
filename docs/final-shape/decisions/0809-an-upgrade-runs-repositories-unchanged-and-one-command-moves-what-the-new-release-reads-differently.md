@@ -68,7 +68,8 @@ neither, and the pack gate in (1) is recorded in no decision.
      callers retain full validation by default; applying a discovery plan validates before writing. `--apply` applies
      this computer's steps; repository writes still require `--repository-files`, the statement in item 3.
    - Before a step writes, existing files and the existing database it changes are copied into
-     `<home>/backups/migrate-<time>-<pid>/`, listed in `backup.json`. File records with `copy: null` retain prior absence,
+     `<home>/backups/migrate-<time>-<pid>/`, listed in `backup.json`. `personal-rules` copies no database: like the
+     daemon (item 2), it saves the rows of the rules it changes. File records with `copy: null` retain prior absence,
      including a newly created database and sidecars. Later steps cannot replace that absence with an after-image.
      Undo requires quiescent writers: remove absent-before paths, restore recorded file copies, and restore a saved
      database without stale WAL/SHM files. Every write goes through one writer: a file is
