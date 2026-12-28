@@ -3,7 +3,7 @@ import { readdirSync, readFileSync, rmSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { deserialize, serialize } from "node:v8";
-import { and, asc, count, desc, eq, gt, gte, inArray, isNull, lt, ne, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, gte, inArray, isNull, lt, ne, notExists, or, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import type { AdapterSession, AgentRef, RerailHost } from "../engine/adapter-contract.js";
 import type { ViolationHistoryOutcomeFilter, ViolationHistoryQuery } from "../engine/audit/audit-store.js";
@@ -20,7 +20,7 @@ import { borrowConnection, flushRecordWrites, openRecordWriter, type BorrowedCon
 import { nameOnce, type StoredListLog } from "../engine/storage/stored-list.js";
 import { ruleConfigurationSignature } from "../engine/catalog/rule-configuration.js";
 import type { RuleCatalog } from "../engine/catalog/repository-model.js";
-import { auditClaimants, audits, auditViolations, checkouts, events, inRepositories, ownedByRepository, ruleViolationRollup, sessionInCheckout, sessions, sessionsMatchingScope, steerFeedback, workLinks, type WorkLinkRow } from "../engine/storage/schema.js";
+import { auditClaimants, audits, auditViolations, checkouts, events, inRepositories, ownedByRepository, policySessionOwners, ruleViolationRollup, sessionInCheckout, sessions, sessionsMatchingScope, steerFeedback, workLinks, type WorkLinkRow } from "../engine/storage/schema.js";
 import { violationIdentity } from "../engine/storage/audit-history.js";
 import { stableJsonText } from "../engine/stable-json.js";
 import { scrubSecrets } from "../engine/secret-scrub.js";
@@ -1139,7 +1139,13 @@ export class SqliteSessionStore {
 
   closeSession(sessionId: string, endedAt = Date.now()): void {
     this.#sessionRepositories.delete(sessionId);
-    this.#records.write(database => database.update(sessions).set({ endedAt }).where(eq(sessions.sessionId, sessionId)).run());
+    this.#records.write(database => {
+      // The runtime queues its release before this write. A claim can still be waiting for the lock at close,
+      // so only here do we know whether another runtime holds the session.
+      const activeOwner = database.select().from(policySessionOwners)
+        .where(and(eq(policySessionOwners.sessionId, sessionId), eq(policySessionOwners.active, true)));
+      database.update(sessions).set({ endedAt }).where(and(eq(sessions.sessionId, sessionId), notExists(activeOwner))).run();
+    });
   }
 
   /**
