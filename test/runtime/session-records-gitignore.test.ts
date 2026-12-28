@@ -19,21 +19,15 @@ const temporaryDirectory = temporaryDirectories("rerail-session-records-gitignor
 
 /** Each records folder whose repair a session started, and whether its .gitignore was there then. */
 const repairs = vi.hoisted(() => [] as Array<{ folder: string; gitignore: boolean }>);
-/**
- * The end of each repair a session started and no case has waited for yet: it resolves once the repair's `kept` does,
- * after its last `icacls` has exited.
- */
-const repairsUnderWay = vi.hoisted(() => [] as Array<Promise<unknown>>);
+const repairEnd = vi.hoisted(() => vi.fn<() => Promise<void>>());
 vi.mock("../../src/engine/storage/private-files.js", async () => {
   const actual = await vi.importActual<typeof import("../../src/engine/storage/private-files.js")>("../../src/engine/storage/private-files.js");
   return {
     ...actual,
-    keepFoundFolderPrivate: (folder: string, machine?: Parameters<typeof actual.keepFoundFolderPrivate>[1]) => {
+    keepFoundFolderPrivate: async (folder: string, machine?: Parameters<typeof actual.keepFoundFolderPrivate>[1]) => {
       repairs.push({ folder, gitignore: existsSync(join(folder, ".gitignore")) });
-      const repair = actual.keepFoundFolderPrivate(folder, machine);
-      // A repair that failed to start ends here; the caller gets its rejection.
-      repairsUnderWay.push(repair.then(async started => await started.kept, () => undefined));
-      return repair;
+      const repair = await actual.keepFoundFolderPrivate(folder, machine);
+      return { ...repair, kept: repair.kept.then(async end => { await repairEnd(); return end; }) };
     },
   };
 });
@@ -68,11 +62,7 @@ async function checkoutWithSessionStorage(): Promise<{ checkout: string; storage
   return { checkout, storageRoot: join(checkout, ".rerail", "sessions"), databasePath };
 }
 
-/**
- * Opens one session, records a prompt and closes the runtime. A session waits for its records folder's ACL to be read,
- * not for the repair that follows (`keepFoundFolderPrivate`): on Windows that repair's `icacls` can still run once the
- * runtime is closed, so this waits for each repair to end before the case's folder goes.
- */
+/** Opens one session, records a prompt and closes the runtime. */
 async function openOneSession(checkout: string, storageRoot: string, databasePath: string): Promise<void> {
   const runtime = new RerailRuntime({ storageRoot, databasePath, workspaceRoot: checkout, autostart: false, embedder: testEmbedder });
   try {
@@ -80,7 +70,6 @@ async function openOneSession(checkout: string, storageRoot: string, databasePat
     await runtime.ingest({ kind: "user-prompt", eventId: "prompt", sessionId: "gitignore", text: "Add a priority score to each todo" });
   } finally {
     await runtime.dispose();
-    await Promise.all(repairsUnderWay.splice(0));
   }
 }
 
@@ -179,6 +168,39 @@ describe("session records in a checkout", () => {
     const { checkout, storageRoot, databasePath } = await checkoutWithSessionStorage();
     await openOneSession(checkout, storageRoot, databasePath);
     expect(repairs.filter(({ folder }) => folder === storageRoot)).toEqual([{ folder: storageRoot, gitignore: true }]);
+  });
+
+  it("let the session open during the records folder repair but wait for its last icacls at close", async () => {
+    const { checkout, storageRoot, databasePath } = await checkoutWithSessionStorage();
+    const published = Promise.withResolvers<void>();
+    const opening = Promise.withResolvers<void>();
+    let exited = false;
+    repairEnd.mockImplementationOnce(async () => {
+      await published.promise;
+      await new Promise(done => setImmediate(done));
+      exited = true;
+    });
+    watchFileCalls(storageRoot, call => {
+      if (call.kind === "publish" && call.path.endsWith("checkpoint.json")) return () => published.resolve();
+    });
+    const runtime = new RerailRuntime({
+      storageRoot, databasePath, workspaceRoot: checkout, autostart: false, embedder: testEmbedder,
+      createAuditor: () => ({
+        openWorkspace: () => opening.promise, acceptsPath: () => false, close: async () => undefined,
+        auditGeneratedEdits: async (_id, batch) => ({ revision: batch.revision, disposition: "continue", violations: [], failures: [] }),
+      }),
+    });
+    try {
+      await runtime.openSession({ host: "claude-code", sessionId: "repair", cwd: checkout });
+      expect(exited).toBe(false);
+      await runtime.closeSession("repair");
+      expect(exited).toBe(true);
+    } finally {
+      published.resolve();
+      opening.resolve();
+      await runtime.dispose();
+      repairEnd.mockReset();
+    }
   });
 
   it("rewrite a .gitignore a repository planted in the storage root, so its !* cannot commit them", async () => {

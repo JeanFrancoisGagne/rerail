@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { ConversationRuleRegistry } from "../../../src/engine/index.js";
+import { CodeRuleBridge, ConversationRuleRegistry } from "../../../src/engine/index.js";
 import * as sessions from "../../../src/runtime/runtime.js";
 import { sessionDirectory } from "../../../src/runtime/session-paths.js";
 import * as records from "../../../src/runtime/session-records.js";
@@ -18,6 +18,13 @@ vi.mock("node:fs/promises", async original => {
   const { observingPromises } = await import("../../support/platform/durable-writes.js");
   const fs = observingPromises(await original<typeof import("node:fs/promises")>());
   return { ...fs, default: fs };
+});
+
+const ignoreRead = vi.hoisted(() => vi.fn<(signal?: AbortSignal) => Promise<undefined> | undefined>());
+vi.mock("../../../src/engine/git.js", async () => {
+  const git = await vi.importActual<typeof import("../../../src/engine/git.js")>("../../../src/engine/git.js");
+  return { ...git, gitIgnoreAndConfigFiles: (...args: Parameters<typeof git.gitIgnoreAndConfigFiles>) =>
+    ignoreRead(args[1]?.signal) ?? git.gitIgnoreAndConfigFiles(...args) };
 });
 
 async function ledgerWith(history: string) {
@@ -78,6 +85,45 @@ async function sessionWith(history: string) {
 // Leading whitespace distinguishes the original lines from any JSON round trips after validation.
 const event = (eventId: string) => `  ${JSON.stringify({ type: "event", eventId })}\n`;
 const linesOf = (...rows: unknown[]) => rows.map(row => `${JSON.stringify(row)}\n`).join("");
+
+it("waits for checkout Git to exit when the reader opens during the pause", async () => {
+  const at = await sessionWith(event("prior"));
+  const reading = Promise.withResolvers<void>();
+  const opened = Promise.withResolvers<void>();
+  const published = Promise.withResolvers<void>();
+  const order: string[] = [];
+  ignoreRead.mockImplementationOnce(async signal => {
+    reading.resolve();
+    await new Promise(done => signal?.addEventListener("abort", done, { once: true }));
+    await published.promise;
+    await new Promise(done => setImmediate(done));
+    order.push("Git stopped");
+    return undefined;
+  });
+  // The reader has started Git but has not handed the evaluator back to the runtime yet.
+  const open = CodeRuleBridge.prototype.openWorkspace;
+  const opening = vi.spyOn(CodeRuleBridge.prototype, "openWorkspace").mockImplementationOnce(async function (this: CodeRuleBridge, id) {
+    await open.call(this, id);
+    await opened.promise;
+  });
+  watchFileCalls(dirname(at.path), call => {
+    if (call.kind === "publish" && call.path === at.checkpoint) {
+      opened.resolve();
+      return () => published.resolve();
+    }
+  });
+  try {
+    await at.runtime.openSession(at.session);
+    await reading.promise;
+    await at.pause();
+    expect(order).toEqual(["Git stopped"]);
+  } finally {
+    opened.resolve();
+    published.resolve();
+    opening.mockRestore();
+    ignoreRead.mockReset();
+  }
+});
 
 it("parses only the ledger bytes added after an idle close", async () => {
   const ids = Array.from({ length: 2_048 }, (_, index) => `hook-${index}`);
@@ -212,11 +258,18 @@ it("extends the checkpoint with the ledger's disk values without parsing writes"
 
 it("starts the built worker when a short block fills and a second block begins", async () => {
   const at = await ledgerWith(event("first"));
-  await at.save();
-  await appendFile(at.path, Array.from({ length: 1_024 }, (_, i) => event(String(i))).join(""));
   const built: typeof sessions = await import(pathToFileURL(resolve("dist/runtime/runtime.js")).href);
-  const { appendState } = await built.readOpeningLedger(at.path, "claude-code");
-  await appendState.checkpoint?.save();
+  let writes = 0;
+  watchFileCalls(dirname(at.path), call => {
+    if (call.kind === "write" && call.path.startsWith(`${at.checkpoint}.`)) writes++;
+  });
+  const save = async () => (await built.readOpeningLedger(at.path, "claude-code")).appendState.checkpoint?.save();
+  await save();
+  expect(writes).toBe(1);
+  await appendFile(at.path, Array.from({ length: 1_024 }, (_, i) => event(String(i))).join(""));
+  writes = 0;
+  await save();
+  expect(writes).toBe(0);
   const parsed = vi.spyOn(JSON, "parse");
   onTestFinished(() => parsed.mockRestore());
   expect((await at.open()).entries).toHaveLength(1_025);
@@ -270,13 +323,16 @@ it("uses the ledger after Scrub clears the checkpoint, even if the old file retu
 it("reads through a missing, torn, newer, changed or unreadable checkpoint and keeps the cut byte offset", async () => {
   const warnings = vi.spyOn(process.stderr, "write").mockReturnValue(true);
   onTestFinished(() => warnings.mockRestore());
-  const at = await ledgerWith(`\nbroken\n${event("é")}`);
+  const at = await ledgerWith(`\nbroken\n${event("é")}${linesOf({ type: "secret-call", toolCallId: "waiting" })}`);
   await at.save();
   const saved = await readFile(at.checkpoint, "utf8");
   await appendFile(at.path, event("tail") + '{"type":');
   const parsed = vi.spyOn(JSON, "parse");
   onTestFinished(() => parsed.mockRestore());
-  for (const text of [saved, saved.slice(0, -1), saved.replace('"version":1', '"version":2'), saved.replace("é", "x")]) {
+  const changed = [saved.slice(0, -1), saved.replace('"version":1', '"version":2'), saved.replace("é", "x"),
+    saved.replace('"edited":false', '"edited":true'), saved.replace('"waiting"', '"other"')];
+  expect(changed).not.toContain(saved);
+  for (const text of [saved, ...changed]) {
     await writeFile(at.checkpoint, text);
     parsed.mockClear();
     warnings.mockClear();
