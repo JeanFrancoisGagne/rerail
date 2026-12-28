@@ -1,0 +1,4 @@
+build	900	-	npm run build:js
+source	300	build	bash "$STEP_FILES/verify-source.sh" HEAD
+sympy-pycx	2400	source	bash "$STEP_FILES/large.sh" 2000 python,complexity sympy
+sympy-py	2400	source	bash "$STEP_FILES/large.sh" 2000 python sympy
