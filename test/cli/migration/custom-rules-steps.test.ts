@@ -5,18 +5,20 @@
  */
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { sql } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 import { runMigrateCommand } from "../../../src/cli/migration/migrate-cli.js";
+import { migrateLibraryRulesOnRefresh } from "../../../src/cli/migration/rule-migration-cli.js";
 import { customRulesStep } from "../../../src/cli/migration/steps/custom-rules-step.js";
 import { personalRulesStep } from "../../../src/cli/migration/steps/personal-rules-step.js";
 import {
-  physicalPath, recordCheckout, addAttachment, setUpRepository, upsertLibraryRule, loadRuleCatalog,
+  physicalPath, recordCheckout, addAttachment, setUpRepository, upsertLibraryRule, loadRuleCatalog, getLibraryRule, setRuleSetting,
   applyMigration, planMigration, type MigrationWrite, openRerailDatabase, RERAIL_DATABASE_FILE,
 } from "../../../src/engine/index.js";
 import { runProgram } from "../../support/processes/run-program.js";
-import { codeRule, conversation, temporaryDirectory } from "../../support/rule-configuration-builders.js";
+import { addRepository, codeRule, conversation, temporaryDatabase, temporaryDirectory } from "../../support/rule-configuration-builders.js";
+import { restoreMigrationFiles } from "../../support/upgrade/migration-backup.js";
 
 function git(cwd: string, ...args: string[]): string {
   return runProgram("git", ["-c", "user.name=Rerail", "-c", "user.email=rerail@local", ...args], { cwd }).trim();
@@ -64,6 +66,47 @@ function state(home: string, repo: string): unknown {
 }
 
 describe("personal-rules step", () => {
+  it.each(["update", "migrate --apply"])("rerail %s saves the first rule for restore without copying sessions", async command => {
+    const db = await temporaryDatabase();
+    const home = dirname(db.$client.name);
+    db.run(sql`INSERT INTO sessions (session_id, host, cwd, started_at, ended_at) VALUES ('past', 'omp', ${home}, 1, 2)`);
+    upsertLibraryRule(db, loadRuleCatalog(home), codeRule("local:no-print"), "code");
+    const before = getLibraryRule(db, "local:no-print");
+    if (command === "update") await migrateLibraryRulesOnRefresh(home);
+    else expect(await runMigrateCommand(["--apply"], { cwd: home, env: { RERAIL_HOME: home }, out: { write: () => true } })).toBe(0);
+
+    expect(existsSync(join(home, "rules.json"))).toBe(true);
+    const backups = join(home, "backups");
+    const [folder] = readdirSync(backups);
+    const backup = join(backups, folder!);
+    expect(readdirSync(backup).sort()).toEqual(["backup.json", "files", "personal-rules.json"]);
+    const rows = JSON.parse(readFileSync(join(backup, "personal-rules.json"), "utf8"));
+    const [saved] = rows["local:no-print"];
+    expect(saved.record).toBeNull();
+    restoreMigrationFiles(backup);
+    expect(existsSync(join(home, "rules.json"))).toBe(false);
+    db.run(sql`DELETE FROM home_rule_records WHERE rule_id = 'local:no-print'`);
+    db.run(sql`UPDATE library_rules SET document_json = '{}' WHERE rule_id = 'local:no-print'`);
+    db.run(sql`UPDATE library_rules SET document_json = ${saved.rule.document_json} WHERE rule_id = 'local:no-print'`);
+    expect(getLibraryRule(db, "local:no-print")).toEqual(before);
+  });
+
+  it("saves the original's off setting before turning it back on for a broken copy", async () => {
+    const db = await temporaryDatabase();
+    const home = dirname(db.$client.name);
+    addRepository(db, "repo", 1);
+    upsertLibraryRule(db, loadRuleCatalog(home), codeRule("loose-copy"), "code", { copiedFromRuleId: "loose" });
+    addAttachment(db, { repositoryKey: "repo", folder: "", sourceKind: "library_rule", sourceId: "loose-copy" });
+    setRuleSetting(db, { owner: { kind: "repository", repositoryKey: "repo" }, folder: "", targetKind: "rule", targetId: "loose", on: false, mode: null });
+    const setting = sql`SELECT * FROM rule_settings WHERE target_id = 'loose'`;
+    const before = db.get(setting);
+    db.run(sql`UPDATE library_rules SET document_json = json_set(document_json, '$.rule.clauses', json('[]'))`);
+    const { backup } = await applyMigration({ home, steps: [personalRulesStep], answers: new Map([["original:loose-copy", "on"]]) });
+    expect(db.get(setting)).toMatchObject({ on: 1 });
+    expect(existsSync(join(backup!, RERAIL_DATABASE_FILE))).toBe(false);
+    expect(JSON.parse(readFileSync(join(backup!, "personal-rules.json"), "utf8")).loose[0].settings).toEqual([before]);
+  });
+
   it("stopped before any one of its writes, the next rerail migrate finishes it to the state of a run never stopped", async () => {
     const clean = await machine();
     const writes: MigrationWrite[] = [];
