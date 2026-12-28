@@ -208,17 +208,20 @@ describe("NativeSessionServer request boundary", () => {
   });
 
   describe("while the session's code-rule evaluator is still opening", () => {
-    async function held(realOpen = false) {
+    async function held(admitted?: PromiseWithResolvers<void>) {
       root = await mkdtemp(join(tmpdir(), "rerail-native-server-"));
       vi.stubEnv("RERAIL_HOME", join(root, "home"));
       const databasePath = join(root, "rerail.sqlite");
       startTestRepository(root, databasePath);
       const opening = Promise.withResolvers<void>();
-      // The held evaluator opens when released (really, when `realOpen`); that the bridge it opens for is closed is under test.
       const open = CodeRuleBridge.prototype.openWorkspace;
       const openSpy = vi.spyOn(CodeRuleBridge.prototype, "openWorkspace").mockImplementationOnce(async function (this: CodeRuleBridge, sessionId: string) {
+        // A closed session refuses a new reader. Hold the real open's return only after the bridge has joined.
+        if (admitted !== undefined) {
+          admitted.resolve(open.call(this, sessionId));
+          await admitted.promise;
+        }
         await opening.promise;
-        if (realOpen) await open.call(this, sessionId);
       });
       const closeSpy = vi.spyOn(CodeRuleBridge.prototype, "close");
       server = new NativeSessionServer({ workspaceRoot: root, modelPath: resolve("model"), databasePath });
@@ -230,15 +233,32 @@ describe("NativeSessionServer request boundary", () => {
     }
 
     it("releases the evaluator it closed over while its stores are still open, and waits for that when the server closes", async () => {
-      const { opening, closeSpy, session, restore } = await held(true);
+      const admitted = Promise.withResolvers<void>();
+      const { opening, closeSpy, session, restore } = await held(admitted);
+      const end = RerailRuntime.prototype.closeSession;
+      const closeSession = vi.spyOn(RerailRuntime.prototype, "closeSession").mockImplementationOnce(function (this: RerailRuntime, id) {
+        const closing = end.call(this, id);
+        // Close has marked the session closed and now waits for the admitted reader.
+        opening.resolve();
+        return closing;
+      });
+      const close = SqliteAuditStore.prototype.close;
+      let releasedAtStoreClose = false;
+      const store = vi.spyOn(SqliteAuditStore.prototype, "close").mockImplementationOnce(function (this: SqliteAuditStore) {
+        releasedAtStoreClose = closeSpy.mock.settledResults[0]?.type === "fulfilled";
+        close.call(this);
+      });
       try {
         await server!.handle({ ...session, operation: "initialize", entries: [] });
+        await admitted.promise;
         await server!.handle({ ...session, operation: "close" });
-        opening.resolve();
-        await vi.waitFor(() => expect(closeSpy).toHaveBeenCalledTimes(1), { timeout: 20_000 });
         await server!.close();
+        expect(closeSpy).toHaveBeenCalledTimes(1);
+        expect(releasedAtStoreClose).toBe(true);
         await expect(closeSpy.mock.results[0]!.value).resolves.toBeUndefined();
       } finally {
+        store.mockRestore();
+        closeSession.mockRestore();
         restore();
       }
     }, 30_000);
