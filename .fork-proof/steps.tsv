@@ -1,0 +1,5 @@
+source	180	-	bash "$STEP_FILES/verify-source.sh" HEAD
+build	1200	source	npm run build:js
+imp-head	5400	build	bash "$STEP_FILES/verify-source.sh" HEAD && node node_modules/vitest/vitest.mjs run --maxWorkers="${STEP_JOBS:-2}" $(<"$STEP_FILES/importers.txt")
+imp-base	5400	build	bash "$STEP_FILES/probe-patch.sh" base-all.patch node node_modules/vitest/vitest.mjs run --maxWorkers="${STEP_JOBS:-2}" $(<"$STEP_FILES/importers.txt")
+end-source	180	build	bash "$STEP_FILES/verify-source.sh" HEAD
