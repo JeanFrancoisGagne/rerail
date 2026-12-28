@@ -1,0 +1,2 @@
+build	900	-	bash "$STEP_FILES/verify-source.sh" HEAD && npm run build:js
+importers-head	5400	build	bash "$STEP_FILES/files.sh" head
