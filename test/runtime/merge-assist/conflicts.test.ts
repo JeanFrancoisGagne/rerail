@@ -156,20 +156,28 @@ describe("in-flight conflicts", { timeout: 30_000 }, () => {
     expect(await service.detectAfterEdit(ws.repo)).toBe(true);
   });
 
-  it("clears every checkout's conflicts and scans, dismissals included, when Merge Assist is turned off", async () => {
+  it("clears this checkout's conflicts and scans, dismissals included, when Merge Assist is turned off", async () => {
     const { ws } = await overlapping();
     const service = ws.service();
     await service.setEnabled(ws.repo, true);
     const { id } = modelConflict((await service.scan(ws.repo)).conflicts);
     await service.dismissConflict(ws.repo, id);
+
+    expect(await service.setEnabled(ws.repo, false)).toMatchObject({ enabled: false, lastScan: null, conflicts: [] });
+    await service.setEnabled(ws.repo, true);
+    expect(modelConflict((await service.scan(ws.repo)).conflicts)).toMatchObject({ id, status: "open" });
+  });
+
+  it("clears another checkout's conflicts and scan too when Merge Assist is turned off", async () => {
+    const { ws } = await overlapping();
+    const service = ws.service();
+    await service.setEnabled(ws.repo, true);
     const other = ws.worktree("mine-again", { record: true });
     writeFiles(other, { [MODEL]: lines({ 22: "  const line22 = \"cloned\";" }) });
     expect((await service.scan(other)).conflicts).not.toEqual([]);
 
-    expect(await service.setEnabled(ws.repo, false)).toMatchObject({ enabled: false, lastScan: null, conflicts: [] });
+    await service.setEnabled(ws.repo, false);
     expect(await service.status(other)).toMatchObject({ lastScan: null, conflicts: [] });
-    await service.setEnabled(ws.repo, true);
-    expect(modelConflict((await service.scan(ws.repo)).conflicts)).toMatchObject({ id, status: "open" });
   });
 
   it("tells a running session again of a conflict found again after Merge Assist was turned off and on", async () => {
@@ -187,7 +195,8 @@ describe("in-flight conflicts", { timeout: 30_000 }, () => {
 });
 
 describe("which work is theirs", { timeout: 30_000 }, () => {
-  it("is one peer per branch: a pull request, its worktree and remote-tracking branches are one conflict, whose id and dismissal hold when gh fails", async () => {
+  /** Their branch in a worktree and pushed, with a pull request; this checkout's conflict with it is dismissed. */
+  const dismissedPull = async () => {
     const { ws, theirs } = await overlapping({ remote: "https://github.com/acme/app.git" });
     ws.push(theirs, "jdoe-model");
     const pull: PullRequestSummary = {
@@ -199,20 +208,25 @@ describe("which work is theirs", { timeout: 30_000 }, () => {
     const service = ws.service({ github });
     await service.setEnabled(ws.repo, true);
     const models = async (): Promise<Conflict[]> => (await service.scan(ws.repo)).conflicts.filter(conflict => conflict.mine.location?.startsWith(MODEL) === true);
-
     const [first, ...others] = await models();
     expect(others).toEqual([]);
     expect(first!.theirs).toMatchObject({ label: "PR #12", author: "jdoe" });
     await service.dismissConflict(ws.repo, first!.id);
+    return { ws, theirs, github, models, id: first!.id };
+  };
 
-    // gh fails: the same branch arrives as a branch, and is the same conflict, still dismissed.
+  it("is one peer per branch: a pull request, its worktree and remote-tracking branches are one conflict, whose id and dismissal hold when gh fails", async () => {
+    const { github, models, id } = await dismissedPull();
+    // The same branch arrives as a branch.
     github.options.pullsError = true;
-    expect(await models()).toEqual([expect.objectContaining({ id: first!.id, status: "dismissed" })]);
-    // The branch gained a commit the listing does not know yet: still one conflict.
-    github.options.pullsError = false;
+    expect(await models()).toEqual([expect.objectContaining({ id, status: "dismissed" })]);
+  });
+
+  it("is one peer per branch that gained a commit its pull request's listing does not know yet: the same conflict, still dismissed", async () => {
+    const { ws, theirs, models, id } = await dismissedPull();
     commit(theirs, { "src/api/other.ts": "export {};\n" }, "More");
     ws.push(theirs, "jdoe-model");
-    expect(await models()).toEqual([expect.objectContaining({ id: first!.id, status: "dismissed" })]);
+    expect(await models()).toEqual([expect.objectContaining({ id, status: "dismissed" })]);
   });
 
   it("leaves out a branch whose work was squash-merged into the base and left behind", async () => {
@@ -232,18 +246,21 @@ describe("which work is theirs", { timeout: 30_000 }, () => {
     expect((await service.scan(ws.repo)).conflicts).toEqual([]);
   });
 
-  it.each([true, false])("leaves out this branch's own pushed copy after an amend, upstream: %s", async upstream => {
-    // Git needs origin's fetch mapping to resolve mine@{upstream} when the branch tracks origin/mine.
+  it.each([
+    { copy: "by its name", pushed: "mine", upstream: false },
+    { copy: "by its upstream, pushed under another name", pushed: "mine-for-review", upstream: true },
+  ])("leaves out this branch's own pushed copy after an amend, known $copy", async ({ pushed, upstream }) => {
+    // Git needs origin's fetch mapping to resolve mine@{upstream} when the branch tracks a branch of origin.
     const { ws } = await overlapping({ remote: "../origin.git" });
     commit(ws.repo, { [MODEL]: lines({ 21: "  const line21 = 0;" }) }, "Mine, first take");
-    ws.push(ws.repo, "mine", { upstream });
+    ws.push(ws.repo, "mine", { as: pushed, upstream });
     writeFiles(ws.repo, { [MODEL]: lines({ 21: "  const line21 = 1;" }) });
     git(ws.repo, "commit", "-q", "--amend", "-am", "Mine, second take");
     const service = ws.service();
     await service.setEnabled(ws.repo, true);
     const theirs = (await service.scan(ws.repo)).conflicts.map(conflict => conflict.theirs.ref);
-    expect(theirs, `upstream: ${upstream}`).not.toContain("origin/mine");
-    expect(theirs, `upstream: ${upstream}`).toContain("jdoe-model");
+    expect(theirs).not.toContain(`origin/${pushed}`);
+    expect(theirs).toContain("jdoe-model");
   });
 
   it("leaves out the branch being rebased while HEAD is detached", async () => {
@@ -300,17 +317,19 @@ describe("which work is still in flight", { timeout: 30_000 }, () => {
     expect(await labels(await pushedOnly(GITHUB), new FakeGithub())).toEqual({ labels: [], problems: [] });
   });
 
-  it("compares recent remote-tracking branches instead when pull requests could not be read, and says why", async () => {
-    const signedOut = new FakeGithub({ readiness: { state: "signed-out", login: null, repository: "acme/app" } });
-    expect(await labels(await pushedOnly(GITHUB), signedOut)).toEqual({
-      labels: ["origin/jdoe-model", "origin/jdoe-model"],
-      problems: [expect.stringContaining("gh is not signed in to GitHub, so remote-tracking branches committed in the last 14 days were compared")],
+  it.each([
+    {
+      when: "gh is not signed in", github: { readiness: { state: "signed-out" as const, login: null, repository: "acme/app" } },
+      why: "gh is not signed in to GitHub, so remote-tracking branches committed in the last 14 days were compared",
+    },
+    { when: "gh cannot list pull requests", github: { pullsError: true }, why: "Rerail could not list open pull requests (HTTP 502)" },
+  ])("compares recent remote-tracking branches instead when $when, and says why", async ({ github, why }) => {
+    expect(await labels(await pushedOnly(GITHUB), new FakeGithub(github))).toEqual({
+      labels: ["origin/jdoe-model", "origin/jdoe-model"], problems: [expect.stringContaining(why)],
     });
-    expect(await labels(await pushedOnly(GITHUB), new FakeGithub({ pullsError: true }))).toEqual({
-      labels: ["origin/jdoe-model", "origin/jdoe-model"],
-      problems: [expect.stringContaining("Rerail could not list open pull requests (HTTP 502)")],
-    });
-    // Off GitHub, remote-tracking branches are how it always reads: no problem.
+  });
+
+  it("compares recent remote-tracking branches off GitHub, where that is how it always reads: no problem", async () => {
     expect(await labels(await pushedOnly())).toEqual({ labels: ["origin/jdoe-model", "origin/jdoe-model"], problems: [] });
   });
 
@@ -320,18 +339,15 @@ describe("which work is still in flight", { timeout: 30_000 }, () => {
     expect((await labels(ws)).labels).toEqual([]);
   });
 
-  it("leaves out a branch last committed over 14 days ago, unless it has an open pull request", async () => {
+  it.each([
+    { days: 15, pull: false, found: [] },
+    { days: 13, pull: false, found: ["jdoe-model", "jdoe-model"] },
+    { days: 15, pull: true, found: ["PR #12", "PR #12"] },
+  ])("leaves out a branch last committed over 14 days ago, unless it has an open pull request: $days days, pull request $pull", async ({ days, pull, found }) => {
     const { ws, theirs } = await overlapping({ remote: GITHUB });
-    const github = new FakeGithub();
-    const later = (days: number) => ws.service({ github, now: () => Date.now() + days * DAY });
-    const scan = async (days: number): Promise<string[]> => {
-      const service = later(days);
-      await service.setEnabled(ws.repo, true);
-      return (await service.scan(ws.repo)).conflicts.filter(conflict => conflict.status === "open").map(conflict => conflict.theirs.label);
-    };
-    expect(await scan(15)).toEqual([]);
-    expect(await scan(13)).toEqual(["jdoe-model", "jdoe-model"]);
-    github.options.pullRequests = [pullOf(12, git(theirs, "rev-parse", "HEAD"))];
-    expect(await scan(15)).toEqual(["PR #12", "PR #12"]);
+    const github = new FakeGithub(pull ? { pullRequests: [pullOf(12, git(theirs, "rev-parse", "HEAD"))] } : {});
+    const service = ws.service({ github, now: () => Date.now() + days * DAY });
+    await service.setEnabled(ws.repo, true);
+    expect((await service.scan(ws.repo)).conflicts.map(conflict => conflict.theirs.label)).toEqual(found);
   });
 });

@@ -107,9 +107,9 @@ export interface Workspace {
   /**
    * Push `branch` from `checkout` (force: a rewritten branch replaces the pushed one) to the workspace's bare remote at
    * `<folder>/origin.git`, then fetch every branch of it into the main checkout's `refs/remotes/origin/*`, pruning
-   * the deleted ones; with `upstream`, the main checkout's local `branch` tracks `origin/<branch>`.
+   * the deleted ones. `as` names it otherwise there; with `upstream`, the main checkout's local `branch` tracks that copy.
    */
-  push(checkout: string, branch: string, options?: { upstream?: boolean }): void;
+  push(checkout: string, branch: string, options?: { as?: string; upstream?: boolean }): void;
   /** Delete `branch` from the bare remote and prune it from the main checkout's remote-tracking branches. */
   deleteRemoteBranch(branch: string): void;
 }
@@ -200,12 +200,12 @@ export function mergeAssistWorkspaces(seed?: { files: Record<string, string>; pr
         if (record) recordCheckout(database, path, "person");
         return path;
       },
-      push: (checkout, branch, { upstream = false } = {}) => {
-        git(checkout, "push", "-q", "--force", bareRemote(), `refs/heads/${branch}:refs/heads/${branch}`);
+      push: (checkout, branch, { as = branch, upstream = false } = {}) => {
+        git(checkout, "push", "-q", "--force", bareRemote(), `refs/heads/${branch}:refs/heads/${as}`);
         fetchRemote();
         if (upstream) {
           git(repo, "config", `branch.${branch}.remote`, "origin");
-          git(repo, "config", `branch.${branch}.merge`, `refs/heads/${branch}`);
+          git(repo, "config", `branch.${branch}.merge`, `refs/heads/${as}`);
         }
       },
       deleteRemoteBranch: branch => {
