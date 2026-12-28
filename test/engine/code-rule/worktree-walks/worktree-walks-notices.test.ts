@@ -15,6 +15,7 @@ import { counted } from "./support/worktree-walks-mocks.js";
 import { attributed, audited, audits, awaitClockAfter, blobReads, commanded, declaring, edits, git, gitNamesItsConfigFiles, holdListing, nextAudit, opened, reads, registerWorktreeWalksCleanup, repository, session, shell, stats, turn, type Session } from "./support/worktree-walks-harness.js";
 
 vi.mock("../../../../src/engine/code-rule/walk-read-buffers.js", async importOriginal => (await import("./support/worktree-walks-mocks.js")).mockWalkReadBuffers(await importOriginal()));
+vi.mock("node:fs", async importOriginal => (await import("./support/worktree-walks-mocks.js")).mockFs(await importOriginal()));
 vi.mock("node:fs/promises", async importOriginal => (await import("./support/worktree-walks-mocks.js")).mockFsPromises(await importOriginal()));
 vi.mock("../../../../src/engine/git.js", async importOriginal => (await import("./support/worktree-walks-mocks.js")).mockGit(await importOriginal()));
 

@@ -12,6 +12,7 @@ import { effectOf } from "../../../support/engine/tool-effects.js";
 import { attributed, audited, audits, awaitClockAfter, commanded, daemonOf, daemons, declaring, edits, git, holdListing, holdOpening, listings, opened, reads, registerWorktreeWalksCleanup, releases, repository, session, shell, texts, turn, within, type Rules, type Session } from "./support/worktree-walks-harness.js";
 
 vi.mock("../../../../src/engine/code-rule/walk-read-buffers.js", async importOriginal => (await import("./support/worktree-walks-mocks.js")).mockWalkReadBuffers(await importOriginal()));
+vi.mock("node:fs", async importOriginal => (await import("./support/worktree-walks-mocks.js")).mockFs(await importOriginal()));
 vi.mock("node:fs/promises", async importOriginal => (await import("./support/worktree-walks-mocks.js")).mockFsPromises(await importOriginal()));
 vi.mock("../../../../src/engine/git.js", async importOriginal => (await import("./support/worktree-walks-mocks.js")).mockGit(await importOriginal()));
 

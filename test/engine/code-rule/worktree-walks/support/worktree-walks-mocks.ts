@@ -1,9 +1,10 @@
 /**
  * Shared Vitest mock state and factories for `test/engine/code-rule/worktree-walks/worktree-walks*.test.ts`.
  *
- * Kept free of runtime imports of the mocked modules (`node:fs/promises`, `walk-read-buffers.js`, `git.js`) so each
+ * Kept free of runtime imports of the mocked modules (`node:fs`, `node:fs/promises`, `walk-read-buffers.js`, `git.js`) so each
  * test file's hoisted `vi.mock(...)` factory can import this module without circular mock dependencies.
  */
+import type * as Files from "node:fs";
 import type * as FileSystem from "node:fs/promises";
 import { resolve } from "node:path";
 import type * as WalkReads from "../../../../../src/engine/code-rule/walk-read-buffers.js";
@@ -11,7 +12,7 @@ import type * as Git from "../../../../../src/engine/git.js";
 
 /**
  * How many times a walk read each file whole (`WalkReadBuffers.lend`), by the path it was read at; each path `lstat` was
- * asked about; the listings held back until a test lets them go, by folder; the openings held back the same way, by
+ * asked about, by a promise or by a callback; the listings held back until a test lets them go, by folder; the openings held back the same way, by
  * file; how many times Git listed each checkout's changed files, and read blobs there; what runs just before and just
  * after the next such listing of a checkout, by checkout; the files whose next opening fails as one another process
  * holds does; the folders whose next listing, or every listing until a test clears them, is denied; the bytes of text a
@@ -47,6 +48,15 @@ export function mockWalkReadBuffers(actual: typeof WalkReads): typeof WalkReads 
     }
   }
   return { ...actual, WalkReadBuffers: CountedReadBuffers };
+}
+
+/** `lstat` as a walk calls it to look at many files at once: with options and a callback. */
+export function mockFs(actual: typeof Files): typeof Files {
+  const lstat = ((...args: Parameters<typeof actual.lstat>) => {
+    counted.stats.push(String(args[0]));
+    actual.lstat(...args);
+  }) as typeof actual.lstat;
+  return { ...actual, lstat };
 }
 
 export function mockFsPromises(actual: typeof FileSystem) {
