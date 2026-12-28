@@ -116,6 +116,8 @@ async function keepMadeFolder(at: PathFolder, folder: string, machine: PrivateMa
 export interface LedgerFolderOptions extends PrivateMachine {
   /** The daemon opening a session: the session records folder is kept private whoever made it ({@link keepRecordsFolderPrivate}). */
   readonly repair?: boolean;
+  /** The session can start once its own folder is private, but must join the parent repair before it closes. */
+  readonly onRepair?: (kept: FoundFolderRepair["kept"]) => void;
 }
 
 /**
@@ -148,8 +150,10 @@ function recordsFolderOf(directory: string): string | undefined {
  * file in it, and a person or a release before 0.1.5 may have made it, each with its parent's ACL on Windows, which
  * every record in it took.
  */
-async function keepRecordsFolderPrivate(directory: string, folder: string, found: BigIntStats | undefined, since: number, machine: PrivateMachine): Promise<void> {
+async function keepRecordsFolderPrivate(directory: string, folder: string, found: BigIntStats | undefined, since: number, options: LedgerFolderOptions): Promise<void> {
+  const { onRepair, ...machine } = options;
   const repair = await recordsFolderRepair(folder, machine, found);
+  onRepair?.(repair.kept);
   // A storage root that is `.rerail` itself makes each session's folder the records folder, whose repair is its own.
   await (resolve(directory) === folder ? repair.kept : repair.keepInside(directory, since));
 }

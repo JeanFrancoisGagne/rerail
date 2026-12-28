@@ -51,8 +51,9 @@ import { CheckoutOwners } from "../engine/catalog/checkout-owner.js";
 import { checkoutRealpath, physicalPath } from "../engine/catalog/checkout-control.js";
 import { CheckoutCodeRuleRouter } from "../engine/code-rule/checkout-code-rule-router.js";
 import { defaultRerailDatabasePath, failWhileWriteLocked } from "../engine/storage/database.js";
-import { makeLedgerFolder, readLedgerFile } from "../engine/storage/ledger-paths.js";
+import { type LedgerFolderOptions, makeLedgerFolder, readLedgerFile } from "../engine/storage/ledger-paths.js";
 import { LedgerReader, lineReader } from "./ledger/checkpoint.js";
+import { pairPolicyCall, pairSecretCall, turnAfter } from "./ledger/history.js";
 import { keepFolderPrivate } from "../engine/storage/private-files.js";
 import { openRecordWriter, type RecordWriter } from "../engine/storage/record-writes.js";
 import { callNamesSecretPath, WITHHELD_OUTPUT, type Withheld } from "../engine/transcript-boundary.js";
@@ -556,10 +557,7 @@ function answeringAgent(pending: readonly PendingCodeRuleCall[], event: AdapterE
  */
 function unresolvedCodeRuleCalls(ledger: readonly LedgerEntry[], checkout: StartingCheckout): Extract<LedgerEntry, { type: "policy-call" }>[] {
   const pending = new Map<string, Extract<LedgerEntry, { type: "policy-call" }>>();
-  for (const entry of ledger) {
-    if (entry.type === "policy-call") pending.set(entry.toolCallId, entry);
-    else if (entry.type === "policy-result") pending.delete(entry.toolCallId);
-  }
+  for (const entry of ledger) pairPolicyCall(pending, entry);
   const folder = folderBelowCheckout(checkout);
   return [...pending.values()].map(call => withCheckoutPreimages(call, folder));
 }
@@ -589,11 +587,8 @@ function secretCallsOf(ledger: readonly LedgerEntry[]): { calls: Set<string>; re
   const calls = new Set<string>();
   const results = new Set<string>();
   for (const entry of ledger) {
-    if (entry.type === "secret-call") calls.add(entry.toolCallId);
-    else if (entry.type === "secret-result") {
-      calls.delete(entry.toolCallId);
-      results.add(entry.eventId);
-    }
+    pairSecretCall(calls, entry);
+    if (entry.type === "secret-result") results.add(entry.eventId);
   }
   return { calls, results };
 }
@@ -947,6 +942,8 @@ interface RuntimeSessionState {
   /** Gives the session a steer for its agents while no reader holds it (`CheckoutReaders.own`), while it is open here. */
   steerOwner?: SessionOwner;
   ledgerAppendState: JsonlAppendState;
+  /** Windows can still be passing the records folder's permissions on after this session opens. */
+  folderRepair?: Promise<unknown>;
   sampleSequence: number;
   registry?: ConversationRuleRegistry;
   ruleSync: LiveConversationRules | undefined;
@@ -973,7 +970,7 @@ interface RuntimeSessionState {
   codeRuleWorkspace: Promise<CodeRuleBridge | undefined>;
   /** The evaluator has opened: what it observes may be delivered. */
   codeRuleReady: boolean;
-  /** The evaluator is still opening and owns its own release: closing the session does not wait for it. */
+  /** While opening, the evaluator releases itself. Close joins it once it has a checkout reader. */
   codeRuleOpening: boolean;
   /**
    * Which of its code-rule boundaries wait for its rules while they open (`RulesWait`): `needed` in a hook host, as it
@@ -1492,14 +1489,9 @@ async function whoseUnreadable(stats: Stats, storageRoot: string): Promise<"anot
 function replayLedger(registry: ConversationRuleRegistry, ledger: readonly LedgerEntry[]): number {
   let turn = 0;
   for (const entry of ledger) {
-    if (entry.type === "rule-mutation") {
-      applyRuleMutation(registry, entry.mutation);
-    } else if (entry.type === "rule-match") {
-      registry.restoreDelivery(entry.ruleId, entry.turn);
-      turn = Math.max(turn, entry.turn);
-    } else if (entry.type === "turn") {
-      turn += 1;
-    }
+    if (entry.type === "rule-mutation") applyRuleMutation(registry, entry.mutation);
+    else if (entry.type === "rule-match") registry.restoreDelivery(entry.ruleId, entry.turn);
+    turn = turnAfter(turn, entry);
   }
   return turn;
 }
@@ -3229,20 +3221,26 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
    */
   async #restoredState(session: AdapterSession, suspension: SessionSuspension | undefined, recordedStart: number | undefined, startTime: number) {
     if (suspension !== undefined) await ledgerWrites.get(suspension.ledgerPath);
-    // What the checkout's first events ask Git is learnt here without blocking the daemon (`placeCheckout`), so the
-    // steps below find it kept: every other session's events are answered meanwhile, and this session's wait in order.
-    const ledger = await this.#ledgerWhilePlaced(session, recordedStart === undefined);
-    // A session whose row is gone (a power cut took it with its first commits, or `rerail reset` took an ended one's)
-    // started when its ledger's first dated event came, not now.
-    const startedAt = recordedStart ?? firstDatedEvent(ledger.entries) ?? startTime;
-    const checkout = this.#startingCheckout(session);
-    const restored = await this.#restoreRegistry(session, ledger, checkout);
-    const watermarks = await JsonlWatermarkStore.open(join(ledger.directory, WATERMARKS.file));
-    // Saved settings win over the runtime's defaults; `#scheduleAuditRequests` keeps the strategy current.
-    const auditSettings = this.#controls.getWorkspaceSettings(checkout.cwd);
-    const steerStrategy = effectiveSteerStrategy(auditSettings ?? this.#auditSettings);
-    const opened = this.#initialSessionState({ session, checkout, startedAt, ledger, restored, watermarks, steerStrategy });
-    return { ledger, startedAt, checkout, auditSettings, opened };
+    let folderRepair: Promise<unknown> = Promise.resolve();
+    try {
+      const ledger = await this.#ledgerWhilePlaced(session, recordedStart === undefined, {
+        repair: this.#storageRootIsDefault, onRepair: kept => { folderRepair = kept; },
+      });
+      // A session whose row is gone started when its ledger's first dated event came, not now.
+      const startedAt = recordedStart ?? firstDatedEvent(ledger.entries) ?? startTime;
+      const checkout = this.#startingCheckout(session);
+      const restored = await this.#restoreRegistry(session, ledger, checkout);
+      const watermarks = await JsonlWatermarkStore.open(join(ledger.directory, WATERMARKS.file));
+      const auditSettings = this.#controls.getWorkspaceSettings(checkout.cwd);
+      const steerStrategy = effectiveSteerStrategy(auditSettings ?? this.#auditSettings);
+      const opened = this.#initialSessionState({ session, checkout, startedAt, ledger, restored, watermarks, steerStrategy });
+      opened.folderRepair = folderRepair;
+      return { ledger, startedAt, checkout, auditSettings, opened };
+    } catch (error) {
+      // No session will close to join this repair.
+      await folderRepair;
+      throw error;
+    }
   }
 
   /**
@@ -3446,8 +3444,8 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
    * before it answers or fails, so an open that fails leaves no Git of its placement running in the checkout. The other
    * checkouts are placed as the session's calls first reach them (`placeReached`).
    */
-  async #ledgerWhilePlaced(session: AdapterSession, unrecorded: boolean): Promise<OpenedLedger> {
-    const [ledger, placed] = await Promise.allSettled([this.#openLedger(session, unrecorded), this.#placeCheckout(session)]);
+  async #ledgerWhilePlaced(session: AdapterSession, unrecorded: boolean, folder: LedgerFolderOptions): Promise<OpenedLedger> {
+    const [ledger, placed] = await Promise.allSettled([this.#openLedger(session, unrecorded, folder), this.#placeCheckout(session)]);
     if (ledger.status === "rejected") throw ledger.reason;
     if (placed.status === "rejected") throw placed.reason;
     return ledger.value;
@@ -3460,13 +3458,13 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
   }
 
   /** Makes the session's ledger folder, reads its ledger back and marks where history tracking began. */
-  async #openLedger(session: AdapterSession, unrecorded: boolean): Promise<OpenedLedger> {
+  async #openLedger(session: AdapterSession, unrecorded: boolean, folder: LedgerFolderOptions): Promise<OpenedLedger> {
     const directory = sessionDirectory(this.#storageRoot, session.sessionId);
     // A root RERAIL_STORAGE_ROOT names elsewhere is the person's own and used as it is: no .gitignore is written there,
     // and the folder below a `.rerail` on its path keeps its mode and ACL. In the default root the .gitignore is
     // written before the folder's repair starts, so on Windows the new ACL Windows passes on reaches it too.
-    if (this.#storageRootIsDefault) await ignoreInGit(this.#storageRoot);
-    await makeLedgerFolder(directory, { repair: this.#storageRootIsDefault });
+    if (folder.repair) await ignoreInGit(this.#storageRoot);
+    await makeLedgerFolder(directory, folder);
     keepFolderPrivate(directory);
     const path = join(directory, SESSION_LEDGER.file);
     const { entries, lines, appendState, samples, edited, turn } = await readOpeningLedger(path, session.host);
@@ -3627,9 +3625,11 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
       this.#sessionStore.closeSession(sessionId);
     }
     try {
-      await auditor?.close();
+      await auditor?.close(this.#lateRelease());
     } catch {
       // Cleanup must not replace the initialization error.
+    } finally {
+      await opened.folderRepair;
     }
   }
 
@@ -3769,46 +3769,44 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
     // Read or taken before any await: the cap may evict the closed entry while the close below awaits, which gave the
     // session's row the time its close finished rather than its recorded end, and would end a suspended session's row.
     let endedAt = this.#closedSessions.get(sessionId)?.endedAt;
-    let bridge: CodeRuleBridge | undefined;
     try {
-      if (state !== undefined) {
-        // Taken first: closing empties what the session holds, and the close keeps what it owes before its evaluator goes.
-        const owed = this.#owedAtClose(state);
-        endedAt = this.#markClosed(sessionId, state);
-        this.#worktreeWalks.registrations.release(sessionId);
-        await this.#keepOwed(state, owed);
-      }
-      // An evaluator still opening is not waited for: it finds the session closed once it has opened and releases itself,
-      // ending only its own audits. The session's other audits end now, while this runtime still owns the id.
-      if (state?.codeRuleOpening === true) this.#audits.interrupt(sessionId);
-      else {
-        bridge = await state?.codeRuleWorkspace;
-        bridge?.interrupt();
-        await state?.auditRequestWork;
-      }
+      if (state === undefined) return;
+      // Take what the session owes before marking it closed empties it. Keep its evaluator for the file digests.
+      const owed = this.#owedAtClose(state);
+      endedAt = this.#markClosed(sessionId, state);
+      this.#worktreeWalks.registrations.release(sessionId);
+      await this.#keepOwed(state, owed);
     } finally {
-      if (state !== undefined) {
-        this.#worktreeWalks.registrations.release(sessionId);
-        this.#worktreeWalks.readers.disown(sessionId, state.steerOwner);
-        if (bridge === undefined && state.codeRuleOpening !== true) {
-          bridge = await state.codeRuleWorkspace.catch(() => undefined);
-          bridge?.interrupt();
-        }
-      }
       try {
-        try {
-          await bridge?.close();
-        } finally {
-          await state?.repositoryAudit;
-        }
+        if (state !== undefined) await this.#releaseSession(sessionId, state);
       } finally {
         this.#sessions.delete(sessionId);
         this.#pollControlsWhileSessionsOpen();
-        // The runtime outlives its sessions, and their walks of the other worktrees looked up every folder of each.
         if (this.#sessions.size === 0) this.#owners.forgetFolders();
-        // A suspended session's record stays open: its agent may still be at work.
-        if (endedAt !== null && state?.suspending !== true) this.#sessionStore.closeSession(sessionId, endedAt);
+        if (endedAt !== null) this.#sessionStore.closeSession(sessionId, endedAt);
       }
+    }
+  }
+
+  async #releaseSession(sessionId: string, state: RuntimeSessionState): Promise<void> {
+    this.#worktreeWalks.registrations.release(sessionId);
+    this.#worktreeWalks.readers.disown(sessionId, state.steerOwner);
+    await state.folderRepair;
+    // A still-opening evaluator need not hold close. Once it joins a reader, its opening promise also owns
+    // the reader's release. It clears codeRuleBridge before leaving the reader and waiting for Git to exit.
+    if (state.codeRuleOpening && state.codeRuleBridge !== undefined && this.#worktreeWalks.readers.session(sessionId) !== state.codeRuleBridge) return;
+    try {
+      const bridge = await state.codeRuleWorkspace;
+      // The claim may have been refused or another runtime may already own the id. End only this evaluator's scans.
+      const release = this.#lateRelease();
+      try {
+        bridge?.interrupt(release);
+        await state.auditRequestWork;
+      } finally {
+        await bridge?.close(release);
+      }
+    } finally {
+      await state.repositoryAudit;
     }
   }
 
@@ -3819,7 +3817,8 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
    */
   #markClosed(sessionId: string, state: RuntimeSessionState): number | null {
     state.closed = true;
-    const endedAt = state.suspending ? null : state.endsAt ?? Date.now();
+    // A suspension keeps the session live. A refused claim leaves its record to the runtime that owns it.
+    const endedAt = state.suspending || state.ownerClaim === undefined ? null : state.endsAt ?? Date.now();
     this.#closedSessions.set(sessionId, {
       descriptor: state.descriptor, startedAt: state.startedAt, endedAt, repositoryKey: this.#repositoryKey(state.checkout),
     });
@@ -3837,6 +3836,8 @@ export class RerailRuntime implements HostRuntimePort, RerailEventLoop {
    */
   #endOwnership(sessionId: string, state: RuntimeSessionState): void {
     if (state.ownerClaim === undefined) return;
+    // Only the owner may interrupt by session id, and only before it gives that id back.
+    this.#audits.interrupt(sessionId);
     this.#controls.interruptRepositoryAudit(sessionId);
     if (!state.suspending) endHeldOwnership(this.#controls, sessionId, state.ownerClaim);
   }

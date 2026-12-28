@@ -6,6 +6,26 @@ type Event = Extract<LedgerEntry, { type: "event" }>;
 type Call = Extract<LedgerEntry, { type: "policy-call" }>;
 const FULL_BLOCK = 3 * 1024;
 
+/** Both replay and a live checkpoint pair a result with the last call of its kind and id. */
+export function pairPolicyCall(pending: Map<string, Call>, entry: LedgerEntry): boolean {
+  if (entry.type === "policy-call") pending.set(entry.toolCallId, entry);
+  else if (entry.type === "policy-result") pending.delete(entry.toolCallId);
+  else return false;
+  return true;
+}
+
+export function pairSecretCall(pending: Set<string>, entry: LedgerEntry): boolean {
+  if (entry.type === "secret-call") pending.add(entry.toolCallId);
+  else if (entry.type === "secret-result") pending.delete(entry.toolCallId);
+  else return false;
+  return true;
+}
+
+export function turnAfter(turn: number, entry: LedgerEntry): number {
+  if (entry.type === "turn") return turn + 1;
+  return entry.type === "rule-match" ? Math.max(turn, entry.turn) : turn;
+}
+
 /** Flat triples keep event order, including repeated ids and legacy events without a kind or time.
  * Seal a block at a time so closing a session never has to clone a whole array of event objects to a worker. */
 class Events {
@@ -96,23 +116,16 @@ export class HookHistory {
   }
 
   #ruleOrCall(entry: LedgerEntry): void {
-    if (entry.type === "policy-call") {
-      this.edited ||= this.isEdit(entry);
-      this.#calls.set(entry.toolCallId, entry);
-    } else if (entry.type === "policy-result") this.#calls.delete(entry.toolCallId);
-    else if (entry.type === "secret-call") this.#secrets.add(entry.toolCallId);
-    else if (entry.type === "secret-result") {
-      this.#secrets.delete(entry.toolCallId);
-      this.#results.set(entry.eventId, entry);
+    if (pairPolicyCall(this.#calls, entry)) {
+      if (entry.type === "policy-call") this.edited ||= this.isEdit(entry);
+    } else if (pairSecretCall(this.#secrets, entry)) {
+      if (entry.type === "secret-result") this.#results.set(entry.eventId, entry);
     } else this.#rule(entry);
   }
 
   #rule(entry: LedgerEntry): void {
-    if (entry.type === "turn") this.turn += 1;
-    else {
-      if (entry.type === "rule-match") this.turn = Math.max(this.turn, entry.turn);
-      this.#rules.push(entry);
-    }
+    this.turn = turnAfter(this.turn, entry);
+    if (entry.type !== "turn") this.#rules.push(entry);
   }
 
   /** Completed secret results first: an open call can reuse a completed call's id. */

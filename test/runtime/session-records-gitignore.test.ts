@@ -269,7 +269,7 @@ describe("session records in a checkout", () => {
     if (POSIX_MODES) await openToOtherAccounts(storageRoot);
     expect(await readableByOthers(storageRoot)).toBe(true);
     await openOneSession(checkout, storageRoot, databasePath);
-    // On Windows the folder's repair goes on after the session opens, and openOneSession waits for it to end; the
+    // On Windows the folder's repair goes on after the session opens, and the session's close waits for it to end; the
     // held-repair case in windows-acl.test.ts shows the session's own record is private before it ends.
     expect(await readableByOthers(join(storageRoot, createHash("sha256").update("gitignore").digest("hex"), "events.jsonl"))).toBe(false);
     expect(await readableByOthers(storageRoot)).toBe(false);
