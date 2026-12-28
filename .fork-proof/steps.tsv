@@ -1,0 +1,8 @@
+build	900	-	npm run build:js
+src	300	build	bash "$STEP_FILES/verify-source.sh" HEAD
+imp-head	5400	src	npx vitest run --maxWorkers=4 $(cat "$STEP_FILES/importers.txt") --reporter=default --reporter=json --outputFile="$STEP_OUT.json"
+imp-main	5400	src	bash "$STEP_FILES/probe-patch.sh" main.patch npx vitest run --maxWorkers=4 $(cat "$STEP_FILES/importers-main.txt") --reporter=default --reporter=json --outputFile="$STEP_OUT.json"
+imp-after	300	build	bash "$STEP_FILES/verify-source.sh" HEAD
+integ-head	3600	imp-after	bash "$STEP_FILES/integ.sh"
+integ-main	3600	imp-after	bash "$STEP_FILES/probe-patch.sh" main.patch bash "$STEP_FILES/integ.sh"
+integ-after	300	build	bash "$STEP_FILES/verify-source.sh" HEAD

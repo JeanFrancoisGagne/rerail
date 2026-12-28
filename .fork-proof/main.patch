@@ -1,0 +1,462 @@
+diff --git a/src/cli/migration/steps/personal-rules-step.ts b/src/cli/migration/steps/personal-rules-step.ts
+index bf7a9dd48cd1..6e0d641418cd 100644
+--- a/src/cli/migration/steps/personal-rules-step.ts
++++ b/src/cli/migration/steps/personal-rules-step.ts
+@@ -19,8 +19,7 @@ import { HOME_RULES_FILE, homeRulesFilePath } from "../../../engine/catalog/home
+ import { migrateRerailSource } from "../../../engine/catalog/migration/rerail-source-migration.js";
+ import { loadRuleCatalog } from "../../../engine/catalog/rule-catalog.js";
+ import { openRerailDatabase, RERAIL_DATABASE_FILE, type RerailDatabase } from "../../../engine/storage/database.js";
+-import { homeRuleBackupIds } from "../../../engine/migration/personal-rules-backup.js";
+-import { MigrationBackup, plannedRemove, plannedWrite, type PlannedFile, type StepPlan, type UpgradeContext, type UpgradeStep } from "../../../engine/migration/upgrade-migration.js";
++import { plannedRemove, plannedWrite, type PlannedFile, type StepPlan, type UpgradeContext, type UpgradeStep } from "../../../engine/migration/upgrade-migration.js";
+ 
+ const NOTHING: StepPlan = { pending: false, lines: [], files: [], database: false, items: [], questions: [] };
+ 
+@@ -71,17 +70,12 @@ export const personalRulesStep: UpgradeStep = {
+       db.$client.close();
+     }
+   },
+-  backup: "under-lock",
+-  async apply(context, _plan, backup = new MigrationBackup(context.home, true)) {
++  async apply(context) {
+     return await withHomeRulesLock(context.home, async () => {
+       const db = database(context.home, false);
+       if (db === undefined) return { lines: [], items: [] };
+       try {
+-        const options = syncOptions(context);
+-        const before = planHomeRuleSync(db, options);
+-        if (before.database) backup.saveRuleRows(db, homeRuleBackupIds(before, context.answers));
+-        backup.save({ files: before.files, database: false });
+-        const { plan, items } = syncHomeRules(db, options, context.writer);
++        const { plan, items } = syncHomeRules(db, syncOptions(context), context.writer);
+         const written = items.filter(item => item.outcome === "move" || item.outcome === "rewrite").length;
+         return {
+           lines: [
+diff --git a/src/daemon/home-rules-sync.ts b/src/daemon/home-rules-sync.ts
+index 71ff73e2bdab..4c02d6f06d9c 100644
+--- a/src/daemon/home-rules-sync.ts
++++ b/src/daemon/home-rules-sync.ts
+@@ -11,7 +11,6 @@ import { dirname } from "node:path";
+ import { homeRulesStamp, libraryStamp, planHomeRuleSync, syncHomeRules, withHomeRulesLock, type HomeRulesWriter, type HomeRulePlan } from "../engine/catalog/home-rules/home-rule-sync.js";
+ import { migrateRerailSource } from "../engine/catalog/migration/rerail-source-migration.js";
+ import { loadRuleCatalog } from "../engine/catalog/rule-catalog.js";
+-import { homeRuleBackupIds } from "../engine/migration/personal-rules-backup.js";
+ import { MigrationBackup, migrationWriter } from "../engine/migration/upgrade-migration.js";
+ import { openRerailDatabase, type RerailDatabase } from "../engine/storage/database.js";
+ 
+@@ -27,16 +26,12 @@ export interface HomeRulesSyncOptions {
+   readonly log?: (line: string) => void;
+ }
+ 
+-/**
+- * The shared migration backup and atomic writer, also for changes an older Rerail leaves in the database. Before a
+- * database write it saves the rows of the plan's rules, the first export's included: a sync writes no other table, so
+- * it never copies the sessions and events beside them.
+- */
++/** The shared migration backup and atomic writer, also for changes an older Rerail leaves in the database. */
+ function backedWriter(home: string, db: RerailDatabase, plan: HomeRulePlan, backup: MigrationBackup): HomeRulesWriter {
+-  const ids = homeRuleBackupIds(plan);
++  const ids = plan.states.filter(state => state.decision !== "none" && state.decision !== "unlisted").map(state => state.id);
+   return migrationWriter(write => {
+-    if (write.kind === "database") backup.saveRuleRows(db, ids);
+-    else backup.save({ files: [{ path: write.path }], database: false });
++    backup.save({ files: write.kind === "database" ? [] : [{ path: write.path }], database: write.kind === "database" && !plan.started });
++    if (write.kind === "database" && plan.started) backup.saveRuleRows(db, ids);
+   }, home);
+ }
+ 
+diff --git a/src/engine/migration/personal-rules-backup.ts b/src/engine/migration/personal-rules-backup.ts
+deleted file mode 100644
+index 1503ffa80861..000000000000
+--- a/src/engine/migration/personal-rules-backup.ts
++++ /dev/null
+@@ -1,12 +0,0 @@
+-import type { HomeRulePlan } from "../catalog/home-rules/home-rule-sync.js";
+-
+-/** A sync changes rows by rule id. Turning a By Rerail original back on writes its setting under the original's id. */
+-export function homeRuleBackupIds(plan: HomeRulePlan, answers?: ReadonlyMap<string, string>): string[] {
+-  const ids = plan.states.filter(state => state.decision !== "none" && state.decision !== "unlisted").map(state => state.id);
+-  if (answers === undefined) return ids;
+-  for (const state of plan.states) {
+-    const original = state.row?.copiedFrom;
+-    if (original != null && answers.get(`original:${state.id}`) === "on") ids.push(original);
+-  }
+-  return ids;
+-}
+diff --git a/src/engine/migration/upgrade-migration.ts b/src/engine/migration/upgrade-migration.ts
+index 7d8f11eac74c..ccfc560d8625 100644
+--- a/src/engine/migration/upgrade-migration.ts
++++ b/src/engine/migration/upgrade-migration.ts
+@@ -212,7 +212,7 @@ export interface StepPlan {
+   /** What it will do, in words; or why there is nothing to do. */
+   readonly lines: readonly string[];
+   readonly files: readonly PlannedFile[];
+-  /** Whether it writes the Rerail database, regardless of how much it backs up. */
++  /** Whether it writes the Rerail database (which is then copied before it does). */
+   readonly database: boolean;
+   readonly items: readonly MigrationItem[];
+   /** Questions it needs answered before it can apply; unanswered, it applies nothing. */
+@@ -234,10 +234,8 @@ export interface UpgradeStep {
+   readonly id: UpgradeStepId;
+   readonly title: string;
+   readonly scope: UpgradeStepScope;
+-  /** A step that backs up under its own lock saves what it reads there, not the earlier plan. */
+-  readonly backup?: "under-lock";
+   plan(context: UpgradeContext): Promise<StepPlan>;
+-  apply(context: UpgradeContext, plan: StepPlan, backup?: MigrationBackup): Promise<StepResult>;
++  apply(context: UpgradeContext, plan: StepPlan): Promise<StepResult>;
+ }
+ 
+ /** A step as `rerail.migrate/1` reports it: its plan, and what applying it did. */
+@@ -392,24 +390,13 @@ export async function planMigration(options: MigrationOptions): Promise<Migratio
+   return documentOf(options, false, null, steps);
+ }
+ 
+-function applyBackedStep(step: UpgradeStep, context: UpgradeContext, plan: StepPlan, backup: MigrationBackup): Promise<StepResult> {
+-  if (step.backup !== "under-lock") backup.save(plan);
+-  return step.apply(context, plan, backup);
+-}
+-
+-/** Keep the result if a step finished writing but the check that follows it failed. */
+-function stoppedOutcome(outcome: Outcome, error: unknown): Outcome {
+-  return { ...outcome, stopped: error instanceof Error ? error.message : String(error) };
+-}
+-
+ /**
+  * Applies every step in order under the home's `migrate` lock: each is planned again from what the steps before it left
+- * on disk, backed up before writing, applied, and planned once more to check
++ * on disk, its files and the database copied into the run's backup folder, applied, and planned once more to check
+  * that nothing is left pending. A step that waits or throws is reported; independent steps still run, but the final
+  * configuration move waits for unresolved repository steps so it cannot enable their refused writes on a rerun.
+  */
+ export async function applyMigration(options: MigrationOptions, apply: ApplyOptions = {}): Promise<MigrationDocument> {
+-  const afterStep = apply.afterStep ?? (() => {});
+   return await withHomeLock(options.home, {
+     name: "migrate",
+     waitMs: apply.lockWaitMs ?? 0,
+@@ -418,9 +405,10 @@ export async function applyMigration(options: MigrationOptions, apply: ApplyOpti
+     const context = contextOf(options, migrationWriter(apply.beforeWrite, options.home));
+     const backup = new MigrationBackup(options.home, apply.backup !== false);
+     const steps: StepDocument[] = [];
+-    for (const step of options.steps.filter(candidate => options.only?.includes(candidate.id) ?? true)) {
++    for (const step of options.steps) {
++      if (options.only !== undefined && !options.only.includes(step.id)) continue;
+       let plan = UNPLANNED;
+-      let outcome: Outcome = {};
++      let result: StepResult | undefined;
+       try {
+         plan = await step.plan(context);
+         if (!plan.pending) {
+@@ -432,16 +420,19 @@ export async function applyMigration(options: MigrationOptions, apply: ApplyOpti
+           steps.push(stepDocument(step, plan, { waiting }));
+           continue;
+         }
+-        const result = await applyBackedStep(step, context, plan, backup);
+-        plan = { ...plan, items: result.items };
+-        outcome = { applied: true, converged: false, result: result.lines };
+-        afterStep(step.id);
++        backup.save(plan);
++        result = await step.apply(context, plan);
++        apply.afterStep?.(step.id);
+         const after = await step.plan(context);
+-        outcome = { ...outcome, converged: !after.pending };
++        steps.push(stepDocument(step, { ...plan, items: result.items }, { applied: true, converged: !after.pending, result: result.lines }));
+       } catch (error) {
+-        outcome = stoppedOutcome(outcome, error);
++        steps.push(stepDocument(step, result === undefined ? plan : { ...plan, items: result.items }, {
++          applied: result !== undefined,
++          converged: result === undefined ? null : false,
++          result: result?.lines ?? [],
++          stopped: error instanceof Error ? error.message : String(error),
++        }));
+       }
+-      steps.push(stepDocument(step, plan, outcome));
+     }
+     return documentOf(options, true, backup.folder ?? null, steps);
+   });
+@@ -474,7 +465,7 @@ export function plannedRemove(path: string, label: string): PlannedFile | undefi
+ /**
+  * One run's copies of what it changes, in `<home>/backups/migrate-<time>-<pid>/`, made only once a step is about to
+  * write: each file a step writes or removes as it was (`files/<n>-<name>`, listed in `backup.json` with where it came
+- * from), or its prior absence (`copy: null`), and either the affected rule rows or a database copy.
++ * from), or its prior absence (`copy: null`), and the database once, before the first step that writes it.
+  */
+ export class MigrationBackup {
+   folder: string | undefined;
+diff --git a/test/cli/migration/custom-rules-steps.test.ts b/test/cli/migration/custom-rules-steps.test.ts
+index dd304d456d00..d71fd6577576 100644
+--- a/test/cli/migration/custom-rules-steps.test.ts
++++ b/test/cli/migration/custom-rules-steps.test.ts
+@@ -5,20 +5,18 @@
+  */
+ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+ import { mkdir, writeFile } from "node:fs/promises";
+-import { dirname, join } from "node:path";
++import { join } from "node:path";
+ import { sql } from "drizzle-orm";
+ import { describe, expect, it } from "vitest";
+ import { runMigrateCommand } from "../../../src/cli/migration/migrate-cli.js";
+-import { migrateLibraryRulesOnRefresh } from "../../../src/cli/migration/rule-migration-cli.js";
+ import { customRulesStep } from "../../../src/cli/migration/steps/custom-rules-step.js";
+ import { personalRulesStep } from "../../../src/cli/migration/steps/personal-rules-step.js";
+ import {
+-  physicalPath, recordCheckout, addAttachment, setUpRepository, upsertLibraryRule, loadRuleCatalog, getLibraryRule, setRuleSetting,
++  physicalPath, recordCheckout, addAttachment, setUpRepository, upsertLibraryRule, loadRuleCatalog,
+   applyMigration, planMigration, type MigrationWrite, openRerailDatabase, RERAIL_DATABASE_FILE,
+ } from "../../../src/engine/index.js";
+ import { runProgram } from "../../support/processes/run-program.js";
+-import { addRepository, codeRule, conversation, temporaryDatabase, temporaryDirectory } from "../../support/rule-configuration-builders.js";
+-import { restoreMigrationFiles } from "../../support/upgrade/migration-backup.js";
++import { codeRule, conversation, temporaryDirectory } from "../../support/rule-configuration-builders.js";
+ 
+ function git(cwd: string, ...args: string[]): string {
+   return runProgram("git", ["-c", "user.name=Rerail", "-c", "user.email=rerail@local", ...args], { cwd }).trim();
+@@ -65,75 +63,7 @@ function state(home: string, repo: string): unknown {
+   }
+ }
+ 
+-function onlyRuleBackup(home: string): string {
+-  const backups = join(home, "backups");
+-  const folders = readdirSync(backups);
+-  expect(folders).toHaveLength(1);
+-  const backup = join(backups, folders[0]!);
+-  expect(readdirSync(backup).sort()).toEqual(["backup.json", "files", "personal-rules.json"]);
+-  return backup;
+-}
+-
+ describe("personal-rules step", () => {
+-  it.each(["update", "migrate --apply"])("the personal-rules step of rerail %s saves the first rule for restore without copying sessions", async command => {
+-    const db = await temporaryDatabase();
+-    const home = dirname(db.$client.name);
+-    db.run(sql`INSERT INTO sessions (session_id, host, cwd, started_at, ended_at) VALUES ('past', 'omp', ${home}, 1, 2)`);
+-    upsertLibraryRule(db, loadRuleCatalog(home), codeRule("local:no-print"), "code");
+-    const before = getLibraryRule(db, "local:no-print");
+-    if (command === "update") await migrateLibraryRulesOnRefresh(home);
+-    else expect(await runMigrateCommand(["--apply"], { cwd: home, env: { RERAIL_HOME: home }, out: { write: () => true } })).toBe(0);
+-
+-    expect(existsSync(join(home, "rules.json"))).toBe(true);
+-    const backup = onlyRuleBackup(home);
+-    const rows = JSON.parse(readFileSync(join(backup, "personal-rules.json"), "utf8"));
+-    const [saved] = rows["local:no-print"];
+-    expect(saved.record).toBeNull();
+-    restoreMigrationFiles(backup);
+-    expect(existsSync(join(home, "rules.json"))).toBe(false);
+-    db.run(sql`DELETE FROM home_rule_records WHERE rule_id = 'local:no-print'`);
+-    db.run(sql`UPDATE library_rules SET document_json = '{}' WHERE rule_id = 'local:no-print'`);
+-    db.run(sql`UPDATE library_rules SET document_json = ${saved.rule.document_json} WHERE rule_id = 'local:no-print'`);
+-    expect(getLibraryRule(db, "local:no-print")).toEqual(before);
+-  });
+-
+-  it("backs up the changed rows and rules.json when the update refresh retires a merged copy", async () => {
+-    const { home, repo } = await machine();
+-    const answers = new Map([["team:local:no-print", "team"], ["team:local:schema-talk", "personal"]]);
+-    await applyMigration({ home, repository: repo, steps: [personalRulesStep, customRulesStep], repositoryFiles: true, answers }, { backup: false });
+-    git(repo, "add", ".rerail/rules");
+-    git(repo, "commit", "--quiet", "-m", "Share the no-print rule");
+-    const config = join(home, "rules.json");
+-    const before = readFileSync(config, "utf8");
+-    expect(Object.values(JSON.parse(before).rules["local:no-print"].repositories)).toEqual([[""]]);
+-
+-    await migrateLibraryRulesOnRefresh(home);
+-    expect(JSON.parse(readFileSync(config, "utf8")).rules["local:no-print"].repositories).toEqual({});
+-    const backup = onlyRuleBackup(home);
+-    const rows = JSON.parse(readFileSync(join(backup, "personal-rules.json"), "utf8"));
+-    expect(rows["local:no-print"]).toMatchObject([{ attachments: [], record: { rule_id: "local:no-print" } }]);
+-    restoreMigrationFiles(backup);
+-    expect(readFileSync(config, "utf8")).toBe(before);
+-  });
+-
+-  it("saves the original's off setting before turning it back on for a broken copy", async () => {
+-    const db = await temporaryDatabase();
+-    const home = dirname(db.$client.name);
+-    addRepository(db, "repo", 1);
+-    upsertLibraryRule(db, loadRuleCatalog(home), codeRule("loose-copy"), "code", { copiedFromRuleId: "loose" });
+-    addAttachment(db, { repositoryKey: "repo", folder: "", sourceKind: "library_rule", sourceId: "loose-copy" });
+-    setRuleSetting(db, { owner: { kind: "repository", repositoryKey: "repo" }, folder: "", targetKind: "rule", targetId: "loose", on: false, mode: null });
+-    const setting = sql`SELECT * FROM rule_settings WHERE target_id = 'loose'`;
+-    const before = db.get(setting);
+-    db.run(sql`UPDATE library_rules SET document_json = json_set(document_json, '$.rule.clauses', json('[]'))`);
+-    const { backup, steps } = await applyMigration({ home, steps: [personalRulesStep], answers: new Map([["original:loose-copy", "on"]]) });
+-    expect(steps[0]).toMatchObject({ database: true, applied: true });
+-    expect(db.get(setting)).toMatchObject({ on: 1 });
+-    expect(readdirSync(backup!).sort()).toEqual(["backup.json", "files", "personal-rules.json"]);
+-    const rows = JSON.parse(readFileSync(join(backup!, "personal-rules.json"), "utf8"));
+-    expect(rows.loose?.[0]?.settings).toEqual([before]);
+-  });
+-
+   it("stopped before any one of its writes, the next rerail migrate finishes it to the state of a run never stopped", async () => {
+     const clean = await machine();
+     const writes: MigrationWrite[] = [];
+diff --git a/test/daemon/home-rules-sync.test.ts b/test/daemon/home-rules-sync.test.ts
+index b49f11f08bfc..40ecb8e20b1f 100644
+--- a/test/daemon/home-rules-sync.test.ts
++++ b/test/daemon/home-rules-sync.test.ts
+@@ -1,41 +1,9 @@
+ import { existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+-import { basename, dirname, join } from "node:path";
+-import Database from "better-sqlite3";
++import { join } from "node:path";
+ import { afterEach, describe, expect, it, vi } from "vitest";
+ import { startHomeRulesSync } from "../../src/daemon/home-rules-sync.js";
+-import {
+-  addAttachment, createdRulesDirectory, getLibraryRule, loadRuleCatalog, openRerailDatabase, PORTED_ENGINE_VERSION,
+-  readCreatedRerailRule, setRuleSetting, storeLibraryRule, upsertLibraryRule, type RerailDatabase,
+-} from "../../src/engine/index.js";
+-import { SqliteSessionStore } from "../../src/runtime/index.js";
+-import { addRepository, codeRule, REPOSITORY, temporaryDatabase, temporaryDirectory } from "../support/rule-configuration-builders.js";
+-import { compatibleControl } from "../support/upgrade/compatible-controls.js";
+-
+-function onlyBackup(home: string): string {
+-  const backups = join(home, "backups");
+-  const folders = readdirSync(backups);
+-  expect(folders).toHaveLength(1);
+-  return join(backups, folders[0]!);
+-}
+-
+-function savedRows(home: string, id: string): unknown[] {
+-  const rows = join(onlyBackup(home), "personal-rules.json");
+-  const saved: Record<string, unknown[]> = existsSync(rows) ? JSON.parse(readFileSync(rows, "utf8")) : {};
+-  return saved[id] ?? [];
+-}
+-
+-/** A personal rule's rows in each table its sync writes, as the database holds them now. */
+-function ruleRows(db: RerailDatabase, id: string): Record<string, unknown> {
+-  const one = (sql: string): unknown => db.$client.prepare(sql).get(id) ?? null;
+-  const all = (sql: string): unknown[] => db.$client.prepare(sql).all(id);
+-  return {
+-    rule: one("SELECT * FROM library_rules WHERE rule_id = ?"),
+-    attachments: all("SELECT * FROM rule_attachments WHERE source_kind = 'library_rule' AND source_id = ?"),
+-    settings: all("SELECT * FROM rule_settings WHERE target_kind = 'rule' AND target_id = ?"),
+-    identity: one("SELECT * FROM rule_catalog_identities WHERE rule_id = ?"),
+-    record: one("SELECT * FROM home_rule_records WHERE rule_id = ?"),
+-  };
+-}
++import { loadRuleCatalog, getLibraryRule, upsertLibraryRule, openRerailDatabase } from "../../src/engine/index.js";
++import { codeRule, temporaryDirectory } from "../support/rule-configuration-builders.js";
+ 
+ interface SyncHooks {
+   inSync: boolean;
+@@ -253,98 +221,38 @@ describe("the daemon's personal rules", () => {
+     }
+   });
+ 
+-  it("backs up the rule's rows and files, never the database, when the first rule comes while it runs", async () => {
++  it("migrates once with a full backup, then preserves prior rule rows without copying session history on each save", async () => {
+     const home = await temporaryDirectory();
+     const path = join(home, "rerail.sqlite");
+-    const logs: string[] = [];
+-    const sessionId = "session-before-the-first-export";
+-    const store = new SqliteSessionStore(path);
+-    try {
+-      store.openSession({ host: "claude-code", sessionId, cwd: home }, 1_000);
+-      store.append({ sessionId, eventId: "e1", kind: "call", observedAt: 2_000, payload: {} });
+-    } finally {
+-      store.close();
+-    }
+-    // Even a plain file copy must contain the session, not just the write-ahead log.
+-    expect(readFileSync(path).includes(sessionId)).toBe(true);
+     const db = openRerailDatabase(path);
+-    const statements = vi.spyOn(Database.prototype, "prepare");
++    const logs: string[] = [];
+     try {
+-      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+-      const idle = Promise.withResolvers<void>();
+-      hooks.completed = idle.resolve;
+-      const sync = startHomeRulesSync(path, { intervalMs: 10, log: line => logs.push(line) });
+-      try {
+-        await idle.promise;
+-        upsertLibraryRule(db, loadRuleCatalog(home), codeRule("local:daemon"), "code");
+-        const exported = Promise.withResolvers<void>();
+-        hooks.completed = exported.resolve;
+-        await vi.advanceTimersByTimeAsync(10);
+-        await exported.promise;
+-      } finally {
+-        await sync.stop();
+-      }
++      upsertLibraryRule(db, loadRuleCatalog(home), codeRule("local:daemon"), "code");
++      // stop joins the real first pass; no polling or real-clock interval wait.
++      await startHomeRulesSync(path, { log: line => logs.push(line) }).stop();
++      expect(logs).toEqual([]);
+       const file = join(home, "rules", "daemon.json");
+       expect(JSON.parse(readFileSync(file, "utf8")).id).toBe("local:daemon");
+       if (process.platform !== "win32") {
+         expect(statSync(file).mode & 0o777).toBe(0o600);
+         expect(statSync(join(home, "rules.json")).mode & 0o777).toBe(0o600);
+       }
+-      const backup = onlyBackup(home);
+-      expect(readdirSync(backup).sort()).toEqual(["backup.json", "files", "personal-rules.json"]);
+-      for (const entry of readdirSync(backup, { recursive: true, withFileTypes: true })) {
+-        if (entry.isFile()) expect(readFileSync(join(entry.parentPath, entry.name)).includes(sessionId), entry.name).toBe(false);
++      for (const message of ["First save", "Second save", "Third save"]) {
++        writeFileSync(file, JSON.stringify(codeRule("local:daemon", { message })));
++        await startHomeRulesSync(path, { log: line => logs.push(line) }).stop();
++        expect(JSON.stringify(getLibraryRule(db, "local:daemon")?.document)).toContain(message);
+       }
+-      expect(JSON.parse(readFileSync(join(backup, "backup.json"), "utf8"))).toEqual({
+-        files: [{ original: join(home, "rules.json"), copy: null }, { original: file, copy: null }],
+-        database: null,
+-      });
+-      expect(statements.mock.calls.map(([sql]) => sql).filter(sql => sql.startsWith("VACUUM"))).toEqual([]);
++      const backups = readdirSync(join(home, "backups")).map(name => join(home, "backups", name));
++      expect(backups.filter(folder => existsSync(join(folder, "rerail.sqlite")))).toHaveLength(1);
++      const rowBackups = backups.filter(folder => existsSync(join(folder, "personal-rules.json")));
++      expect(rowBackups).toHaveLength(3);
++      expect(rowBackups.map(folder => readFileSync(join(folder, "personal-rules.json"), "utf8")).join("\n")).toContain("First save");
+       expect(logs).toEqual([]);
+     } finally {
+-      statements.mockRestore();
+       db.$client.close();
+     }
+   });
+ 
+-  it("keeps each rule's rows as they were before its first export, including its attachment and setting", async () => {
+-    const db = await temporaryDatabase();
+-    const home = dirname(db.$client.name);
+-    const id = "local:daemon";
+-    addRepository(db, REPOSITORY, 1);
+-    upsertLibraryRule(db, loadRuleCatalog(home), codeRule(id), "code");
+-    addAttachment(db, { repositoryKey: REPOSITORY, folder: "", sourceKind: "library_rule", sourceId: id });
+-    setRuleSetting(db, { owner: { kind: "repository", repositoryKey: REPOSITORY }, folder: "", targetKind: "rule", targetId: id, on: false, mode: null });
+-    const before = ruleRows(db, id);
+-    expect(before).toMatchObject({ attachments: [{ repository_key: REPOSITORY }], settings: [{ on: 0 }] });
+-
+-    await startHomeRulesSync(db.$client.name, { log: vi.fn() }).stop();
+-    expect(ruleRows(db, id).record).not.toBeNull();
+-    expect(savedRows(home, id)[0]).toEqual(before);
+-  });
+-
+-  it("backs up a 0.2 rule before exporting it and again before importing its converted file", async () => {
+-    const db = await temporaryDatabase();
+-    const home = dirname(db.$client.name);
+-    const control = compatibleControl(2);
+-    const { id, text: source } = control.world.ownRules[0]!;
+-    const read = readCreatedRerailRule(createdRulesDirectory(db.$client.name), { id, source, files: {} });
+-    if (!read.ok) throw new Error(read.reason);
+-    storeLibraryRule(db, loadRuleCatalog(home), { kind: "rerail", rule: read.rule });
+-    addRepository(db, REPOSITORY);
+-    addAttachment(db, { repositoryKey: REPOSITORY, folder: "", sourceKind: "library_rule", sourceId: id });
+-    const before = ruleRows(db, id);
+-
+-    await startHomeRulesSync(db.$client.name, { log: vi.fn() }).stop();
+-    const converted = source.replace("\n", `\n.engine "${PORTED_ENGINE_VERSION}"\n`);
+-    expect(getLibraryRule(db, id)?.document).toMatchObject({ kind: "rerail", rule: { source: converted } });
+-    const snapshots = savedRows(home, id);
+-    expect(snapshots[0]).toEqual(before);
+-    expect(snapshots.at(-1)).toEqual({
+-      ...before, record: expect.objectContaining({ file_name: basename(control.file), pending_row_digest: null }),
+-    });
+-  });
+-
+   it("retries a thrown pass after bounded backoff, preserves pending missing-file confirmation, and deduplicates error logs", async () => {
+     const home = await temporaryDirectory();
+     const path = join(home, "rerail.sqlite");
+@@ -442,8 +350,7 @@ describe("the daemon's personal rules", () => {
+       expect(JSON.stringify(getLibraryRule(db, "local:daemon")?.document)).toContain("Version D");
+       const folders = readdirSync(join(home, "backups")).map(name => join(home, "backups", name));
+       expect(folders).toHaveLength(2);
+-      // The first export's folder holds no copy of a file: each file it wrote was absent before.
+-      const runBackup = folders.find(folder => readdirSync(join(folder, "files")).length > 0)!;
++      const runBackup = folders.find(folder => existsSync(join(folder, "personal-rules.json")))!;
+       const manifest = JSON.parse(readFileSync(join(runBackup, "backup.json"), "utf8")) as {
+         files: { original: string; copy: string | null }[];
+         history?: { original: string; copy: string | null }[];
