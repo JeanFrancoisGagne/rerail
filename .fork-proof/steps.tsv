@@ -1,0 +1,5 @@
+build	900	-	bash "$STEP_FILES/verify-source.sh" HEAD && npm run build:js && rm -rf dist-head && cp -r dist dist-head
+main-build	900	build	bash "$STEP_FILES/probe-patch.sh" red5.patch bash -c 'rm -rf dist-main && cp -r dist dist-main'
+smoke	900	main-build	bash "$STEP_FILES/case.sh"
+pairs-head	3600	smoke	bash "$STEP_FILES/command-cost-pairs.sh" 30 4000 1 100 4000
+pairs-same	3600	pairs-head	rm -rf dist-kept && mv dist-head dist-kept && cp -r dist-main dist-head && bash "$STEP_FILES/command-cost-pairs.sh" 30 4000 1 100 4000; e=$?; rm -rf dist-head; mv dist-kept dist-head; exit $e
