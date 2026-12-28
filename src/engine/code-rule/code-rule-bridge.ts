@@ -5778,8 +5778,9 @@ export class CodeRuleBridge {
   /**
    * Who each change of `unwritten` is attributed to, in order, leaving out those a reader, or the edit tool's result
    * that checked it, handed already (`#attribute`). Each is handed and its claims asked in turn, with no wait between
-   * them but a gone file's folder stamp. Then the files of the changes those claims put to an agent are looked at again
-   * together (`stampsNow`), and each saved between the walk's look at it and its read is asked again (`#claimsOn`).
+   * them but a gone file's folder stamp, and goes to the readers as attributed (`CheckoutReaders.attributed`). Then the
+   * files of the changes those claims put to an agent are looked at again together (`stampsNow`), each saved between the
+   * walk's look at it and its read is asked again (`#claimsOn`), and each goes to the readers with that answer.
    */
   async #attributeAll(
     discovery: SourceDiscovery, walk: WalkStart, unwritten: readonly CodeRuleEdit[], uncaptured: ReadonlyMap<string, string>,
@@ -5800,7 +5801,7 @@ export class CodeRuleBridge {
     const attributed: Array<{ readonly edit: CodeRuleEdit; readonly agents: readonly AgentRef[] }> = [];
     for (const handed of asked) {
       const { agents } = await this.#claimsOn(discovery.root, handed, now.get(handed.change.path), checkoutOf);
-      this.#readers.attributed(handed.change.path, agents);
+      if (toLookAgain(handed)) this.#readers.attributed(handed.change.path, agents);
       attributed.push({ edit: handed.edit, agents });
     }
     return attributed;
@@ -5824,7 +5825,10 @@ export class CodeRuleBridge {
     if (!this.#readers.hand({ checkout, path, stamp, before: uncaptured.get(edit.path), after: observed?.digest })) return undefined;
     const since = walk.previous.get(edit.path)?.observedAt ?? discovery.startedAt;
     const change = stamp === undefined ? { path, checkout, stamp: walk.observedAt, since } : { path, checkout, stamp };
-    return { edit, change, observed, claims: this.#claimsAt(change, checkoutOf) };
+    const handed: AskedChange = { edit, change, observed, claims: this.#claimsAt(change, checkoutOf) };
+    // The readers hear who a change went to as it is handed; for a file looked at again, once that look answered.
+    if (!toLookAgain(handed)) this.#readers.attributed(path, handed.claims.agents);
+    return handed;
   }
 
   /**
