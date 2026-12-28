@@ -77,8 +77,9 @@ describe("personal-rules step", () => {
 
     expect(existsSync(join(home, "rules.json"))).toBe(true);
     const backups = join(home, "backups");
-    const [folder] = readdirSync(backups);
-    const backup = join(backups, folder!);
+    const folders = readdirSync(backups);
+    expect(folders).toHaveLength(1);
+    const backup = join(backups, folders[0]!);
     expect(readdirSync(backup).sort()).toEqual(["backup.json", "files", "personal-rules.json"]);
     const rows = JSON.parse(readFileSync(join(backup, "personal-rules.json"), "utf8"));
     const [saved] = rows["local:no-print"];

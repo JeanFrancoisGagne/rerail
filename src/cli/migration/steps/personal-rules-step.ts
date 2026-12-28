@@ -19,7 +19,8 @@ import { HOME_RULES_FILE, homeRulesFilePath } from "../../../engine/catalog/home
 import { migrateRerailSource } from "../../../engine/catalog/migration/rerail-source-migration.js";
 import { loadRuleCatalog } from "../../../engine/catalog/rule-catalog.js";
 import { openRerailDatabase, RERAIL_DATABASE_FILE, type RerailDatabase } from "../../../engine/storage/database.js";
-import { plannedRemove, plannedWrite, type PlannedFile, type StepPlan, type UpgradeContext, type UpgradeStep } from "../../../engine/migration/upgrade-migration.js";
+import { homeRuleBackupIds } from "../../../engine/migration/personal-rules-backup.js";
+import { MigrationBackup, plannedRemove, plannedWrite, type PlannedFile, type StepPlan, type UpgradeContext, type UpgradeStep } from "../../../engine/migration/upgrade-migration.js";
 
 const NOTHING: StepPlan = { pending: false, lines: [], files: [], database: false, items: [], questions: [] };
 
@@ -70,12 +71,17 @@ export const personalRulesStep: UpgradeStep = {
       db.$client.close();
     }
   },
-  async apply(context) {
+  backup: "under-lock",
+  async apply(context, _plan, backup = new MigrationBackup(context.home, true)) {
     return await withHomeRulesLock(context.home, async () => {
       const db = database(context.home, false);
       if (db === undefined) return { lines: [], items: [] };
       try {
-        const { plan, items } = syncHomeRules(db, syncOptions(context), context.writer);
+        const options = syncOptions(context);
+        const before = planHomeRuleSync(db, options);
+        if (before.database) backup.saveRuleRows(db, homeRuleBackupIds(before, context.answers));
+        backup.save({ files: before.files, database: false });
+        const { plan, items } = syncHomeRules(db, options, context.writer);
         const written = items.filter(item => item.outcome === "move" || item.outcome === "rewrite").length;
         return {
           lines: [

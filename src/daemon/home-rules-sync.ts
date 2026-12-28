@@ -11,6 +11,7 @@ import { dirname } from "node:path";
 import { homeRulesStamp, libraryStamp, planHomeRuleSync, syncHomeRules, withHomeRulesLock, type HomeRulesWriter, type HomeRulePlan } from "../engine/catalog/home-rules/home-rule-sync.js";
 import { migrateRerailSource } from "../engine/catalog/migration/rerail-source-migration.js";
 import { loadRuleCatalog } from "../engine/catalog/rule-catalog.js";
+import { homeRuleBackupIds } from "../engine/migration/personal-rules-backup.js";
 import { MigrationBackup, migrationWriter } from "../engine/migration/upgrade-migration.js";
 import { openRerailDatabase, type RerailDatabase } from "../engine/storage/database.js";
 
@@ -32,7 +33,7 @@ export interface HomeRulesSyncOptions {
  * it never copies the sessions and events beside them.
  */
 function backedWriter(home: string, db: RerailDatabase, plan: HomeRulePlan, backup: MigrationBackup): HomeRulesWriter {
-  const ids = plan.states.filter(state => state.decision !== "none" && state.decision !== "unlisted").map(state => state.id);
+  const ids = homeRuleBackupIds(plan);
   return migrationWriter(write => {
     if (write.kind === "database") backup.saveRuleRows(db, ids);
     else backup.save({ files: [{ path: write.path }], database: false });

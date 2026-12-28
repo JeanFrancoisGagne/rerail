@@ -52,15 +52,17 @@ disk now:
   Configuration waits for unresolved repository steps. If the existing manifest blocks those steps,
   review `rerail migrate --only configuration`, repair it with
   `rerail migrate --apply --repository-files --only configuration`, then rerun the complete plan.
-- Before a step writes, `rerail migrate` copies existing files it changes, and the database when it already exists and
-  changes, into `~/.rerail/backups/migrate-*/`. Its `backup.json` records each path's before-run state in `files`
-  (`copy: null` means that path did not exist before the run, even if later steps rewrote it). The daemon's own sync of
-  your personal rules, its first move of database rules into files included, makes one such folder per daemon run and
-  never copies the database: it keeps the same before-run `files` entries, appends later overwritten copies under
-  `history`, and saves each rule's rows (the rule, where it runs, its settings, its id's kind and its sync record) in
-  `personal-rules.json` before each change, oldest first.
-  To undo a run, first stop Rerail and close editors/agents that could write these
-  files. Follow `files`: remove paths whose `copy` is null and restore the other listed copies to their original paths.
+- Before a step writes, `rerail migrate` copies existing files it changes into `~/.rerail/backups/migrate-*/`.
+  Its `backup.json` records each path's before-run state in `files` (`copy: null` means that path did not exist before
+  the run, even if later steps rewrote it). When `rerail migrate`, the rule refresh in `rerail update` or the daemon
+  syncs personal rules, even for the first time, it saves the affected rows in `personal-rules.json` instead of copying
+  the database. This includes the setting of a By Rerail original you turn back on. The daemon keeps one folder per
+  run, appends later overwritten files under `history` and saves each rule's rows before each change, oldest first.
+  To undo a run, first stop Rerail and close editors/agents that could write these files. Follow `files`: remove paths
+  whose `copy` is null and restore the other listed copies to their original paths. For `personal-rules.json`, use
+  SQLite to restore each id's first entry by hand: `rule`, `attachments`, `settings`, `identity` and `record` give
+  its rows in `library_rules`, `rule_attachments`, `rule_settings`, `rule_catalog_identities` and `home_rule_records`,
+  respectively. A null or empty entry means there were no such rows for that rule before the run.
   If `database` names a saved database, remove the home's `rerail.sqlite-wal` and `rerail.sqlite-shm` while writers are
   stopped, then restore that database copy as `rerail.sqlite`. Review the restored repository with Git before restarting
   scanners.

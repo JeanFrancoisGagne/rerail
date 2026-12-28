@@ -212,7 +212,7 @@ export interface StepPlan {
   /** What it will do, in words; or why there is nothing to do. */
   readonly lines: readonly string[];
   readonly files: readonly PlannedFile[];
-  /** Whether it writes the Rerail database (which is then copied before it does). */
+  /** Whether it writes the Rerail database, regardless of how much it backs up. */
   readonly database: boolean;
   readonly items: readonly MigrationItem[];
   /** Questions it needs answered before it can apply; unanswered, it applies nothing. */
@@ -234,8 +234,10 @@ export interface UpgradeStep {
   readonly id: UpgradeStepId;
   readonly title: string;
   readonly scope: UpgradeStepScope;
+  /** A step that backs up under its own lock saves what it reads there, not the earlier plan. */
+  readonly backup?: "under-lock";
   plan(context: UpgradeContext): Promise<StepPlan>;
-  apply(context: UpgradeContext, plan: StepPlan): Promise<StepResult>;
+  apply(context: UpgradeContext, plan: StepPlan, backup?: MigrationBackup): Promise<StepResult>;
 }
 
 /** A step as `rerail.migrate/1` reports it: its plan, and what applying it did. */
@@ -390,13 +392,24 @@ export async function planMigration(options: MigrationOptions): Promise<Migratio
   return documentOf(options, false, null, steps);
 }
 
+function applyBackedStep(step: UpgradeStep, context: UpgradeContext, plan: StepPlan, backup: MigrationBackup): Promise<StepResult> {
+  if (step.backup !== "under-lock") backup.save(plan);
+  return step.apply(context, plan, backup);
+}
+
+/** Keep the result if a step finished writing but the check that follows it failed. */
+function stoppedOutcome(outcome: Outcome, error: unknown): Outcome {
+  return { ...outcome, stopped: error instanceof Error ? error.message : String(error) };
+}
+
 /**
  * Applies every step in order under the home's `migrate` lock: each is planned again from what the steps before it left
- * on disk, its files and the database copied into the run's backup folder, applied, and planned once more to check
+ * on disk, backed up before writing, applied, and planned once more to check
  * that nothing is left pending. A step that waits or throws is reported; independent steps still run, but the final
  * configuration move waits for unresolved repository steps so it cannot enable their refused writes on a rerun.
  */
 export async function applyMigration(options: MigrationOptions, apply: ApplyOptions = {}): Promise<MigrationDocument> {
+  const afterStep = apply.afterStep ?? (() => {});
   return await withHomeLock(options.home, {
     name: "migrate",
     waitMs: apply.lockWaitMs ?? 0,
@@ -405,10 +418,9 @@ export async function applyMigration(options: MigrationOptions, apply: ApplyOpti
     const context = contextOf(options, migrationWriter(apply.beforeWrite, options.home));
     const backup = new MigrationBackup(options.home, apply.backup !== false);
     const steps: StepDocument[] = [];
-    for (const step of options.steps) {
-      if (options.only !== undefined && !options.only.includes(step.id)) continue;
+    for (const step of options.steps.filter(candidate => options.only?.includes(candidate.id) ?? true)) {
       let plan = UNPLANNED;
-      let result: StepResult | undefined;
+      let outcome: Outcome = {};
       try {
         plan = await step.plan(context);
         if (!plan.pending) {
@@ -420,19 +432,16 @@ export async function applyMigration(options: MigrationOptions, apply: ApplyOpti
           steps.push(stepDocument(step, plan, { waiting }));
           continue;
         }
-        backup.save(plan);
-        result = await step.apply(context, plan);
-        apply.afterStep?.(step.id);
+        const result = await applyBackedStep(step, context, plan, backup);
+        plan = { ...plan, items: result.items };
+        outcome = { applied: true, converged: false, result: result.lines };
+        afterStep(step.id);
         const after = await step.plan(context);
-        steps.push(stepDocument(step, { ...plan, items: result.items }, { applied: true, converged: !after.pending, result: result.lines }));
+        outcome = { ...outcome, converged: !after.pending };
       } catch (error) {
-        steps.push(stepDocument(step, result === undefined ? plan : { ...plan, items: result.items }, {
-          applied: result !== undefined,
-          converged: result === undefined ? null : false,
-          result: result?.lines ?? [],
-          stopped: error instanceof Error ? error.message : String(error),
-        }));
+        outcome = stoppedOutcome(outcome, error);
       }
+      steps.push(stepDocument(step, plan, outcome));
     }
     return documentOf(options, true, backup.folder ?? null, steps);
   });
@@ -465,7 +474,7 @@ export function plannedRemove(path: string, label: string): PlannedFile | undefi
 /**
  * One run's copies of what it changes, in `<home>/backups/migrate-<time>-<pid>/`, made only once a step is about to
  * write: each file a step writes or removes as it was (`files/<n>-<name>`, listed in `backup.json` with where it came
- * from), or its prior absence (`copy: null`), and the database once, before the first step that writes it.
+ * from), or its prior absence (`copy: null`), and either the affected rule rows or a database copy.
  */
 export class MigrationBackup {
   folder: string | undefined;
