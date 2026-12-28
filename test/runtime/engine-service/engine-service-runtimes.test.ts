@@ -1006,6 +1006,7 @@ describe("the engine service's idle close", () => {
       services.splice(services.indexOf(service), 1);
       await service.close();
       expect(controls.listAuditRequests("b").find(request => request.id === queued.id)?.status).toBe("queued");
+      expect(endedAt(databasePath, "b")).toBeNull();
     } finally {
       stderr.mockRestore();
       lockWaitGate.held = undefined;
@@ -1047,6 +1048,7 @@ describe("the engine service's idle close", () => {
       const queued = await controls.requestAudit("b", { scope: "repository" });
       await send({ kind: "session-end", eventId: "b:end", sessionId: "b", session: session("b") });
       expect(controls.listAuditRequests("b").find(request => request.id === queued.id)?.status).toBe("queued");
+      expect(endedAt(databasePath, "b")).toBeNull();
     } finally {
       stderr.mockRestore();
       lockWaitGate.held = undefined;
@@ -1076,12 +1078,16 @@ describe("the engine service's idle close", () => {
       // This thread holds the lock's holder too: returning while the lock is held, with the end queued instead of
       // writing synchronously or failing on `busy_timeout`, proves it did not wait for the lock.
       expect(ended("a")).toBeNull();
+      // Unlike `a`, `c` ends before its claim is made. Nobody else claims it, so its end must follow the claim.
+      await start("c");
+      await send({ kind: "session-end", eventId: "c:end", sessionId: "c", session: session("c") });
       writer.exec("ROLLBACK");
       // The end's writes wait in this process's record writer until its lock wait finds the lock given back, which
       // another connection learns only from the database.
       await vi.waitFor(() => {
         expect(ended("a")).not.toBeNull();
         expect(live("a")).toBe(false);
+        expect(ended("c")).toEqual(expect.any(Number));
       }, { timeout: 10_000, interval: 20 });
       expect(live("b")).toBe(true);
     } finally {
@@ -1116,6 +1122,7 @@ describe("the engine service's idle close", () => {
       await vi.waitFor(() => expect(stderr.mock.calls.map(([text]) => String(text)))
         .toContain("rerail: the claim on session b was not made, so this process does not own it\n"), { timeout: 10_000, interval: 20 });
       expect(controls.listAuditRequests("b").find(request => request.id === "owner-scan")?.status).toBe("queued");
+      expect(endedAt(databasePath, "b")).toBeNull();
     } finally {
       stderr.mockRestore();
       lockWaitGate.held = undefined;
